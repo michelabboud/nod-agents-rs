@@ -9,9 +9,11 @@
 
 pub mod access;
 pub mod account;
+pub mod artifacts;
 pub mod composition;
 pub mod db;
 pub mod events;
+pub mod objects;
 pub mod thread;
 
 use std::convert::Infallible;
@@ -55,6 +57,7 @@ pub struct AppState {
     pub privacy_notice: Option<String>,
     pub rate_limiter: Arc<access::RateLimiter>,
     pub rate_limit_enabled: bool,
+    pub data_root: PathBuf,
 }
 
 impl AppState {
@@ -71,6 +74,7 @@ impl AppState {
             privacy_notice: None,
             rate_limiter: Arc::new(access::RateLimiter::new()),
             rate_limit_enabled: true,
+            data_root: PathBuf::from(".local"),
         }
     }
 
@@ -411,6 +415,21 @@ pub fn router(state: AppState) -> Router {
         .route("/api/state", get(chat_state))
         .route("/api/messages", get(list_messages))
         .route("/api/thread/stop", axum::routing::post(stop_chat))
+        .route(
+            "/api/artifacts/upload",
+            axum::routing::post(artifacts::upload),
+        )
+        .route(
+            "/api/artifacts/renew",
+            axum::routing::post(artifacts::renew),
+        )
+        .route("/api/artifacts", get(artifacts::list))
+        .route("/api/artifacts/{id}/versions", get(artifacts::versions))
+        .route("/api/artifacts/{id}/metadata", get(artifacts::metadata))
+        .route(
+            "/api/artifacts/{id}",
+            get(artifacts::download).delete(artifacts::remove),
+        )
         .route("/api/events", get(events_stream))
         .route("/api/{*path}", get(api_not_found).post(api_not_found))
         .layer(middleware::from_fn_with_state(

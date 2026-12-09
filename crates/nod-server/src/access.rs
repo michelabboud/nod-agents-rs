@@ -280,21 +280,23 @@ pub fn is_page_navigation(method: &str, path: &str, headers: &axum::http::Header
 }
 
 pub(crate) fn with_security_headers(mut response: Response) -> Response {
-    // Upstream sets these on every request (access.ts:94-99).
+    // Upstream sets these on every request (access.ts:94-99) in an
+    // onRequest hook, so a handler that sets the same header later
+    // wins (Fastify reply.header replaces). Mirror that: only fill
+    // headers the handler did not set itself.
     let headers = response.headers_mut();
-    headers.insert(
-        "x-content-type-options",
-        "nosniff".parse().expect("static header"),
-    );
-    headers.insert(
-        "referrer-policy",
-        "no-referrer".parse().expect("static header"),
-    );
-    headers.insert("cache-control", "no-store".parse().expect("static header"));
-    headers.insert(
-        "content-security-policy",
-        "frame-ancestors 'none'".parse().expect("static header"),
-    );
+    headers
+        .entry("x-content-type-options")
+        .or_insert_with(|| "nosniff".parse().expect("static header"));
+    headers
+        .entry("referrer-policy")
+        .or_insert_with(|| "no-referrer".parse().expect("static header"));
+    headers
+        .entry("cache-control")
+        .or_insert_with(|| "no-store".parse().expect("static header"));
+    headers
+        .entry("content-security-policy")
+        .or_insert_with(|| "frame-ancestors 'none'".parse().expect("static header"));
     response
 }
 

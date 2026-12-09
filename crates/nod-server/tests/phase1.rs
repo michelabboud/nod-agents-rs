@@ -364,3 +364,256 @@ async fn http_account_and_preferences_flow() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["show"], false);
 }
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn http_artifacts_flow() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use sqlx::Row;
+    use tower::ServiceExt;
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    let owner = format!("artifact-test-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .expect("initialize schema");
+    let data_root = std::env::temp_dir().join(format!("nod-artifacts-test-{}", Uuid::new_v4()));
+
+    let mut state = nod_server::AppState::new(
+        Some(pool.clone()),
+        nod_shared::Configuration::default(),
+        std::path::PathBuf::from("dist/web"),
+    );
+    state.owner_id.clone_from(&owner);
+    state.data_root.clone_from(&data_root);
+    let app = nod_server::router(state);
+
+    async fn call_raw(
+        app: &axum::Router,
+        request: Request<Body>,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, headers, bytes)
+    }
+
+    fn upload_request(filename: &str, content: &[u8], mime: &str) -> Request<Body> {
+        let boundary = "nod-test-boundary";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+                 filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(content);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/artifacts/upload")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    // Upload stores the file and returns the artifact view.
+    let (status, _, bytes) = call_raw(
+        &app,
+        upload_request("notes.txt", b"hello artifacts", "text/plain"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "upload: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let id = view["id"].as_str().expect("artifact id").to_string();
+    assert_eq!(view["name"], "notes.txt");
+    assert_eq!(view["mimeType"], "text/plain");
+    assert_eq!(view["size"], 15);
+    assert_eq!(view["url"], format!("/api/artifacts/{id}"));
+    // Uploads are ungrouped until retained/published: no version ref.
+    assert!(view.get("version").is_none());
+
+    // Empty upload is rejected with the upstream size message.
+    let (status, _, bytes) = call_raw(&app, upload_request("empty.txt", b"", "text/plain")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(error["error"], "Files must be between 1 byte and 90 MB.");
+
+    // Metadata and full download round-trip the bytes.
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/artifacts/{id}/metadata"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, bytes) = call_raw(&app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let meta: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(meta["id"], id);
+
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/artifacts/{id}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, bytes) = call_raw(&app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, b"hello artifacts");
+    assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "text/plain");
+    assert_eq!(headers.get(header::ACCEPT_RANGES).unwrap(), "bytes");
+
+    // Single range returns 206 with content-range; bad range is 416.
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/artifacts/{id}"))
+        .header(header::RANGE, "bytes=2-5")
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, bytes) = call_raw(&app, request).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(headers.get(header::CONTENT_RANGE).unwrap(), "bytes 2-5/15");
+    assert_eq!(bytes, b"llo ");
+
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/artifacts/{id}"))
+        .header(header::RANGE, "bytes=99-100")
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, _) = call_raw(&app, request).await;
+    assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(headers.get(header::CONTENT_RANGE).unwrap(), "bytes */15");
+
+    // Versions lists the single uploaded version.
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/artifacts/{id}/versions"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, bytes) = call_raw(&app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let versions: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(versions["versions"][0]["id"], id);
+    assert_eq!(versions["versions"][0]["version"], 1);
+
+    // Renew extends expiry and returns the view.
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/artifacts/renew")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(format!(r#"{{"ids":["{id}"]}}"#)))
+        .unwrap();
+    let (status, _, bytes) = call_raw(&app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let renewed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(renewed[0]["id"], id);
+
+    // List finds it by search; a bogus type filter is a 400.
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/artifacts?q=notes")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, bytes) = call_raw(&app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let list: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    // The library list shows published (grouped) artifacts only;
+    // a fresh upload is ungrouped and stays out of it (upstream parity).
+    assert_eq!(list["artifacts"].as_array().unwrap().len(), 0);
+    assert!(list.get("next").is_none());
+
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/artifacts?type=bogus")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = call_raw(&app, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A referencing message is scrubbed and hidden when the artifact is
+    // deleted; the sweep then removes the row (polled, handler spawns it).
+    let message_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO messages (id, owner_id, role, text, attachments) \
+         VALUES ($1,$2,'user',$3,$4)",
+    )
+    .bind(message_id)
+    .bind(&owner)
+    .bind(format!("see ![x](/api/artifacts/{id})"))
+    .bind(serde_json::json!([{ "id": id, "name": "notes.txt" }]))
+    .execute(&pool)
+    .await
+    .expect("insert referencing message");
+
+    let request = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/api/artifacts/{id}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, bytes) = call_raw(&app, request).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "delete: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    let row = sqlx::query("SELECT attachments, hidden_at, text FROM messages WHERE id=$1")
+        .bind(message_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read scrubbed message");
+    assert_eq!(
+        row.get::<serde_json::Value, _>("attachments"),
+        serde_json::json!([])
+    );
+    assert!(
+        row.get::<Option<time::OffsetDateTime>, _>("hidden_at")
+            .is_some()
+    );
+
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/artifacts/{id}/metadata"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = call_raw(&app, request).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    for _ in 0..40 {
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE id=$1")
+            .bind(Uuid::parse_str(&id).unwrap())
+            .fetch_one(&pool)
+            .await
+            .expect("poll sweep");
+        if count == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE id=$1")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .fetch_one(&pool)
+        .await
+        .expect("final sweep check");
+    assert_eq!(count, 0, "sweep should delete the row after file removal");
+
+    let _ = std::fs::remove_dir_all(&data_root);
+}

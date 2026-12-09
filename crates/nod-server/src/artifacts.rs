@@ -1,0 +1,1121 @@
+//! Artifacts: local file storage + metadata (ports of
+//! `src/server/artifacts.ts`, `src/shared/files.ts`,
+//! `src/shared/attachment-kind.ts` classification, and the artifact
+//! routes in `app.ts`).
+//!
+//! Files live at `{data_root}/artifacts/{sha256(owner_id)}/{id}` with
+//! 0700 directory / 0600 file modes, written before the metadata row
+//! (wx flag) so a row never points at a missing file. Uploads expire
+//! after 24 hours until retained by a submitted message.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Row};
+use thiserror::Error;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::objects::FILE_BYTES;
+
+#[derive(Debug, Error)]
+pub enum ArtifactError {
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("An attachment is unavailable.")]
+    Unavailable,
+    #[error("artifact storage failed: {0}")]
+    Db(#[from] sqlx::Error),
+    #[error("artifact storage failed: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+const NAME_BYTES: usize = 218;
+
+pub fn file_name(name: &str) -> String {
+    if name.len() <= NAME_BYTES && name.is_ascii() {
+        return name.to_string();
+    }
+    if name.len() <= NAME_BYTES {
+        return name.to_string();
+    }
+    let dot = name.rfind('.');
+    let extension: &str = match dot {
+        Some(index) if index > 0 && name[index..].chars().count() <= 16 => &name[index..],
+        _ => "",
+    };
+    let stem_source = &name[..name.len() - extension.len()];
+    let mut room: i64 = NAME_BYTES as i64 - extension.len() as i64;
+    let mut stem = String::new();
+    for character in stem_source.chars() {
+        room -= character.len_utf8() as i64;
+        if room < 0 {
+            break;
+        }
+        stem.push(character);
+    }
+    format!("{stem}{extension}")
+}
+
+pub fn file_mime_type(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, e)| format!(".{e}"));
+    match ext.as_deref() {
+        Some(".txt") => "text/plain",
+        Some(".md") => "text/markdown",
+        Some(".csv") => "text/csv",
+        Some(".json") => "application/json",
+        Some(".vcf") => "text/vcard",
+        Some(".pdf") => "application/pdf",
+        Some(".png") => "image/png",
+        Some(".jpg") | Some(".jpeg") => "image/jpeg",
+        Some(".webp") => "image/webp",
+        Some(".gif") => "image/gif",
+        Some(".avif") => "image/avif",
+        Some(".bmp") => "image/bmp",
+        Some(".svg") => "image/svg+xml",
+        Some(".mp3") => "audio/mpeg",
+        Some(".wav") => "audio/wav",
+        Some(".webm") => "audio/webm",
+        Some(".ogg") => "audio/ogg",
+        Some(".m4a") => "audio/mp4",
+        Some(".aac") => "audio/aac",
+        Some(".flac") => "audio/flac",
+        Some(".mp4") => "video/mp4",
+        Some(".ogv") => "video/ogg",
+        Some(".html") | Some(".htm") => "text/html",
+        Some(".xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some(".docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some(".pptx") => {
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        }
+        _ => "application/octet-stream",
+    }
+}
+
+pub const ARTIFACT_TYPES: &[&str] = &["docs", "slides", "data", "images", "files"];
+pub const ARTIFACT_SORTS: &[&str] = &["newest", "oldest", "title"];
+
+pub fn stored_type(value: Option<&str>) -> &'static str {
+    match value {
+        Some(value) if ARTIFACT_TYPES.contains(&value) => match value {
+            "docs" => "docs",
+            "slides" => "slides",
+            "data" => "data",
+            "images" => "images",
+            _ => "files",
+        },
+        _ => "docs",
+    }
+}
+
+/// Classification (attachment-kind.ts): extension kind wins, except an
+/// audio-declared mime with a video extension stays audio (files here).
+pub fn artifact_type(name: &str, mime: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    if mime == "text/vcard" || lower.ends_with(".vcf") || lower.ends_with("location.json") {
+        return None;
+    }
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    let by_ext = match ext {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif" | "bmp" | "svg" => Some("images"),
+        "pptx" => Some("slides"),
+        "csv" | "xlsx" => Some("data"),
+        "html" | "htm" | "pdf" | "md" | "docx" | "txt" => Some("docs"),
+        _ => None,
+    };
+    if by_ext.is_some() {
+        return by_ext;
+    }
+    let mime_main = mime.split(';').next().unwrap_or(mime).trim();
+    if mime_main.starts_with("image/") {
+        Some("images")
+    } else if mime_main.contains("presentation") {
+        Some("slides")
+    } else if mime_main == "text/csv" || mime_main.contains("spreadsheet") {
+        Some("data")
+    } else if mime_main.starts_with("text/")
+        || mime_main == "application/pdf"
+        || mime_main.contains("document")
+    {
+        Some("docs")
+    } else {
+        Some("files")
+    }
+}
+
+pub fn stored_name(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+    let cleaned = file_name(&base);
+    if cleaned.is_empty() {
+        "file".to_string()
+    } else {
+        cleaned
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ArtifactRow {
+    pub id: Uuid,
+    pub owner_id: String,
+    pub thread_id: Option<Uuid>,
+    pub name: String,
+    pub mime_type: String,
+    pub size: i32,
+    pub storage_path: String,
+    pub created_at: OffsetDateTime,
+    pub expires_at: Option<OffsetDateTime>,
+    pub deleting_at: Option<OffsetDateTime>,
+    pub artifact_group_id: Option<Uuid>,
+    pub artifact_version: Option<i32>,
+    pub artifact_title: Option<String>,
+    pub source_path: Option<String>,
+    pub artifact_type: Option<String>,
+}
+
+impl ArtifactRow {
+    pub fn from_pgrow(row: &sqlx::postgres::PgRow) -> Self {
+        Self {
+            id: row.get("id"),
+            owner_id: row.get("owner_id"),
+            thread_id: row.get("thread_id"),
+            name: row.get("name"),
+            mime_type: row.get("mime_type"),
+            size: row.get("size"),
+            storage_path: row.get("storage_path"),
+            created_at: row.get("created_at"),
+            expires_at: row.get("expires_at"),
+            deleting_at: row.get("deleting_at"),
+            artifact_group_id: row.get("artifact_group_id"),
+            artifact_version: row.get("artifact_version"),
+            artifact_title: row.get("artifact_title"),
+            source_path: row.get("source_path"),
+            artifact_type: row.get("artifact_type"),
+        }
+    }
+
+    pub fn title(&self) -> String {
+        self.artifact_title
+            .clone()
+            .unwrap_or_else(|| self.name.clone())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionRef {
+    pub id: Uuid,
+    pub version: i32,
+    pub title: String,
+    pub r#type: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactView {
+    pub id: Uuid,
+    pub name: String,
+    pub mime_type: String,
+    pub size: i32,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<VersionRef>,
+}
+
+pub fn artifact_view(row: &ArtifactRow) -> ArtifactView {
+    ArtifactView {
+        id: row.id,
+        name: row.name.clone(),
+        mime_type: row.mime_type.clone(),
+        size: row.size,
+        url: format!("/api/artifacts/{}", row.id),
+        version: row.artifact_group_id.map(|group| VersionRef {
+            id: group,
+            version: row.artifact_version.unwrap_or(1),
+            title: row.title(),
+            r#type: stored_type(row.artifact_type.as_deref()).to_string(),
+        }),
+    }
+}
+
+pub fn owner_directory(data_root: &Path, owner_id: &str) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(owner_id.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    data_root.join("artifacts").join(hex)
+}
+
+fn check_file(path: &Path, size: i32) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.is_file() && meta.len() == size as u64,
+        Err(_) => false,
+    }
+}
+
+async fn ensure_directory(data_root: &Path, owner_id: &str) -> Result<PathBuf, ArtifactError> {
+    let directory = owner_directory(data_root, owner_id);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&directory)?;
+    match std::fs::metadata(&directory) {
+        Ok(meta) if meta.is_dir() => Ok(directory),
+        _ => Err(ArtifactError::Unavailable),
+    }
+}
+
+/// Store a temporary upload (24 h expiry, no thread), exactly the
+/// upstream `storeUpload` behaviour.
+pub async fn store_upload(
+    pool: &PgPool,
+    data_root: &Path,
+    owner_id: &str,
+    bytes: &[u8],
+    filename: &str,
+    declared_mime: Option<&str>,
+) -> Result<ArtifactView, ArtifactError> {
+    if bytes.is_empty() || bytes.len() > FILE_BYTES {
+        return Err(ArtifactError::BadRequest(
+            "Files must be between 1 byte and 90 MB.".to_string(),
+        ));
+    }
+    let name = stored_name(filename);
+    let mime = declared_mime
+        .map(|m| m.split(';').next().unwrap_or(m).trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| file_mime_type(&name).to_string());
+    let id = Uuid::new_v4();
+    let directory = ensure_directory(data_root, owner_id).await?;
+    let location = directory.join(id.to_string());
+    write_new_file(&location, bytes)?;
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("artifact:{owner_id}:{id}"))
+        .execute(tx.as_mut())
+        .await?;
+    let row = sqlx::query(
+        "INSERT INTO artifacts(id, owner_id, thread_id, name, mime_type, size, storage_path, expires_at) \
+         VALUES($1,$2,NULL,$3,$4,$5,$6, clock_timestamp()+interval '24 hours') RETURNING *",
+    )
+    .bind(id)
+    .bind(owner_id)
+    .bind(&name)
+    .bind(&mime)
+    .bind(bytes.len() as i32)
+    .bind(location.to_string_lossy().as_ref())
+    .fetch_one(tx.as_mut())
+    .await;
+    let row = match row {
+        Ok(row) => row,
+        Err(error) => {
+            let _ = std::fs::remove_file(&location);
+            return Err(error.into());
+        }
+    };
+    tx.commit().await?;
+    Ok(artifact_view(&ArtifactRow::from_pgrow(&row)))
+}
+
+fn write_new_file(location: &Path, bytes: &[u8]) -> Result<(), ArtifactError> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(location)?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+pub async fn read_row(
+    pool: &PgPool,
+    owner_id: &str,
+    id: Uuid,
+) -> Result<Option<ArtifactRow>, ArtifactError> {
+    let row =
+        sqlx::query("SELECT * FROM artifacts WHERE id=$1 AND owner_id=$2 AND deleting_at IS NULL")
+            .bind(id)
+            .bind(owner_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|r| ArtifactRow::from_pgrow(&r)))
+}
+
+pub async fn read_artifact_bytes(
+    pool: &PgPool,
+    data_root: &Path,
+    owner_id: &str,
+    id: Uuid,
+) -> Result<Option<(ArtifactRow, Vec<u8>)>, ArtifactError> {
+    let Some(row) = read_row(pool, owner_id, id).await? else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(&row.storage_path);
+    if !check_file(&path, row.size) {
+        return Err(ArtifactError::Unavailable);
+    }
+    let bytes = std::fs::read(&path)?;
+    if bytes.len() != row.size as usize {
+        return Err(ArtifactError::Unavailable);
+    }
+    let _ = data_root;
+    Ok(Some((row, bytes)))
+}
+
+/// Extend temporary uploads by 24 h (upstream `renewUploads`).
+pub async fn renew_uploads(
+    pool: &PgPool,
+    data_root: &Path,
+    owner_id: &str,
+    ids: &[Uuid],
+) -> Result<Vec<ArtifactView>, ArtifactError> {
+    let mut unique: Vec<Uuid> = ids.to_vec();
+    unique.sort_by_key(|id| id.to_string());
+    unique.dedup();
+    if unique.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tx = pool.begin().await?;
+    let rows = sqlx::query(
+        "SELECT * FROM artifacts WHERE id = ANY($1) AND owner_id=$2 AND deleting_at IS NULL FOR UPDATE",
+    )
+    .bind(&unique)
+    .bind(owner_id)
+    .fetch_all(tx.as_mut())
+    .await?;
+    let mut kept: Vec<ArtifactRow> = rows
+        .iter()
+        .map(ArtifactRow::from_pgrow)
+        .filter(|row| {
+            check_file(
+                &owner_directory(data_root, owner_id).join(row.id.to_string()),
+                row.size,
+            ) || check_file(Path::new(&row.storage_path), row.size)
+        })
+        .collect();
+    let kept_ids: Vec<Uuid> = kept.iter().map(|row| row.id).collect();
+    if !kept_ids.is_empty() {
+        sqlx::query(
+            "UPDATE artifacts SET expires_at=clock_timestamp()+interval '24 hours' \
+             WHERE id = ANY($1) AND owner_id=$2 AND expires_at IS NOT NULL",
+        )
+        .bind(&kept_ids)
+        .bind(owner_id)
+        .execute(tx.as_mut())
+        .await?;
+    }
+    tx.commit().await?;
+    kept.sort_by_key(|row| row.id.to_string());
+    Ok(kept.iter().map(artifact_view).collect())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactEntry {
+    pub id: Uuid,
+    pub version: i32,
+    pub created_at: String,
+    pub title: String,
+    pub r#type: String,
+    pub artifact: ArtifactView,
+}
+
+fn rfc3339(value: OffsetDateTime) -> String {
+    value
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+pub async fn read_versions(
+    pool: &PgPool,
+    owner_id: &str,
+    id: Uuid,
+) -> Result<Vec<ArtifactEntry>, ArtifactError> {
+    let Some(first) = read_row(pool, owner_id, id).await? else {
+        return Ok(Vec::new());
+    };
+    let rows = match first.artifact_group_id {
+        Some(group) => sqlx::query(
+            "SELECT * FROM artifacts WHERE owner_id=$1 AND artifact_group_id=$2 AND deleting_at IS NULL \
+             ORDER BY artifact_version DESC",
+        )
+        .bind(owner_id)
+        .bind(group)
+        .fetch_all(pool)
+        .await?,
+        None => sqlx::query(
+            "SELECT * FROM artifacts WHERE id=$1 AND owner_id=$2 AND deleting_at IS NULL",
+        )
+        .bind(id)
+        .bind(owner_id)
+        .fetch_all(pool)
+        .await?,
+    };
+    Ok(rows
+        .iter()
+        .map(ArtifactRow::from_pgrow)
+        .map(|row| ArtifactEntry {
+            id: row.id,
+            version: row.artifact_version.unwrap_or(1),
+            created_at: rfc3339(row.created_at),
+            title: row.title(),
+            r#type: stored_type(row.artifact_type.as_deref()).to_string(),
+            artifact: artifact_view(&row),
+        })
+        .collect())
+}
+
+/// Mark a whole version group deleting, scrub message references, and
+/// hide messages emptied by the scrub (upstream `deleteArtifact` DB
+/// half; file unlinking happens in the sweep).
+pub async fn delete_artifact(
+    pool: &PgPool,
+    owner_id: &str,
+    id: Uuid,
+) -> Result<bool, ArtifactError> {
+    let Some(first) = read_row(pool, owner_id, id).await? else {
+        return Ok(false);
+    };
+    let group_key = first.artifact_group_id.unwrap_or(first.id).to_string();
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("artifact-group:{owner_id}:{group_key}"))
+        .execute(tx.as_mut())
+        .await?;
+    let deleted: Vec<(Uuid,)> = sqlx::query_as(
+        "UPDATE artifacts SET deleting_at=now(), thread_id=NULL \
+         WHERE owner_id=$1 AND (artifact_group_id=$2 OR id=$3) AND deleting_at IS NULL \
+         RETURNING id",
+    )
+    .bind(owner_id)
+    .bind(first.artifact_group_id)
+    .bind(id)
+    .fetch_all(tx.as_mut())
+    .await?;
+    if deleted.is_empty() {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let deleted_ids: Vec<Uuid> = deleted.into_iter().map(|(id,)| id).collect();
+    for deleted_id in &deleted_ids {
+        let needle = serde_json::json!([{ "id": deleted_id.to_string() }]);
+        let candidates: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT id, text, attachments FROM messages \
+             WHERE owner_id=$1 AND attachments @> $2::jsonb",
+        )
+        .bind(owner_id)
+        .bind(&needle)
+        .fetch_all(tx.as_mut())
+        .await?;
+        for (message_id, text, attachments) in candidates {
+            let Some(items) = attachments.as_array() else {
+                continue;
+            };
+            let kept: Vec<&serde_json::Value> = items
+                .iter()
+                .filter(|item| {
+                    item.get("id").and_then(|v| v.as_str()) != Some(&deleted_id.to_string())
+                })
+                .collect();
+            if kept.len() == items.len() {
+                continue;
+            }
+            let kept_value = serde_json::Value::Array(kept.into_iter().cloned().collect());
+            let mut new_text = text;
+            for gone in &deleted_ids {
+                new_text = new_text.replace(&format!("](/api/artifacts/{gone})"), ")");
+            }
+            sqlx::query(
+                "UPDATE messages SET attachments=$3, text=$4, \
+                   hidden_at=CASE WHEN jsonb_array_length($3::jsonb)=0 THEN now() ELSE hidden_at END \
+                 WHERE id=$1 AND owner_id=$2",
+            )
+            .bind(message_id)
+            .bind(owner_id)
+            .bind(&kept_value)
+            .bind(&new_text)
+            .execute(tx.as_mut())
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Delete files+rows for expired/deleting unreferenced artifacts
+/// (upstream sweep eligibility, simplified to one bounded pass).
+pub async fn sweep_eligible(pool: &PgPool, owner_id: &str) -> Result<u64, ArtifactError> {
+    let rows = sqlx::query(
+        "SELECT * FROM artifacts a WHERE a.owner_id=$1 AND a.thread_id IS NULL \
+           AND (a.deleting_at IS NOT NULL OR (a.expires_at IS NOT NULL AND a.expires_at<=now())) \
+           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.owner_id=a.owner_id \
+             AND m.attachments @> jsonb_build_array(jsonb_build_object('id',a.id::text))) \
+         ORDER BY a.created_at LIMIT 100",
+    )
+    .bind(owner_id)
+    .fetch_all(pool)
+    .await?;
+    let mut removed = 0;
+    for row in &rows {
+        let parsed = ArtifactRow::from_pgrow(row);
+        sqlx::query(
+            "UPDATE artifacts SET deleting_at=COALESCE(deleting_at,now()) WHERE id=$1 AND owner_id=$2",
+        )
+        .bind(parsed.id)
+        .bind(owner_id)
+        .execute(pool)
+        .await?;
+        let _ = std::fs::remove_file(&parsed.storage_path);
+        let done = sqlx::query(
+            "DELETE FROM artifacts WHERE id=$1 AND owner_id=$2 AND deleting_at IS NOT NULL",
+        )
+        .bind(parsed.id)
+        .bind(owner_id)
+        .execute(pool)
+        .await?;
+        removed += done.rows_affected();
+    }
+    Ok(removed)
+}
+
+use axum::{
+    Json,
+    extract::{Multipart, Path as AxumPath, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+
+use crate::{ApiError, ApiResult, AppState};
+
+fn artifact_error(error: ArtifactError) -> ApiError {
+    match &error {
+        ArtifactError::BadRequest(message) => ApiError::new(StatusCode::BAD_REQUEST, message),
+        ArtifactError::NotFound(message) => ApiError::new(StatusCode::NOT_FOUND, message),
+        ArtifactError::Unavailable => {
+            ApiError::new(StatusCode::BAD_REQUEST, "An attachment is unavailable.")
+        }
+        ArtifactError::Db(db) => ApiError::internal("artifact_db", db),
+        ArtifactError::Io(io) => ApiError::internal("artifact_io", io),
+    }
+}
+
+pub async fn upload(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> ApiResult<ArtifactView> {
+    let pool = state.require_pool()?.clone();
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid upload."))?
+    {
+        if field.name() != Some("file") {
+            continue;
+        }
+        let filename = field.file_name().unwrap_or("file").to_string();
+        let declared = field.content_type().map(str::to_string);
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut oversize = false;
+        loop {
+            match field.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len() + chunk.len() > FILE_BYTES {
+                        oversize = true;
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid upload."));
+                }
+            }
+        }
+        if oversize {
+            return Err(artifact_error(ArtifactError::BadRequest(
+                "Files must be between 1 byte and 90 MB.".to_string(),
+            )));
+        }
+        let view = store_upload(
+            &pool,
+            &state.data_root,
+            &state.owner_id,
+            &bytes,
+            &filename,
+            declared.as_deref(),
+        )
+        .await
+        .map_err(artifact_error)?;
+        return Ok(Json(view));
+    }
+    Err(ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "Choose a file to upload.",
+    ))
+}
+
+pub async fn renew(
+    State(state): State<AppState>,
+    Json(body): Json<serde_json::Value>,
+) -> ApiResult<Vec<ArtifactView>> {
+    let pool = state.require_pool()?.clone();
+    let Some(object) = body.as_object() else {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid request."));
+    };
+    if object.keys().any(|key| key != "ids") {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid request."));
+    }
+    let Some(ids) = object.get("ids").and_then(|v| v.as_array()) else {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid request."));
+    };
+    if ids.len() > 100 {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid request."));
+    }
+    let mut parsed = Vec::new();
+    for value in ids {
+        let Some(text) = value.as_str() else {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid request."));
+        };
+        parsed.push(
+            Uuid::parse_str(text)
+                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid request."))?,
+        );
+    }
+    let views = renew_uploads(&pool, &state.data_root, &state.owner_id, &parsed)
+        .await
+        .map_err(artifact_error)?;
+    Ok(Json(views))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    pub before: Option<String>,
+    pub q: Option<String>,
+    pub r#type: Option<String>,
+    pub sort: Option<String>,
+}
+
+fn parse_cursor(before: &str, sort: &str) -> Result<(String, Uuid), String> {
+    let Some(split) = before.rfind('_') else {
+        return Err("Invalid artifacts cursor.".to_string());
+    };
+    let group = Uuid::parse_str(&before[split + 1..])
+        .map_err(|_| "Invalid artifacts cursor.".to_string())?;
+    let key = &before[..split];
+    if sort != "title"
+        && OffsetDateTime::parse(key, &time::format_description::well_known::Rfc3339).is_err()
+    {
+        return Err("Invalid artifacts cursor.".to_string());
+    }
+    Ok((key.to_string(), group))
+}
+
+pub async fn list(
+    State(state): State<AppState>,
+    Query(query): Query<ListQuery>,
+) -> ApiResult<serde_json::Value> {
+    let pool = state.require_pool()?.clone();
+    let sort = query.sort.as_deref().unwrap_or("newest");
+    if !ARTIFACT_SORTS.contains(&sort) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Invalid artifacts query.",
+        ));
+    }
+    if let Some(kind) = &query.r#type
+        && !ARTIFACT_TYPES.contains(&kind.as_str())
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Invalid artifacts query.",
+        ));
+    }
+    let q = query.q.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    if q.is_some_and(|v| v.chars().count() > 200) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Invalid artifacts query.",
+        ));
+    }
+    let cursor = match &query.before {
+        Some(before) => Some(
+            parse_cursor(before, sort).map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, &m))?,
+        ),
+        None => None,
+    };
+    let (rows, next) = list_rows(
+        &pool,
+        &state.owner_id,
+        cursor.as_ref(),
+        q,
+        query.r#type.as_deref(),
+        sort,
+    )
+    .await
+    .map_err(artifact_error)?;
+    let items: Vec<ArtifactEntry> = rows
+        .iter()
+        .map(|row| ArtifactEntry {
+            id: row.artifact_group_id.expect("grouped list row"),
+            version: row.artifact_version.unwrap_or(1),
+            created_at: rfc3339(row.created_at),
+            title: row.title(),
+            r#type: stored_type(row.artifact_type.as_deref()).to_string(),
+            artifact: artifact_view(row),
+        })
+        .collect();
+    let mut body = serde_json::json!({ "artifacts": items });
+    if let Some(next) = next {
+        body["next"] = serde_json::json!(next);
+    }
+    Ok(Json(body))
+}
+
+async fn list_rows(
+    pool: &PgPool,
+    owner_id: &str,
+    cursor: Option<&(String, Uuid)>,
+    q: Option<&str>,
+    kind: Option<&str>,
+    sort: &str,
+) -> Result<(Vec<ArtifactRow>, Option<String>), ArtifactError> {
+    // Keyset over DISTINCT ON latest-version rows (upstream listArtifacts).
+    let base = "WITH latest AS (SELECT DISTINCT ON (artifact_group_id) * FROM artifacts \
+                WHERE owner_id=$1 AND artifact_group_id IS NOT NULL AND deleting_at IS NULL \
+                ORDER BY artifact_group_id, artifact_version DESC, created_at DESC, id DESC) \
+                SELECT * FROM latest \
+                WHERE ($2::text IS NULL OR strpos(lower(COALESCE(artifact_title,name)), lower($2))>0) \
+                  AND ($3::text IS NULL OR COALESCE(artifact_type,'docs')=$3) ";
+    let (key_expr, cmp, order) = match sort {
+        "title" => (
+            "lower(COALESCE(artifact_title,name))",
+            ">",
+            "lower(COALESCE(artifact_title,name)) ASC, artifact_group_id ASC",
+        ),
+        "oldest" => (
+            "date_trunc('milliseconds',created_at AT TIME ZONE 'UTC')",
+            ">",
+            "date_trunc('milliseconds',created_at AT TIME ZONE 'UTC') ASC, artifact_group_id ASC",
+        ),
+        _ => (
+            "date_trunc('milliseconds',created_at AT TIME ZONE 'UTC')",
+            "<",
+            "date_trunc('milliseconds',created_at AT TIME ZONE 'UTC') DESC, artifact_group_id DESC",
+        ),
+    };
+    let predicate = if cursor.is_some() {
+        format!("AND (({key_expr}), artifact_group_id) {cmp} ($4,$5) ")
+    } else {
+        String::new()
+    };
+    let sql_text = format!("{base}{predicate}ORDER BY {order} LIMIT 51");
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql_text.as_str()))
+        .bind(owner_id)
+        .bind(q)
+        .bind(kind);
+    if let Some((key, group)) = cursor {
+        if sort == "title" {
+            query = query.bind(key.clone()).bind(*group);
+        } else {
+            let parsed =
+                OffsetDateTime::parse(key, &time::format_description::well_known::Rfc3339).ok();
+            query = query.bind(parsed).bind(*group);
+        }
+    }
+    let rows = query.fetch_all(pool).await?;
+    let mut rows: Vec<ArtifactRow> = rows.iter().map(ArtifactRow::from_pgrow).collect();
+    let next = if rows.len() > 50 {
+        let last = rows.pop().expect("51st row");
+        let key = if sort == "title" {
+            last.title().to_lowercase()
+        } else {
+            rfc3339(last.created_at)
+        };
+        Some(format!(
+            "{}_{}",
+            key,
+            last.artifact_group_id.expect("grouped")
+        ))
+    } else {
+        None
+    };
+    Ok((rows, next))
+}
+
+fn inline_mime(mime: &str) -> bool {
+    let main = mime.split(';').next().unwrap_or(mime).trim();
+    if main == "application/pdf" {
+        return true;
+    }
+    let Some((main_type, sub)) = main.split_once('/') else {
+        return false;
+    };
+    match main_type {
+        "image" => matches!(
+            sub,
+            "png" | "jpeg" | "webp" | "gif" | "avif" | "bmp" | "svg+xml"
+        ),
+        "audio" => matches!(
+            sub,
+            "mpeg" | "wav" | "x-wav" | "webm" | "ogg" | "mp4" | "aac" | "flac"
+        ),
+        "video" => matches!(sub, "mp4" | "webm" | "ogg"),
+        _ => false,
+    }
+}
+
+/// Percent-encode like JS `encodeURIComponent` (for Content-Disposition).
+fn encode_uri_component(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn parse_uuid_param(raw: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw).map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid artifact ID."))
+}
+
+pub async fn versions(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let pool = state.require_pool()?.clone();
+    let id = parse_uuid_param(&raw_id)?;
+    let entries = read_versions(&pool, &state.owner_id, id)
+        .await
+        .map_err(artifact_error)?;
+    if entries.is_empty() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Artifact not found."));
+    }
+    Ok(Json(serde_json::json!({ "versions": entries })))
+}
+
+pub async fn metadata(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+) -> ApiResult<ArtifactView> {
+    let pool = state.require_pool()?.clone();
+    let id = parse_uuid_param(&raw_id)?;
+    let Some(row) = read_row(&pool, &state.owner_id, id)
+        .await
+        .map_err(artifact_error)?
+    else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "File not found."));
+    };
+    Ok(Json(artifact_view(&row)))
+}
+
+pub async fn remove(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let pool = state.require_pool()?.clone();
+    let id = parse_uuid_param(&raw_id)?;
+    let deleted = delete_artifact(&pool, &state.owner_id, id)
+        .await
+        .map_err(artifact_error)?;
+    if !deleted {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Artifact not found."));
+    }
+    state.events.refresh();
+    let sweep_pool = pool.clone();
+    let sweep_owner = state.owner_id.clone();
+    tokio::spawn(async move {
+        if let Err(error) = sweep_eligible(&sweep_pool, &sweep_owner).await {
+            tracing::error!(event = "artifact_sweep_failed", error = %error, "artifact sweep failed");
+        }
+    });
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn download(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let id = match parse_uuid_param(&raw_id) {
+        Ok(id) => id,
+        Err(error) => return error.into_response(),
+    };
+    let Some(pool) = state.pool.clone() else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "database not configured: set DATABASE_URL (see docker-compose.yaml)",
+        )
+        .into_response();
+    };
+    let found = match read_artifact_bytes(&pool, &state.data_root, &state.owner_id, id).await {
+        Ok(found) => found,
+        Err(error) => return artifact_error(error).into_response(),
+    };
+    let Some((row, bytes)) = found else {
+        return ApiError::new(StatusCode::NOT_FOUND, "File not found.").into_response();
+    };
+    let size = row.size as i64;
+    let inline = inline_mime(&row.mime_type);
+    let disposition = format!(
+        "{}; filename*=UTF-8''{}",
+        if inline { "inline" } else { "attachment" },
+        encode_uri_component(&row.name)
+    );
+    let base_headers = |builder: axum::http::response::Builder| {
+        builder
+            .header(header::CONTENT_TYPE, &row.mime_type)
+            .header(header::CACHE_CONTROL, "private, no-store")
+            .header("x-content-type-options", "nosniff")
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_DISPOSITION, &disposition)
+            .header(
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; sandbox",
+            )
+    };
+    if let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        let parsed = parse_single_range(range, size);
+        return match parsed {
+            Some((start, end)) => {
+                let slice = bytes[start as usize..=(end as usize)].to_vec();
+                base_headers(axum::http::Response::builder())
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"))
+                    .header(header::CONTENT_LENGTH, (end - start + 1).to_string())
+                    .body(axum::body::Body::from(slice))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            }
+            None => base_headers(axum::http::Response::builder())
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{size}"))
+                .body(axum::body::Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        };
+    }
+    base_headers(axum::http::Response::builder())
+        .status(StatusCode::OK)
+        .header(header::CONTENT_LENGTH, size.to_string())
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Single-range parser matching upstream `^bytes=(\d*)-(\d*)$` rules.
+fn parse_single_range(range: &str, size: i64) -> Option<(i64, i64)> {
+    let spec = range.strip_prefix("bytes=")?;
+    let (a, b) = spec.split_once('-')?;
+    if a.is_empty() && b.is_empty() {
+        return None;
+    }
+    if !a.bytes().all(|c| c.is_ascii_digit()) || !b.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let start: i64 = if !a.is_empty() {
+        a.parse().ok()?
+    } else {
+        let suffix: i64 = b.parse().ok()?;
+        (size - suffix).max(0)
+    };
+    let end: i64 = if !a.is_empty() && !b.is_empty() {
+        b.parse::<i64>().ok()?.min(size - 1)
+    } else {
+        size - 1
+    };
+    if start < 0 || start > end || start >= size {
+        return None;
+    }
+    Some((start, end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_name_truncates_by_utf8_bytes_keeping_short_extension() {
+        let long = format!("{}.{}", "a".repeat(300), "txt");
+        let shortened = file_name(&long);
+        assert_eq!(shortened.len(), 218);
+        assert!(shortened.ends_with(".txt"));
+        assert_eq!(file_name("short.txt"), "short.txt");
+        let unicode = format!("{}tail", "\u{00e9}".repeat(200));
+        assert!(file_name(&unicode).len() <= 218);
+    }
+
+    #[test]
+    fn mime_and_type_classification_match_upstream_maps() {
+        assert_eq!(
+            file_mime_type("Report.XLSX"),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+        assert_eq!(file_mime_type("photo.JPG"), "image/jpeg");
+        assert_eq!(file_mime_type("mystery.bin"), "application/octet-stream");
+        assert_eq!(
+            artifact_type("deck.pptx", "application/octet-stream"),
+            Some("slides")
+        );
+        assert_eq!(artifact_type("sheet.csv", "text/csv"), Some("data"));
+        assert_eq!(artifact_type("page.html", "text/html"), Some("docs"));
+        assert_eq!(artifact_type("card.vcf", "text/vcard"), None);
+        assert_eq!(artifact_type("photo.png", "image/png"), Some("images"));
+        assert_eq!(stored_name("/a/b/My\nFile.txt"), "MyFile.txt");
+        assert_eq!(stored_name(""), "file");
+        assert_eq!(stored_type(Some("bogus")), "docs");
+    }
+
+    #[test]
+    fn ranges_follow_upstream_single_range_rules() {
+        assert_eq!(parse_single_range("bytes=2-5", 10), Some((2, 5)));
+        assert_eq!(parse_single_range("bytes=5-", 10), Some((5, 9)));
+        assert_eq!(parse_single_range("bytes=-3", 10), Some((7, 9)));
+        assert_eq!(parse_single_range("bytes=-99", 10), Some((0, 9)));
+        assert_eq!(parse_single_range("bytes=8-99", 10), Some((8, 9)));
+        assert_eq!(parse_single_range("bytes=10-11", 10), None);
+        assert_eq!(parse_single_range("bytes=-", 10), None);
+        assert_eq!(parse_single_range("bytes=1-2,3-4", 10), None);
+        assert_eq!(parse_single_range("items=0-1", 10), None);
+    }
+
+    #[test]
+    fn inline_mime_list_matches_upstream() {
+        assert!(inline_mime("image/svg+xml"));
+        assert!(inline_mime("application/pdf"));
+        assert!(inline_mime("audio/flac"));
+        assert!(!inline_mime("text/html"));
+        assert!(!inline_mime("application/octet-stream"));
+    }
+}

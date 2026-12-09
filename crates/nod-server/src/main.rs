@@ -78,6 +78,7 @@ async fn run() -> anyhow::Result<()> {
         config.web_root.clone(),
     );
     state.owner_id.clone_from(&config.owner_id);
+    state.data_root.clone_from(&config.data_root);
     state.burst_coalesce_ms = config.burst_coalesce_ms;
     state.privacy_notice.clone_from(&config.privacy_notice);
     state.rate_limit_enabled = !config.disable_rate_limit;
