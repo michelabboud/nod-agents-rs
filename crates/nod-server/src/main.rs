@@ -55,14 +55,68 @@ async fn run() -> anyhow::Result<()> {
         }
     };
 
-    let state = AppState::new(pool, config.configuration.clone(), config.web_root.clone());
+    let public_host = config.public_url.as_deref().map(|url| {
+        url.split("://")
+            .nth(1)
+            .unwrap_or(url)
+            .split('/')
+            .next()
+            .unwrap_or(url)
+            .to_string()
+    });
+    let access_key = if config.desktop || config.auth_token.is_some() {
+        None
+    } else {
+        Some(
+            nod_server::access::ensure_access_key(&config.data_root)
+                .context("load or create the local access key")?,
+        )
+    };
+    let mut state = AppState::new(
+        pool.clone(),
+        config.configuration.clone(),
+        config.web_root.clone(),
+    );
+    state.owner_id.clone_from(&config.owner_id);
+    state.burst_coalesce_ms = config.burst_coalesce_ms;
+    state.privacy_notice.clone_from(&config.privacy_notice);
+    state.auth = nod_server::AuthConfig {
+        desktop: config.desktop,
+        desktop_token: config.desktop_token.clone(),
+        auth_token: config.auth_token.clone(),
+        access_key: access_key.clone(),
+        port: config.port,
+        public_host,
+        secure_cookie: config
+            .public_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("https://")),
+    };
+
+    let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Some(pool) = &pool {
+        nod_server::db::initialize_database(pool)
+            .await
+            .context("initialize database")?;
+        let worker_shutdown = shutdown.clone();
+        tokio::spawn(nod_server::thread::run_worker(
+            pool.clone(),
+            config.owner_id.clone(),
+            state.events.clone(),
+            state.wake.clone(),
+            worker_shutdown,
+        ));
+    }
     let app = nod_server::router(state);
 
     let listener = tokio::net::TcpListener::bind((config.host.as_str(), config.port))
         .await
         .with_context(|| format!("bind {}:{}", config.host, config.port))?;
     let origin = format!("http://{}:{}", config.host, config.port);
-    println!("Nod is ready at {origin}");
+    match &access_key {
+        Some(key) => println!("Nod is ready at {origin}/#access={key}"),
+        None => println!("Nod is ready at {origin}"),
+    }
     tracing::info!(%origin, "listening");
 
     axum::serve(listener, app)

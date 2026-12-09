@@ -1,27 +1,57 @@
 //! Nod server: HTTP API, policy and storage (port of `src/server`).
 //!
-//! Phase 0 ships the health/configuration slice with exact upstream
-//! contracts. Later phases add routes in the order of
-//! `docs/05-migration-plan.md`; unknown `/api/*` paths stay a JSON 404
-//! and unknown non-API paths serve the web client shell, as upstream.
+//! Phase 0 shipped health/configuration. Phase 1a adds local access
+//! control, chat state/messages, transactional intake, the bounded
+//! claim worker and the SSE event stream. Unknown `/api/*` paths stay
+//! a JSON 404 and unknown non-API paths serve the web client shell, as
+//! upstream. Route order matters (specific before parameterized),
+//! mirroring upstream registration order.
 
+pub mod access;
 pub mod composition;
+pub mod db;
+pub mod events;
+pub mod thread;
 
+use std::convert::Infallible;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use axum::{Json, Router, http::StatusCode, routing::get};
+use axum::{
+    Json, Router,
+    extract::{Query, State},
+    http::{HeaderValue, StatusCode, header},
+    middleware,
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::get,
+};
 use nod_shared::{Configuration, HealthResponse};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use time::OffsetDateTime;
+use tokio::sync::Notify;
 use tower_http::services::{ServeDir, ServeFile};
+use uuid::Uuid;
 
+pub use access::{AccessError, AuthConfig};
 pub use composition::{Config, ConfigError};
+pub use events::EventBus;
 
 #[derive(Clone)]
 pub struct AppState {
     pub pool: Option<PgPool>,
     pub configuration: Configuration,
     pub web_root: PathBuf,
+    pub owner_id: String,
+    pub burst_coalesce_ms: u64,
+    pub auth: AuthConfig,
+    pub events: EventBus,
+    pub wake: Arc<Notify>,
+    pub privacy_notice: Option<String>,
 }
 
 impl AppState {
@@ -30,21 +60,52 @@ impl AppState {
             pool,
             configuration,
             web_root,
+            owner_id: "local-development".to_string(),
+            burst_coalesce_ms: 900,
+            auth: AuthConfig::default(),
+            events: EventBus::new(),
+            wake: Arc::new(Notify::new()),
+            privacy_notice: None,
         }
+    }
+
+    fn require_pool(&self) -> Result<&PgPool, ApiError> {
+        self.pool.as_ref().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database not configured: set DATABASE_URL (see docker-compose.yaml)",
+            )
+        })
     }
 }
 
-type ApiResult = (StatusCode, Json<Value>);
-
-fn error_body(error: &str) -> Json<Value> {
-    Json(json!({ "ok": false, "error": error }))
+pub struct ApiError {
+    status: StatusCode,
+    message: String,
 }
 
-/// `GET /api/health`: runs `SELECT 1` exactly like upstream and returns
-/// `{ ok: true }`. Without a configured/reachable database the failure
-/// is visible in the response (503, bounded redacted cause) and logged
-/// with the full cause server-side.
-async fn health(axum::extract::State(state): axum::extract::State<AppState>) -> ApiResult {
+impl ApiError {
+    fn new(status: StatusCode, message: &str) -> Self {
+        Self {
+            status,
+            message: message.to_string(),
+        }
+    }
+    fn internal(context: &str, error: impl std::fmt::Display) -> Self {
+        tracing::error!(event = "request_failed", context, error = %error, "request failed");
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "Request failed.")
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, ApiError>;
+
+async fn health(State(state): State<AppState>) -> Response {
     let Some(pool) = &state.pool else {
         tracing::error!(
             event = "database_health_check_failed",
@@ -53,11 +114,12 @@ async fn health(axum::extract::State(state): axum::extract::State<AppState>) -> 
         );
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            error_body("database not configured: set DATABASE_URL (see docker-compose.yaml)"),
-        );
+            Json(json!({ "ok": false, "error": "database not configured: set DATABASE_URL (see docker-compose.yaml)" })),
+        )
+            .into_response();
     };
     match sqlx::query("SELECT 1").execute(pool).await {
-        Ok(_) => (StatusCode::OK, Json(json!(HealthResponse { ok: true }))),
+        Ok(_) => Json(HealthResponse { ok: true }).into_response(),
         Err(error) => {
             tracing::error!(
                 event = "database_health_check_failed",
@@ -66,19 +128,236 @@ async fn health(axum::extract::State(state): axum::extract::State<AppState>) -> 
             );
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                error_body("database unavailable"),
+                Json(json!({ "ok": false, "error": "database unavailable" })),
             )
+                .into_response()
         }
     }
 }
 
-async fn configuration(
-    axum::extract::State(state): axum::extract::State<AppState>,
-) -> Json<Configuration> {
+async fn configuration(State(state): State<AppState>) -> Json<Configuration> {
     Json(state.configuration.clone())
 }
 
-async fn api_not_found() -> ApiResult {
+#[derive(Debug, Deserialize)]
+struct AccessRequest {
+    key: String,
+}
+
+async fn access_exchange(
+    State(state): State<AppState>,
+    Json(body): Json<AccessRequest>,
+) -> Response {
+    let Some(want) = &state.auth.access_key else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "This link is no longer valid." })),
+        )
+            .into_response();
+    };
+    if !access::timing_safe_eq(want, &body.key) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "This link is no longer valid." })),
+        )
+            .into_response();
+    }
+    let mut cookie = format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=34560000",
+        state.auth.cookie_name(),
+        want
+    );
+    if state.auth.secure_cookie {
+        cookie.push_str("; Secure");
+    }
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
+}
+
+async fn privacy(State(state): State<AppState>) -> Response {
+    let mut response = Json(json!({ "content": state.privacy_notice })).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StateResponse {
+    thread_id: Uuid,
+    messages: Vec<thread::MessageView>,
+}
+
+async fn chat_state(State(state): State<AppState>) -> ApiResult<StateResponse> {
+    let pool = state.require_pool()?;
+    let (thread_id, messages) = thread::state_messages(pool, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("state_messages", e))?;
+    Ok(Json(StateResponse {
+        thread_id,
+        messages,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct MessagesQuery {
+    before: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MessagesResponse {
+    thread_id: Uuid,
+    messages: Vec<thread::MessageView>,
+    has_more: bool,
+}
+
+async fn list_messages(
+    State(state): State<AppState>,
+    Query(query): Query<MessagesQuery>,
+) -> ApiResult<MessagesResponse> {
+    let pool = state.require_pool()?;
+    let before = match &query.before {
+        None => None,
+        Some(raw) => Some(
+            OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid before cursor."))?,
+        ),
+    };
+    let (thread_id, messages, has_more) = thread::list_messages(pool, &state.owner_id, before)
+        .await
+        .map_err(|e| ApiError::internal("list_messages", e))?;
+    Ok(Json(MessagesResponse {
+        thread_id,
+        messages,
+        has_more,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubmitRequest {
+    text: String,
+    #[serde(default)]
+    client_message_id: Option<Uuid>,
+    #[serde(default)]
+    source_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SubmitResponse {
+    message_id: Uuid,
+    turn_id: Uuid,
+    thread_id: Uuid,
+}
+
+async fn submit_message(
+    State(state): State<AppState>,
+    Json(body): Json<SubmitRequest>,
+) -> ApiResult<SubmitResponse> {
+    if body.text.contains('\0') {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Message text must not contain a null character.",
+        ));
+    }
+    let pool = state.require_pool()?.clone();
+    let outcome = thread::submit_user_message(
+        &pool,
+        &state.owner_id,
+        &body.text,
+        body.client_message_id,
+        body.source_id.as_deref(),
+        state.burst_coalesce_ms,
+    )
+    .await
+    .map_err(|error| match error {
+        thread::IntakeError::Conflict(message) => ApiError::new(StatusCode::CONFLICT, &message),
+        thread::IntakeError::BadRequest(message) => {
+            ApiError::new(StatusCode::BAD_REQUEST, &message)
+        }
+        thread::IntakeError::Db(db_error) => ApiError::internal("submit_user_message", db_error),
+    })?;
+    state.events.refresh();
+    state.wake.notify_waiters();
+    Ok(Json(SubmitResponse {
+        message_id: outcome.message_id,
+        turn_id: outcome.turn_id,
+        thread_id: outcome.thread_id,
+    }))
+}
+
+async fn stop_chat(State(state): State<AppState>) -> ApiResult<Value> {
+    let pool = state.require_pool()?;
+    let cancelled = thread::stop_thread(pool, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("stop_thread", e))?;
+    state.events.refresh();
+    Ok(Json(json!({ "cancelled": cancelled })))
+}
+
+/// SSE forwarding stream: immediate `refresh`, then owner-filtered
+/// bus events. Lagged receivers skip missed events (clients re-read
+/// saved state on refresh, exactly like upstream).
+struct EventStream {
+    receiver: tokio::sync::mpsc::Receiver<events::ServerEvent>,
+    owner_id: String,
+    send_immediate: bool,
+}
+
+impl tokio_stream::Stream for EventStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if self.send_immediate {
+            self.send_immediate = false;
+            return std::task::Poll::Ready(Some(Ok(Event::default().event("refresh").data(""))));
+        }
+        loop {
+            match self.receiver.poll_recv(cx) {
+                std::task::Poll::Ready(Some(event)) => {
+                    if let Some(name) = event.forward_name(&self.owner_id) {
+                        return std::task::Poll::Ready(Some(Ok(Event::default()
+                            .event(name)
+                            .data(""))));
+                    }
+                    // Dropped by the forwarding filter: keep polling.
+                }
+                std::task::Poll::Ready(None) => return std::task::Poll::Ready(None),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+    }
+}
+
+async fn events_stream(
+    State(state): State<AppState>,
+) -> Sse<axum::response::sse::KeepAliveStream<EventStream>> {
+    Sse::new(EventStream {
+        receiver: state.events.subscribe(),
+        owner_id: state.owner_id.clone(),
+        send_immediate: true,
+    })
+    .keep_alive(
+        KeepAlive::new()
+            .interval(std::time::Duration::from_secs(15))
+            .text("keepalive"),
+    )
+}
+
+async fn api_not_found() -> (StatusCode, Json<Value>) {
     (
         StatusCode::NOT_FOUND,
         Json(json!({ "error": "Route not found." })),
@@ -87,10 +366,22 @@ async fn api_not_found() -> ApiResult {
 
 pub fn router(state: AppState) -> Router {
     let index = state.web_root.join("index.html");
+    let protected = Router::new()
+        .route("/api/configuration", get(configuration))
+        .route("/api/access", axum::routing::post(access_exchange))
+        .route("/api/privacy", get(privacy))
+        .route("/api/state", get(chat_state))
+        .route("/api/messages", get(list_messages).post(submit_message))
+        .route("/api/thread/stop", axum::routing::post(stop_chat))
+        .route("/api/events", get(events_stream))
+        .route("/api/{*path}", get(api_not_found).post(api_not_found))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            access::require_auth,
+        ));
     Router::new()
         .route("/api/health", get(health))
-        .route("/api/configuration", get(configuration))
-        .route("/api/{*path}", get(api_not_found).post(api_not_found))
+        .merge(protected)
         .fallback_service(ServeDir::new(state.web_root.clone()).fallback(ServeFile::new(index)))
         .with_state(state)
 }

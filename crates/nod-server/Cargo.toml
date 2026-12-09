@@ -14,7 +14,11 @@ path = "src/main.rs"
 nod-shared = { path = "../nod-shared" }
 nod-ports = { path = "../nod-ports" }
 nod-providers = { path = "../nod-providers" }
+serde.workspace = true
 serde_json.workspace = true
+time.workspace = true
+uuid.workspace = true
+tokio-stream.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
@@ -27,6 +31,9 @@ dotenvy.workspace = true
 
 [dev-dependencies]
 nod-shared = { path = "../nod-shared" }
+tokio.workspace = true
+sqlx.workspace = true
+uuid.workspace = true
 axum.workspace = true
 serde_json.workspace = true
 tower = { version = "0.5", features = ["util"] }

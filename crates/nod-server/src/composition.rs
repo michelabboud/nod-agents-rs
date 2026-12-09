@@ -20,6 +20,13 @@ const KNOWN_KEYS: &[&str] = &[
     "NOD_WEB_ROOT",
     "NOD_ENVIRONMENT",
     "NODE_ENV",
+    "NOD_DESKTOP",
+    "NOD_DESKTOP_OWNER_ID",
+    "NOD_DESKTOP_AUTH_TOKEN",
+    "NOD_AUTH_TOKEN",
+    "NOD_PUBLIC_URL",
+    "NOD_BURST_COALESCE_MS",
+    "NOD_PRIVACY_NOTICE_FILE",
 ];
 
 #[derive(Debug, Clone)]
@@ -32,6 +39,17 @@ pub struct Config {
     pub data_root: PathBuf,
     pub web_root: PathBuf,
     pub configuration: Configuration,
+    /// Owner scope for every query/route. `local-development` outside
+    /// desktop mode, exactly as upstream `config.ts` derives it.
+    pub owner_id: String,
+    pub desktop: bool,
+    pub desktop_token: Option<String>,
+    pub auth_token: Option<String>,
+    pub public_url: Option<String>,
+    /// Chat burst-coalescing window (upstream: 900 ms, env-capped 5 s).
+    pub burst_coalesce_ms: u64,
+    /// Public privacy notice loaded from `NOD_PRIVACY_NOTICE_FILE`.
+    pub privacy_notice: Option<String>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -87,7 +105,9 @@ impl Config {
                     .map(|value| (key.to_string(), value))
             })
             .collect::<BTreeMap<_, _>>();
-        Self::from_pairs(&pairs)
+        let mut config = Self::from_pairs(&pairs)?;
+        config.privacy_notice = load_privacy_notice(pairs.get("NOD_PRIVACY_NOTICE_FILE"))?;
+        Ok(config)
     }
 
     /// Build from an explicit key/value map (tests, desktop launcher).
@@ -107,6 +127,71 @@ impl Config {
             == "development"
             && get("NODE_ENV") != Some("production");
 
+        let desktop = get("NOD_DESKTOP") == Some("true");
+        let owner_id = if desktop {
+            let raw = get("NOD_DESKTOP_OWNER_ID").unwrap_or("");
+            uuid::Uuid::parse_str(raw)
+                .map_err(|_| {
+                    invalid(
+                        "NOD_DESKTOP_OWNER_ID",
+                        raw,
+                        "must be a UUID in desktop mode",
+                    )
+                })?
+                .to_string()
+        } else {
+            "local-development".to_string()
+        };
+        let desktop_token = get("NOD_DESKTOP_AUTH_TOKEN").map(str::to_string);
+        if desktop && !desktop_token.as_deref().is_some_and(valid_token_shape) {
+            return Err(invalid(
+                "NOD_DESKTOP_AUTH_TOKEN",
+                desktop_token.as_deref().unwrap_or(""),
+                "must be at least 43 characters of [A-Za-z0-9_-] in desktop mode",
+            ));
+        }
+        let auth_token = get("NOD_AUTH_TOKEN")
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        if let Some(raw) = &auth_token
+            && !valid_token_shape(raw)
+        {
+            return Err(invalid(
+                "NOD_AUTH_TOKEN",
+                raw,
+                "must be at least 43 characters of [A-Za-z0-9_-]",
+            ));
+        }
+        let public_url = get("NOD_PUBLIC_URL")
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_string);
+        if let Some(raw) = &public_url {
+            let ok = raw.starts_with("https://")
+                || raw.starts_with("http://localhost")
+                || raw.starts_with("http://127.0.0.1");
+            if !ok {
+                return Err(invalid(
+                    "NOD_PUBLIC_URL",
+                    raw,
+                    "must be an HTTPS URL or an HTTP localhost URL",
+                ));
+            }
+        }
+        let burst_coalesce_ms = match get("NOD_BURST_COALESCE_MS") {
+            None => 900,
+            Some(raw) => raw
+                .trim()
+                .parse::<u64>()
+                .map(|v| v.min(5000))
+                .map_err(|_| {
+                    invalid(
+                        "NOD_BURST_COALESCE_MS",
+                        raw,
+                        "must be a whole number of milliseconds",
+                    )
+                })?,
+        };
+
         Ok(Self {
             host: get("NOD_HOST").unwrap_or("127.0.0.1").to_string(),
             port,
@@ -123,8 +208,45 @@ impl Config {
                 conversation_reset_enabled,
                 ..Configuration::default()
             },
+            owner_id,
+            desktop,
+            desktop_token,
+            auth_token,
+            public_url,
+            burst_coalesce_ms,
+            privacy_notice: None,
         })
     }
+}
+
+/// Upstream token shape: at least 43 characters from `[A-Za-z0-9_-]`.
+pub fn valid_token_shape(value: &str) -> bool {
+    value.len() >= 43
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Port of upstream `loadPrivacyNoticeFile`: an unset/blank path means
+/// no notice; a configured path must be a readable UTF-8 file.
+fn load_privacy_notice(path: Option<&String>) -> Result<Option<String>, ConfigError> {
+    let Some(path) = path else { return Ok(None) };
+    if path.trim().is_empty() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(path).map_err(|_| {
+        invalid(
+            "NOD_PRIVACY_NOTICE_FILE",
+            path,
+            "Configure a valid public privacy notice.",
+        )
+    })?;
+    let trimmed = content.trim();
+    Ok(if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    })
 }
 
 #[cfg(test)]
@@ -172,5 +294,38 @@ mod tests {
         let error = Config::from_pairs(&pairs(&[("PORT", "not-a-port")])).unwrap_err();
         assert!(error.to_string().contains("PORT"));
         assert!(error.to_string().contains("not-a-port"));
+    }
+
+    #[test]
+    fn burst_coalesce_defaults_to_900_and_caps_at_5000() {
+        assert_eq!(
+            Config::from_pairs(&pairs(&[])).unwrap().burst_coalesce_ms,
+            900
+        );
+        let capped = Config::from_pairs(&pairs(&[("NOD_BURST_COALESCE_MS", "99999")])).unwrap();
+        assert_eq!(capped.burst_coalesce_ms, 5000);
+        assert_eq!(capped.owner_id, "local-development");
+    }
+
+    #[test]
+    fn desktop_mode_requires_uuid_owner_and_43_char_token() {
+        let bad_owner = Config::from_pairs(&pairs(&[
+            ("NOD_DESKTOP", "true"),
+            ("NOD_DESKTOP_OWNER_ID", "not-a-uuid"),
+            ("NOD_DESKTOP_AUTH_TOKEN", &"a".repeat(43)),
+        ]))
+        .unwrap_err();
+        assert!(bad_owner.to_string().contains("NOD_DESKTOP_OWNER_ID"));
+
+        let short_token = Config::from_pairs(&pairs(&[
+            ("NOD_DESKTOP", "true"),
+            (
+                "NOD_DESKTOP_OWNER_ID",
+                "550e8400-e29b-41d4-a716-446655440000",
+            ),
+            ("NOD_DESKTOP_AUTH_TOKEN", "short"),
+        ]))
+        .unwrap_err();
+        assert!(short_token.to_string().contains("NOD_DESKTOP_AUTH_TOKEN"));
     }
 }
