@@ -1,0 +1,11 @@
+[package]
+name = "nod-runtime"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Agent turn loop, tools and prompt assembly (port of src/runtime). Native harness lands in Phase 4; see docs/05-migration-plan.md."
+
+[dependencies]
+nod-shared = { path = "../nod-shared" }
+nod-ports = { path = "../nod-ports" }

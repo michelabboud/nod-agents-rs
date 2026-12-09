@@ -1,0 +1,32 @@
+[package]
+name = "nod-server"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Nod server binary: HTTP API, policy and composition root (port of src/server)."
+
+[[bin]]
+name = "nod-server"
+path = "src/main.rs"
+
+[dependencies]
+nod-shared = { path = "../nod-shared" }
+nod-ports = { path = "../nod-ports" }
+nod-providers = { path = "../nod-providers" }
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+sqlx.workspace = true
+dotenvy.workspace = true
+
+[dev-dependencies]
+nod-shared = { path = "../nod-shared" }
+axum.workspace = true
+serde_json.workspace = true
+tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,26 @@
+nod-agents-rs — Rust migration of Nod
+
+Original work:
+Nod
+Copyright 2026 n8n GmbH
+
+This product is a Rust migration of Nod, developed at n8n GmbH
+(https://n8n.io/). The original source is available at
+https://github.com/n8n-io/nod under the Apache License 2.0. All credit
+for the original design and implementation belongs to n8n GmbH and the
+Nod contributors. This migration is an independent effort and is not
+affiliated with or endorsed by n8n GmbH.
+
+New code in this repository is distributed under the Apache License 2.0
+unless otherwise noted in a file header.
+
+Component notes carried over from the original NOTICE:
+
+- The local phoneme processor in the original includes Spellophone and
+  eSpeak NG under GPL-3.0-or-later. In this migration it remains a
+  separate process (see docs/05-migration-plan.md, sidecar policy); it is
+  not linked into the Rust binary.
+- Agent Plugins 1.0.0 JSON Schemas (from
+  https://github.com/agentplugins/agent-plugins-spec) are distributed
+  under Apache-2.0. The original copies live in the upstream repository
+  at src/server/agent-plugins/.

@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nod-shared",
+    "crates/nod-ports",
+    "crates/nod-runtime",
+    "crates/nod-providers",
+    "crates/nod-server",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.94"
+version = "0.1.0"
+license = "Apache-2.0"
+homepage = "https://github.com/michelabboud/nod-agents-rs"
+
+[workspace.dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net"] }
+axum = "0.8.9"
+tower-http = { version = "0.7.1", features = ["fs"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "json", "time", "uuid"] }
+dotenvy = "0.15.7"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

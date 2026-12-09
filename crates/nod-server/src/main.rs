@@ -1,0 +1,96 @@
+//! `nod-server` binary entry point (port of `src/server/index.ts`).
+
+use anyhow::Context;
+use nod_ports::CredentialKeyStore;
+use nod_providers::EnvironmentKeyStore;
+use nod_server::{AppState, Config};
+use sqlx::postgres::PgPoolOptions;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    if let Err(error) = run().await {
+        // Startup failure must reach the operator on stderr with a
+        // non-zero exit; nothing is swallowed.
+        eprintln!("nod-server failed to start: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
+    let config = Config::from_env().context("load server configuration")?;
+
+    // Select the credential key store in the composition root only,
+    // mirroring upstream provider selection. Phase 0 wires the
+    // environment store; Vault itself lands in Phase 2.
+    let key_store = EnvironmentKeyStore::new("environment", config.vault_key_env.as_deref());
+    if key_store.configured() {
+        tracing::info!(store = key_store.id(), "credential key store configured");
+    } else {
+        tracing::warn!(
+            store = key_store.id(),
+            "no vault key configured (NOD_VAULT_KEY unset); vault stays unavailable until Phase 2 wiring"
+        );
+    }
+
+    let pool = match &config.database_url {
+        Some(url) => Some(
+            PgPoolOptions::new()
+                .max_connections(config.pool_max)
+                .connect_lazy(url)
+                .context("parse DATABASE_URL")?,
+        ),
+        None => {
+            tracing::error!(
+                "DATABASE_URL is not set; /api/health will report 503. \
+                 Start the bundled Postgres with `docker compose up -d postgres` and set DATABASE_URL."
+            );
+            None
+        }
+    };
+
+    let state = AppState::new(pool, config.configuration.clone(), config.web_root.clone());
+    let app = nod_server::router(state);
+
+    let listener = tokio::net::TcpListener::bind((config.host.as_str(), config.port))
+        .await
+        .with_context(|| format!("bind {}:{}", config.host, config.port))?;
+    let origin = format!("http://{}:{}", config.host, config.port);
+    println!("Nod is ready at {origin}");
+    tracing::info!(%origin, "listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("serve HTTP")?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("received Ctrl+C, shutting down"),
+        _ = terminate => tracing::info!("received SIGTERM, shutting down"),
+    }
+}

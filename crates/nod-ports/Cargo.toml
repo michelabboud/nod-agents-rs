@@ -1,0 +1,11 @@
+[package]
+name = "nod-ports"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Capability ports (traits) with no vendor types (port of src/ports)."
+
+[dependencies]
+nod-shared = { path = "../nod-shared" }
+thiserror.workspace = true

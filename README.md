@@ -1,0 +1,108 @@
+# nod-agents-rs — Nod in Rust
+
+A Rust migration of [Nod](https://github.com/n8n-io/nod), the open-source
+personal agent from [n8n](https://n8n.io). Nod chases invoices, preps calls
+and cancels trials on real websites, runs on your own machine with the model
+you choose, and asks before it acts for you.
+
+This repository is an independent migration effort. It reimplements Nod's
+server, agent runtime and providers in Rust, one subsystem at a time behind
+the same port boundaries the original uses, with behaviour parity tests at
+every phase. The original TypeScript codebase stays the reference
+implementation until a subsystem proves parity here.
+
+## Why this repo exists
+
+- **One native binary.** Today Nod is a Node process plus a React build, a
+  browser container, a workspace container and (on desktop) an embedded
+  PostgreSQL. The Rust server ships as a single static binary next to the
+  same PostgreSQL and containers, with millisecond startup and no Node
+  runtime to manage.
+- **Type safety where it matters most.** Nod's core value is a trust model:
+  one server-side check quotes the owner's own words before any committing
+  action runs, and secrets never reach the model. Rust makes those
+  invariants structural — capabilities are traits, secrets are typed
+  wrappers that cannot be serialised into a prompt by accident, and the
+  port/provider boundary the original enforces with a lint script
+  (`scripts/check-architecture.mjs`) becomes Cargo dependency rules the
+  compiler enforces.
+- **Performance headroom.** WebSocket-scale chat events, screenshot-heavy
+  browser control, voice transcription and long-running background
+  observers all get cheaper and more predictable without a GC.
+- **Longevity.** A Rust core is easier to embed, cross-compile and run
+  headless on a home server (Mac mini, mini-PC, VPS) for the always-on
+  use cases Nod is built for.
+
+What deliberately does **not** change: the product behaviour, the trust and
+Vault security model, the PostgreSQL schema, the HTTP API shape, Vault
+ciphertext compatibility, and the React web client (served as static assets
+by the Rust server). See [docs/05-migration-plan.md](docs/05-migration-plan.md)
+for the phased plan and exit criteria.
+
+## Status
+
+Phase 0 — scaffold and parity harness (in progress). The Rust workspace
+compiles, the server answers `GET /api/health` (database-checked, like the
+original) and `GET /api/configuration`, and reads configuration only in its
+composition root, exactly as the original reads environment only in
+`src/server/composition.ts`. Everything else is behind the phased plan.
+
+```sh
+cargo run -p nod-server   # needs DATABASE_URL or the bundled compose Postgres
+cargo test --workspace
+```
+
+For a local database matching the original's port:
+
+```sh
+docker compose up -d postgres
+DATABASE_URL=postgresql://nod:nod-local@127.0.0.1:54329/nod cargo run -p nod-server
+```
+
+The server then listens on `127.0.0.1:4310` (`PORT`, `NOD_HOST`).
+
+## Documentation
+
+| Document | Contents |
+| --- | --- |
+| [docs/01-original-nod.md](docs/01-original-nod.md) | What Nod is, who built it, and how the original repo is laid out |
+| [docs/02-workflows-and-diagrams.md](docs/02-workflows-and-diagrams.md) | Every user-visible workflow (W1–W14) with Mermaid diagrams |
+| [docs/03-architecture-and-inventory.md](docs/03-architecture-and-inventory.md) | Ports/providers map, full `/api` route inventory, database tables |
+| [docs/04-rust-crate-selection.md](docs/04-rust-crate-selection.md) | Latest-stable Rust crates chosen per subsystem, with rejected alternatives |
+| [docs/05-migration-plan.md](docs/05-migration-plan.md) | Phased migration plan, sidecar policy, parity tests, risks |
+| [docs/06-security-invariants.md](docs/06-security-invariants.md) | Trust/Vault/sandbox invariants that must survive migration verbatim |
+
+## References
+
+- Upstream source: <https://github.com/n8n-io/nod>
+- Upstream docs: <https://nod.n8n.io/docs/>
+- Architecture: <https://nod.n8n.io/docs/how-it-works/architecture/>
+- Agent runtime: <https://nod.n8n.io/docs/how-it-works/agent-runtime/>
+- Trust and Vault: <https://nod.n8n.io/docs/trust/>
+- Security model: <https://nod.n8n.io/docs/trust/security-model/>
+- Benchmarks: <https://nod.n8n.io/docs/how-it-works/benchmarks/>
+- Pi agent harness (upstream): <https://github.com/earendil-works/pi>
+- agent-browser (upstream): <https://github.com/vercel-labs/agent-browser>
+- Model Context Protocol: <https://modelcontextprotocol.io>
+
+## Credits
+
+Nod was created by **[n8n GmbH](https://n8n.io)** and its contributors, and
+is licensed under the Apache License 2.0. All design, product and code
+credit for the original belongs to them. This migration exists because the
+original is well-factored — its port/provider boundaries, documented trust
+model and parity-friendly test suite make a faithful Rust port possible.
+The upstream `LICENSE` and attribution notices are preserved in this repo
+(see [LICENSE](LICENSE) and [NOTICE](NOTICE)); component attributions from
+the original (including the GPL-3.0-or-later local phoneme processor, kept
+as a separate process in the migration) are documented in
+[docs/01-original-nod.md](docs/01-original-nod.md#licence-and-component-notes).
+
+This is an independent migration effort and is not affiliated with or
+endorsed by n8n GmbH. New code in this repository is licensed under the
+Apache License 2.0, the same terms as the original.
+
+## Licence
+
+Apache-2.0 — see [LICENSE](LICENSE). Contributions are licensed under the
+same terms.

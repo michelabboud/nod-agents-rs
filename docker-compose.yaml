@@ -1,0 +1,23 @@
+# Local development database for the Rust server.
+# Phase 1 adds the browser/workspace services back alongside the
+# original images; today only PostgreSQL (same port as upstream).
+name: nod-agents-rs-local
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: nod
+      POSTGRES_PASSWORD: ${NOD_POSTGRES_PASSWORD:-nod-local}
+      POSTGRES_DB: nod
+    ports:
+      - '127.0.0.1:54329:5432'
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U nod']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  postgres-data:

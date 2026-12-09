@@ -1,0 +1,12 @@
+[package]
+name = "nod-providers"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Vendor SDKs and protocols behind the ports (port of src/providers). Only this crate may depend on vendor crates."
+
+[dependencies]
+nod-shared = { path = "../nod-shared" }
+nod-ports = { path = "../nod-ports" }
+thiserror.workspace = true

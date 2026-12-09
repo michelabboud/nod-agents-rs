@@ -1,0 +1,13 @@
+[package]
+name = "nod-shared"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Browser-safe contract types shared by the Nod server and client (port of src/shared)."
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
