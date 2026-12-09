@@ -9,3 +9,6 @@ description = "Capability ports (traits) with no vendor types (port of src/ports
 [dependencies]
 nod-shared = { path = "../nod-shared" }
 thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true

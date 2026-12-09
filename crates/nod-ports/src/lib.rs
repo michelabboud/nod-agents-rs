@@ -6,6 +6,11 @@
 //! traits and on `nod-shared` contract types only. Cargo's dependency
 //! graph enforces what `scripts/check-architecture.mjs` enforces upstream.
 
+pub mod decisions;
 pub mod key_store;
 
+pub use decisions::{
+    DecisionChoice, DecisionModel, DecisionQuestion, DecisionRequest, DecisionSelection, ForModel,
+    ReviewModel,
+};
 pub use key_store::{CredentialKeyStore, KeyStoreError};

@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::thread;
 
-type Tx<'a> = Transaction<'a, Postgres>;
+pub(crate) type Tx<'a> = Transaction<'a, Postgres>;
 
 pub const TURN_LEASE_MS: i64 = 60_000;
 
@@ -496,18 +496,18 @@ impl Approvals {
 }
 
 #[derive(Debug, Clone)]
-struct TurnRow {
-    id: Uuid,
-    thread_id: Uuid,
-    task_id: Option<String>,
-    source: String,
-    source_id: Option<String>,
-    parent_turn_id: Option<Uuid>,
-    message_id: Option<Uuid>,
-    channel: String,
+pub(crate) struct TurnRow {
+    pub(crate) id: Uuid,
+    pub(crate) thread_id: Uuid,
+    pub(crate) task_id: Option<String>,
+    pub(crate) source: String,
+    pub(crate) source_id: Option<String>,
+    pub(crate) parent_turn_id: Option<Uuid>,
+    pub(crate) message_id: Option<Uuid>,
+    pub(crate) channel: String,
 }
 
-async fn turn_row(
+pub(crate) async fn turn_row(
     tx: &mut Tx<'_>,
     owner_id: &str,
     turn_id: Uuid,
@@ -534,7 +534,7 @@ async fn turn_row(
     }))
 }
 
-async fn turn_chain(
+pub(crate) async fn turn_chain(
     tx: &mut Tx<'_>,
     owner_id: &str,
     turn: &TurnRow,
@@ -598,12 +598,16 @@ async fn lock_key(tx: &mut Tx<'_>, key: &str) -> Result<(), ApprovalError> {
 }
 
 #[derive(Debug, Clone)]
-struct ScheduleAuthority {
-    authority: Option<Value>,
-    title: String,
+pub(crate) struct ScheduleAuthority {
+    pub(crate) authority: Option<Value>,
+    pub(crate) title: String,
+    pub(crate) scheduled_for: time::OffsetDateTime,
+    pub(crate) time_zone: String,
+    #[allow(dead_code)]
+    pub(crate) kind: Option<String>,
 }
 
-async fn schedule_authority(
+pub(crate) async fn schedule_authority(
     tx: &mut Tx<'_>,
     owner_id: &str,
     turn_id: Uuid,
@@ -621,6 +625,9 @@ async fn schedule_authority(
     Ok(row.map(|r| ScheduleAuthority {
         authority: r.try_get("authority").unwrap_or(None),
         title: r.get("title"),
+        scheduled_for: r.get("scheduled_for"),
+        time_zone: r.get("time_zone"),
+        kind: r.try_get("kind").unwrap_or(None),
     }))
 }
 
@@ -1707,7 +1714,7 @@ impl Inspect {
 }
 
 struct InspectFreshData {
-    channel: String,
+    pub(crate) channel: String,
     work: Option<ApprovalWork>,
 }
 

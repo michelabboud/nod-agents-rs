@@ -25,6 +25,7 @@ base64.workspace = true
 url.workspace = true
 publicsuffix.workspace = true
 async-trait.workspace = true
+time-tz.workspace = true
 tokio-stream.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true

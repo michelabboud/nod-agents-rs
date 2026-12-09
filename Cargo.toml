@@ -37,6 +37,7 @@ base64 = "0.23.1"
 url = "2.5.9"
 publicsuffix = "2.3.0"
 async-trait = "0.1.92"
+time-tz = "4.1.1"
 
 [workspace.lints.clippy]
 all = "warn"

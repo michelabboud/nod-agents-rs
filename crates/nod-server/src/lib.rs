@@ -17,6 +17,7 @@ pub mod events;
 pub mod ledger;
 pub mod objects;
 pub mod thread;
+pub mod trust;
 pub mod vault;
 
 use std::convert::Infallible;

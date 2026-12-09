@@ -1510,3 +1510,169 @@ async fn http_approvals_flow() {
         "ordinary submit should expire the waiting approval"
     );
 }
+
+struct StubReview {
+    answer: serde_json::Value,
+    calls: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl nod_ports::ReviewModel for StubReview {
+    async fn review(
+        &self,
+        instructions: &str,
+        _input: &serde_json::Value,
+        _question: Option<&nod_ports::DecisionQuestion>,
+        _schema: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
+        self.calls.lock().unwrap().push(instructions.to_string());
+        Ok(self.answer.clone())
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn trust_check_flow() {
+    use nod_server::trust::{Trust, TrustBasis, TrustReview, TrustVerdict};
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    let owner = format!("trust-test-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .expect("initialize schema");
+
+    let thread_id = Uuid::new_v4();
+    let user_message_id = Uuid::new_v4();
+    let turn_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO threads(id,owner_id) VALUES($1,$2)")
+        .bind(thread_id)
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .expect("insert thread");
+    sqlx::query(
+        "INSERT INTO messages(id,owner_id,role,text,thread_id) VALUES($1,$2,'user','Send the draft to Ana',$3)",
+    )
+    .bind(user_message_id)
+    .bind(&owner)
+    .bind(thread_id)
+    .execute(&pool)
+    .await
+    .expect("insert user message");
+    sqlx::query(
+        "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,message_id,prompt,channel,status) \
+         VALUES($1,$2,$3,$3,'user','user:1',$4,'Send the draft to Ana','web','running')",
+    )
+    .bind(turn_id)
+    .bind(&owner)
+    .bind(thread_id)
+    .bind(user_message_id)
+    .execute(&pool)
+    .await
+    .expect("insert running turn");
+
+    let mk_trust = |answer: serde_json::Value| Trust {
+        pool: pool.clone(),
+        owner_id: owner.clone(),
+        review: std::sync::Arc::new(TrustReview {
+            review: std::sync::Arc::new(StubReview {
+                answer,
+                calls: std::sync::Mutex::new(Vec::new()),
+            }),
+            decisions: None,
+        }),
+    };
+
+    // Model cites the owner's message: allow with quote-verified basis.
+    let trust = mk_trust(serde_json::json!({ "run": true, "source": "message:0", "rule": false }));
+    let verdict = trust
+        .check(
+            turn_id,
+            thread_id,
+            "GMAIL_SEND_EMAIL",
+            &serde_json::json!({ "to": "ana@example.com" }),
+            None,
+        )
+        .await
+        .expect("trust check");
+    match verdict {
+        TrustVerdict::Allow { basis, .. } => match basis {
+            TrustBasis::Message { message_id, quote } => {
+                assert_eq!(message_id, user_message_id);
+                assert_eq!(quote, "Send the draft to Ana");
+            }
+            other => panic!("expected message basis, got {other:?}"),
+        },
+        other => panic!("expected allow, got {other:?}"),
+    }
+    let outside: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("SELECT outside_action_at FROM turns WHERE id=$1")
+            .bind(turn_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        outside.is_some(),
+        "outside_action_at stamped for non-read basis"
+    );
+
+    // Model cites a nonexistent source: confirm, nothing runs.
+    let trust = mk_trust(serde_json::json!({ "run": true, "source": "message:9", "rule": false }));
+    let verdict = trust
+        .check(
+            turn_id,
+            thread_id,
+            "GMAIL_SEND_EMAIL",
+            &serde_json::json!({ "to": "ana@example.com" }),
+            None,
+        )
+        .await
+        .expect("trust check reject");
+    assert!(matches!(verdict, TrustVerdict::Confirm { .. }));
+
+    // Opens-content actions can never ride a read basis.
+    let trust = mk_trust(serde_json::json!({ "run": true, "source": "read", "rule": false }));
+    let verdict = trust
+        .check(
+            turn_id,
+            thread_id,
+            "LOCAL_FILES_READ",
+            &serde_json::json!({ "path": "a.txt" }),
+            None,
+        )
+        .await
+        .expect("trust check opens");
+    assert!(matches!(verdict, TrustVerdict::Confirm { .. }));
+
+    // Thumb answers bypass the model entirely.
+    assert_eq!(trust.answer("👍").await.unwrap(), Some(true));
+    assert_eq!(trust.answer("👎🏽").await.unwrap(), Some(false));
+
+    // readOnly via stub.
+    let trust = mk_trust(serde_json::json!({ "readOnly": true }));
+    assert!(
+        trust
+            .read_only(
+                "GMAIL_SEARCH",
+                &serde_json::json!({ "q": "x" }),
+                &serde_json::json!({})
+            )
+            .await
+            .unwrap()
+    );
+    let trust = mk_trust(serde_json::json!({ "readOnly": false }));
+    assert!(
+        !trust
+            .read_only(
+                "GMAIL_SEND_EMAIL",
+                &serde_json::json!({}),
+                &serde_json::json!({})
+            )
+            .await
+            .unwrap()
+    );
+}
