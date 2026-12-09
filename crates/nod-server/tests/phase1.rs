@@ -862,3 +862,297 @@ async fn http_vault_flow() {
     );
     let _ = header::CONTENT_TYPE;
 }
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn http_ledger_and_model_setup_flow() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use tower::ServiceExt;
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    let owner = format!("ledger-test-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .expect("initialize schema");
+
+    let mut state = nod_server::AppState::new(
+        Some(pool.clone()),
+        nod_shared::Configuration::default(),
+        std::path::PathBuf::from("dist/web"),
+    );
+    state.owner_id.clone_from(&owner);
+    let app = nod_server::router(state);
+
+    async fn call(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let request = builder
+            .body(Body::from(body.unwrap_or_default().to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    // Model-setup gates: no provider connected yet.
+    let (status, body) = call(&app, Method::POST, "/api/account/model-setup", Some("{}")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "Connect an AI provider before continuing.");
+
+    // Non-empty body is a 400.
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/account/model-setup",
+        Some(r#"{"theme":"dark"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Seed a usable selected model; setup completes and saves nothing.
+    let connection_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO model_connections(id,owner_id,provider,method,label,models) \
+         VALUES($1,$2,'openai','api_key','OpenAI','[{\"id\":\"m1\"}]')",
+    )
+    .bind(connection_id)
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .expect("insert connection");
+    sqlx::query(
+        "INSERT INTO model_settings(owner_id,selection) VALUES($1,$2) \
+         ON CONFLICT(owner_id) DO UPDATE SET selection=excluded.selection",
+    )
+    .bind(&owner)
+    .bind(serde_json::json!({ "connectionId": connection_id, "modelId": "m1" }))
+    .execute(&pool)
+    .await
+    .expect("insert selection");
+    let (status, body) = call(&app, Method::POST, "/api/account/model-setup", Some("{}")).await;
+    assert_eq!(status, StatusCode::OK, "model-setup: {body}");
+    assert_eq!(body["ok"], true);
+
+    // After welcome, setup is already complete.
+    let (status, _) = call(&app, Method::POST, "/api/account/welcome", Some("{}")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(&app, Method::POST, "/api/account/model-setup", Some("{}")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "Setup is already complete.");
+
+    // Limit validation mirrors upstream zod rules.
+    let (status, body) = call(&app, Method::PUT, "/api/trust/limit", Some("{}")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "Choose a limit to change.");
+    let (status, _) = call(
+        &app,
+        Method::PUT,
+        "/api/trust/limit",
+        Some(r#"{"monthlyUsd":0.5}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &app,
+        Method::PUT,
+        "/api/trust/limit",
+        Some(r#"{"preparationUsd":null}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, limits) = call(
+        &app,
+        Method::PUT,
+        "/api/trust/limit",
+        Some(r#"{"monthlyUsd":1}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "limits: {limits}");
+    assert_eq!(limits["limit"]["monthlyUsd"], 1.0);
+    assert_eq!(limits["limit"]["reached"], false);
+
+    // Decimal-exact monthly sum (upstream ledger.test case): nine
+    // 0.1 rows stay under a $1 limit, the tenth reaches it.
+    for index in 0..9 {
+        nod_server::ledger::record_usage(
+            &pool,
+            &owner,
+            &nod_server::ledger::UsageEvent {
+                id: format!("{owner}-usage-{index}"),
+                turn_id: None,
+                cost_usd: Some(0.1),
+                run_id: None,
+                parent_run_id: None,
+                session_id: None,
+                browser_id: None,
+                details: serde_json::json!({ "category": "memory", "operation": "remember", "status": "succeeded" }),
+            },
+        )
+        .await
+        .expect("record usage");
+    }
+    let (status, view) = call(&app, Method::GET, "/api/trust", None).await;
+    assert_eq!(status, StatusCode::OK, "trust view: {view}");
+    assert_eq!(view["limit"]["reached"], false);
+    assert!(
+        (view["month"]["spentUsd"].as_f64().unwrap() - 0.9).abs() < 1e-9,
+        "view: {view}"
+    );
+    assert!((view["month"]["backgroundUsd"].as_f64().unwrap() - 0.9).abs() < 1e-9);
+    assert_eq!(view["month"]["outside"][0]["kind"], "memory");
+    assert!(!view["month"]["daily"].as_array().unwrap().is_empty());
+
+    nod_server::ledger::record_usage(
+        &pool,
+        &owner,
+        &nod_server::ledger::UsageEvent {
+            id: format!("{owner}-usage-9"),
+            turn_id: None,
+            cost_usd: Some(0.1),
+            run_id: None,
+            parent_run_id: None,
+            session_id: None,
+            browser_id: None,
+            details: serde_json::json!({ "category": "memory", "operation": "remember", "status": "succeeded" }),
+        },
+    )
+    .await
+    .expect("record tenth usage");
+    // Duplicate id is a no-op (ON CONFLICT DO NOTHING).
+    nod_server::ledger::record_usage(
+        &pool,
+        &owner,
+        &nod_server::ledger::UsageEvent {
+            id: format!("{owner}-usage-9"),
+            turn_id: None,
+            cost_usd: Some(0.1),
+            run_id: None,
+            parent_run_id: None,
+            session_id: None,
+            browser_id: None,
+            details: serde_json::json!({ "category": "memory", "operation": "remember", "status": "succeeded" }),
+        },
+    )
+    .await
+    .expect("record duplicate usage");
+    let (status, view) = call(&app, Method::GET, "/api/trust", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["limit"]["reached"], true);
+    assert!((view["month"]["spentUsd"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+
+    // Entries: a user turn with usage shows as chat with its title.
+    let thread_id = Uuid::new_v4();
+    let turn_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO threads(id,owner_id) VALUES($1,$2)")
+        .bind(thread_id)
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .expect("insert thread");
+    sqlx::query(
+        "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,prompt,status,channel) \
+         VALUES($1,$2,$3,$3,'user','user:1','Plan my week please','succeeded','web')",
+    )
+    .bind(turn_id)
+    .bind(&owner)
+    .bind(thread_id)
+    .execute(&pool)
+    .await
+    .expect("insert turn");
+    nod_server::ledger::record_usage(
+        &pool,
+        &owner,
+        &nod_server::ledger::UsageEvent {
+            id: format!("{owner}-usage-turn-1"),
+            turn_id: Some(turn_id),
+            cost_usd: Some(0.25),
+            run_id: None,
+            parent_run_id: None,
+            session_id: Some(thread_id),
+            browser_id: None,
+            details: serde_json::json!({
+                "category": "agent", "operation": "request", "status": "succeeded",
+                "provider": "openai", "model": "m1",
+                "inputTokens": 1500, "outputTokens": 500
+            }),
+        },
+    )
+    .await
+    .expect("record turn usage");
+    sqlx::query(
+        "INSERT INTO turn_events(id,turn_id,type,summary) VALUES($1,$2,'step','Thinking it through')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(turn_id)
+    .execute(&pool)
+    .await
+    .expect("insert step event");
+
+    let (status, page) = call(&app, Method::GET, "/api/trust/entries", None).await;
+    assert_eq!(status, StatusCode::OK, "entries: {page}");
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["source"], "chat");
+    assert_eq!(entries[0]["title"], "Plan my week please");
+    assert_eq!(entries[0]["costUsd"], 0.25);
+    assert_eq!(page["next"], serde_json::Value::Null);
+
+    // at without id is a 400.
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        "/api/trust/entries?at=2026-01-01T00:00:00.000Z",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Steps show the note and the model usage.
+    let (status, steps) = call(
+        &app,
+        Method::GET,
+        &format!("/api/trust/entries/{turn_id}/steps"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "steps: {steps}");
+    let step_list = steps["steps"].as_array().unwrap();
+    assert_eq!(steps["total"], 2);
+    assert!(
+        step_list
+            .iter()
+            .any(|s| s["kind"] == "note" && s["title"] == "Thinking it through")
+    );
+    assert!(
+        step_list
+            .iter()
+            .any(|s| s["kind"] == "model" && s["costUsd"] == 0.25)
+    );
+
+    // Unknown workspace command is the upstream 404.
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        &format!("/api/trust/commands/{}", Uuid::new_v4()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "Workspace command not found.");
+}

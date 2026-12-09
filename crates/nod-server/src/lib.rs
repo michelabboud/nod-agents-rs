@@ -13,6 +13,7 @@ pub mod artifacts;
 pub mod composition;
 pub mod db;
 pub mod events;
+pub mod ledger;
 pub mod objects;
 pub mod thread;
 pub mod vault;
@@ -434,6 +435,14 @@ pub fn router(state: AppState) -> Router {
             get(artifacts::download).delete(artifacts::remove),
         )
         .route("/api/events", get(events_stream))
+        .route("/api/trust", get(ledger::trust_handler))
+        .route("/api/trust/entries", get(ledger::entries_handler))
+        .route("/api/trust/entries/{id}/steps", get(ledger::steps_handler))
+        .route("/api/trust/commands/{id}", get(ledger::command_handler))
+        .route(
+            "/api/trust/limit",
+            axum::routing::put(ledger::set_limit_handler),
+        )
         .route("/api/{*path}", get(api_not_found).post(api_not_found))
         .merge(
             Router::new()

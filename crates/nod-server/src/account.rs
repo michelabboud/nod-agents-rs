@@ -490,31 +490,64 @@ fn valid_theme(value: &str) -> bool {
     ["light", "dark", "system"].contains(&value)
 }
 
+/// POST /api/account/model-setup (upstream account.ts): strict {}
+/// body, saves nothing. 409s gate onboarding completion on a usable
+/// selected model; the model store port (Phase 3) owns `usable`, here
+/// approximated at the DB level over model_settings/model_connections.
 pub async fn model_setup(
     State(state): State<AppState>,
-    Json(body): Json<Value>,
-) -> ApiResult<SessionResponse> {
+    body: Option<Json<Value>>,
+) -> ApiResult<Value> {
+    if let Some(Json(value)) = &body
+        && value.as_object().is_none_or(|object| !object.is_empty())
+    {
+        return Err(bad_request("Check the request fields.".to_string()));
+    }
     let pool = state.require_pool()?.clone();
-    let mut row = read_settings(&pool, &state.owner_id)
+    let row = read_settings(&pool, &state.owner_id)
         .await
         .map_err(|e| ApiError::internal("model_setup_read", e))?;
-    if let Some(theme) = str_field(&body, "theme").map_err(bad_request)? {
-        if !valid_theme(theme) {
-            return Err(bad_request(
-                "theme must be light, dark, or system.".to_string(),
-            ));
-        }
-        row.settings.theme = theme.to_string();
+    if row.onboarding_completed {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Setup is already complete.",
+        ));
     }
-    if let Some(survey) = str_field(&body, "surveySeen").map_err(bad_request)?
-        && !survey.trim().is_empty()
-    {
-        mark_seen_in(&mut row.settings, survey.trim());
+    let usable: Option<(Option<String>, Option<String>, bool)> = sqlx::query_as(
+        "SELECT s.selection->>'connectionId' AS connection_id, \
+                s.selection->>'modelId' AS model_id, \
+                EXISTS(SELECT 1 FROM model_connections c \
+                  WHERE c.owner_id=$1 AND c.id::text=s.selection->>'connectionId' \
+                    AND EXISTS(SELECT 1 FROM jsonb_array_elements(c.models) m \
+                      WHERE m->>'id'=s.selection->>'modelId')) AS usable \
+         FROM model_settings s WHERE s.owner_id=$1",
+    )
+    .bind(&state.owner_id)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| ApiError::internal("model_setup_state", e))?;
+    let (connection_id, model_id, configured) = match &usable {
+        Some((connection, model, usable_flag)) => (
+            connection.clone(),
+            model.clone(),
+            *usable_flag && connection.is_some() && model.is_some(),
+        ),
+        None => (None, None, false),
+    };
+    let _ = connection_id;
+    if !configured {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Connect an AI provider before continuing.",
+        ));
     }
-    save_settings(&pool, &state.owner_id, &row.settings)
-        .await
-        .map_err(|e| ApiError::internal("model_setup_save", e))?;
-    session_json(&state).await
+    if model_id.as_deref().unwrap_or("").is_empty() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Choose an AI model before continuing.",
+        ));
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 pub async fn patch_account(
