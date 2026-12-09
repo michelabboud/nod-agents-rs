@@ -118,6 +118,18 @@ async fn run() -> anyhow::Result<()> {
         state.vault_keys = Some(std::sync::Arc::new(
             nod_server::vault::CheckedKeyStore::new(inner, pool.clone(), config.owner_id.clone()),
         ));
+        // Browser fill/present/resume ports land with the Phase 4
+        // computer-use port; until then payment creation and entry
+        // fail closed through the unavailable implementations.
+        state.payments = Some(std::sync::Arc::new(nod_server::payments::Payments::new(
+            pool.clone(),
+            config.owner_id.clone(),
+            state.vault_keys.clone(),
+            std::sync::Arc::new(nod_server::payments::UnavailableBrowser),
+            std::sync::Arc::new(nod_server::payments::UnavailablePresenter),
+            std::sync::Arc::new(nod_server::payments::UnavailableResume),
+            std::sync::Arc::new(nod_server::payments::NoopAnalytics),
+        )));
     }
     state.burst_coalesce_ms = config.burst_coalesce_ms;
     state.privacy_notice.clone_from(&config.privacy_notice);

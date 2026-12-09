@@ -16,10 +16,12 @@ pub mod db;
 pub mod events;
 pub mod ledger;
 pub mod objects;
+pub mod payments;
 pub mod thread;
 pub mod trust;
 pub mod trust_jev;
 pub mod vault;
+pub mod vault_use;
 
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -65,6 +67,7 @@ pub struct AppState {
     pub data_root: PathBuf,
     pub vault_keys: Option<Arc<vault::CheckedKeyStore>>,
     pub approvals: Option<Arc<approvals::Approvals>>,
+    pub payments: Option<Arc<payments::Payments>>,
 }
 
 impl AppState {
@@ -84,6 +87,7 @@ impl AppState {
             data_root: PathBuf::from(".local"),
             vault_keys: None,
             approvals: None,
+            payments: None,
         }
     }
 
@@ -732,6 +736,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(ledger::set_limit_handler),
         )
         .route("/api/{*path}", get(api_not_found).post(api_not_found))
+        .merge(payments::routes())
         .merge(
             Router::new()
                 .route(

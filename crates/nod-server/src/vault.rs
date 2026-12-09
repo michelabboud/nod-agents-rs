@@ -1626,6 +1626,85 @@ pub async fn entry_card_number(
     Ok(open_card(&key, owner_id, &card.id, &card.ciphertext)?.card_number)
 }
 
+/// Card facts safe to show the model (upstream `VaultPaymentCard`).
+#[derive(Debug, Clone)]
+pub struct PaymentCardInfo {
+    pub id: String,
+    pub version: String,
+    pub label: String,
+    pub brand: String,
+    pub last4: String,
+}
+
+/// Card version binding (upstream vault.ts cardVersion): sha256 hex
+/// of the stored ciphertext.
+pub fn card_version(ciphertext: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(ciphertext.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Decryptable cards for payment selection, newest first; cards that
+/// cannot be opened are skipped (vault.ts paymentCards).
+pub async fn payment_cards(
+    pool: &PgPool,
+    keys: &CheckedKeyStore,
+    owner_id: &str,
+) -> VaultResult<Vec<PaymentCardInfo>> {
+    let rows = sqlx::query("SELECT * FROM vault_cards WHERE owner_id=$1 ORDER BY updated_at DESC")
+        .bind(owner_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| VaultError::new(500, &e.to_string()))?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key = vault_key(keys).await?;
+    let mut cards = Vec::new();
+    for row in &rows {
+        let entry = CardRow::from_row(row);
+        if open_card(&key, owner_id, &entry.id, &entry.ciphertext).is_ok() {
+            cards.push(PaymentCardInfo {
+                version: card_version(&entry.ciphertext),
+                id: entry.id,
+                label: entry.label,
+                brand: entry.brand,
+                last4: entry.last4,
+            });
+        }
+    }
+    Ok(cards)
+}
+
+/// Load and decrypt one card inside a transaction, enforcing the
+/// version bound at request time (vault.ts paymentCard).
+pub async fn payment_card_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    keys: &CheckedKeyStore,
+    owner_id: &str,
+    id: &str,
+    version: Option<&str>,
+) -> VaultResult<CardSecret> {
+    let row = sqlx::query("SELECT * FROM vault_cards WHERE id=$1 AND owner_id=$2")
+        .bind(id)
+        .bind(owner_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|e| VaultError::new(500, &e.to_string()))?
+        .ok_or_else(|| VaultError::new(404, "This saved card could not be found."))?;
+    let entry = CardRow::from_row(&row);
+    if let Some(version) = version
+        && card_version(&entry.ciphertext) != version
+    {
+        return Err(VaultError::new(
+            409,
+            "This card changed. Request a fresh payment approval.",
+        ));
+    }
+    let key = vault_key(keys).await?;
+    open_card(&key, owner_id, &entry.id, &entry.ciphertext)
+}
+
 pub async fn import_logins(
     pool: &PgPool,
     keys: &CheckedKeyStore,

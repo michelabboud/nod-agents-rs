@@ -1676,3 +1676,428 @@ async fn trust_check_flow() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn payments_flow() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use nod_server::payments::{
+        CardFill, FillFailure, PaymentBrowser, PaymentPresenter, PaymentResume, Payments, TurnRef,
+    };
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    let owner = format!("payments-test-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .expect("initialize schema");
+
+    struct FakeBrowser {
+        fills: Arc<Mutex<Vec<(String, String)>>>,
+        fail_fill: Arc<Mutex<bool>>,
+    }
+    #[async_trait::async_trait]
+    impl PaymentBrowser for FakeBrowser {
+        async fn page_origin(&self, _thread_id: &str) -> Result<String, String> {
+            Ok("https://shop.example.com".to_string())
+        }
+        async fn destinations(
+            &self,
+            _thread_id: &str,
+            _fields: &serde_json::Value,
+        ) -> Result<(String, serde_json::Value), String> {
+            Ok((
+                "doc-1".to_string(),
+                json!({ "payButton": "https://shop.example.com" }),
+            ))
+        }
+        async fn capture(&self, _thread_id: &str) -> Result<Vec<u8>, String> {
+            Ok(vec![1, 2, 3])
+        }
+        async fn fill(
+            &self,
+            fill: &CardFill,
+            _cancelled: &(dyn Fn() -> bool + Send + Sync),
+        ) -> Result<(), FillFailure> {
+            if *self.fail_fill.lock().unwrap() {
+                return Err(FillFailure {
+                    browser_code: Some("browser_card_changed".to_string()),
+                });
+            }
+            self.fills
+                .lock()
+                .unwrap()
+                .push((fill.card_number.clone(), fill.security_code.clone()));
+            Ok(())
+        }
+    }
+
+    struct FakePresenter {
+        seen: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+    #[async_trait::async_trait]
+    impl PaymentPresenter for FakePresenter {
+        async fn present(
+            &self,
+            _thread_id: Uuid,
+            _turn_id: Uuid,
+            details: &serde_json::Value,
+        ) -> Result<(String, String), String> {
+            self.seen.lock().unwrap().push(details.clone());
+            Ok((
+                "Pay this amount with your saved card?".to_string(),
+                "Pay now".to_string(),
+            ))
+        }
+    }
+
+    struct FakeResume {
+        prompts: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl PaymentResume for FakeResume {
+        async fn resume(
+            &self,
+            _conn: &mut sqlx::PgConnection,
+            _thread_id: Uuid,
+            _turn_id: Uuid,
+            prompt: &str,
+        ) -> Result<(), String> {
+            self.prompts.lock().unwrap().push(prompt.to_string());
+            Ok(())
+        }
+    }
+
+    let keys = Arc::new(nod_server::vault::CheckedKeyStore::new(
+        Arc::new(nod_server::vault::EnvKeyStore {
+            value: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_string()),
+        }),
+        pool.clone(),
+        owner.clone(),
+    ));
+    let fills = Arc::new(Mutex::new(Vec::new()));
+    let fail_fill = Arc::new(Mutex::new(false));
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let presented = Arc::new(Mutex::new(Vec::new()));
+    let payments = Arc::new(Payments::new(
+        pool.clone(),
+        owner.clone(),
+        Some(keys.clone()),
+        Arc::new(FakeBrowser {
+            fills: fills.clone(),
+            fail_fill: fail_fill.clone(),
+        }),
+        Arc::new(FakePresenter {
+            seen: presented.clone(),
+        }),
+        Arc::new(FakeResume {
+            prompts: prompts.clone(),
+        }),
+        Arc::new(nod_server::payments::NoopAnalytics),
+    ));
+
+    let mut state = nod_server::AppState::new(
+        Some(pool.clone()),
+        nod_shared::Configuration::default(),
+        std::path::PathBuf::from("dist/web"),
+    );
+    state.owner_id.clone_from(&owner);
+    state.vault_keys = Some(keys.clone());
+    state.payments = Some(payments.clone());
+    let app = nod_server::router(state);
+
+    async fn call(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let request = builder
+            .body(Body::from(body.unwrap_or_default().to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    // Save a card through the vault route (4111...1111).
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/vault",
+        Some(
+            r#"{"kind":"card","label":"Visa","cardholder":"A Owner","expiryMonth":12,"expiryYear":2030,"cardNumber":"4111111111111111"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "card create: {body}");
+
+    async fn make_turn(pool: &sqlx::PgPool, owner: &str) -> (Uuid, Uuid) {
+        // One active thread per owner: archive the previous one.
+        sqlx::query(
+            "UPDATE threads SET archived_at=now() WHERE owner_id=$1 AND archived_at IS NULL",
+        )
+        .bind(owner)
+        .execute(pool)
+        .await
+        .expect("archive previous thread");
+        let thread_id = Uuid::new_v4();
+        let message_id = Uuid::new_v4();
+        let turn_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO threads(id,owner_id) VALUES($1,$2)")
+            .bind(thread_id)
+            .bind(owner)
+            .execute(pool)
+            .await
+            .expect("thread");
+        sqlx::query(
+            "INSERT INTO messages(id,owner_id,role,text,thread_id) VALUES($1,$2,'user','Pay the shop',$3)",
+        )
+        .bind(message_id)
+        .bind(owner)
+        .bind(thread_id)
+        .execute(pool)
+        .await
+        .expect("message");
+        sqlx::query(
+            "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,message_id,prompt,channel,status) \
+             VALUES($1,$2,$3,$3,'user','user:'||$1::text,$4,'Pay the shop','web','running')",
+        )
+        .bind(turn_id)
+        .bind(owner)
+        .bind(thread_id)
+        .bind(message_id)
+        .execute(pool)
+        .await
+        .expect("turn");
+        (thread_id, turn_id)
+    }
+
+    let payment_input = json!({
+        "amount": "43.20", "currency": "EUR",
+        "fields": { "number": "#cc-number", "expiryMonth": "#exp-m", "expiryYear": "#exp-y", "securityCode": "#cvv" }
+    });
+
+    // Happy path: request -> status/detail -> POST code -> exactly one fill+resume.
+    let (thread_id, turn_id) = make_turn(&pool, &owner).await;
+    let outcome = payments
+        .request(
+            &TurnRef {
+                thread_id,
+                turn_id,
+                browser_id: None,
+            },
+            &payment_input,
+        )
+        .await
+        .expect("payment request");
+    assert!(outcome.url.starts_with("/payments/"), "{}", outcome.url);
+    let payment_id: Uuid = outcome
+        .url
+        .trim_start_matches("/payments/")
+        .parse()
+        .unwrap();
+    {
+        let seen = presented.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["amountMinor"], json!(4320));
+        assert_eq!(seen[0]["currency"], json!("EUR"));
+        assert_eq!(seen[0]["card"]["last4"], json!("1111"));
+    }
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        &format!("/api/payment-requests/{payment_id}/status"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], json!("pending"), "{body}");
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        &format!("/api/payment-requests/{payment_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["amount"], json!("€43.20"), "{body}");
+    assert!(body["card"].as_str().unwrap().contains("1111"), "{body}");
+
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        &format!("/api/payment-requests/{payment_id}"),
+        Some(r#"{"code":"123"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], json!(true), "{body}");
+    {
+        let fills = fills.lock().unwrap();
+        assert_eq!(fills.len(), 1, "{fills:?}");
+        assert_eq!(fills[0].0, "4111111111111111");
+        assert_eq!(fills[0].1, "123");
+    }
+    {
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(prompts[0].contains("Do not repeat"), "{}", prompts[0]);
+    }
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        &format!("/api/payment-requests/{payment_id}"),
+        Some(r#"{"code":"123"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "second POST: {body}");
+
+    // Concurrency: 8 parallel POSTs on a fresh payment -> exactly one 200.
+    let (thread_id, turn_id) = make_turn(&pool, &owner).await;
+    let outcome = payments
+        .request(
+            &TurnRef {
+                thread_id,
+                turn_id,
+                browser_id: None,
+            },
+            &payment_input,
+        )
+        .await
+        .expect("second payment request");
+    let payment2: Uuid = outcome
+        .url
+        .trim_start_matches("/payments/")
+        .parse()
+        .unwrap();
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let app2 = app.clone();
+        let uri = format!("/api/payment-requests/{payment2}");
+        handles.push(tokio::spawn(async move {
+            call(&app2, Method::POST, &uri, Some(r#"{"code":"987"}"#)).await
+        }));
+    }
+    let mut oks = 0;
+    let mut conflicts = 0;
+    for handle in handles {
+        let (status, _) = handle.await.expect("spawned POST");
+        match status {
+            StatusCode::OK => oks += 1,
+            StatusCode::CONFLICT => conflicts += 1,
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    assert_eq!((oks, conflicts), (1, 7));
+    assert_eq!(
+        fills.lock().unwrap().len(),
+        2,
+        "exactly one fill per payment"
+    );
+
+    // Uncertain path: fill fails with a browser code -> 409 with the
+    // mapped detail, vault_use uncertain, resume warned.
+    *fail_fill.lock().unwrap() = true;
+    let (thread_id, turn_id) = make_turn(&pool, &owner).await;
+    let outcome = payments
+        .request(
+            &TurnRef {
+                thread_id,
+                turn_id,
+                browser_id: None,
+            },
+            &payment_input,
+        )
+        .await
+        .expect("third payment request");
+    let payment3: Uuid = outcome
+        .url
+        .trim_start_matches("/payments/")
+        .parse()
+        .unwrap();
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        &format!("/api/payment-requests/{payment3}"),
+        Some(r#"{"code":"555"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let error = body["error"].as_str().unwrap_or_default();
+    assert!(error.contains("did not finish"), "{error}");
+    assert!(error.contains("checkout page changed"), "{error}");
+    let (use_status,): (String,) = sqlx::query_as("SELECT status FROM vault_uses WHERE id=$1")
+        .bind(payment3.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("vault_use row");
+    assert_eq!(use_status, "uncertain");
+    *fail_fill.lock().unwrap() = false;
+
+    // Cancelled before entry: submit_code reports not_entered and
+    // creates no vault_use row.
+    let (thread_id, turn_id) = make_turn(&pool, &owner).await;
+    let outcome = payments
+        .request(
+            &TurnRef {
+                thread_id,
+                turn_id,
+                browser_id: None,
+            },
+            &payment_input,
+        )
+        .await
+        .expect("fourth payment request");
+    let payment4: Uuid = outcome
+        .url
+        .trim_start_matches("/payments/")
+        .parse()
+        .unwrap();
+    let cancelled = || true;
+    let outcome4 = payments
+        .submit_code(turn_id, "123", payment4, &cancelled)
+        .await
+        .expect("submit code cancelled");
+    assert_eq!(outcome4.status, "unavailable");
+    assert!(outcome4.not_entered);
+    let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM vault_uses WHERE id=$1")
+        .bind(payment4.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("count uses");
+    assert_eq!(count, 0, "abort before entry must leave no vault_use row");
+
+    // Bad shapes: unknown id -> 404; invalid code -> 400.
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        "/api/payment-requests/not-a-uuid/status",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        &format!("/api/payment-requests/{payment2}"),
+        Some(r#"{"code":"ab"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], json!("Check the payment fields."), "{body}");
+}
