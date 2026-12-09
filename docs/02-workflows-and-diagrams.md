@@ -80,6 +80,21 @@ pre-commit transient model/transport failures. Overflow triggers Pi
 compaction (checkpoint-repaired) and one compact-and-retry of the model
 request — never a repeat of completed tools.
 
+**Claiming and routing precision (verified in `thread.ts`):** intake is
+one transaction under the thread lock with idempotent replay checks;
+routing priority is task reply, then choice-question answer, then
+approval waiting turn, then waiting question. Chat messages burst-
+coalesce for 900 ms so rapid replies merge. The drain worker runs with
+pg-boss `localConcurrency: 1` and sequential drains; claiming takes one
+turn per eligible session in a single `FOR UPDATE` transaction (no
+`SKIP LOCKED`, no limit), and any future `start_after` turn blocks its
+whole session. Parallelism exists only among claimed turns inside one
+drain. Leases last 60 s with a 20 s heartbeat and a 30-minute wall
+clock. Subagent delegates get a **fresh** failure tracker (not the
+parent's), and their cap of 6 counts stop-check evaluations (model
+turns), not tool executions — the prompt wording says "tool steps",
+but the code counts turns.
+
 ## W2 — Task sessions (independent work)
 
 **Trigger:** the coordinator decides a request is independent work, an
@@ -149,7 +164,9 @@ Invariants (see [06-security-invariants.md](06-security-invariants.md)):
 
 1. The runtime drives the browser container through the bridge protocol
    (open/snapshot/click/fill/type/press/scroll/select/drag/tabs/
-   evaluate/wait/dialogs). Snapshots go to the model; every committing
+   evaluate/wait/dialogs). The browser has two geometry layers that must
+   both be preserved: Chromium viewport 1440×900 (`sandbox:false`) and
+   Xvfb server 1920×1080×24. Snapshots go to the model; every committing
    step passes W3 with site, control label, form method/address and typed
    values — never page text.
 2. Private entry (password, code, card) is a single server-side step:
@@ -191,13 +208,20 @@ Invariants (see [06-security-invariants.md](06-security-invariants.md)):
    them as visible notes, and saves them under the turn lock. Pages and
    emails the agent reads can never create memories (false-memory
    attacks score 0/216 upstream).
-2. **Read path:** each turn receives a memory brief (personalise/recall/
+2. Storage is one JSON blob (max 256 KiB) at `memory/MEMORY.md` in the
+   private object store, written with compare-and-swap (3 attempts).
+   Entries carry a status (`stated`, `observed`, `tentative`), provenance
+   message ids and a generation counter; unsafe entries (card numbers,
+   secret tokens, credential URLs) are dropped on load, and an hourly
+   lint repair expires and dedupes entries. The model nominates message
+   ids via `memory_learn`; the server validates quotes before saving.
+3. **Read path:** each turn receives a memory brief (personalise/recall/
    aggregate modes) with provenance — every note shows the message it
    came from; owners can see, edit, archive or forget each note.
-3. **Corrections win:** "Anna, not Bob, handles invoices" supersedes the
+4. **Corrections win:** "Anna, not Bob, handles invoices" supersedes the
    older fact from then on. Writing style is learned separately from
    sent mail with names/numbers held out.
-4. **Learned skills:** recurring multi-step procedures are drafted from
+5. **Learned skills:** recurring multi-step procedures are drafted from
    completed tasks, reviewed, and read back as guidance. A learned skill
    can steer later work but never grants permission and is invisible to
    the trust check.
@@ -215,7 +239,11 @@ Invariants (see [06-security-invariants.md](06-security-invariants.md)):
    full schemas for the first hits, index beyond), and the first tool
    load from an MCP server also returns its guide as untrusted data.
 3. Skill/guide text is trusted instruction for *how* to work; it never
-   widens what the trust check allows.
+   widens what the trust check allows. Loading is exclusion-first: the
+   four core skill directories are excluded from the strict loader (some
+   have no frontmatter and must be tolerated), and only enabled non-core
+   skills are validated strictly (`name` must equal the directory name,
+   or the whole library fails to load).
 
 ## W8 — Connected apps (Composio, MCP, API, CLI)
 
@@ -260,6 +288,12 @@ guards on every endpoint.
 2. At each due time the scheduler enqueues a background turn
    (`source=schedule`) carrying the saved instruction. Later outside
    actions in that turn still pass W3 against the schedule instruction.
+   Cron validation and next-fire computation are delegated entirely to
+   pg-boss `previewSchedule` (5-field cron, IANA timezone); the firing
+   job retries 5 times with 15 s backoff inside a 60 s expiry, and missed
+   fires are capped with a late note. Rust cron parity (DOM/DOW rule,
+   DST gaps, from-exclusivity) is unproven until differential tests
+   against live pg-boss pass — see the Phase 1 gate in §05.
 3. Runs are recorded (`schedule_runs`), viewable/stoppable per run, and
    report changes only (e.g. price-watch diffs). Per-schedule model
    routes exist (`PUT /api/schedules/:id/model`).
@@ -292,17 +326,22 @@ trains cadence (checks batch 15m ahead of deadlines, 2h lead for
 
 ## W11 — Channels (Telegram and WhatsApp)
 
-**Inbound:** Telegram via polling or webhook (secret-token verified);
-WhatsApp via Cloud API webhook or linked-device (Baileys QR pairing).
-Both normalise into the one owner thread: text, attachments, reactions,
-callback buttons (approval yes/no, pick-one answers) and voice notes
-(W12) become messages/turns exactly like web chat. Channel session keys
-persist (encrypted) so linked devices survive restarts.
+**Inbound:** Telegram via polling or webhook (secret-token verified;
+poll offsets advance only after acceptance). WhatsApp via Cloud API
+webhook — **text and reactions only; non-text Cloud messages are
+dropped as unsupported** — or linked-device (Baileys QR pairing, FIFO
+queue, LID mapping). Everything normalises into the one owner thread:
+text, attachments, reactions, callback buttons (approval yes/no,
+pick-one answers) and voice notes (W12) become messages/turns exactly
+like web chat. Channel session keys persist (encrypted) so linked
+devices survive restarts.
 
 **Outbound:** replies, progress updates, approval prompts and files are
 delivered per channel formatting rules (lists not tables on channels,
-length caps, media limits). Retired-approval replies and verification
-codes typed in chat are classified never to authorise stale actions.
+length caps, media limits). Delivery is at-most-once: once a post has
+started, a failure marks the outbox row `uncertain` and it is never
+resent blind. Retired-approval replies and verification codes typed in
+chat are classified never to authorise stale actions.
 
 ## W12 — Voice
 
@@ -317,7 +356,9 @@ in a worker process; the eSpeak phonemizer is a separate GPL process.
 
 ## W13 — Models, onboarding and spending
 
-1. **Connect a model:** API key (30+ providers), subscription sign-in
+1. **Connect a model:** API key (40 API-key providers; 43-member union
+   with ElevenLabs speech and Bifrost/compatible endpoints),
+   subscription sign-in
    (ChatGPT Plus/Pro, Claude plans via local Claude Code CLI), OAuth
    (OpenRouter etc.), Bedrock/Azure/Vertex/Cloudflare credentials, or a
    local OpenAI-compatible endpoint (Ollama). Credentials live
@@ -358,3 +399,6 @@ queue, schedulers and observers, and listens. Shutdown closes the app
 the pool. The Rust server mirrors this order without the Node
 pre-flight; desktop mode swaps the launcher for the shell's
 per-launch token and `parentPort` readiness messages (see Phase 5).
+Updates pause new work through a work-admission gate: requests get a
+503 while the runtime prepares an update, background consumers drain,
+and the drain is bounded (30 s) before the process exits.

@@ -10,7 +10,7 @@
 | `src/providers/docker/` | Workspace exec + artifact file programs + network sidecar scripts | `nod-providers::docker` via Bollard (Phase 4); CLI exec retained until then |
 | `src/providers/container-browser/` + `agent-browser/` | Browser bridge/worker protocol over Unix socket; `agent-browser` binary driver; public-address SSRF guard | `nod-providers::browser` (Rust bridge/worker; same wire protocol, Phase 4) |
 | `src/providers/composio/` | Composio ToolRouter client, proxy, downloads, identity, sent-mail readers | `nod-providers::composio` (plain HTTPS client, Phase 3) |
-| `src/providers/chat-sdk/` | Telegram + WhatsApp Cloud + WhatsApp linked (Baileys) transports | `nod-providers::telegram` (teloxide), `::whatsapp` (HTTPS Cloud API; linked mode sidecar until parity, Phase 3) |
+| `src/providers/chat-sdk/` | Telegram + WhatsApp Cloud + WhatsApp linked (Baileys) transports | `nod-providers::telegram` (raw Bot API over `reqwest`; teloxide rejected as stale), `::whatsapp` (HTTPS Cloud API, text/reaction-only inbound; linked mode sidecar until parity, Phase 3) |
 | `src/providers/openai|elevenlabs|openrouter/` | Speech providers | `nod-providers::speech` over `reqwest` (Phase 3) |
 | `src/providers/local-speech/` | Local Whisper/Kokoro via transformers.js workers; Spellophone phonemizer (GPL) | Sidecar process retained; native `whisper-rs` evaluated Phase 4 (no stable `ort`) |
 | `src/providers/keychain|filesystem|environment/` | `CredentialKeyStore` implementations | `nod-providers::keystores` (`keyring` crate + env/file) (Phase 3) |
@@ -35,12 +35,20 @@ environment.
 
 ## HTTP API inventory
 
-Base: `http://127.0.0.1:4310`. All `/api` routes require the owner key
-(header/cookie exchange via `POST /api/access`, or the desktop
-per-launch token) except: verified webhooks (`/api/webhooks/*`),
-well-formed OAuth callbacks, `POST /api/access`, `GET /api/privacy`, and
-single-use app sign-in capability pages. Responses are JSON; errors carry
-the specific cause (secret-redacted). Grouped inventory (method + path):
+Base: `http://127.0.0.1:4310` (roughly 140 routes). All `/api` routes
+require the owner key (header/cookie exchange via `POST /api/access`, or
+the desktop per-launch token) except: verified webhooks at the literal
+paths `/api/webhooks/composio`, `/api/webhooks/telegram`,
+`/api/webhooks/whatsapp` (plus WhatsApp `GET` verification) — the
+exemption is a fixed literal table, not a pattern, and must be pinned by
+a test per provider id — well-formed OAuth callbacks, `POST /api/access`,
+`GET /api/privacy`, and single-use app sign-in capability pages.
+Responses are JSON; errors carry the specific cause (secret-redacted).
+Route registration order is part of the contract (for example
+`/api/schedules/ideas` must win over `/api/schedules/:id`, and
+`/api/apps/mcp` over `/api/apps/:slug`). The `/api/events` SSE stream
+sends an immediate refresh, a 15 s keepalive, and drops `working`
+events. Grouped inventory (method + path):
 
 - **System:** `GET /api/health`, `GET /api/desktop/status` (desktop
   only), `GET /api/configuration`, `GET /api/privacy`,
@@ -143,7 +151,7 @@ Migration rule: routes move in the phase order of §05; Phase 0 ships
 `/api/health` + `/api/configuration` only. Unknown `/api/*` returns 404
 JSON; unknown non-API paths serve the SPA shell (original behaviour).
 
-## Database inventory (PostgreSQL 17, ~48 app tables + pg-boss schema)
+## Database inventory (PostgreSQL 17, 54 app tables + pg-boss schema)
 
 The original creates tables with `CREATE TABLE IF NOT EXISTS` in module
 `initialize*` functions (no migration framework). The Rust port keeps the
@@ -163,7 +171,9 @@ shareable between implementations during the migration.
   `discovered_connections`, `discovered_connection_proposals`.
 - **Channels:** `channel_settings`, `channel_sessions`,
   `channel_session_keys`, `channel_inbox`, `channel_outbox`,
-  `chat_verification_submissions`, `chat_verification_questions`.
+  `channel_poll_offsets` (Telegram polling cursors, created by the
+  chat provider), `chat_verification_submissions`,
+  `chat_verification_questions`.
 - **Models/usage:** `model_connections`, `model_settings`,
   `model_usage` (sole cost ledger), `app_actions`, `spending_limits`,
   `preparation_reservations`.
@@ -175,17 +185,22 @@ shareable between implementations during the migration.
   `private_objects` (versioned object store: artifacts, Pi session
   transcripts `.jsonl`, `memory/MEMORY.md`).
 
-Queues: pg-boss `thread-drain` (turns) plus scheduler timers. The Rust
-worker claims with `SELECT … FOR UPDATE SKIP LOCKED` over the same
-`turns` rows (Phase 1), so no pg-boss schema compatibility is required —
-only `turns` semantics (queued → running with lease/fence → terminal
-statuses `completed|failed|waiting`, `withdrawn`, `context_exhausted`).
+Queues: pg-boss `thread-drain` (turns), scheduler jobs, and memory/
+schedule timers. The Rust worker claims over the same `turns` rows, so
+no pg-boss schema compatibility is required — only `turns` semantics
+(queued → running with lease/fence → terminal statuses
+`completed|failed|waiting`, `withdrawn`, `context_exhausted`). Note the
+original claim is a blocking `FOR UPDATE` transaction under a
+single-concurrency sequential drain (see §02 W1); whether the Rust
+worker replicates that blocking behaviour or deliberately changes it
+(`SKIP LOCKED`) is an explicit Phase 1 decision with claim-matrix tests.
 
 ## Configuration (composition-only env reads)
 
 Server env (`.env.example`): `PORT` (4310), `NOD_HOST`, `NOD_DATA_ROOT`,
 `DATABASE_URL`, `DATABASE_POOL_MAX` (12), `LLM_PROVIDER`/`LLM_MODEL` +
-30 provider keys, `NOD_TRUST_MODEL`, TTS/STT model+voice, `NOD_VAULT_KEY`,
+keys for the 40 API-key providers, `NOD_TRUST_MODEL`, TTS/STT
+model+voice, `NOD_VAULT_KEY`,
 container names, analytics/OTEL/feedback toggles, Telegram/WhatsApp
 settings. Desktop mode adds `NOD_DESKTOP=true`, `NOD_DESKTOP_OWNER_ID`,
 `NOD_DESKTOP_AUTH_TOKEN`, absolute `NOD_DATA_ROOT`/`NOD_WEB_ROOT`.

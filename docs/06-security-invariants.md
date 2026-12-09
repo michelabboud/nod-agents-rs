@@ -23,7 +23,7 @@ it. A phase that cannot hold an invariant does not ship.
 | Known secret values redacted from tool output/screenshots | `redaction.ts`, browser masking | Redactor ported as a tracing/output layer; bounded-value-only errors (upstream redaction rule) |
 | Private entry only on the exact origin, one unobservable step; model view locks afterwards; page scripts paused | `agent-browser` credentials flow (provider-side) | Preserved by keeping the provider contract; Rust bridge adds frame-origin assertions before entry |
 | Provider keys never enter workspace, browser or prompts | Container env hygiene; sandbox builders | Bollard exec env allow-list; keys live only in `nod-server` memory + key stores |
-| Vault ciphertext compatibility (AES-256-GCM, AAD-bound) | `vault-crypto.ts`: `nonce‖tag‖ct` base64, AAD = JSON binding array | `aes-gcm` crate, byte-identical; cross-decrypt fixtures both directions (Phase 2 exit gate) |
+| Vault ciphertext compatibility (AES-256-GCM, AAD-bound) | `vault-crypto.ts`: `nonce‖tag‖ct` base64, AAD = JSON binding array | `aes-gcm` crate, byte-identical; cross-decrypt fixtures both directions (Phase 2 exit gate). Open risk: JS `JSON.stringify` escaping vs Rust `serde_json` for bindings containing quotes/backslashes/unicode — golden vectors required |
 
 ## Browser and network
 
@@ -56,12 +56,27 @@ it. A phase that cannot hold an invariant does not ship.
 - Every query/route owner-scoped. Local `/api` needs the owner key
   (`NOD_DATA_ROOT/access-key`) or the desktop per-launch token;
   loopback is not identity. Auth-exempt set is exactly: verified
-  webhooks, single-state OAuth callbacks, `POST /api/access`,
+  webhooks at the literal paths `/api/webhooks/composio`,
+  `/api/webhooks/telegram`, `/api/webhooks/whatsapp` (the exemption
+  matches those literal paths only — renaming a provider id silently
+  breaks its webhook, so the Rust port pins the table with a test per
+  provider id), single-state OAuth callbacks, `POST /api/access`,
   `GET /api/privacy`, single-use sign-in capability pages.
 - NUL characters in API text refused with 400 before storage.
 - Errors state the specific cause/status with secrets removed; never
   replace a specific cause with a generic warning; never infer billing
   from quota/rate-limit signals.
+- Trust engine precision: three engines sit behind the check (plain
+  LLM + schema, a decision-model gate with dimension vetoes, and the
+  local Jev gradient-boosted classifier). The Jev model file ports
+  byte-for-byte: 45 features in JSON order (the 23-feature predicate
+  set is a subset), base score −0.14126726474506346, threshold
+  0.20324642956256866, 300 trees / 4588 nodes, `f32` staging throughout
+  — near-threshold parity needs golden vectors (`Math.fround` vs Rust
+  `f32`).
+- Memory hygiene: unsafe entries (Luhn-valid card numbers, secret
+  tokens, credential URLs) are dropped when the memory blob loads;
+  inferred facts need verbatim quotes from cited owner messages.
 - Conversation traces leave only while the owner's switch is on;
   analytics carry bounded values only; feedback diagnostics are
   redacted and owner-reviewed before sending.

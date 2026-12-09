@@ -46,8 +46,17 @@ launched only by the composition root.
   token, webhook/callback exemptions, host/origin checks.
 - Chat core: `/api/state`, messages CRUD/search/around, reactions,
   dismiss, reset/restart-context, stop; `withTurnLock` equivalent
-  (advisory-lock + fence token transactions); thread-drain worker
-  (`SKIP LOCKED` claim loop); SSE `/api/events`.
+  (`nod_locks` row `thread:{owner}` + fence token transactions);
+  thread-drain worker replicating the bounded original semantics
+  (`localConcurrency: 1`, sequential drains, blocking `FOR UPDATE`
+  claim, future-head session block) — or an explicitly accepted,
+  claim-matrix-tested change to `SKIP LOCKED`; SSE `/api/events`
+  (immediate refresh, 15 s keepalive, `working` dropped).
+- **Oracle freeze before schedule cutover:** differential cron tests
+  against live pg-boss 12 `previewSchedule` (DOM/DOW OR rule, DST
+  gap/ambiguity, from-exclusivity) must pass before schedules move;
+  freeze Jev vectors, Vault AAD-unicode fixtures, memory goldens and
+  the claim matrix from the TS implementation in the same step.
 - Uploads/artifacts + `private_objects` store; app-definition loading
   and validation (`src/apps/**` contracts).
 - **Exit:** disposable-schema integration tests replay TS fixtures for
@@ -74,9 +83,11 @@ launched only by the composition root.
 - Integrations: Composio HTTPS client (catalog, connect/OAuth callback,
   tool search/execute, downloads, identity, sent-mail readers), discovered
   connections via `rmcp` client + OAuth, mail-check privacy screen.
-- Channels: Telegram via `teloxide` (polling + webhook), WhatsApp Cloud
-  via `reqwest`; channel settings/pairing endpoints; linked-WhatsApp
-  sidecar behind the transport port.
+- Channels: Telegram via raw Bot API over `reqwest` (polling offsets
+  advance only after acceptance), WhatsApp Cloud via `reqwest`
+  (text/reaction-only inbound preserved); channel settings/pairing
+  endpoints; linked-WhatsApp sidecar behind the transport port, with a
+  `whatsapp-rust` spike before any native claim.
 - Speech cloud (OpenAI/ElevenLabs/OpenRouter), link previews, flights,
   keychain store via `keyring`, PostHog analytics, n8n
   feedback/trace/onboarding webhooks, OTLP telemetry.
@@ -86,10 +97,15 @@ launched only by the composition root.
 
 ### Phase 4 — Agent runtime and computer (native)
 
-- Native runtime on `genai`: Pi-session equivalents (saved transcripts
-  in `private_objects`), compaction policy (65,536-token thresholds,
-  checkpoint repair), tool definitions + codemode + tool-search,
-  turn guard (5-failure cutoff), time annotation for untrusted results.
+- Native runtime behind the `Agent` port (own trait over `reqwest`;
+  `genai`/`rig-core`/`async-openai` compared in a spike, none
+  load-bearing): Pi-session equivalents (saved transcripts in
+  `private_objects`, >8 MB rebase), compaction policy (65,536-token
+  thresholds, checkpoint repair with exact upstream math), tool
+  definitions + codemode + tool-search, turn guard (5-failure cutoff
+  with a **fresh** tracker per delegate; delegate cap of 6 counts
+  stop-check evaluations, not tool calls), time annotation for
+  untrusted results.
 - Browser: Rust bridge/worker speaking the existing container protocol
   (Unix socket, same action schemas), still driving the `agent-browser`
   binary; handoff streaming endpoints.
@@ -148,9 +164,11 @@ launched only by the composition root.
    compact-and-retry and codemode semantics are subtle; the Phase 4
    spike must budget a `rig-core` vs hand-rolled-on-`genai` comparison
    behind the `Agent` port before committing.
-2. **`genai` 0.7 → 0.8 churn.** The alpha line exists; pinning 0.7.7
-   stable and isolating provider quirks in `nod-providers::llm` limits
-   upgrade cost. Re-evaluate at Phase 4 start.
+2. **No load-bearing LLM framework.** `genai` is solo-maintained with
+   an alpha line; `rig-core` needs Rust 1.97.1 and churns pre-1.0. The
+   Phase 4 spike compares both plus hand-rolled `reqwest` behind the
+   `Agent` port; provider quirks stay in `nod-providers::llm` so the
+   loser costs nothing to remove.
 3. **WhatsApp linked mode** may never have a Rust equivalent; the
    sidecar is acceptable indefinitely, but packaging must keep it
    optional and clearly licensed (upstream Baileys path).
@@ -158,10 +176,33 @@ launched only by the composition root.
    it, and `whisper-rs` offers a partial STT-only escape hatch.
 5. **Desktop signed updates** (notarisation, NSIS, Flatpak) are
    release-engineering heavy; hence Electron-first in Phase 5.
-6. **pg-boss behaviours** beyond thread-drain (retry/backoff cron
-   semantics in schedulers) must be inventoried in Phase 1 before the
-   claim loop replaces them — the `turns` lease/fence fields already
-   carry the critical semantics.
+6. **pg-boss cron parity is gating, not routine.** All cron validation
+   and next-fire math delegates to pg-boss 12 `previewSchedule`;
+   `missedFires` assumes strictly advancing output. Differential tests
+   against live pg-boss (DOM/DOW, DST, from-exclusivity) gate the
+   schedule cutover (Phase 1 oracle freeze).
+7. **Drain semantics can silently change behaviour.** Replacing the
+   single-concurrency sequential drain + blocking claim with a
+   `SKIP LOCKED` pool changes blocking, ordering and duplicate-wake
+   behaviour. Replicate first; optimise only with the claim matrix
+   green.
+8. **Parity traps with no second oracle:** JS `JSON.stringify` AAD
+   escaping vs Rust `serde_json` for Vault bindings with quotes/
+   unicode; tldts public-suffix parity for credential origins; Jev
+   `Math.fround` staging vs Rust `f32`; `Intl.Segmenter` behaviour in
+   memory/trust facts. Each needs golden vectors from the TS code.
+
+## Decisions needed from the owner
+
+- WhatsApp Cloud: preserve text-only inbound, or deliberately extend
+  to media (a product change, not a migration detail)?
+- Webhook auth exemption: pin the literal three-path table (current
+  behaviour) or generalise to verified provider ids?
+- Drain worker: replicate bounded blocking semantics, or accept the
+  `SKIP LOCKED` optimisation at cutover?
+- Desktop end state: Tauri 2 replacement, or Electron shell retained?
+- GPL phonemizer: permanent sidecar process, or a future Rust G2P
+  replacement (quality risk per language)?
 
 ## Non-goals
 

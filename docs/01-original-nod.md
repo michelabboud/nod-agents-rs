@@ -18,7 +18,8 @@ Three properties define it:
    logins and provider keys stay there; only what each task needs goes to
    the model provider you choose (OpenAI, Anthropic, Gemini, OpenRouter,
    Bedrock, Vertex, Azure, Ollama and 20+ more, or ChatGPT Plus/Pro
-   sign-in).
+   sign-in). The provider union has 43 members: 40 API-key providers,
+   ElevenLabs for speech connections, and Bifrost/compatible endpoints.
 2. **Policy lives in the server, not the prompt.** A single trust check
    decides every app action and every committing browser/computer step
    before it runs. It may run only when the owner's own words, a
@@ -51,8 +52,8 @@ model's judgement, which is exactly why approvals and an audit trail
 | `src/web/` | React 19 client (Vite, Tailwind 4, Tiptap) | ~60k lines |
 | `src/apps/` | Built-in app definitions: Linear, Notion, n8n, Qontext (`app.json`/`contract.json`/`plugin.json`/`mcp.json` + icon) | data files |
 | `desktop/` | Electron 45 shell: main process, preload, embedded PostgreSQL runtime, packaging (macOS/Windows/Linux) | JS |
-| `evals/` | Capability/voice eval harness + scenarios (calls live models; manual only) | TS |
-| `tests/` | Disposable-schema integration tests (38 files) + fixtures | TS |
+| `evals/` | Capability/voice eval harness: 440 scenario files, Fisher+Holm gate, hermetic fake sites/apps (calls live models; manual only) | TS |
+| `tests/` | Disposable-schema integration tests (31 `*.test.ts`, ~119k lines) + fixtures | TS |
 | `docs/` | Astro Starlight site (source of most behaviour docs) | MDX |
 | `deployment/` | Self-host bundle (Docker Compose + Caddy), n8n workflow installs | shell/JS |
 | `scripts/` | `start.mjs` launcher, architecture checker, app scaffolding | JS/TS |
