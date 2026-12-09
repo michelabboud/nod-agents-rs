@@ -9,6 +9,7 @@
 
 pub mod access;
 pub mod account;
+pub mod approvals;
 pub mod artifacts;
 pub mod composition;
 pub mod db;
@@ -61,6 +62,7 @@ pub struct AppState {
     pub rate_limit_enabled: bool,
     pub data_root: PathBuf,
     pub vault_keys: Option<Arc<vault::CheckedKeyStore>>,
+    pub approvals: Option<Arc<approvals::Approvals>>,
 }
 
 impl AppState {
@@ -79,6 +81,7 @@ impl AppState {
             rate_limit_enabled: true,
             data_root: PathBuf::from(".local"),
             vault_keys: None,
+            approvals: None,
         }
     }
 
@@ -95,6 +98,7 @@ impl AppState {
 pub struct ApiError {
     status: StatusCode,
     message: String,
+    code: Option<String>,
 }
 
 impl ApiError {
@@ -102,6 +106,14 @@ impl ApiError {
         Self {
             status,
             message: message.to_string(),
+            code: None,
+        }
+    }
+    fn with_code(status: StatusCode, message: &str, code: &str) -> Self {
+        Self {
+            status,
+            message: message.to_string(),
+            code: Some(code.to_string()),
         }
     }
     fn internal(context: &str, error: impl std::fmt::Display) -> Self {
@@ -112,7 +124,11 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.message }))).into_response()
+        let mut body = json!({ "error": self.message });
+        if let Some(code) = &self.code {
+            body["code"] = json!(code);
+        }
+        (self.status, Json(body)).into_response()
     }
 }
 
@@ -265,6 +281,23 @@ struct SubmitRequest {
     client_message_id: Option<Uuid>,
     #[serde(default)]
     source_id: Option<String>,
+    #[serde(default)]
+    reply_to_message_id: Option<Uuid>,
+    #[serde(default)]
+    display_text: Option<String>,
+    #[serde(default)]
+    approval_answer: Option<ApprovalAnswerInput>,
+    #[serde(default)]
+    question_answer: Option<Value>,
+    #[serde(default)]
+    attachments: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApprovalAnswerInput {
+    approval_id: Uuid,
+    approved: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -286,6 +319,99 @@ async fn submit_message(
         ));
     }
     let pool = state.require_pool()?.clone();
+    let has_attachments = body
+        .attachments
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .is_some_and(|items| !items.is_empty());
+    if body.approval_answer.is_some()
+        && (body.question_answer.is_some()
+            || body.reply_to_message_id.is_none()
+            || body.text.trim().is_empty()
+            || has_attachments)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Answer the approval with the button you chose.",
+        ));
+    }
+
+    // Approval-answer precedence (upstream thread.ts): questionAnswer
+    // > clicked approvalAnswer > precomputed > plain-chat classifier.
+    if let Some(service) = &state.approvals
+        && body.question_answer.is_none()
+    {
+        let active_thread_id = thread::active_thread(&pool, &state.owner_id)
+            .await
+            .map_err(|e| ApiError::internal("submit_thread", e))?;
+        let mut input = approvals::ChatAnswerInput {
+            text: body.text.clone(),
+            display_text: body.display_text.clone(),
+            channel: "web".to_string(),
+            thread_id: active_thread_id,
+            reply_to_message_id: body.reply_to_message_id,
+            seen_message_id: None,
+            client_message_id: body.client_message_id,
+            source_id: body.source_id.clone(),
+            has_attachments,
+            answer: None,
+            clicked: false,
+        };
+        if let Some(clicked) = &body.approval_answer {
+            input.answer = Some(approvals::AnswerSelection {
+                approval_id: clicked.approval_id,
+                approved: Some(clicked.approved),
+            });
+            input.clicked = true;
+        } else if let Some(classified) = service
+            .answer_chat(&input)
+            .await
+            .map_err(|e| ApiError::internal("approval_answer", e))?
+        {
+            input.answer = Some(classified);
+        }
+        if input.answer.is_some() {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| ApiError::internal("submit_tx", e))?;
+            thread::lock_thread(&mut tx, &state.owner_id)
+                .await
+                .map_err(|e| ApiError::internal("submit_lock", e))?;
+            let accepted = service
+                .accept_chat(&mut tx, &input)
+                .await
+                .map_err(|e| ApiError::internal("approval_accept", e))?;
+            match accepted {
+                Some(approvals::AcceptOutcome::Confirmed {
+                    turn_id,
+                    message_id,
+                }) => {
+                    tx.commit()
+                        .await
+                        .map_err(|e| ApiError::internal("submit_commit", e))?;
+                    state.events.refresh();
+                    state.wake.notify_waiters();
+                    return Ok(Json(SubmitResponse {
+                        message_id,
+                        turn_id,
+                        thread_id: active_thread_id,
+                    }));
+                }
+                Some(approvals::AcceptOutcome::Waiting { .. }) | None => {
+                    tx.rollback().await.ok();
+                    if body.approval_answer.is_some() {
+                        return Err(ApiError::with_code(
+                            StatusCode::CONFLICT,
+                            "This approval is no longer waiting for an answer.",
+                            "approval_unavailable",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     let outcome = thread::submit_user_message(
         &pool,
         &state.owner_id,
@@ -302,6 +428,25 @@ async fn submit_message(
         }
         thread::IntakeError::Db(db_error) => ApiError::internal("submit_user_message", db_error),
     })?;
+    // Ordinary submit closes other sessions' open questions
+    // (upstream confirmAction.close on the live path).
+    if let Some(service) = &state.approvals {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| ApiError::internal("close_tx", e))?;
+        if let Err(error) = service
+            .close_session_questions(&mut tx, outcome.thread_id, outcome.turn_id)
+            .await
+        {
+            tracing::error!(event = "approval_close_failed", error = %error, "close session questions failed");
+            tx.rollback().await.ok();
+        } else {
+            tx.commit()
+                .await
+                .map_err(|e| ApiError::internal("close_commit", e))?;
+        }
+    }
     state.events.refresh();
     state.wake.notify_waiters();
     Ok(Json(SubmitResponse {
@@ -309,6 +454,139 @@ async fn submit_message(
         turn_id: outcome.turn_id,
         thread_id: outcome.thread_id,
     }))
+}
+
+async fn dismiss_message(
+    State(state): State<AppState>,
+    axum::extract::Path(raw_id): axum::extract::Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = Uuid::parse_str(&raw_id)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid message id."))?;
+    let pool = state.require_pool()?.clone();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("dismiss_tx", e))?;
+    thread::lock_thread(&mut tx, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("dismiss_lock", e))?;
+    let thread_id: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM threads WHERE owner_id=$1 AND archived_at IS NULL ORDER BY created_at LIMIT 1",
+    )
+    .bind(&state.owner_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|e| ApiError::internal("dismiss_thread", e))?;
+    let Some((thread_id,)) = thread_id else {
+        return Err(ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "Question not found.",
+            "question_not_found",
+        ));
+    };
+    let found: Option<(Option<Uuid>, bool)> = sqlx::query_as(
+        "SELECT u.session_id, (u.status='waiting' AND u.waiting_reason='question' \
+          AND m.id=(SELECT q.id FROM messages q WHERE q.turn_id=u.id AND q.owner_id=u.owner_id AND q.role='assistant' ORDER BY q.created_at DESC,q.id DESC LIMIT 1)) AS pending \
+         FROM messages m LEFT JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id \
+         WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.role='assistant' AND m.answer_choices IS NOT NULL",
+    )
+    .bind(id)
+    .bind(&state.owner_id)
+    .bind(thread_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|e| ApiError::internal("dismiss_read", e))?;
+    let Some((session_id, pending)) = found else {
+        return Err(ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "Question not found.",
+            "question_not_found",
+        ));
+    };
+    let (Some(session_id), true) = (session_id, pending) else {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "This question is no longer open.",
+            "question_unavailable",
+        ));
+    };
+    sqlx::query(
+        "UPDATE card_interactions SET status='cancelled',updated_at=now() WHERE message_id=$1 AND owner_id=$2 AND status='open'",
+    )
+    .bind(id)
+    .bind(&state.owner_id)
+    .execute(tx.as_mut())
+    .await
+    .map_err(|e| ApiError::internal("dismiss_cards", e))?;
+    sqlx::query(
+        "UPDATE turns SET status='cancelled',finished_at=now() WHERE owner_id=$1 AND session_id=$2 AND status='waiting'",
+    )
+    .bind(&state.owner_id)
+    .bind(session_id)
+    .execute(tx.as_mut())
+    .await
+    .map_err(|e| ApiError::internal("dismiss_cancel", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("dismiss_commit", e))?;
+    state.events.refresh();
+    Ok(Json(json!({ "messageId": id, "status": "cancelled" })))
+}
+
+async fn dismiss_interaction(
+    State(state): State<AppState>,
+    axum::extract::Path(raw_id): axum::extract::Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = raw_id;
+    let pool = state.require_pool()?.clone();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("dismiss_tx", e))?;
+    thread::lock_thread(&mut tx, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("dismiss_lock", e))?;
+    let row: Option<(String, String, bool)> = sqlx::query_as(
+        "SELECT status,message_id::text,(status='cancelled') FROM card_interactions WHERE id=$1 AND owner_id=$2",
+    )
+    .bind(&id)
+    .bind(&state.owner_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|e| ApiError::internal("dismiss_read", e))?;
+    let Some((status, _message_id, already_cancelled)) = row else {
+        return Err(ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "Interaction not found.",
+            "interaction_not_found",
+        ));
+    };
+    if status != "cancelled" && status != "open" {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "This card is no longer open.",
+            "interaction_closed",
+        ));
+    }
+    if status == "open" {
+        sqlx::query(
+            "UPDATE card_interactions SET status='cancelled',updated_at=now() WHERE id=$1 AND owner_id=$2",
+        )
+        .bind(&id)
+        .bind(&state.owner_id)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|e| ApiError::internal("dismiss_update", e))?;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("dismiss_commit", e))?;
+    state.events.refresh();
+    Ok(Json(json!({
+        "interactionId": id,
+        "status": if already_cancelled { "cancelled".to_string() } else { status },
+        "alreadyCancelled": already_cancelled,
+    })))
 }
 
 async fn stop_chat(State(state): State<AppState>) -> ApiResult<Value> {
@@ -435,6 +713,14 @@ pub fn router(state: AppState) -> Router {
             get(artifacts::download).delete(artifacts::remove),
         )
         .route("/api/events", get(events_stream))
+        .route(
+            "/api/messages/{id}/dismiss",
+            axum::routing::post(dismiss_message),
+        )
+        .route(
+            "/api/interactions/{id}/dismiss",
+            axum::routing::post(dismiss_interaction),
+        )
         .route("/api/trust", get(ledger::trust_handler))
         .route("/api/trust/entries", get(ledger::entries_handler))
         .route("/api/trust/entries/{id}/steps", get(ledger::steps_handler))

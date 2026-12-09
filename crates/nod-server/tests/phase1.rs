@@ -1156,3 +1156,357 @@ async fn http_ledger_and_model_setup_flow() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"], "Workspace command not found.");
 }
+
+struct RecordingExecutor {
+    calls: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+}
+
+#[async_trait::async_trait]
+impl nod_server::approvals::ActionExecutor for RecordingExecutor {
+    async fn execute(
+        &self,
+        action: &str,
+        args: &serde_json::Value,
+        _context: &nod_server::approvals::ExecContext,
+    ) -> Result<serde_json::Value, nod_server::approvals::ExecFailure> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((action.to_string(), args.clone()));
+        Ok(serde_json::json!({ "done": true }))
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn http_approvals_flow() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use tower::ServiceExt;
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    let owner = format!("approvals-test-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .expect("initialize schema");
+
+    let executor = std::sync::Arc::new(RecordingExecutor {
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut service = nod_server::approvals::Approvals::new(pool.clone(), owner.clone());
+    service.executor = Some(executor.clone());
+    let service = std::sync::Arc::new(service);
+
+    let mut state = nod_server::AppState::new(
+        Some(pool.clone()),
+        nod_shared::Configuration::default(),
+        std::path::PathBuf::from("dist/web"),
+    );
+    state.owner_id.clone_from(&owner);
+    state.approvals = Some(service.clone());
+    let app = nod_server::router(state);
+
+    // Seed a running user turn directly (the stub worker would settle
+    // a submitted turn immediately).
+    let thread_id = Uuid::new_v4();
+    let user_message_id = Uuid::new_v4();
+    let turn_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO threads(id,owner_id) VALUES($1,$2)")
+        .bind(thread_id)
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .expect("insert thread");
+    sqlx::query(
+        "INSERT INTO messages(id,owner_id,role,text,thread_id) VALUES($1,$2,'user','Delete that draft please',$3)",
+    )
+    .bind(user_message_id)
+    .bind(&owner)
+    .bind(thread_id)
+    .execute(&pool)
+    .await
+    .expect("insert user message");
+    sqlx::query(
+        "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,message_id,prompt,channel,status) \
+         VALUES($1,$2,$3,$3,'user','user:1',$4,'Delete that draft please','web','running')",
+    )
+    .bind(turn_id)
+    .bind(&owner)
+    .bind(thread_id)
+    .bind(user_message_id)
+    .execute(&pool)
+    .await
+    .expect("insert running turn");
+
+    let args = serde_json::json!({ "id": "draft-1" });
+    let request = nod_server::approvals::ApprovalRequest {
+        turn_id,
+        thread_id,
+        action: "GMAIL_DELETE_DRAFT".to_string(),
+        args: args.clone(),
+        allowed: false,
+        details: None,
+        expected_revision: None,
+        basis: None,
+        instruction_change: None,
+        source_message_id: None,
+    };
+    let outcome = service.request(&request).await.expect("request approval");
+    let (approval_id, question) = match outcome {
+        nod_server::approvals::RequestOutcome::Pending {
+            approval_id,
+            question,
+        } => (approval_id, question),
+        other => panic!("expected pending, got {other:?}"),
+    };
+    assert!(question.contains("Approve this action?"), "{question}");
+
+    // Same exact action while pending conflicts.
+    let conflict = service.request(&request).await.unwrap_err();
+    assert_eq!(conflict.status, 409);
+    assert_eq!(
+        conflict.message,
+        "This exact action already has a pending or uncertain outcome."
+    );
+
+    // Allowed path executes through the executor.
+    let allowed_request = nod_server::approvals::ApprovalRequest {
+        action: "GMAIL_DELETE_DRAFT".to_string(),
+        args: serde_json::json!({ "id": "draft-2" }),
+        allowed: true,
+        ..request.clone()
+    };
+    let executed = service
+        .request(&allowed_request)
+        .await
+        .expect("allowed request");
+    assert!(matches!(
+        executed,
+        nod_server::approvals::RequestOutcome::Completed(Some(_))
+    ));
+    assert_eq!(executor.calls.lock().unwrap().len(), 1);
+
+    async fn call(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let request = builder
+            .body(Body::from(body.unwrap_or_default().to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    // Button-answer validation: reply target required.
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/messages",
+        Some(&format!(
+            r#"{{"text":"yes","approvalAnswer":{{"approvalId":"{approval_id}","approved":true}}}}"#
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"],
+        "Answer the approval with the button you chose."
+    );
+
+    // Find the confirmation message id from the DB.
+    let confirmation_id: Uuid =
+        sqlx::query_scalar("SELECT confirmation_message_id FROM approvals WHERE id=$1")
+            .bind(approval_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read confirmation id");
+
+    // Clicked approval creates the resume turn and confirms.
+    let (status, accepted) = call(
+        &app,
+        Method::POST,
+        "/api/messages",
+        Some(&format!(
+            r#"{{"text":"yes","replyToMessageId":"{confirmation_id}","approvalAnswer":{{"approvalId":"{approval_id}","approved":true}}}}"#
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "accept: {accepted}");
+    let resume_turn_id = Uuid::parse_str(accepted["turnId"].as_str().unwrap()).unwrap();
+    let status_row: String = sqlx::query_scalar("SELECT status FROM approvals WHERE id=$1")
+        .bind(approval_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status_row, "confirmed");
+    let answer_value: Option<bool> =
+        sqlx::query_scalar("SELECT approval_answer FROM messages WHERE id=$1")
+            .bind(Uuid::parse_str(accepted["messageId"].as_str().unwrap()).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(answer_value, Some(true));
+
+    // Execute-confirmed runs the snapshot once and completes.
+    let prompt = service
+        .execute_confirmed(resume_turn_id)
+        .await
+        .expect("execute confirmed")
+        .expect("outcome prompt");
+    assert!(
+        prompt.contains("executed once by the trusted worker"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("GMAIL_DELETE_DRAFT result"));
+    let status_row: String = sqlx::query_scalar("SELECT status FROM approvals WHERE id=$1")
+        .bind(approval_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status_row, "completed");
+    assert_eq!(executor.calls.lock().unwrap().len(), 2);
+    assert_eq!(executor.calls.lock().unwrap()[1].1, args);
+
+    // Second execution is a no-op.
+    assert!(
+        service
+            .execute_confirmed(resume_turn_id)
+            .await
+            .expect("second execute")
+            .is_none()
+    );
+
+    // Message view carries the approval state.
+    let (status, messages) = call(&app, Method::GET, "/api/messages", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let confirmation = messages["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == confirmation_id.to_string())
+        .expect("confirmation message in list");
+    assert_eq!(confirmation["approval"]["state"], "done");
+    assert_eq!(
+        confirmation["approval"]["title"],
+        "Delete an unsent draft permanently"
+    );
+
+    // Clicking again on the completed approval is a 409.
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/messages",
+        Some(&format!(
+            r#"{{"text":"yes","replyToMessageId":"{confirmation_id}","approvalAnswer":{{"approvalId":"{approval_id}","approved":true}}}}"#
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "approval_unavailable");
+
+    // Dismiss a waiting question session.
+    let question_turn_id = Uuid::new_v4();
+    let question_message_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,message_id,prompt,channel,status,waiting_reason) \
+         VALUES($1,$2,$3,$3,'user','user:2',$4,'Pick one','web','waiting','question')",
+    )
+    .bind(question_turn_id)
+    .bind(&owner)
+    .bind(thread_id)
+    .bind(user_message_id)
+    .execute(&pool)
+    .await
+    .expect("insert waiting turn");
+    sqlx::query(
+        "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,answer_choices) \
+         VALUES($1,$2,'assistant','Which one?',$3,$4,'{\"options\":[]}')",
+    )
+    .bind(question_message_id)
+    .bind(&owner)
+    .bind(thread_id)
+    .bind(question_turn_id)
+    .execute(&pool)
+    .await
+    .expect("insert question message");
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        &format!("/api/messages/{question_message_id}/dismiss"),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "dismiss: {body}");
+    assert_eq!(body["status"], "cancelled");
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        &format!("/api/messages/{question_message_id}/dismiss"),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "question_unavailable");
+
+    // Ordinary submit closes pending approvals on waiting turns in
+    // the same session (here turn_id is the still-running turn, so
+    // instead verify close via a waiting approval turn).
+    let waiting_turn_id = Uuid::new_v4();
+    sqlx::query("UPDATE turns SET status='waiting' WHERE id=$1")
+        .bind(turn_id)
+        .execute(&pool)
+        .await
+        .expect("mark turn waiting");
+    let pending_request = nod_server::approvals::ApprovalRequest {
+        action: "GMAIL_DELETE_DRAFT".to_string(),
+        args: serde_json::json!({ "id": "draft-9" }),
+        ..request.clone()
+    };
+    // request() requires a running turn; restore running for the call,
+    // then park it waiting so the ordinary submit closes it.
+    sqlx::query("UPDATE turns SET status='running' WHERE id=$1")
+        .bind(turn_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let pending_outcome = service.request(&pending_request).await;
+    assert!(pending_outcome.is_ok(), "{pending_outcome:?}");
+    sqlx::query("UPDATE turns SET status='waiting' WHERE id=$1")
+        .bind(turn_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let _ = waiting_turn_id;
+    let (status, _body) = call(
+        &app,
+        Method::POST,
+        "/api/messages",
+        Some(r#"{"text":"never mind, do something else","sourceId":"ordinary-close-test"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let expired_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM approvals WHERE owner_id=$1 AND status='expired'")
+            .bind(&owner)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        expired_count >= 1,
+        "ordinary submit should expire the waiting approval"
+    );
+}

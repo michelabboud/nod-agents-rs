@@ -54,6 +54,8 @@ pub struct SubmitOutcome {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<serde_json::Value>,
     pub id: Uuid,
     pub role: String,
     pub text: String,
@@ -61,7 +63,7 @@ pub struct MessageView {
     pub created_at: String,
 }
 
-async fn lock_thread(
+pub(crate) async fn lock_thread(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: &str,
 ) -> Result<(), sqlx::Error> {
@@ -77,7 +79,7 @@ async fn lock_thread(
     Ok(())
 }
 
-async fn active_thread_tx(
+pub(crate) async fn active_thread_tx(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: &str,
 ) -> Result<Uuid, sqlx::Error> {
@@ -249,10 +251,17 @@ async fn message_rows(
     .bind(limit)
     .fetch_all(pool)
     .await?;
-    Ok(rows
-        .into_iter()
-        .rev()
-        .map(|(id, role, text, turn_id, created_at)| MessageView {
+    let mut views = Vec::new();
+    for (id, role, text, turn_id, created_at) in rows.into_iter().rev() {
+        let approval = if role == "assistant" {
+            crate::approvals::approval_view(pool, owner_id, id)
+                .await
+                .unwrap_or(None)
+        } else {
+            None
+        };
+        views.push(MessageView {
+            approval,
             id,
             role,
             text,
@@ -260,8 +269,9 @@ async fn message_rows(
             created_at: created_at
                 .format(&time::format_description::well_known::Rfc3339)
                 .unwrap_or_default(),
-        })
-        .collect())
+        });
+    }
+    Ok(views)
 }
 
 /// Latest saved chat state slice (upstream caps `/api/state` at 151

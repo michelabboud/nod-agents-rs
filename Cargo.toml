@@ -36,6 +36,7 @@ getrandom = "0.4.4"
 base64 = "0.23.1"
 url = "2.5.9"
 publicsuffix = "2.3.0"
+async-trait = "0.1.92"
 
 [workspace.lints.clippy]
 all = "warn"

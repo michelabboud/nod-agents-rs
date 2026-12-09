@@ -88,6 +88,13 @@ async fn run() -> anyhow::Result<()> {
         config.web_root.clone(),
     );
     state.owner_id.clone_from(&config.owner_id);
+    if let Some(pool) = &pool {
+        let service = nod_server::approvals::Approvals::new(pool.clone(), config.owner_id.clone());
+        if let Err(error) = service.sweep_executing().await {
+            anyhow::bail!("sweep interrupted approvals: {error}");
+        }
+        state.approvals = Some(std::sync::Arc::new(service));
+    }
     state.data_root.clone_from(&config.data_root);
     if let Some(pool) = &pool {
         let inner: std::sync::Arc<dyn nod_ports::CredentialKeyStore> =

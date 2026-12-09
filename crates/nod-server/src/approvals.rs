@@ -1,0 +1,2619 @@
+//! Approvals lifecycle (port of `src/server/approvals.ts`):
+//! persisted confirmation requests bound to their exact args
+//! snapshot, chat/button answers, and execute-confirmed dispatch.
+//! Execution itself is injected (`ActionExecutor`); the runtime
+//! implementation lands in Phase 4.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use uuid::Uuid;
+
+use crate::thread;
+
+type Tx<'a> = Transaction<'a, Postgres>;
+
+pub const TURN_LEASE_MS: i64 = 60_000;
+
+pub fn withdrawn_sql(alias: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM turns w WHERE w.owner_id={alias}.owner_id AND w.withdrawn \
+         AND (w.id={alias}.turn_id OR w.message_id={alias}.id))"
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalError {
+    pub status: u16,
+    pub message: String,
+    pub not_run: bool,
+}
+
+impl ApprovalError {
+    pub fn conflict(message: &str) -> Self {
+        Self {
+            status: 409,
+            message: message.to_string(),
+            not_run: false,
+        }
+    }
+    pub fn conflict_not_run(message: &str) -> Self {
+        Self {
+            status: 409,
+            message: message.to_string(),
+            not_run: true,
+        }
+    }
+    pub fn plain(message: &str) -> Self {
+        Self {
+            status: 500,
+            message: message.to_string(),
+            not_run: false,
+        }
+    }
+    pub fn db(error: sqlx::Error) -> Self {
+        Self::plain(&error.to_string())
+    }
+}
+
+impl std::fmt::Display for ApprovalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ApprovalError {}
+
+pub type ApprovalResult<T> = Result<T, ApprovalError>;
+
+#[derive(Debug, Clone)]
+pub enum ExecFailure {
+    /// Nothing ran (upstream `error.notRun === true`).
+    NotRun(String),
+    Failed(String),
+}
+
+impl ExecFailure {
+    pub fn message(&self) -> &str {
+        match self {
+            ExecFailure::NotRun(m) | ExecFailure::Failed(m) => m,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecContext {
+    pub thread_id: Uuid,
+    pub turn_id: Uuid,
+    pub source_message_id: Option<Uuid>,
+    pub details: Option<Value>,
+    pub expected_revision: Option<i32>,
+    pub basis: Option<Value>,
+    pub instruction_change: Option<Value>,
+}
+
+/// Executes a saved action snapshot. Phase 4 wires the agent tools;
+/// until then composition supplies a stub that fails as not-run.
+#[async_trait::async_trait]
+pub trait ActionExecutor: Send + Sync {
+    async fn execute(
+        &self,
+        action: &str,
+        args: &Value,
+        context: &ExecContext,
+    ) -> Result<Value, ExecFailure>;
+}
+
+/// Preflight revalidation before a snapshot runs (upstream
+/// `preflight` hook: file freshness, schedule revision, ...).
+#[async_trait::async_trait]
+pub trait ApprovalPreflight: Send + Sync {
+    async fn preflight(
+        &self,
+        pool: &PgPool,
+        owner_id: &str,
+        action: &str,
+        args: &Value,
+        expected_revision: Option<i32>,
+    ) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone)]
+pub struct NoopPreflight;
+
+#[async_trait::async_trait]
+impl ApprovalPreflight for NoopPreflight {
+    async fn preflight(
+        &self,
+        _pool: &PgPool,
+        _owner_id: &str,
+        _action: &str,
+        _args: &Value,
+        _expected_revision: Option<i32>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalDescription {
+    pub turn_id: Uuid,
+    pub thread_id: Uuid,
+    pub channel: Option<String>,
+    pub action: String,
+    pub args: Value,
+    pub details: Option<Value>,
+    pub work: Option<ApprovalWork>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalWork {
+    pub kind: String,
+    pub title: String,
+    pub owner_request: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Presentation {
+    pub question: String,
+    pub card_question: Option<String>,
+    pub action_label: Option<String>,
+    pub decline: Option<String>,
+}
+
+/// Confirmation wording (upstream `describe` hook, an LLM call in
+/// production composition). The static presenter mirrors the
+/// deterministic title/content rules from action-presentation.ts.
+#[async_trait::async_trait]
+pub trait ConfirmationPresenter: Send + Sync {
+    async fn present(&self, description: &ApprovalDescription) -> Result<Presentation, String>;
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StaticPresenter;
+
+#[async_trait::async_trait]
+impl ConfirmationPresenter for StaticPresenter {
+    async fn present(&self, description: &ApprovalDescription) -> Result<Presentation, String> {
+        let title = approval_title(&description.action).title;
+        Ok(Presentation {
+            question: format!("Approve this action? {title}"),
+            card_question: None,
+            action_label: Some(title),
+            decline: None,
+        })
+    }
+}
+
+/// Plain-chat approval classifier (upstream `interpret`).
+#[async_trait::async_trait]
+pub trait AnswerInterpreter: Send + Sync {
+    async fn interpret(&self, reply: &str) -> Option<bool>;
+}
+
+#[derive(Debug, Clone)]
+pub struct RepeatInput {
+    pub action: String,
+    pub args: Value,
+    pub reply: String,
+    pub question: String,
+}
+
+/// Repeat-request classifier: 'new' | 'same' | 'uncertain'.
+#[async_trait::async_trait]
+pub trait RepeatClassifier: Send + Sync {
+    async fn classify(&self, input: &RepeatInput) -> Result<&'static str, (String, Option<u16>)>;
+}
+
+// ---------------------------------------------------------------------------
+// Presentation titles (action-presentation.ts approvalTitle/Content).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ApprovalTitle {
+    pub title: String,
+    pub app: String,
+    pub slug: String,
+}
+
+const NOD_ACTIONS: &[(&str, &str)] = &[
+    ("NOD_browser", "Continue in the browser"),
+    ("NOD_vault_allow", "Use a saved sign-in"),
+    ("NOD_limits_update", "Change spending limits"),
+    ("NOD_bug_report_send", "Send a bug report to the Nod team"),
+    ("NOD_model_select", "Change the model"),
+    ("NOD_notification_preferences_update", "Change Nod settings"),
+    ("NOD_schedule_pause", "Pause a schedule"),
+    ("NOD_schedule_cancel", "Pause a schedule"),
+    ("NOD_schedule_create", "Create a schedule"),
+    ("NOD_schedule_", "Change a schedule"),
+    ("NOD_memory_", "Change memory"),
+    ("NOD_rules", "Change your rules"),
+    ("NOD_", "Change a Nod setting"),
+];
+
+pub fn action_title(action: &str) -> (String, String) {
+    if action == "NOD_read_source" {
+        return (String::new(), "Read source observations".to_string());
+    }
+    if action == "CONNECTED_HTTP" {
+        return (String::new(), "Call a connected API".to_string());
+    }
+    if action == "CONNECTED_MCP_CALL" {
+        return (String::new(), "Run a tool on a connected app".to_string());
+    }
+    if action == "CONNECTED_CLI" {
+        return (
+            String::new(),
+            "Run a connected command line tool".to_string(),
+        );
+    }
+    if let Some(rest) = action.strip_prefix("LOCAL_FILES_") {
+        return (
+            "Local files".to_string(),
+            rest.replace('_', " ").to_lowercase(),
+        );
+    }
+    const APPS: &[(&str, &str)] = &[
+        ("GMAIL", "Gmail"),
+        ("GOOGLECALENDAR", "Google Calendar"),
+        ("GOOGLESHEETS", "Google Sheets"),
+        ("GOOGLEDOCS", "Google Docs"),
+        ("GOOGLEDRIVE", "Google Drive"),
+        ("SLACK", "Slack"),
+        ("NOTION", "Notion"),
+        ("LINEAR", "Linear"),
+        ("COMPUTER", "Computer use"),
+    ];
+    let mut parts = action.split('_');
+    let app_key = parts.next().unwrap_or("");
+    let app = APPS
+        .iter()
+        .find(|(k, _)| *k == app_key)
+        .map(|(_, v)| v.to_string())
+        .unwrap_or_else(|| {
+            let mut chars = app_key.chars();
+            match chars.next() {
+                Some(first) => first.to_string() + &chars.as_str().to_lowercase(),
+                None => String::new(),
+            }
+        });
+    (app, parts.collect::<Vec<_>>().join(" ").to_lowercase())
+}
+
+pub fn approval_title(action: &str) -> ApprovalTitle {
+    if action == "GMAIL_DELETE_MESSAGE" {
+        return ApprovalTitle {
+            title: "Delete an email permanently".to_string(),
+            app: "Gmail".to_string(),
+            slug: "gmail".to_string(),
+        };
+    }
+    if action == "GMAIL_DELETE_DRAFT" {
+        return ApprovalTitle {
+            title: "Delete an unsent draft permanently".to_string(),
+            app: "Gmail".to_string(),
+            slug: "gmail".to_string(),
+        };
+    }
+    if let Some((_, title)) = NOD_ACTIONS
+        .iter()
+        .find(|(prefix, _)| action.starts_with(prefix))
+    {
+        return ApprovalTitle {
+            title: title.to_string(),
+            app: String::new(),
+            slug: String::new(),
+        };
+    }
+    let mcp = action.starts_with("mcp__");
+    let (app, label) = if mcp {
+        let label = action
+            .split("__")
+            .skip(2)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split(|c: char| c == '_' || c.is_whitespace())
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        (String::new(), label)
+    } else {
+        action_title(action)
+    };
+    let title = if label.is_empty() {
+        "Run an action".to_string()
+    } else {
+        let mut chars = label.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => label.clone(),
+        }
+    };
+    if mcp || action.starts_with("CONNECTED_") {
+        return ApprovalTitle {
+            title,
+            app: String::new(),
+            slug: String::new(),
+        };
+    }
+    ApprovalTitle {
+        slug: action.split('_').next().unwrap_or("").to_lowercase(),
+        title,
+        app,
+    }
+}
+
+/// Fields/body preview for the approval card (upstream
+/// `approvalContent`): only for non-NOD app actions with object args.
+pub fn approval_content(action: &str, args: &Value) -> Value {
+    if action.starts_with("NOD_") || action.starts_with("CONNECTED_") || action.starts_with("mcp__")
+    {
+        return json!({});
+    }
+    let Some(input) = args.as_object() else {
+        return json!({});
+    };
+    fn words(value: Option<&Value>, out: &mut Vec<String>) {
+        match value {
+            Some(Value::String(s)) => {
+                if !s.trim().is_empty() {
+                    out.push(s.trim().to_string());
+                }
+            }
+            Some(Value::Array(items)) => {
+                for item in items {
+                    words(Some(item), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn listed(values: &[String]) -> String {
+        let mut kept: Vec<&String> = Vec::new();
+        let mut length = 0usize;
+        for value in values {
+            if !kept.is_empty() && length + value.len() > 500 {
+                break;
+            }
+            kept.push(value);
+            length += value.len() + 2;
+        }
+        let rest = values.len() - kept.len();
+        let text = kept
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if rest > 0 {
+            format!("{text} and {rest} more")
+        } else {
+            text
+        }
+    }
+    const FIELD_KEYS: &[(&str, &[&str])] = &[
+        ("To", &["recipient_email", "to", "extra_recipients"]),
+        ("Cc", &["cc"]),
+        ("Bcc", &["bcc"]),
+        ("Channel", &["channel"]),
+        ("Subject", &["subject"]),
+    ];
+    let mut fields: Vec<Value> = Vec::new();
+    for (label, keys) in FIELD_KEYS {
+        let mut values = Vec::new();
+        for key in *keys {
+            words(input.get(*key), &mut values);
+        }
+        let value = listed(&values);
+        if !value.is_empty() {
+            fields.push(json!({ "label": label, "value": value }));
+        }
+    }
+    if fields.is_empty() {
+        return json!({});
+    }
+    let raw = ["body", "message_body", "text", "markdown_text"]
+        .iter()
+        .filter_map(|key| input.get(*key).and_then(|v| v.as_str()))
+        .find(|text| !text.trim().is_empty());
+    let mut out = json!({ "fields": fields });
+    if let Some(raw) = raw {
+        let text = raw.trim();
+        let cut = text.chars().count() > 4000;
+        if !text.is_empty() {
+            out["body"] = json!(text.chars().take(4000).collect::<String>());
+        }
+        if cut {
+            out["bodyCut"] = json!(true);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Service.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum RequestOutcome {
+    Completed(Option<Value>),
+    Pending { approval_id: Uuid, question: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalRequest {
+    pub turn_id: Uuid,
+    pub thread_id: Uuid,
+    pub action: String,
+    pub args: Value,
+    pub allowed: bool,
+    pub details: Option<Value>,
+    pub expected_revision: Option<i32>,
+    pub basis: Option<Value>,
+    pub instruction_change: Option<Value>,
+    pub source_message_id: Option<Uuid>,
+}
+
+pub struct Approvals {
+    pub pool: PgPool,
+    pub owner_id: String,
+    pub executor: Option<Arc<dyn ActionExecutor>>,
+    pub presenter: Arc<dyn ConfirmationPresenter>,
+    pub interpreter: Option<Arc<dyn AnswerInterpreter>>,
+    pub repeat_classifier: Option<Arc<dyn RepeatClassifier>>,
+    pub preflight: Arc<dyn ApprovalPreflight>,
+}
+
+impl Approvals {
+    pub fn new(pool: PgPool, owner_id: String) -> Self {
+        Self {
+            pool,
+            owner_id,
+            executor: None,
+            presenter: Arc::new(StaticPresenter),
+            interpreter: None,
+            repeat_classifier: None,
+            preflight: Arc::new(NoopPreflight),
+        }
+    }
+
+    /// Startup sweep (upstream createApprovals): approvals left in
+    /// `executing` by a crash become uncertain, never retried.
+    pub async fn sweep_executing(&self) -> Result<u64, sqlx::Error> {
+        let done = sqlx::query(
+            "UPDATE approvals SET status='uncertain' WHERE owner_id=$1 AND status='executing'",
+        )
+        .bind(&self.owner_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected())
+    }
+
+    fn failure_reason(&self, message: &str) -> String {
+        let text = message.replace('\0', "\u{FFFD}");
+        text.chars().take(4000).collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TurnRow {
+    id: Uuid,
+    thread_id: Uuid,
+    task_id: Option<String>,
+    source: String,
+    source_id: Option<String>,
+    parent_turn_id: Option<Uuid>,
+    message_id: Option<Uuid>,
+    channel: String,
+}
+
+async fn turn_row(
+    tx: &mut Tx<'_>,
+    owner_id: &str,
+    turn_id: Uuid,
+) -> Result<Option<TurnRow>, ApprovalError> {
+    let row = sqlx::query(
+        "SELECT id,thread_id,to_jsonb(turns)->>'task_id' AS task_id,source, \
+         to_jsonb(turns)->>'source_id' AS source_id,parent_turn_id,message_id,prompt,background,channel \
+         FROM turns WHERE id=$1 AND owner_id=$2",
+    )
+    .bind(turn_id)
+    .bind(owner_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(ApprovalError::db)?;
+    Ok(row.map(|r| TurnRow {
+        id: r.get("id"),
+        thread_id: r.get("thread_id"),
+        task_id: r.try_get("task_id").unwrap_or(None),
+        source: r.get("source"),
+        source_id: r.try_get("source_id").unwrap_or(None),
+        parent_turn_id: r.try_get("parent_turn_id").unwrap_or(None),
+        message_id: r.try_get("message_id").unwrap_or(None),
+        channel: r.get("channel"),
+    }))
+}
+
+async fn turn_chain(
+    tx: &mut Tx<'_>,
+    owner_id: &str,
+    turn: &TurnRow,
+) -> Result<Option<Vec<TurnRow>>, ApprovalError> {
+    let mut chain = vec![turn.clone()];
+    let mut current = turn.clone();
+    while let Some(parent_id) = current.parent_turn_id {
+        let Some(next) = turn_row(tx, owner_id, parent_id).await? else {
+            return Ok(None);
+        };
+        if next.thread_id != turn.thread_id || chain.iter().any(|item| item.id == next.id) {
+            return Ok(None);
+        }
+        chain.push(next.clone());
+        current = next;
+    }
+    Ok(Some(chain))
+}
+
+/// Row-lock the turn and require it still running (upstream
+/// withTurnLock without fence/lease renewal in this slice: lease
+/// expiry also stops, matching the no-fence path).
+async fn turn_lock(tx: &mut Tx<'_>, owner_id: &str, turn_id: Uuid) -> Result<(), ApprovalError> {
+    let row = sqlx::query(
+        "SELECT u.status,(u.lease_expires_at IS NOT NULL AND u.lease_expires_at<=now()) AS expired \
+         FROM turns u JOIN threads th ON th.id=u.thread_id \
+         WHERE u.id=$1 AND u.owner_id=$2 AND th.archived_at IS NULL FOR NO KEY UPDATE OF u",
+    )
+    .bind(turn_id)
+    .bind(owner_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(ApprovalError::db)?;
+    let (status, expired): (String, bool) = match row {
+        Some(r) => (r.get("status"), r.get("expired")),
+        None => (String::new(), false),
+    };
+    if status != "running" || expired {
+        return Err(ApprovalError::conflict("This turn is no longer running."));
+    }
+    Ok(())
+}
+
+async fn lock_key(tx: &mut Tx<'_>, key: &str) -> Result<(), ApprovalError> {
+    loop {
+        let found: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM nod_locks WHERE key=$1 FOR UPDATE")
+                .bind(key)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(ApprovalError::db)?;
+        if found.is_some() {
+            return Ok(());
+        }
+        sqlx::query("INSERT INTO nod_locks(key) VALUES($1) ON CONFLICT DO NOTHING")
+            .bind(key)
+            .execute(tx.as_mut())
+            .await
+            .map_err(ApprovalError::db)?;
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ScheduleAuthority {
+    authority: Option<Value>,
+    title: String,
+}
+
+async fn schedule_authority(
+    tx: &mut Tx<'_>,
+    owner_id: &str,
+    turn_id: Uuid,
+) -> Result<Option<ScheduleAuthority>, ApprovalError> {
+    let row = sqlx::query(
+        "SELECT to_jsonb(r)->'authority' AS authority,r.scheduled_for,r.time_zone,r.title,s.kind \
+         FROM schedule_runs r LEFT JOIN schedules s ON s.id=r.schedule_id AND s.owner_id=r.owner_id \
+         WHERE r.turn_id=$1 AND r.owner_id=$2",
+    )
+    .bind(turn_id)
+    .bind(owner_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(ApprovalError::db)?;
+    Ok(row.map(|r| ScheduleAuthority {
+        authority: r.try_get("authority").unwrap_or(None),
+        title: r.get("title"),
+    }))
+}
+
+async fn work_of(
+    tx: &mut Tx<'_>,
+    owner_id: &str,
+    task_id: Option<&str>,
+    schedule: &Option<ScheduleAuthority>,
+) -> Result<Option<ApprovalWork>, ApprovalError> {
+    if let Some(schedule) = schedule {
+        let owner_request = schedule
+            .authority
+            .as_ref()
+            .and_then(|a| a.get("messages"))
+            .and_then(|m| m.as_array())
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter(|message| {
+                        message.get("canAuthorize").and_then(|v| v.as_bool()) != Some(false)
+                    })
+                    .filter_map(|message| message.get("text").and_then(|v| v.as_str()))
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            })
+            .filter(|text| !text.is_empty());
+        return Ok(Some(ApprovalWork {
+            kind: "schedule".to_string(),
+            title: schedule.title.clone(),
+            owner_request,
+        }));
+    }
+    let Some(task_id) = task_id else {
+        return Ok(None);
+    };
+    let withdrawn = withdrawn_sql("m");
+    let sql = format!(
+        "SELECT t.title,m.text AS request FROM tasks t \
+         LEFT JOIN messages m ON m.id=t.source_message_id AND m.owner_id=t.owner_id AND m.role='user' AND NOT {withdrawn} \
+         WHERE t.id=$1 AND t.owner_id=$2"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(task_id)
+        .bind(owner_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(ApprovalError::db)?;
+    Ok(row.map(|r| ApprovalWork {
+        kind: "task".to_string(),
+        title: r.get("title"),
+        owner_request: r.try_get("request").unwrap_or(None),
+    }))
+}
+
+pub async fn owner_chat_revision(
+    tx: &mut Tx<'_>,
+    owner_id: &str,
+    thread_id: Uuid,
+) -> Result<Option<Uuid>, ApprovalError> {
+    let row: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT m.id FROM messages m WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.role='user' AND m.hidden_at IS NULL \
+         AND EXISTS (SELECT 1 FROM turns s WHERE s.owner_id=$1 AND s.thread_id=m.thread_id AND s.source='user' AND (s.message_id=m.id OR s.id=m.turn_id)) \
+         AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=$1 AND (u.message_id=m.id OR u.id=m.turn_id) AND to_jsonb(u)->>'task_id' IS NOT NULL) \
+         ORDER BY m.created_at DESC,m.id DESC LIMIT 1",
+    )
+    .bind(owner_id)
+    .bind(thread_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(ApprovalError::db)?;
+    Ok(row.map(|(id,)| id))
+}
+
+fn validate_saved_instructions_shape(value: &Value) -> Result<(), ApprovalError> {
+    let bad = || ApprovalError::plain("The saved instructions are not valid.");
+    let Some(object) = value.as_object() else {
+        return Err(bad());
+    };
+    if let Some(messages) = object.get("messages") {
+        let Some(items) = messages.as_array() else {
+            return Err(bad());
+        };
+        for message in items {
+            if message.get("text").and_then(|v| v.as_str()).is_none() {
+                return Err(bad());
+            }
+            if let Some(can_authorize) = message.get("canAuthorize")
+                && !can_authorize.is_boolean()
+            {
+                return Err(bad());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn validate_instruction_change(
+    tx: &mut Tx<'_>,
+    owner_id: &str,
+    change: &Value,
+) -> Result<(), ApprovalError> {
+    if let Some(evidence) = change.get("evidence") {
+        validate_saved_instructions_shape(evidence)?;
+        // Existence of evidence messages/approvals is rechecked by the
+        // owner-instructions port in the schedules slice.
+    }
+    if let Some(previous) = change.get("previousEvidence") {
+        validate_saved_instructions_shape(previous)?;
+    }
+    if let Some(chat) = change.get("chat") {
+        let thread_raw = chat.get("threadId").and_then(|v| v.as_str()).unwrap_or("");
+        let expected = chat.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        if let Ok(thread_id) = Uuid::parse_str(thread_raw) {
+            let revision = owner_chat_revision(tx, owner_id, thread_id).await?;
+            if revision.map(|id| id.to_string()).as_deref() != Some(expected) {
+                return Err(ApprovalError {
+                    status: 500,
+                    message: "The owner changed this request while the instruction was being checked. The earlier change did not run.".to_string(),
+                    not_run: true,
+                });
+            }
+        }
+    }
+    if let Some(rules) = change.get("rules").and_then(|v| v.as_str()) {
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT rules FROM preferences WHERE owner_id=$1 FOR SHARE")
+                .bind(owner_id)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(ApprovalError::db)?;
+        if stored.unwrap_or_default().trim() != rules {
+            return Err(ApprovalError {
+                status: 500,
+                message: "The owner rules changed while the instruction was being checked. The earlier change did not run.".to_string(),
+                not_run: true,
+            });
+        }
+    }
+    if let Some(standing) = change.get("standingInstruction").and_then(|v| v.as_str()) {
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT notification_rule FROM preferences WHERE owner_id=$1 FOR SHARE",
+        )
+        .bind(owner_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(ApprovalError::db)?;
+        if stored.unwrap_or_default().trim() != standing {
+            return Err(ApprovalError {
+                status: 500,
+                message: "The standing instruction changed while the action was being checked. The earlier change did not run.".to_string(),
+                not_run: true,
+            });
+        }
+    }
+    if let Some(task) = change.get("task") {
+        let task_id = task.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let expected = task.get("revision").and_then(|v| v.as_i64());
+        let stored: Option<i64> =
+            sqlx::query_scalar("SELECT revision FROM tasks WHERE id=$1 AND owner_id=$2 FOR SHARE")
+                .bind(task_id)
+                .bind(owner_id)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(ApprovalError::db)?;
+        if stored != expected {
+            return Err(ApprovalError {
+                status: 500,
+                message: "The owner changed this task while the instruction was being checked. The earlier change did not run.".to_string(),
+                not_run: true,
+            });
+        }
+    }
+    Ok(())
+}
+
+type PreviousApproval = (Uuid, Uuid, String, Option<Value>, Option<Uuid>);
+
+enum Inspect {
+    Cached {
+        result: Option<Value>,
+        repeat: Option<RepeatCandidate>,
+    },
+    Pending {
+        approval_id: Uuid,
+        question: String,
+    },
+    Fresh {
+        author_message_id: Option<Uuid>,
+        channel: String,
+        repeated_scope: bool,
+        work: Option<ApprovalWork>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct RepeatCandidate {
+    approval_id: Uuid,
+    input: RepeatInput,
+    key: String,
+    reply_id: Uuid,
+}
+
+const COMPUTER_IGNORED: &[&str] = &[
+    "pid",
+    "ref",
+    "window",
+    "windowBinding",
+    "windowContext",
+    "typedKey",
+    "typedInApp",
+    "typedInAppIncomplete",
+    "replacesText",
+    "windowContextIncomplete",
+];
+
+impl Approvals {
+    async fn repeat_candidate(
+        &self,
+        tx: &mut Tx<'_>,
+        req: &ApprovalRequest,
+        current: &TurnRow,
+        previous_id: Uuid,
+        background: bool,
+        steering: bool,
+    ) -> Result<Option<RepeatCandidate>, ApprovalError> {
+        if background
+            || steering
+            || current.source != "user"
+            || current.message_id.is_none()
+            || current.parent_turn_id.is_none()
+        {
+            return Ok(None);
+        }
+        let withdrawn_m = withdrawn_sql("m");
+        let withdrawn_q = withdrawn_sql("q");
+        let Some(parent_id) = current.parent_turn_id else {
+            return Ok(None);
+        };
+        let Some(message_id) = current.message_id else {
+            return Ok(None);
+        };
+        let sql = format!(
+            "SELECT m.id,m.text,q.id AS question_id,q.text AS question FROM messages m \
+             JOIN turns p ON p.id=$4 AND p.owner_id=m.owner_id AND p.thread_id=m.thread_id AND p.waiting_reason='question' \
+             JOIN messages q ON q.turn_id=p.id AND q.owner_id=p.owner_id AND q.thread_id=p.thread_id AND q.role='assistant' AND q.hidden_at IS NULL AND NOT {withdrawn_q} \
+             WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.turn_id=$5 AND m.role='user' \
+               AND m.approval_answer IS NULL AND m.hidden_at IS NULL AND NOT {withdrawn_m} \
+               AND (m.reply_to_message_id IS NULL OR m.reply_to_message_id=q.id) \
+               AND q.id=(SELECT latest.id FROM messages latest WHERE latest.turn_id=p.id AND latest.owner_id=p.owner_id AND latest.role='assistant' ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1) \
+               AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.confirmation_message_id=q.id AND a.owner_id=$2)"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(message_id)
+            .bind(&self.owner_id)
+            .bind(req.thread_id)
+            .bind(parent_id)
+            .bind(current.id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(ApprovalError::db)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let reply_id: Uuid = row.get("id");
+        let reply_text: String = row.get("text");
+        let question: String = row.get("question");
+        let revision_key: String = match &current.task_id {
+            Some(task_id) => {
+                let task_sql = format!(
+                    "SELECT t.revision,t.state,t.turn_id,(SELECT m.id FROM messages m JOIN turns u ON u.owner_id=m.owner_id AND (u.id=m.turn_id OR u.message_id=m.id) \
+                       WHERE m.owner_id=t.owner_id AND m.thread_id=$3 AND u.task_id=t.id AND u.source IN ('user','task') \
+                         AND m.role='user' AND m.approval_answer IS NULL AND m.hidden_at IS NULL AND NOT {wm} \
+                       ORDER BY m.created_at DESC,m.id DESC LIMIT 1) AS message_id \
+                     FROM tasks t WHERE t.id=$1 AND t.owner_id=$2",
+                    wm = withdrawn_sql("m")
+                );
+                let task_row = sqlx::query(sqlx::AssertSqlSafe(task_sql.as_str()))
+                    .bind(task_id)
+                    .bind(&self.owner_id)
+                    .bind(req.thread_id)
+                    .fetch_optional(tx.as_mut())
+                    .await
+                    .map_err(ApprovalError::db)?;
+                let Some(task_row) = task_row else {
+                    return Ok(None);
+                };
+                let state: String = task_row.get("state");
+                let turn_id: Option<Uuid> = task_row.try_get("turn_id").unwrap_or(None);
+                let task_message: Option<Uuid> = task_row.try_get("message_id").unwrap_or(None);
+                if state != "open" || turn_id != Some(current.id) || task_message != Some(reply_id)
+                {
+                    return Ok(None);
+                }
+                format!(
+                    "task:{}:{}:{}",
+                    task_row.get::<i64, _>("revision"),
+                    state,
+                    turn_id.map(|t| t.to_string()).unwrap_or_default()
+                )
+            }
+            None => {
+                let revision = owner_chat_revision(tx, &self.owner_id, req.thread_id).await?;
+                if revision != Some(reply_id) {
+                    return Ok(None);
+                }
+                reply_id.to_string()
+            }
+        };
+        let key = serde_json::to_string(&json!([
+            previous_id, current.id, parent_id,
+            { "id": reply_id, "text": reply_text, "question": question },
+            revision_key,
+        ]))
+        .unwrap_or_default();
+        Ok(Some(RepeatCandidate {
+            approval_id: previous_id,
+            input: RepeatInput {
+                action: req.action.clone(),
+                args: req.args.clone(),
+                reply: reply_text,
+                question,
+            },
+            key,
+            reply_id,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn inspect(
+        &self,
+        tx: &mut Tx<'_>,
+        req: &ApprovalRequest,
+        checked_repeat: &Option<RepeatCandidate>,
+        renewal: &Option<RepeatCandidate>,
+        ignored: &[&str],
+        loose: bool,
+        describing: bool,
+    ) -> Result<Inspect, ApprovalError> {
+        let current = turn_row(tx, &self.owner_id, req.turn_id)
+            .await?
+            .ok_or_else(|| ApprovalError::conflict("This turn is no longer running."))?;
+        if current.thread_id != req.thread_id {
+            return Err(ApprovalError::conflict("This turn is no longer running."));
+        }
+        let chain = turn_chain(tx, &self.owner_id, &current)
+            .await?
+            .ok_or_else(|| {
+                ApprovalError::plain("This action needs a direct request from the user.")
+            })?;
+        let origin = chain.last().expect("chain nonempty").clone();
+
+        let mut steering_id: Option<Uuid> = None;
+        if let Some(source_message_id) = req.source_message_id
+            && Some(source_message_id) != current.message_id
+        {
+            let withdrawn = withdrawn_sql("m");
+            let sql = format!(
+                "SELECT m.id FROM messages m WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.turn_id=$4 \
+                 AND m.role='user' AND m.hidden_at IS NULL AND NOT {withdrawn}"
+            );
+            let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(source_message_id)
+                .bind(&self.owner_id)
+                .bind(req.thread_id)
+                .bind(req.turn_id)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(ApprovalError::db)?;
+            let Some(row) = row else {
+                return Err(ApprovalError::plain(
+                    "This action needs a direct request from the user.",
+                ));
+            };
+            steering_id = Some(row.get("id"));
+        }
+        let scheduled_resume = current.source == "resume"
+            && current
+                .source_id
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("task-check:");
+        let background = steering_id.is_none()
+            && (["event", "schedule"].contains(&origin.source.as_str()) || scheduled_resume);
+        let schedule = if origin.source == "schedule" {
+            schedule_authority(tx, &self.owner_id, origin.id).await?
+        } else {
+            None
+        };
+        if let Some(authority) = schedule.as_ref().and_then(|s| s.authority.as_ref()) {
+            validate_saved_instructions_shape(authority)?;
+        }
+        let mut author_message_id: Option<Uuid> = if let Some(steering) = steering_id {
+            Some(steering)
+        } else if origin.source == "event" {
+            None
+        } else if origin.source == "schedule" {
+            schedule
+                .as_ref()
+                .and_then(|s| s.authority.as_ref())
+                .and_then(|a| a.get("messages"))
+                .and_then(|m| m.as_array())
+                .and_then(|items| {
+                    items.iter().find(|message| {
+                        message.get("canAuthorize").and_then(|v| v.as_bool()) != Some(false)
+                            && message.get("id").and_then(|v| v.as_str()).is_some()
+                    })
+                })
+                .and_then(|message| {
+                    message
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                })
+        } else {
+            match origin.message_id {
+                Some(message_id) => {
+                    let exists: Option<(Uuid,)> = sqlx::query_as(
+                        "SELECT id FROM messages WHERE id=$1 AND owner_id=$2 AND thread_id=$3 AND role='user'",
+                    )
+                    .bind(message_id)
+                    .bind(&self.owner_id)
+                    .bind(origin.thread_id)
+                    .fetch_optional(tx.as_mut())
+                    .await
+                    .map_err(ApprovalError::db)?;
+                    if exists.is_none() {
+                        return Err(ApprovalError::plain(
+                            "This action needs a direct request from the user.",
+                        ));
+                    }
+                    Some(message_id)
+                }
+                None => {
+                    return Err(ApprovalError::plain(
+                        "This action needs a direct request from the user.",
+                    ));
+                }
+            }
+        };
+        if background {
+            lock_key(
+                tx,
+                &format!("approvals:{}:{}", self.owner_id, req.thread_id),
+            )
+            .await?;
+        }
+
+        if let Some(checked) = checked_repeat {
+            let previous: Option<(Uuid,)> = sqlx::query_as(
+                "SELECT id FROM approvals WHERE id=$1 AND owner_id=$2 AND thread_id=$3 AND action=$4 AND args=$5::jsonb AND status='completed'",
+            )
+            .bind(checked.approval_id)
+            .bind(&self.owner_id)
+            .bind(req.thread_id)
+            .bind(&req.action)
+            .bind(&req.args)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(ApprovalError::db)?;
+            let candidate = match previous {
+                Some((previous_id,)) => {
+                    self.repeat_candidate(
+                        tx,
+                        req,
+                        &current,
+                        previous_id,
+                        background,
+                        steering_id.is_some(),
+                    )
+                    .await?
+                }
+                None => None,
+            };
+            match candidate {
+                Some(found) if found.key == checked.key => {}
+                _ => {
+                    return Err(ApprovalError::conflict_not_run(
+                        "The repeat request changed while it was being checked. This action did not run.",
+                    ));
+                }
+            }
+            if let Some(renewal_row) = renewal {
+                let pending: Option<(i32,)> = sqlx::query_as(
+                    "SELECT 1 FROM approvals a JOIN approvals original ON original.id=$1 AND original.owner_id=a.owner_id AND original.thread_id=a.thread_id \
+                     WHERE a.owner_id=$2 AND a.source_message_id=original.source_message_id AND a.action=original.action AND a.args=original.args \
+                       AND a.status NOT IN ('completed','expired') LIMIT 1",
+                )
+                .bind(renewal_row.approval_id)
+                .bind(&self.owner_id)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(ApprovalError::db)?;
+                if pending.is_some() {
+                    return Err(ApprovalError::conflict(
+                        "This exact action already has a pending or uncertain outcome.",
+                    ));
+                }
+            }
+        }
+
+        let mut repeated_scope = false;
+        if !background && steering_id.is_none() {
+            let message_ids: Vec<Uuid> = chain
+                .iter()
+                .filter(|item| item.source == "user")
+                .filter_map(|item| item.message_id)
+                .collect();
+            let chain_ids: Vec<Uuid> = chain.iter().map(|item| item.id).collect();
+            let scope: Option<(Option<Uuid>,)> = sqlx::query_as(
+                "SELECT source_message_id FROM approvals WHERE thread_id=$1 AND owner_id=$2 \
+                 AND (source_message_id=ANY($3::uuid[]) OR (source_message_id IS NULL AND turn_id=ANY($6::uuid[]))) AND action=$4 AND args=$5::jsonb \
+                 ORDER BY array_position($3::uuid[],source_message_id) NULLS FIRST,id LIMIT 1",
+            )
+            .bind(req.thread_id)
+            .bind(&self.owner_id)
+            .bind(&message_ids)
+            .bind(&req.action)
+            .bind(&req.args)
+            .bind(&chain_ids)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(ApprovalError::db)?;
+            if let Some((scope_source,)) = scope
+                && scope_source != author_message_id
+            {
+                let withdrawn = withdrawn_sql("m");
+                let sql = format!(
+                    "SELECT 1 FROM messages m WHERE id=$1 AND owner_id=$2 AND thread_id=$3 AND role='user' \
+                     AND approval_answer IS NULL AND hidden_at IS NULL AND NOT {withdrawn}"
+                );
+                let alive = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                    .bind(scope_source.unwrap_or(Uuid::nil()))
+                    .bind(&self.owner_id)
+                    .bind(req.thread_id)
+                    .fetch_optional(tx.as_mut())
+                    .await
+                    .map_err(ApprovalError::db)?;
+                if alive.is_none() {
+                    return Err(ApprovalError::conflict(
+                        "The request for this repeated action is no longer available.",
+                    ));
+                }
+                author_message_id = scope_source;
+                repeated_scope = true;
+            }
+        }
+
+        // previousAction (with stale-pending expiry loop).
+        let chain_ids: Vec<Uuid> = chain.iter().map(|item| item.id).collect();
+        let user_message_ids: Vec<Uuid> = chain
+            .iter()
+            .filter(|item| item.source == "user")
+            .filter_map(|item| item.message_id)
+            .collect();
+        let mut previous: Option<PreviousApproval>;
+        loop {
+            let row = if background {
+                sqlx::query(
+                    "SELECT id,turn_id,status,result,source_message_id FROM approvals WHERE turn_id=ANY($1::uuid[]) AND owner_id=$2 AND action=$3 AND (args=$4::jsonb OR ($5::boolean AND status<>'completed' AND args-$6::text[]=$4::jsonb-$6::text[])) AND status<>'expired' ORDER BY ($5::boolean AND status='completed'),id LIMIT 1",
+                )
+                .bind(&chain_ids)
+                .bind(&self.owner_id)
+                .bind(&req.action)
+                .bind(&req.args)
+                .bind(loose)
+                .bind(ignored)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(ApprovalError::db)?
+            } else {
+                sqlx::query(
+                    "SELECT id,turn_id,status,result,source_message_id FROM approvals WHERE thread_id=$1 AND owner_id=$2 AND action=$4 \
+                     AND ((source_message_id=$3 AND args=$5::jsonb) \
+                       OR ($6::boolean AND status<>'completed' AND args-$9::text[]=$5::jsonb-$9::text[] \
+                         AND (source_message_id=$3 OR source_message_id=ANY($7::uuid[]) \
+                           OR (source_message_id IS NULL AND turn_id=ANY($8::uuid[]))))) \
+                     AND status<>'expired' ORDER BY ($6::boolean AND status='completed'),id LIMIT 1",
+                )
+                .bind(req.thread_id)
+                .bind(&self.owner_id)
+                .bind(author_message_id)
+                .bind(&req.action)
+                .bind(&req.args)
+                .bind(loose)
+                .bind(if steering_id.is_some() { Vec::<Uuid>::new() } else { user_message_ids.clone() })
+                .bind(if steering_id.is_some() { Vec::<Uuid>::new() } else { chain_ids.clone() })
+                .bind(ignored)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(ApprovalError::db)?
+            };
+            previous = row.map(|r| {
+                (
+                    r.get("id"),
+                    r.get("turn_id"),
+                    r.get("status"),
+                    r.try_get("result").unwrap_or(None),
+                    r.try_get("source_message_id").unwrap_or(None),
+                )
+            });
+            let Some((previous_id, previous_turn, status, _, _)) = &previous else {
+                break;
+            };
+            if status != "pending" {
+                break;
+            }
+            let alive: Option<(i32,)> = sqlx::query_as(
+                "SELECT 1 FROM turns WHERE id=$1 AND owner_id=$2 AND status IN ('running','waiting')",
+            )
+            .bind(previous_turn)
+            .bind(&self.owner_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(ApprovalError::db)?;
+            if alive.is_some() {
+                break;
+            }
+            sqlx::query("UPDATE approvals SET status='expired' WHERE id=$1 AND owner_id=$2")
+                .bind(previous_id)
+                .bind(&self.owner_id)
+                .execute(tx.as_mut())
+                .await
+                .map_err(ApprovalError::db)?;
+            if !loose {
+                previous = None;
+                break;
+            }
+        }
+
+        if let Some((previous_id, _previous_turn, status, result, previous_source)) = &previous {
+            if status != "completed" {
+                return Err(ApprovalError::conflict(
+                    "This exact action already has a pending or uncertain outcome.",
+                ));
+            }
+            if let Some(renewal_row) = renewal
+                && renewal_row.approval_id == *previous_id
+            {
+                author_message_id = Some(renewal_row.reply_id);
+                repeated_scope = true;
+            } else {
+                let candidate = if *previous_source != current.message_id {
+                    if current.source == "user"
+                        && current.message_id.is_some()
+                        && current.parent_turn_id.is_some()
+                    {
+                        self.repeat_candidate(
+                            tx,
+                            req,
+                            &current,
+                            *previous_id,
+                            background,
+                            steering_id.is_some(),
+                        )
+                        .await?
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if matches!(
+                    req.action.as_str(),
+                    "LOCAL_FILES_READ" | "LOCAL_FILES_IMPORT"
+                ) {
+                    self.preflight
+                        .preflight(
+                            &self.pool,
+                            &self.owner_id,
+                            &req.action,
+                            &req.args,
+                            req.expected_revision,
+                        )
+                        .await
+                        .map_err(|m| ApprovalError::plain(&m))?;
+                }
+                return Ok(Inspect::Cached {
+                    result: result.clone(),
+                    repeat: candidate,
+                });
+            }
+        }
+
+        self.preflight
+            .preflight(
+                &self.pool,
+                &self.owner_id,
+                &req.action,
+                &req.args,
+                req.expected_revision,
+            )
+            .await
+            .map_err(|m| ApprovalError::plain(&m))?;
+
+        if background {
+            let pending = sqlx::query(
+                "SELECT a.id,a.confirmation_message_id,m.text AS question FROM approvals a \
+                 JOIN turns u ON u.id=a.turn_id AND u.owner_id=a.owner_id AND u.thread_id=a.thread_id \
+                 JOIN messages m ON m.id=a.confirmation_message_id AND m.owner_id=a.owner_id AND m.thread_id=a.thread_id AND m.role='assistant' \
+                 WHERE a.owner_id=$1 AND a.thread_id=$2 AND a.action=$3 AND (a.args=$4::jsonb OR ($7::boolean AND a.args-'version'=$4::jsonb-'version')) \
+                   AND a.status='pending' AND u.status IN ('running','waiting') AND u.channel=$5 \
+                   AND a.expected_revision IS NOT DISTINCT FROM $6::integer \
+                 ORDER BY a.id LIMIT 1",
+            )
+            .bind(&self.owner_id)
+            .bind(req.thread_id)
+            .bind(&req.action)
+            .bind(&req.args)
+            .bind(&current.channel)
+            .bind(req.expected_revision)
+            .bind(matches!(req.action.as_str(), "LOCAL_FILES_READ" | "LOCAL_FILES_IMPORT"))
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(ApprovalError::db)?;
+            if let Some(row) = pending {
+                return Ok(Inspect::Pending {
+                    approval_id: row.get("id"),
+                    question: row.get("question"),
+                });
+            }
+        }
+
+        Ok(Inspect::Fresh {
+            author_message_id,
+            channel: current.channel.clone(),
+            repeated_scope,
+            work: if describing {
+                work_of(tx, &self.owner_id, current.task_id.as_deref(), &schedule).await?
+            } else {
+                None
+            },
+        })
+    }
+}
+
+impl Approvals {
+    /// Request permission to run an action (upstream `request`).
+    /// Allowed actions execute immediately through the executor;
+    /// others persist a pending approval + confirmation message.
+    pub async fn request(&self, req: &ApprovalRequest) -> Result<RequestOutcome, ApprovalError> {
+        if !req.args.is_object() {
+            return Err(ApprovalError::plain("The action has no arguments to save."));
+        }
+        let file_observation = matches!(
+            req.action.as_str(),
+            "LOCAL_FILES_READ" | "LOCAL_FILES_IMPORT"
+        );
+        let ignored: &[&str] = if file_observation {
+            &["version"]
+        } else if req.action.starts_with("COMPUTER_") {
+            COMPUTER_IGNORED
+        } else {
+            &[]
+        };
+        let loose = !ignored.is_empty();
+        let replaces_instruction = req.action == "NOD_schedule_create"
+            || (req.action == "NOD_schedule_update"
+                && req
+                    .instruction_change
+                    .as_ref()
+                    .and_then(|c| c.get("changes"))
+                    .and_then(|c| c.get("prompt"))
+                    .and_then(|v| v.as_str())
+                    .is_some());
+        let mut needs_confirmation = !req.allowed;
+        let mut checked_repeat: Option<RepeatCandidate> = None;
+        let mut renewal: Option<RepeatCandidate> = None;
+
+        // First inspect (describing) under the turn lock.
+        let first = {
+            let mut tx = self.pool.begin().await.map_err(ApprovalError::db)?;
+            turn_lock(&mut tx, &self.owner_id, req.turn_id).await?;
+            let outcome = self
+                .inspect(
+                    &mut tx,
+                    req,
+                    &checked_repeat,
+                    &renewal,
+                    ignored,
+                    loose,
+                    true,
+                )
+                .await;
+            match outcome {
+                Ok(outcome) => {
+                    tx.commit().await.map_err(ApprovalError::db)?;
+                    outcome
+                }
+                Err(error) => return Err(error),
+            }
+        };
+
+        // Repeat classification outside any transaction.
+        let mut first = first;
+        if let Inspect::Cached {
+            repeat: Some(candidate),
+            ..
+        } = &first
+            && let Some(classifier) = &self.repeat_classifier
+        {
+            let candidate = candidate.clone();
+            let decision = classifier
+                .classify(&candidate.input)
+                .await
+                .map_err(|(message, status)| {
+                    let http = status
+                        .filter(|s| (100..=599).contains(s))
+                        .map(|s| format!(" (HTTP {s})"))
+                        .unwrap_or_default();
+                    ApprovalError {
+                        status: 409,
+                        message: format!(
+                            "The repeat request check failed{http}: {} The action did not run again.",
+                            self.failure_reason(&message)
+                        ),
+                        not_run: true,
+                    }
+                });
+            match decision {
+                Ok("new") => {
+                    renewal = Some(candidate.clone());
+                    checked_repeat = Some(candidate);
+                    needs_confirmation = true;
+                }
+                Ok(_) => {
+                    checked_repeat = Some(candidate);
+                }
+                Err(error) => return Err(error),
+            }
+            let mut tx = self.pool.begin().await.map_err(ApprovalError::db)?;
+            turn_lock(&mut tx, &self.owner_id, req.turn_id).await?;
+            first = self
+                .inspect(
+                    &mut tx,
+                    req,
+                    &checked_repeat,
+                    &renewal,
+                    ignored,
+                    loose,
+                    true,
+                )
+                .await?;
+            tx.commit().await.map_err(ApprovalError::db)?;
+        }
+
+        let (mut question, mut title, mut decline, mut card_question) = (
+            None::<String>,
+            None::<String>,
+            None::<String>,
+            None::<String>,
+        );
+        let inspected_fresh = match &first {
+            Inspect::Cached { result, .. } => return Ok(RequestOutcome::Completed(result.clone())),
+            Inspect::Pending {
+                approval_id,
+                question: pending_question,
+            } => {
+                return Ok(RequestOutcome::Pending {
+                    approval_id: *approval_id,
+                    question: pending_question.clone(),
+                });
+            }
+            Inspect::Fresh { repeated_scope, .. } => {
+                if *repeated_scope {
+                    needs_confirmation = true;
+                }
+                first.clone_fresh()
+            }
+        };
+
+        if needs_confirmation {
+            // Re-inspect after admit-equivalent (no admit hook in this
+            // port) to catch changes while describing.
+            let work = inspected_fresh.work.clone();
+            let description = ApprovalDescription {
+                turn_id: req.turn_id,
+                thread_id: req.thread_id,
+                channel: if replaces_instruction {
+                    Some(inspected_fresh.channel.clone())
+                } else {
+                    None
+                },
+                action: req.action.clone(),
+                args: req.args.clone(),
+                details: req.details.clone(),
+                work,
+            };
+            let presentation = self
+                .presenter
+                .present(&description)
+                .await
+                .map_err(|m| ApprovalError::plain(&m))?;
+            if presentation.question.trim().is_empty() {
+                return Err(ApprovalError::plain(
+                    "The confirmation formatter did not produce a valid question.",
+                ));
+            }
+            if let Some(label) = &presentation.action_label
+                && (label.trim().is_empty()
+                    || label.chars().count() > 64
+                    || label.contains(['\r', '\n']))
+            {
+                return Err(ApprovalError::plain(
+                    "The confirmation model did not produce a valid action label.",
+                ));
+            }
+            question = Some(presentation.question);
+            title = presentation.action_label;
+            decline = presentation.decline;
+            card_question = presentation.card_question;
+        }
+
+        // Save proposal transactionally.
+        let mut tx = self.pool.begin().await.map_err(ApprovalError::db)?;
+        thread::lock_thread(&mut tx, &self.owner_id)
+            .await
+            .map_err(ApprovalError::db)?;
+        turn_lock(&mut tx, &self.owner_id, req.turn_id).await?;
+        if let Some(change) = &req.instruction_change {
+            validate_instruction_change(&mut tx, &self.owner_id, change).await?;
+        }
+        let inspected = self
+            .inspect(
+                &mut tx,
+                req,
+                &checked_repeat,
+                &renewal,
+                ignored,
+                loose,
+                false,
+            )
+            .await?;
+        let save_outcome = match inspected {
+            Inspect::Cached { result, .. } => {
+                if result.is_none() && question.is_none() {
+                    return Err(ApprovalError::conflict_not_run(
+                        "This action now needs a confirmation. The action did not run.",
+                    ));
+                }
+                SaveOutcome::Cached(result)
+            }
+            Inspect::Pending {
+                approval_id,
+                question: pending_question,
+            } => SaveOutcome::Pending {
+                approval_id,
+                question: pending_question,
+            },
+            Inspect::Fresh {
+                author_message_id,
+                repeated_scope,
+                ..
+            } => {
+                if repeated_scope && question.is_none() {
+                    return Err(ApprovalError::conflict(
+                        "This repeated action needs a new confirmation. This action did not run.",
+                    ));
+                }
+                match &question {
+                    None => {
+                        // Allowed path: expire same-action pendings in
+                        // this session before executing (upstream).
+                        let closed: Vec<(Uuid,)> = sqlx::query_as(
+                            "UPDATE approvals a SET status='expired' FROM turns u \
+                             WHERE u.id=a.turn_id AND u.owner_id=a.owner_id AND u.session_id=(SELECT session_id FROM turns WHERE id=$5) \
+                               AND a.owner_id=$1 AND a.thread_id=$2 AND a.action=$3 AND a.args=$4::jsonb AND a.status='pending' \
+                             RETURNING a.id",
+                        )
+                        .bind(&self.owner_id)
+                        .bind(req.thread_id)
+                        .bind(&req.action)
+                        .bind(&req.args)
+                        .bind(req.turn_id)
+                        .fetch_all(tx.as_mut())
+                        .await
+                        .map_err(ApprovalError::db)?;
+                        let _ = closed;
+                        SaveOutcome::Ready { author_message_id }
+                    }
+                    Some(question_text) => {
+                        let message_id = Uuid::new_v4();
+                        sqlx::query(
+                            "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text) VALUES($1,$2,$3,$4,'assistant',$5)",
+                        )
+                        .bind(message_id)
+                        .bind(&self.owner_id)
+                        .bind(req.thread_id)
+                        .bind(req.turn_id)
+                        .bind(question_text)
+                        .execute(tx.as_mut())
+                        .await
+                        .map_err(ApprovalError::db)?;
+                        let approval_id = Uuid::new_v4();
+                        sqlx::query(
+                            "INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,source_message_id,confirmation_message_id,expected_revision,details,title,instruction_change,decline,card_question) \
+                             VALUES($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10::jsonb,$11,$12::jsonb,$13,$14)",
+                        )
+                        .bind(approval_id)
+                        .bind(&self.owner_id)
+                        .bind(req.thread_id)
+                        .bind(req.turn_id)
+                        .bind(&req.action)
+                        .bind(&req.args)
+                        .bind(author_message_id)
+                        .bind(message_id)
+                        .bind(req.expected_revision)
+                        .bind(&req.details)
+                        .bind(&title)
+                        .bind(&req.instruction_change)
+                        .bind(&decline)
+                        .bind(card_question.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                        .execute(tx.as_mut())
+                        .await
+                        .map_err(ApprovalError::db)?;
+                        SaveOutcome::Pending {
+                            approval_id,
+                            question: question_text.clone(),
+                        }
+                    }
+                }
+            }
+        };
+        tx.commit().await.map_err(ApprovalError::db)?;
+
+        match save_outcome {
+            SaveOutcome::Cached(result) if question.is_none() => {
+                Ok(RequestOutcome::Completed(result))
+            }
+            SaveOutcome::Cached(result) => Ok(RequestOutcome::Completed(result)),
+            SaveOutcome::Pending {
+                approval_id,
+                question: pending_question,
+            } => Ok(RequestOutcome::Pending {
+                approval_id,
+                question: pending_question,
+            }),
+            SaveOutcome::Ready { author_message_id } => {
+                let executor = self
+                    .executor
+                    .as_ref()
+                    .ok_or_else(|| ApprovalError::plain("The action executor is unavailable."))?;
+                let context = ExecContext {
+                    thread_id: req.thread_id,
+                    turn_id: req.turn_id,
+                    source_message_id: author_message_id,
+                    details: req.details.clone(),
+                    expected_revision: req.expected_revision,
+                    basis: if req.allowed { req.basis.clone() } else { None },
+                    instruction_change: req.instruction_change.clone(),
+                };
+                match executor.execute(&req.action, &req.args, &context).await {
+                    Ok(result) => Ok(RequestOutcome::Completed(Some(result))),
+                    Err(ExecFailure::NotRun(message)) => Err(ApprovalError {
+                        status: 500,
+                        message: self.failure_reason(&message),
+                        not_run: true,
+                    }),
+                    Err(ExecFailure::Failed(message)) => {
+                        Err(ApprovalError::plain(&self.failure_reason(&message)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum SaveOutcome {
+    Cached(Option<Value>),
+    Pending { approval_id: Uuid, question: String },
+    Ready { author_message_id: Option<Uuid> },
+}
+
+impl Inspect {
+    fn clone_fresh(&self) -> InspectFreshData {
+        match self {
+            Inspect::Fresh { channel, work, .. } => InspectFreshData {
+                channel: channel.clone(),
+                work: work.clone(),
+            },
+            _ => unreachable!("clone_fresh on non-fresh inspect"),
+        }
+    }
+}
+
+struct InspectFreshData {
+    channel: String,
+    work: Option<ApprovalWork>,
+}
+
+// ---------------------------------------------------------------------------
+// Chat answers.
+// ---------------------------------------------------------------------------
+
+pub const DELIVERED_SQL: &str = "EXISTS (SELECT 1 FROM channel_outbox o JOIN channel_inbox ci ON ci.source_id=o.source_id \
+    WHERE o.message_id={message} AND o.state='sent' AND ci.owner_id={owner} AND ci.channel={channel})";
+
+#[derive(Debug, Clone)]
+pub struct ChatAnswerInput {
+    pub text: String,
+    pub display_text: Option<String>,
+    pub channel: String,
+    pub thread_id: Uuid,
+    pub reply_to_message_id: Option<Uuid>,
+    pub seen_message_id: Option<Uuid>,
+    pub client_message_id: Option<Uuid>,
+    pub source_id: Option<String>,
+    pub has_attachments: bool,
+    pub answer: Option<AnswerSelection>,
+    pub clicked: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnswerSelection {
+    pub approval_id: Uuid,
+    pub approved: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AcceptOutcome {
+    Confirmed { turn_id: Uuid, message_id: Uuid },
+    Waiting { turn_id: Uuid, session_id: Uuid },
+}
+
+fn chat_confirmation_sql(match_sql: &str, delivered: bool) -> String {
+    let delivered_clause = if delivered {
+        format!(
+            " OR {}",
+            DELIVERED_SQL
+                .replace("{message}", "a.confirmation_message_id")
+                .replace("{owner}", "$2")
+                .replace("{channel}", "$4")
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT a.*,u.source AS turn_source,u.status AS turn_status,u.background AS turn_background,u.session_id AS turn_session_id,u.prompt AS turn_prompt,to_jsonb(u)->>'task_id' AS turn_task_id \
+         FROM approvals a JOIN turns u ON u.id=a.turn_id \
+         WHERE {match_sql} \
+           AND a.owner_id=$2 AND u.owner_id=$2 AND a.thread_id=$3 AND u.thread_id=$3 \
+           AND (u.channel=$4 OR a.confirmation_message_id=COALESCE((SELECT m.reply_to_message_id FROM messages m \
+             WHERE m.id=$5::uuid AND m.owner_id=$2 AND m.thread_id=$3 AND m.role='assistant' AND m.turn_id IS NULL AND m.hidden_at IS NULL),$5::uuid){delivered_clause}) \
+           AND EXISTS (SELECT 1 FROM messages c WHERE c.id=a.confirmation_message_id AND c.owner_id=a.owner_id AND c.hidden_at IS NULL) \
+           AND (to_jsonb(u)->>'task_id' IS NULL OR NOT EXISTS ( \
+             SELECT 1 FROM turns n WHERE n.owner_id=u.owner_id AND n.session_id=u.session_id AND n.id<>u.id \
+               AND n.source IN ('user','task') AND n.message_id IS NOT NULL AND n.status IN ('queued','running')))"
+    )
+}
+
+async fn channels_ready(tx: &mut Tx<'_>) -> Result<bool, ApprovalError> {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT to_regclass('channel_outbox')::text AS name")
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(ApprovalError::db)?;
+    Ok(row.and_then(|(name,)| name).is_some())
+}
+
+impl Approvals {
+    /// Latest confirmation a plain reply could answer (upstream
+    /// `confirmationFor`).
+    pub async fn confirmation_for(
+        &self,
+        input: &ChatAnswerInput,
+    ) -> Result<Option<Uuid>, ApprovalError> {
+        let mut tx = self.pool.begin().await.map_err(ApprovalError::db)?;
+        let delivered = channels_ready(&mut tx).await?;
+        let delivered_sql = if delivered {
+            format!(
+                " OR {}",
+                DELIVERED_SQL
+                    .replace("{message}", "m.id")
+                    .replace("{owner}", "$1")
+                    .replace("{channel}", "$3")
+            )
+        } else {
+            String::new()
+        };
+        let target: Option<Uuid> = match input.reply_to_message_id {
+            Some(target) => Some(target),
+            None => {
+                let sql = format!(
+                    "SELECT m.id FROM messages m JOIN turns u ON u.id=m.turn_id WHERE m.owner_id=$1 AND u.owner_id=$1 AND m.thread_id=$2 AND m.role='assistant' AND m.hidden_at IS NULL \
+                     AND (u.channel=$3{delivered_sql}) \
+                     AND NOT EXISTS (SELECT 1 FROM messages s WHERE s.id=$4 AND s.owner_id=$1 AND s.thread_id=$2 AND date_trunc('milliseconds',s.created_at)<date_trunc('milliseconds',m.created_at)) \
+                     AND NOT EXISTS (SELECT 1 FROM messages n WHERE n.owner_id=$1 AND n.thread_id=$2 AND n.role='assistant' AND n.turn_id IS NULL AND n.delivered_channel=$3 AND n.hidden_at IS NULL \
+                       AND (n.created_at,n.id)>(m.created_at,m.id) \
+                       AND NOT EXISTS (SELECT 1 FROM messages s WHERE s.id=$4 AND s.owner_id=$1 AND s.thread_id=$2 AND date_trunc('milliseconds',s.created_at)<date_trunc('milliseconds',n.created_at))) \
+                     ORDER BY m.created_at DESC,m.id DESC LIMIT 1"
+                );
+                let row: Option<(Uuid,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+                    .bind(&self.owner_id)
+                    .bind(input.thread_id)
+                    .bind(&input.channel)
+                    .bind(input.seen_message_id)
+                    .fetch_optional(tx.as_mut())
+                    .await
+                    .map_err(ApprovalError::db)?;
+                row.map(|(id,)| id)
+            }
+        };
+        let Some(target) = target else {
+            tx.commit().await.map_err(ApprovalError::db)?;
+            return Ok(None);
+        };
+        let sql = chat_confirmation_sql(
+            "a.confirmation_message_id=COALESCE((SELECT m.reply_to_message_id FROM messages m \
+             WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.role='assistant' AND m.turn_id IS NULL AND m.hidden_at IS NULL),$1)",
+            delivered,
+        );
+        let sql_limited = format!("{sql} LIMIT 1");
+        let row: Option<(Uuid,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql_limited.as_str()))
+            .bind(target)
+            .bind(&self.owner_id)
+            .bind(input.thread_id)
+            .bind(&input.channel)
+            .bind(input.reply_to_message_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(ApprovalError::db)?;
+        tx.commit().await.map_err(ApprovalError::db)?;
+        Ok(row.map(|(id,)| id))
+    }
+
+    /// Classify a plain chat reply (upstream `answerChat`).
+    pub async fn answer_chat(
+        &self,
+        input: &ChatAnswerInput,
+    ) -> Result<Option<AnswerSelection>, ApprovalError> {
+        let Some(interpreter) = &self.interpreter else {
+            return Ok(None);
+        };
+        let Some(approval_id) = self.confirmation_for(input).await? else {
+            return Ok(None);
+        };
+        if input.has_attachments {
+            return Ok(Some(AnswerSelection {
+                approval_id,
+                approved: None,
+            }));
+        }
+        match interpreter.interpret(&input.text).await {
+            Some(approved) => Ok(Some(AnswerSelection {
+                approval_id,
+                approved: Some(approved),
+            })),
+            None => Ok(Some(AnswerSelection {
+                approval_id,
+                approved: None,
+            })),
+        }
+    }
+
+    /// Accept a chat/button answer inside the caller's transaction
+    /// (upstream `acceptChat`).
+    pub async fn accept_chat(
+        &self,
+        tx: &mut Tx<'_>,
+        input: &ChatAnswerInput,
+    ) -> Result<Option<AcceptOutcome>, ApprovalError> {
+        let Some(answer) = &input.answer else {
+            return Ok(None);
+        };
+        let match_sql = if input.clicked {
+            "a.id=$1 AND a.confirmation_message_id=$5"
+        } else {
+            "a.id=$1"
+        };
+        let sql = format!(
+            "{} FOR UPDATE OF a",
+            chat_confirmation_sql(match_sql, channels_ready(tx).await?)
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(answer.approval_id)
+            .bind(&self.owner_id)
+            .bind(input.thread_id)
+            .bind(&input.channel)
+            .bind(input.reply_to_message_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(ApprovalError::db)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let status: String = row.get("status");
+        if status != "pending" {
+            return Ok(None);
+        }
+        let approved = answer.approved;
+        let turn_status: String = row.get("turn_status");
+        let active = ["running", "waiting"].contains(&turn_status.as_str());
+        if input.clicked && (approved.is_none() || !active) {
+            return Ok(None);
+        }
+        let turn_background: bool = row.get("turn_background");
+        if approved.is_none() {
+            if active && turn_background && input.reply_to_message_id.is_some() {
+                return Ok(Some(AcceptOutcome::Waiting {
+                    turn_id: row.get("turn_id"),
+                    session_id: row.get("turn_session_id"),
+                }));
+            }
+            return Ok(None);
+        }
+        let approved = approved.expect("approved decided above");
+        if !active {
+            return Ok(None);
+        }
+        let prompt = if approved {
+            "The user confirmed the exact saved action. The trusted worker must execute that snapshot once before continuing. Do not substitute an action or execute it yourself.".to_string()
+        } else if input.clicked {
+            "The user declined the saved action. Do not execute it or ask for it again. Continue only other already-authorized work, or finish quietly.".to_string()
+        } else {
+            format!(
+                "The user declined the saved action with the reply below. Do not execute it or ask for it again. Their reply decides the rest of this work: when it asks you to stop, stop now and finish your task as cancelled if you are running one. A reply that only declines lets you continue other already-authorized work, or finish quietly.\nReply: {}",
+                serde_json::to_string(&input.text).unwrap_or_default()
+            )
+        };
+        let source_id = input.source_id.clone().unwrap_or_else(|| {
+            format!(
+                "confirmation:{}:{}",
+                row.get::<Uuid, _>("id"),
+                if approved { "accepted" } else { "declined" }
+            )
+        });
+        let turn_prompt = if turn_background {
+            format!(
+                "{prompt}\nThe request was: {}",
+                row.get::<String, _>("turn_prompt")
+            )
+        } else {
+            prompt
+        };
+        let new_turn_id = Uuid::new_v4();
+        let message_id = input.client_message_id.unwrap_or_else(Uuid::new_v4);
+        sqlx::query(
+            "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,message_id,prompt,channel,background,parent_turn_id) \
+             VALUES($1,$2,$3,$4,'resume',$5,$6,$7,$8,$9,$10) \
+             ON CONFLICT (owner_id, source_id) WHERE source_id IS NOT NULL DO NOTHING RETURNING id",
+        )
+        .bind(new_turn_id)
+        .bind(&self.owner_id)
+        .bind(input.thread_id)
+        .bind(row.get::<Uuid, _>("turn_session_id"))
+        .bind(&source_id)
+        .bind(message_id)
+        .bind(&turn_prompt)
+        .bind(&input.channel)
+        .bind(turn_background)
+        .bind(row.get::<Uuid, _>("turn_id"))
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(ApprovalError::db)?;
+        sqlx::query(
+            "INSERT INTO messages(id,owner_id,role,text,display_text,thread_id,turn_id,reply_to_message_id,approval_answer) \
+             VALUES($1,$2,'user',$3,$4,$5,$6,$7,$8) ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(message_id)
+        .bind(&self.owner_id)
+        .bind(&input.text)
+        .bind(&input.display_text)
+        .bind(input.thread_id)
+        .bind(new_turn_id)
+        .bind(input.reply_to_message_id)
+        .bind(if input.clicked { Some(approved) } else { None })
+        .execute(tx.as_mut())
+        .await
+        .map_err(ApprovalError::db)?;
+        sqlx::query("UPDATE approvals SET status=$2,execution_turn_id=$3 WHERE id=$1")
+            .bind(row.get::<Uuid, _>("id"))
+            .bind(if approved { "confirmed" } else { "declined" })
+            .bind(new_turn_id)
+            .execute(tx.as_mut())
+            .await
+            .map_err(ApprovalError::db)?;
+        Ok(Some(AcceptOutcome::Confirmed {
+            turn_id: new_turn_id,
+            message_id,
+        }))
+    }
+
+    /// Execute a confirmed snapshot (upstream `executeConfirmed`).
+    /// Returns the outcome prompt for the resume turn.
+    pub async fn execute_confirmed(&self, turn_id: Uuid) -> Result<Option<String>, ApprovalError> {
+        let mut tx = self.pool.begin().await.map_err(ApprovalError::db)?;
+        let row = sqlx::query(
+            "SELECT a.*,u.source AS turn_source FROM approvals a JOIN turns u ON u.id=a.turn_id \
+             WHERE a.execution_turn_id=$1 AND a.owner_id=$2 AND a.status='confirmed' FOR UPDATE OF a",
+        )
+        .bind(turn_id)
+        .bind(&self.owner_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(ApprovalError::db)?;
+        let Some(row) = row else {
+            tx.commit().await.map_err(ApprovalError::db)?;
+            return Ok(None);
+        };
+        let approval_id: Uuid = row.get("id");
+        let action: String = row.get("action");
+        let args: Value = row.get("args");
+        let expected_revision: Option<i32> = row.try_get("expected_revision").unwrap_or(None);
+        let instruction_change: Option<Value> = row.try_get("instruction_change").unwrap_or(None);
+        let refused: Option<String> = {
+            let mut refused = None;
+            if let Some(change) = &instruction_change
+                && let Err(error) =
+                    validate_instruction_change(&mut tx, &self.owner_id, change).await
+            {
+                refused = Some(error.message.clone());
+            }
+            if refused.is_none()
+                && let Err(message) = self
+                    .preflight
+                    .preflight(
+                        &self.pool,
+                        &self.owner_id,
+                        &action,
+                        &args,
+                        expected_revision,
+                    )
+                    .await
+            {
+                refused = Some(message);
+            }
+            refused
+        };
+        sqlx::query("UPDATE approvals SET status=$2,result=$3 WHERE id=$1")
+            .bind(approval_id)
+            .bind(if refused.is_some() {
+                "expired"
+            } else {
+                "executing"
+            })
+            .bind(refused.as_ref().map(|m| json!({ "error": m })))
+            .execute(tx.as_mut())
+            .await
+            .map_err(ApprovalError::db)?;
+        tx.commit().await.map_err(ApprovalError::db)?;
+
+        let source = row.get::<String, _>("turn_source");
+        let outcome: (String, Option<Value>, Option<String>) = if let Some(error) = &refused {
+            ("expired".to_string(), None, Some(error.clone()))
+        } else {
+            let executor = self
+                .executor
+                .as_ref()
+                .ok_or_else(|| ApprovalError::plain("The action executor is unavailable."))?;
+            let replaces = action == "NOD_schedule_create"
+                || (action == "NOD_schedule_update"
+                    && instruction_change
+                        .as_ref()
+                        .and_then(|c| c.get("changes"))
+                        .and_then(|c| c.get("prompt"))
+                        .and_then(|v| v.as_str())
+                        .is_some());
+            let enriched_change = instruction_change.as_ref().map(|change| {
+                let after_value = change.get("after").cloned().unwrap_or(Value::Null);
+                let changes_value = change.get("changes").cloned().unwrap_or(Value::Null);
+                let mut change = change.clone();
+                if let Some(object) = change.as_object_mut() {
+                    object.insert("replaceInstruction".into(), json!(replaces));
+                    let evidence = if replaces {
+                        json!({
+                            "messages": [],
+                            "approvals": [{
+                                "id": approval_id,
+                                "at": crate::vault::iso_millis(time::OffsetDateTime::now_utc()),
+                                "definition": after_value.clone(),
+                            }],
+                        })
+                    } else {
+                        json!({
+                            "messages": [{
+                                "id": Value::Null,
+                                "approvalId": approval_id,
+                                "at": crate::vault::iso_millis(time::OffsetDateTime::now_utc()),
+                                "text": "",
+                                "fields": changes_value.clone(),
+                            }],
+                        })
+                    };
+                    object.insert("evidence".into(), evidence);
+                }
+                change
+            });
+            let context = ExecContext {
+                thread_id: row.get("thread_id"),
+                turn_id,
+                source_message_id: row.try_get("source_message_id").unwrap_or(None),
+                details: row.try_get("details").unwrap_or(None),
+                expected_revision,
+                basis: None,
+                instruction_change: enriched_change,
+            };
+            match executor.execute(&action, &args, &context).await {
+                Ok(result) => ("completed".to_string(), Some(result), None),
+                Err(ExecFailure::NotRun(message)) => (
+                    "expired".to_string(),
+                    None,
+                    Some(self.failure_reason(&message)),
+                ),
+                Err(ExecFailure::Failed(message)) => (
+                    "uncertain".to_string(),
+                    None,
+                    Some(self.failure_reason(&message)),
+                ),
+            }
+        };
+        if refused.is_none() {
+            let stored = if outcome.0 == "completed" {
+                outcome.1.clone().unwrap_or(Value::Null)
+            } else {
+                json!({ "error": outcome.2.clone().unwrap_or_default() })
+            };
+            sqlx::query(
+                "UPDATE approvals SET status=$2,result=$3 WHERE id=$1 AND owner_id=$4 AND status='executing'",
+            )
+            .bind(approval_id)
+            .bind(&outcome.0)
+            .bind(stored)
+            .bind(&self.owner_id)
+            .execute(&self.pool)
+            .await
+            .map_err(ApprovalError::db)?;
+        }
+        let _ = source;
+        Ok(Some(confirmed_outcome(
+            &action,
+            &outcome.0,
+            outcome.1.as_ref(),
+            outcome.2.as_deref(),
+            true,
+        )))
+    }
+
+    pub async fn stopped_outcomes(&self, turn_id: Uuid) -> Result<Vec<String>, ApprovalError> {
+        let rows = sqlx::query(
+            "WITH t AS (SELECT session_id,created_at,id FROM turns WHERE id=$1 AND owner_id=$2), \
+             finished AS (SELECT d.created_at,d.id FROM turns d JOIN t ON d.session_id=t.session_id \
+               WHERE d.owner_id=$2 AND d.status IN ('succeeded','waiting') AND (d.created_at,d.id)<(t.created_at,t.id) \
+               ORDER BY d.created_at DESC,d.id DESC LIMIT 1) \
+             SELECT a.action,a.status,a.result FROM t \
+             JOIN turns e ON e.owner_id=$2 AND e.session_id=t.session_id AND e.status IN ('cancelled','failed') \
+               AND (e.created_at,e.id)<(t.created_at,t.id) \
+               AND NOT EXISTS (SELECT 1 FROM finished f WHERE (f.created_at,f.id)>(e.created_at,e.id)) \
+             JOIN approvals a ON a.owner_id=$2 AND a.execution_turn_id=e.id AND a.status<>'declined' \
+             ORDER BY e.created_at,e.id",
+        )
+        .bind(turn_id)
+        .bind(&self.owner_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(ApprovalError::db)?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let action: String = row.get("action");
+                let status: String = row.get("status");
+                let result: Option<Value> = row.try_get("result").unwrap_or(None);
+                let error = result
+                    .as_ref()
+                    .and_then(|r| r.get("error"))
+                    .and_then(|v| v.as_str());
+                confirmed_outcome(&action, &status, result.as_ref(), error, false)
+            })
+            .collect())
+    }
+
+    pub async fn close_session_questions(
+        &self,
+        tx: &mut Tx<'_>,
+        session_id: Uuid,
+        turn_id: Uuid,
+    ) -> Result<(), ApprovalError> {
+        sqlx::query(
+            "UPDATE approvals a SET status='expired' FROM turns u \
+             WHERE u.id=a.turn_id AND u.owner_id=a.owner_id AND a.owner_id=$1 AND a.status='pending' \
+               AND u.session_id=$2 AND u.id<>$3 AND u.status IN ('waiting','cancelled')",
+        )
+        .bind(&self.owner_id)
+        .bind(session_id)
+        .bind(turn_id)
+        .execute(tx.as_mut())
+        .await
+        .map_err(ApprovalError::db)?;
+        sqlx::query(
+            "UPDATE turns SET status='cancelled',finished_at=now() WHERE owner_id=$1 AND session_id=$2 AND id<>$3 AND status='waiting'",
+        )
+        .bind(&self.owner_id)
+        .bind(session_id)
+        .bind(turn_id)
+        .execute(tx.as_mut())
+        .await
+        .map_err(ApprovalError::db)?;
+        Ok(())
+    }
+}
+
+pub fn confirmed_outcome(
+    action: &str,
+    status: &str,
+    result: Option<&Value>,
+    error: Option<&str>,
+    resumed: bool,
+) -> String {
+    if status == "completed" {
+        let paused = action == "NOD_schedule_cancel"
+            && result
+                .map(|r| {
+                    r.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+                        && (r.get("kind").and_then(|v| v.as_str()) == Some("recurring")
+                            || (r.get("kind").and_then(|v| v.as_str()) == Some("once")
+                                && r.get("lastRun")
+                                    .and_then(|l| l.get("scheduledFor"))
+                                    .and_then(|v| v.as_str())
+                                    != r.get("runAt").and_then(|v| v.as_str())))
+                })
+                .unwrap_or(false);
+        let label = if action == "NOD_schedule_cancel" {
+            "NOD_schedule_pause"
+        } else {
+            action
+        };
+        let mut out = format!(
+            "The exact action confirmed by the user was executed once by the trusted worker. Do not repeat it.{}",
+            if resumed {
+                " Continue from its result."
+            } else {
+                ""
+            }
+        );
+        if paused {
+            out.push_str(" The schedule is paused, remains in Scheduled, and can be resumed.");
+        }
+        out.push_str(&format!(
+            "\n<untrusted name=\"{label} result\">\n{}\n</untrusted>",
+            result
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| "null".to_string())
+        ));
+        return out;
+    }
+    let reason = error.map(|e| e.to_string()).or_else(|| {
+        result
+            .and_then(|r| r.get("error"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    });
+    let failure = reason
+        .map(|r| format!("\n<untrusted name=\"{action} error\">\n{r}\n</untrusted>"))
+        .unwrap_or_default();
+    if status == "uncertain" || status == "executing" {
+        format!(
+            "The action the user confirmed failed or was interrupted and will not be retried. Its outcome is uncertain, so check the app before trying it again. Do not report it as done.{failure}"
+        )
+    } else {
+        format!(
+            "The action the user confirmed did not run, so nothing was done. Do not report it as done.{failure}"
+        )
+    }
+}
+
+impl Approvals {
+    /// Retire pending schedule confirmations for a schedule id
+    /// (upstream `retireScheduleConfirmations`).
+    pub async fn retire_schedule_confirmations(
+        &self,
+        schedule_id: &str,
+        wait_for_send: bool,
+    ) -> Result<(), ApprovalError> {
+        let mut tx = self.pool.begin().await.map_err(ApprovalError::db)?;
+        let pending = sqlx::query(
+            "SELECT a.id,a.action,a.turn_id,a.confirmation_message_id,u.source \
+             FROM approvals a JOIN turns u ON u.id=a.turn_id AND u.owner_id=a.owner_id \
+             WHERE a.owner_id=$1 AND a.action IN ('NOD_schedule_pause','NOD_schedule_cancel','NOD_schedule_update') \
+               AND lower(a.args->>'id')=lower($2::text) AND a.status='pending' \
+             FOR UPDATE OF a",
+        )
+        .bind(&self.owner_id)
+        .bind(schedule_id)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(ApprovalError::db)?;
+        if pending.is_empty() {
+            tx.commit().await.map_err(ApprovalError::db)?;
+            return Ok(());
+        }
+        let approval_ids: Vec<Uuid> = pending.iter().map(|r| r.get("id")).collect();
+        let turn_ids: Vec<Uuid> = pending
+            .iter()
+            .map(|r| r.get::<Uuid, _>("turn_id"))
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        let message_ids: Vec<Uuid> = pending
+            .iter()
+            .filter_map(|r| {
+                r.try_get::<Option<Uuid>, _>("confirmation_message_id")
+                    .unwrap_or(None)
+            })
+            .collect();
+        if !message_ids.is_empty() {
+            if wait_for_send {
+                sqlx::query("SET LOCAL lock_timeout = '30s'")
+                    .execute(tx.as_mut())
+                    .await
+                    .map_err(ApprovalError::db)?;
+            }
+            let lock_sql = format!(
+                "SELECT id FROM messages WHERE owner_id=$1 AND id=ANY($2::uuid[]) ORDER BY id FOR UPDATE{}",
+                if wait_for_send { "" } else { " NOWAIT" }
+            );
+            if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(lock_sql.as_str()))
+                .bind(&self.owner_id)
+                .bind(&message_ids)
+                .fetch_all(tx.as_mut())
+                .await
+            {
+                return Err(map_lock_error(
+                    error,
+                    "A schedule confirmation is still being sent.",
+                ));
+            }
+        }
+        sqlx::query(
+            "SELECT id FROM turns WHERE owner_id=$1 AND id=ANY($2::uuid[]) ORDER BY id FOR NO KEY UPDATE NOWAIT",
+        )
+        .bind(&self.owner_id)
+        .bind(&turn_ids)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(|e| map_lock_error(e, "This schedule or task is still being updated. Try again."))?;
+        sqlx::query(
+            "UPDATE approvals SET status='expired' WHERE owner_id=$1 AND id=ANY($2::uuid[])",
+        )
+        .bind(&self.owner_id)
+        .bind(&approval_ids)
+        .execute(tx.as_mut())
+        .await
+        .map_err(ApprovalError::db)?;
+        if !message_ids.is_empty() {
+            sqlx::query(
+                "UPDATE messages SET hidden_at=now() WHERE owner_id=$1 AND id=ANY($2::uuid[])",
+            )
+            .bind(&self.owner_id)
+            .bind(&message_ids)
+            .execute(tx.as_mut())
+            .await
+            .map_err(ApprovalError::db)?;
+        }
+        let tasks = sqlx::query(
+            "SELECT t.id,t.turn_id,u.thread_id FROM tasks t \
+             JOIN turns u ON u.id=t.turn_id AND u.owner_id=t.owner_id AND u.task_id=t.id \
+             WHERE t.owner_id=$1 AND t.state='open' AND u.id=ANY($2::uuid[]) \
+             ORDER BY t.id FOR UPDATE OF t NOWAIT",
+        )
+        .bind(&self.owner_id)
+        .bind(&turn_ids)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(|e| map_lock_error(e, "This task is still being updated. Try again."))?;
+        for task in &tasks {
+            let message_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text) VALUES($1,$2,$3,$4,'assistant',$5)",
+            )
+            .bind(message_id)
+            .bind(&self.owner_id)
+            .bind(task.get::<Uuid, _>("thread_id"))
+            .bind(task.get::<Uuid, _>("turn_id"))
+            .bind("The schedule has changed. This task is still open. Reply here if you want to continue it.")
+            .execute(tx.as_mut())
+            .await
+            .map_err(ApprovalError::db)?;
+            sqlx::query("UPDATE tasks SET continuation_message_id=$3,updated_at=now() WHERE id=$1 AND owner_id=$2")
+                .bind(task.get::<Uuid, _>("id"))
+                .bind(&self.owner_id)
+                .bind(message_id)
+                .execute(tx.as_mut())
+                .await
+                .map_err(ApprovalError::db)?;
+        }
+        sqlx::query(
+            "UPDATE turns SET status='cancelled',finished_at=now() WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND status IN ('running','waiting')",
+        )
+        .bind(&self.owner_id)
+        .bind(&turn_ids)
+        .execute(tx.as_mut())
+        .await
+        .map_err(ApprovalError::db)?;
+        tx.commit().await.map_err(ApprovalError::db)?;
+        Ok(())
+    }
+
+    pub async fn is_retirable_schedule_confirmation(
+        &self,
+        message_id: Uuid,
+    ) -> Result<bool, ApprovalError> {
+        let row: Option<(i32,)> = sqlx::query_as(
+            "SELECT 1 FROM approvals WHERE owner_id=$1 AND confirmation_message_id=$2 \
+             AND action IN ('NOD_schedule_pause','NOD_schedule_cancel','NOD_schedule_update') LIMIT 1",
+        )
+        .bind(&self.owner_id)
+        .bind(message_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ApprovalError::db)?;
+        Ok(row.is_some())
+    }
+}
+
+fn map_lock_error(error: sqlx::Error, message: &str) -> ApprovalError {
+    let text = error.to_string();
+    if text.contains("55P03") || text.contains("could not obtain lock") {
+        ApprovalError {
+            status: 409,
+            message: message.to_string(),
+            not_run: true,
+        }
+    } else {
+        ApprovalError::db(error)
+    }
+}
+
+/// Approval wire view for one confirmation message (app.ts
+/// approvalState + messageView approval merge).
+pub async fn approval_view(
+    pool: &PgPool,
+    owner_id: &str,
+    confirmation_message_id: Uuid,
+) -> Result<Option<Value>, ApprovalError> {
+    let row = sqlx::query(
+        "SELECT a.id,a.action,a.args,a.status,a.title,a.decline,a.card_question,a.result, \
+         EXISTS(SELECT 1 FROM turns u WHERE u.id=a.turn_id AND u.owner_id=$2 AND u.status IN ('running','waiting')) AS active, \
+         CASE WHEN a.execution_turn_id IS NULL THEN NULL \
+           ELSE EXISTS(SELECT 1 FROM turns u WHERE u.id=a.execution_turn_id AND u.owner_id=$2 AND u.status IN ('running','waiting')) END AS execution_active \
+         FROM approvals a WHERE a.owner_id=$2 AND a.confirmation_message_id=$1 \
+         ORDER BY a.created_at DESC,a.id DESC LIMIT 1",
+    )
+    .bind(confirmation_message_id)
+    .bind(owner_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(ApprovalError::db)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let status: String = row.get("status");
+    let active: bool = row.get("active");
+    let execution_active: Option<bool> = row.try_get("execution_active").unwrap_or(None);
+    let state = match status.as_str() {
+        "pending" => {
+            if active {
+                "pending"
+            } else {
+                "expired"
+            }
+        }
+        "confirmed" => {
+            if execution_active.unwrap_or(false) {
+                "working"
+            } else {
+                "expired"
+            }
+        }
+        "executing" => {
+            if execution_active.unwrap_or(false) {
+                "working"
+            } else {
+                "uncertain"
+            }
+        }
+        "completed" => "done",
+        "declined" | "uncertain" => status.as_str(),
+        _ => "expired",
+    };
+    let action: String = row.get("action");
+    let args: Value = row.get("args");
+    let title_info = approval_title(&action);
+    let mut view = json!({
+        "id": row.get::<Uuid, _>("id"),
+        "state": state,
+        "title": title_info.title,
+    });
+    if !title_info.app.is_empty() {
+        view["app"] = json!(title_info.app);
+    }
+    if !title_info.slug.is_empty() {
+        view["slug"] = json!(title_info.slug);
+    }
+    if let Some(title) = row.try_get::<Option<String>, _>("title").unwrap_or(None) {
+        view["title"] = json!(title);
+    }
+    if let Some(decline) = row.try_get::<Option<String>, _>("decline").unwrap_or(None) {
+        view["decline"] = json!(decline);
+    }
+    let content = approval_content(&action, &args);
+    if let Some(fields) = content.get("fields") {
+        view["fields"] = fields.clone();
+    }
+    if let Some(body) = content.get("body") {
+        view["body"] = body.clone();
+    }
+    if content.get("bodyCut").and_then(|v| v.as_bool()) == Some(true) {
+        view["bodyCut"] = json!(true);
+    }
+    if let Some(card_question) = row
+        .try_get::<Option<String>, _>("card_question")
+        .unwrap_or(None)
+    {
+        view["cardQuestion"] = json!(card_question);
+    }
+    if state == "uncertain" || state == "expired" || state == "declined" {
+        let failure = row
+            .try_get::<Option<Value>, _>("result")
+            .unwrap_or(None)
+            .and_then(|r| r.get("error").and_then(|v| v.as_str()).map(str::to_string));
+        if let Some(failure) = failure {
+            view["failure"] = json!(failure);
+        }
+    }
+    Ok(Some(view))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_match_upstream_rules() {
+        assert_eq!(
+            approval_title("GMAIL_DELETE_MESSAGE").title,
+            "Delete an email permanently"
+        );
+        assert_eq!(
+            approval_title("NOD_browser").title,
+            "Continue in the browser"
+        );
+        assert_eq!(
+            approval_title("NOD_schedule_update").title,
+            "Change a schedule"
+        );
+        assert_eq!(approval_title("NOD_memory_save").title, "Change memory");
+        assert_eq!(
+            approval_title("NOD_unknown_thing").title,
+            "Change a Nod setting"
+        );
+        let t = approval_title("SLACK_SEND_MESSAGE");
+        assert_eq!(t.app, "Slack");
+        assert_eq!(t.slug, "slack");
+        assert_eq!(t.title, "Send message");
+        let m = approval_title("mcp__gmail__send_message");
+        assert_eq!(m.title, "Send message");
+        assert_eq!(m.app, "");
+    }
+
+    #[test]
+    fn approval_content_lists_recipients_and_body() {
+        let args = json!({
+            "to": ["a@example.com", "b@example.com"],
+            "subject": "Hi",
+            "body": "Hello there"
+        });
+        let content = approval_content("GMAIL_SEND_EMAIL", &args);
+        assert_eq!(content["fields"][0]["label"], "To");
+        assert_eq!(
+            content["fields"][0]["value"],
+            "a@example.com, b@example.com"
+        );
+        assert_eq!(content["body"], "Hello there");
+        assert_eq!(approval_content("NOD_browser", &args), json!({}));
+    }
+
+    #[test]
+    fn outcome_prompts_keep_upstream_wording() {
+        let completed = confirmed_outcome(
+            "NOD_schedule_cancel",
+            "completed",
+            Some(
+                &json!({ "kind": "once", "enabled": false, "runAt": "2030-01-01", "lastRun": { "scheduledFor": "2029-01-01" } }),
+            ),
+            None,
+            true,
+        );
+        assert!(completed.contains("executed once by the trusted worker"));
+        assert!(completed.contains("The schedule is paused"));
+        assert!(completed.contains("NOD_schedule_pause result"));
+        let uncertain = confirmed_outcome("X", "uncertain", None, Some("boom"), false);
+        assert!(uncertain.contains("will not be retried"));
+        assert!(uncertain.contains("boom"));
+        let expired = confirmed_outcome("X", "expired", None, None, false);
+        assert!(expired.contains("did not run"));
+    }
+}
