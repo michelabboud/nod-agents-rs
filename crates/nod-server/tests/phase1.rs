@@ -617,3 +617,248 @@ async fn http_artifacts_flow() {
 
     let _ = std::fs::remove_dir_all(&data_root);
 }
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn http_vault_flow() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use tower::ServiceExt;
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    let owner = format!("vault-test-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .expect("initialize schema");
+
+    let mut state = nod_server::AppState::new(
+        Some(pool.clone()),
+        nod_shared::Configuration::default(),
+        std::path::PathBuf::from("dist/web"),
+    );
+    state.owner_id.clone_from(&owner);
+    state.vault_keys = Some(std::sync::Arc::new(
+        nod_server::vault::CheckedKeyStore::new(
+            std::sync::Arc::new(nod_server::vault::EnvKeyStore {
+                value: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_string()),
+            }),
+            pool.clone(),
+            owner.clone(),
+        ),
+    ));
+    let app = nod_server::router(state);
+
+    async fn call(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let request = builder
+            .body(Body::from(body.unwrap_or_default().to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    // Incomplete domain is a 400 with the upstream message.
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/vault",
+        Some(r#"{"label":"Bank","origin":"https://bank","username":"a@b.com","password":"pw"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"],
+        "The website domain is incomplete. Enter the full domain, such as example.com."
+    );
+
+    // Create a login; list shows decrypted username + identifier label.
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/vault",
+        Some(r#"{"label":"Bank","origin":"https://bank.example.com","username":"a@b.com","password":"pw-123"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create: {created}");
+    let login_id = created["id"].as_str().expect("login id").to_string();
+    assert_eq!(created["usernameHint"], "a@…");
+    assert_eq!(created["identifierLabel"], "Email");
+    assert_eq!(created["origin"], "https://bank.example.com");
+
+    // Dedupe: same origin+username with a new password updates in place.
+    let (status, updated) = call(
+        &app,
+        Method::POST,
+        "/api/vault",
+        Some(r#"{"label":"Bank","origin":"https://bank.example.com","username":"a@b.com","password":"pw-456"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["id"], login_id);
+
+    let (status, list) = call(&app, Method::GET, "/api/vault", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let logins: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "login")
+        .collect();
+    assert_eq!(logins.len(), 1);
+    assert_eq!(logins[0]["username"], "a@b.com");
+
+    // Details reveal username, password endpoint reveals the new password.
+    let (status, details) = call(
+        &app,
+        Method::POST,
+        &format!("/api/vault/{login_id}/details"),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(details["hasPassword"], true);
+    assert_eq!(details["hasAuthenticator"], false);
+
+    let (status, password) = call(
+        &app,
+        Method::POST,
+        &format!("/api/vault/{login_id}/password"),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(password["password"], "pw-456");
+
+    // Card save + reveal; bad Luhn is a 400.
+    let (status, bad) = call(
+        &app,
+        Method::POST,
+        "/api/vault",
+        Some(r#"{"kind":"card","label":"Visa","cardholder":"A Owner","expiryMonth":12,"expiryYear":2030,"cardNumber":"4111111111111112"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad["error"],
+        "The card number is not valid. Check that all digits match your card."
+    );
+
+    let (status, card) = call(
+        &app,
+        Method::POST,
+        "/api/vault",
+        Some(r#"{"kind":"card","label":"Visa","cardholder":"A Owner","expiryMonth":12,"expiryYear":2030,"cardNumber":"4111 1111 1111 1111"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "card: {card}");
+    let card_id = card["id"].as_str().expect("card id").to_string();
+    assert_eq!(card["brand"], "Visa");
+    assert_eq!(card["last4"], "1111");
+
+    let (status, number) = call(
+        &app,
+        Method::POST,
+        &format!("/api/vault/{card_id}/card-number"),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(number["cardNumber"], "4111111111111111");
+
+    // Import: one new, one duplicate, one invalid row.
+    let (status, imported) = call(
+        &app,
+        Method::POST,
+        "/api/vault/import",
+        Some(
+            r#"{"logins":[
+                {"label":"Mail","origin":"https://mail.example.com","username":"a@b.com","password":"x"},
+                {"label":"Mail","origin":"https://mail.example.com","username":"a@b.com","password":"x"},
+                {"label":"Bad","origin":"https://nodomain","username":"u","password":"p"}
+            ]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "import: {imported}");
+    assert_eq!(imported["imported"], 1);
+    assert_eq!(imported["existing"], 1);
+    assert_eq!(imported["skipped"], 1);
+
+    // Unknown icon provider: 404 upstream shape.
+    let (status, icon) = call(
+        &app,
+        Method::GET,
+        &format!("/api/vault/{login_id}/icon"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(icon["error"], "The website icon is unavailable.");
+
+    // PATCH updates the password in place.
+    let (status, patched) = call(
+        &app,
+        Method::PATCH,
+        &format!("/api/vault/{login_id}"),
+        Some(r#"{"label":"Bank","username":"a@b.com","password":"pw-789"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "patch: {patched}");
+    let (status, password) = call(
+        &app,
+        Method::POST,
+        &format!("/api/vault/{login_id}/password"),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(password["password"], "pw-789");
+
+    // Delete removes the login; details then 404s.
+    let (status, deleted) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/vault/{login_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(deleted["ok"], true);
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("/api/vault/{login_id}/details"),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Oversize body on create is the upstream 413 message.
+    let big = format!(
+        "{{\"label\":\"{}\",\"origin\":\"https://bank.example.com\",\"username\":\"u\",\"password\":\"p\"}}",
+        "x".repeat(20_000)
+    );
+    let (status, too_big) = call(&app, Method::POST, "/api/vault", Some(&big)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        too_big["error"],
+        "This is too large. Import fewer logins at a time."
+    );
+    let _ = header::CONTENT_TYPE;
+}

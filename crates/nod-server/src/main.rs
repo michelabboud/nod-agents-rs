@@ -1,8 +1,6 @@
 //! `nod-server` binary entry point (port of `src/server/index.ts`).
 
 use anyhow::Context;
-use nod_ports::CredentialKeyStore;
-use nod_providers::EnvironmentKeyStore;
 use nod_server::{AppState, Config};
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
@@ -27,15 +25,27 @@ async fn run() -> anyhow::Result<()> {
     let config = Config::from_env().context("load server configuration")?;
 
     // Select the credential key store in the composition root only,
-    // mirroring upstream provider selection. Phase 0 wires the
-    // environment store; Vault itself lands in Phase 2.
-    let key_store = EnvironmentKeyStore::new("environment", config.vault_key_env.as_deref());
-    if key_store.configured() {
-        tracing::info!(store = key_store.id(), "credential key store configured");
+    // mirroring upstream composition.ts: env NOD_VAULT_KEY wins, then
+    // desktop (empty env store; the desktop shell injects the key),
+    // then the platform store (Linux filesystem here; macOS Keychain
+    // arrives with the desktop port in Phase 5).
+    let has_env_key = config
+        .vault_key_env
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty());
+    let key_store_id = if has_env_key || config.desktop {
+        "environment"
+    } else if cfg!(target_os = "linux") {
+        "filesystem"
+    } else {
+        "environment"
+    };
+    if has_env_key {
+        tracing::info!(store = key_store_id, "credential key store configured");
     } else {
         tracing::warn!(
-            store = key_store.id(),
-            "no vault key configured (NOD_VAULT_KEY unset); vault stays unavailable until Phase 2 wiring"
+            store = key_store_id,
+            "no NOD_VAULT_KEY configured; vault key comes from the platform store"
         );
     }
 
@@ -79,6 +89,29 @@ async fn run() -> anyhow::Result<()> {
     );
     state.owner_id.clone_from(&config.owner_id);
     state.data_root.clone_from(&config.data_root);
+    if let Some(pool) = &pool {
+        let inner: std::sync::Arc<dyn nod_ports::CredentialKeyStore> =
+            if has_env_key || config.desktop || !cfg!(target_os = "linux") {
+                std::sync::Arc::new(nod_server::vault::EnvKeyStore {
+                    value: if has_env_key {
+                        config.vault_key_env.clone()
+                    } else {
+                        None
+                    },
+                })
+            } else {
+                let can_create = !nod_server::vault::sealed_data_exists(pool)
+                    .await
+                    .unwrap_or(false);
+                std::sync::Arc::new(nod_server::vault::FileKeyStore::new(
+                    &config.data_root,
+                    can_create,
+                ))
+            };
+        state.vault_keys = Some(std::sync::Arc::new(
+            nod_server::vault::CheckedKeyStore::new(inner, pool.clone(), config.owner_id.clone()),
+        ));
+    }
     state.burst_coalesce_ms = config.burst_coalesce_ms;
     state.privacy_notice.clone_from(&config.privacy_notice);
     state.rate_limit_enabled = !config.disable_rate_limit;

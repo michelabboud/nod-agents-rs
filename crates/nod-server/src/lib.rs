@@ -15,6 +15,7 @@ pub mod db;
 pub mod events;
 pub mod objects;
 pub mod thread;
+pub mod vault;
 
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -58,6 +59,7 @@ pub struct AppState {
     pub rate_limiter: Arc<access::RateLimiter>,
     pub rate_limit_enabled: bool,
     pub data_root: PathBuf,
+    pub vault_keys: Option<Arc<vault::CheckedKeyStore>>,
 }
 
 impl AppState {
@@ -75,6 +77,7 @@ impl AppState {
             rate_limiter: Arc::new(access::RateLimiter::new()),
             rate_limit_enabled: true,
             data_root: PathBuf::from(".local"),
+            vault_keys: None,
         }
     }
 
@@ -432,6 +435,35 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/events", get(events_stream))
         .route("/api/{*path}", get(api_not_found).post(api_not_found))
+        .merge(
+            Router::new()
+                .route(
+                    "/api/vault",
+                    get(vault::list_handler).post(vault::create_handler),
+                )
+                .route(
+                    "/api/vault/import",
+                    axum::routing::post(vault::import_handler),
+                )
+                .route(
+                    "/api/vault/{id}",
+                    axum::routing::patch(vault::update_handler).delete(vault::delete_handler),
+                )
+                .route(
+                    "/api/vault/{id}/details",
+                    axum::routing::post(vault::details_handler),
+                )
+                .route(
+                    "/api/vault/{id}/password",
+                    axum::routing::post(vault::password_handler),
+                )
+                .route(
+                    "/api/vault/{id}/card-number",
+                    axum::routing::post(vault::card_number_handler),
+                )
+                .route("/api/vault/{id}/icon", get(vault::icon_handler))
+                .route_layer(axum::extract::DefaultBodyLimit::disable()),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             access::require_auth,
