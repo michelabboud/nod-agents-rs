@@ -55,15 +55,15 @@ async fn run() -> anyhow::Result<()> {
         }
     };
 
-    let public_host = config.public_url.as_deref().map(|url| {
-        url.split("://")
-            .nth(1)
-            .unwrap_or(url)
-            .split('/')
-            .next()
-            .unwrap_or(url)
-            .to_string()
-    });
+    let public_origin = config
+        .public_url
+        .as_deref()
+        .and_then(nod_server::access::normalize_origin);
+    let hosts = nod_server::access::allowed_hosts(
+        config.port,
+        config.desktop,
+        config.public_url.as_deref(),
+    );
     let access_key = if config.desktop || config.auth_token.is_some() {
         None
     } else {
@@ -80,13 +80,15 @@ async fn run() -> anyhow::Result<()> {
     state.owner_id.clone_from(&config.owner_id);
     state.burst_coalesce_ms = config.burst_coalesce_ms;
     state.privacy_notice.clone_from(&config.privacy_notice);
+    state.rate_limit_enabled = !config.disable_rate_limit;
     state.auth = nod_server::AuthConfig {
         desktop: config.desktop,
         desktop_token: config.desktop_token.clone(),
         auth_token: config.auth_token.clone(),
         access_key: access_key.clone(),
         port: config.port,
-        public_host,
+        hosts,
+        public_origin,
         secure_cookie: config
             .public_url
             .as_deref()
@@ -105,6 +107,15 @@ async fn run() -> anyhow::Result<()> {
             state.events.clone(),
             state.wake.clone(),
             worker_shutdown,
+        ));
+        let sweep_shutdown = shutdown.clone();
+        tokio::spawn(nod_server::thread::run_sweep_loop(
+            pool.clone(),
+            config.owner_id.clone(),
+            config.desktop,
+            state.events.clone(),
+            state.wake.clone(),
+            sweep_shutdown,
         ));
     }
     let app = nod_server::router(state);

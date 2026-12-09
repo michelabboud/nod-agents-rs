@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "nod-ports"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nod-shared",
  "thiserror",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "nod-providers"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nod-ports",
  "nod-shared",
@@ -853,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "nod-runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nod-ports",
  "nod-shared",
@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "nod-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -885,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "nod-shared"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",

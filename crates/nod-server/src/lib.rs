@@ -52,6 +52,8 @@ pub struct AppState {
     pub events: EventBus,
     pub wake: Arc<Notify>,
     pub privacy_notice: Option<String>,
+    pub rate_limiter: Arc<access::RateLimiter>,
+    pub rate_limit_enabled: bool,
 }
 
 impl AppState {
@@ -66,6 +68,8 @@ impl AppState {
             events: EventBus::new(),
             wake: Arc::new(Notify::new()),
             privacy_notice: None,
+            rate_limiter: Arc::new(access::RateLimiter::new()),
+            rate_limit_enabled: true,
         }
     }
 
@@ -112,13 +116,15 @@ async fn health(State(state): State<AppState>) -> Response {
             reason = "database not configured",
             "database health check failed"
         );
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "ok": false, "error": "database not configured: set DATABASE_URL (see docker-compose.yaml)" })),
-        )
-            .into_response();
+        return access::with_security_headers(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "ok": false, "error": "database not configured: set DATABASE_URL (see docker-compose.yaml)" })),
+            )
+                .into_response(),
+        );
     };
-    match sqlx::query("SELECT 1").execute(pool).await {
+    access::with_security_headers(match sqlx::query("SELECT 1").execute(pool).await {
         Ok(_) => Json(HealthResponse { ok: true }).into_response(),
         Err(error) => {
             tracing::error!(
@@ -132,7 +138,7 @@ async fn health(State(state): State<AppState>) -> Response {
             )
                 .into_response()
         }
-    }
+    })
 }
 
 async fn configuration(State(state): State<AppState>) -> Json<Configuration> {
@@ -371,7 +377,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/access", axum::routing::post(access_exchange))
         .route("/api/privacy", get(privacy))
         .route("/api/state", get(chat_state))
-        .route("/api/messages", get(list_messages).post(submit_message))
+        .route("/api/messages", get(list_messages))
         .route("/api/thread/stop", axum::routing::post(stop_chat))
         .route("/api/events", get(events_stream))
         .route("/api/{*path}", get(api_not_found).post(api_not_found))
@@ -379,6 +385,20 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             access::require_auth,
         ));
+    // Tagged-route rate limit (upstream route config 120/min) sits
+    // inside auth on this sub-router: auth outermost, as upstream
+    // onRequest runs before per-route limits.
+    let submit_route = Router::new()
+        .route("/api/messages", axum::routing::post(submit_message))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            access::rate_limit_messages,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            access::require_auth,
+        ));
+    let protected = protected.merge(submit_route);
     Router::new()
         .route("/api/health", get(health))
         .merge(protected)

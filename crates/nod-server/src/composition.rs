@@ -27,6 +27,7 @@ const KNOWN_KEYS: &[&str] = &[
     "NOD_PUBLIC_URL",
     "NOD_BURST_COALESCE_MS",
     "NOD_PRIVACY_NOTICE_FILE",
+    "NOD_DISABLE_RATE_LIMIT",
 ];
 
 #[derive(Debug, Clone)]
@@ -50,6 +51,8 @@ pub struct Config {
     pub burst_coalesce_ms: u64,
     /// Public privacy notice loaded from `NOD_PRIVACY_NOTICE_FILE`.
     pub privacy_notice: Option<String>,
+    /// Test/deployment switch mirroring upstream `rateLimit: false`.
+    pub disable_rate_limit: bool,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -215,6 +218,7 @@ impl Config {
             public_url,
             burst_coalesce_ms,
             privacy_notice: None,
+            disable_rate_limit: get("NOD_DISABLE_RATE_LIMIT") == Some("true"),
         })
     }
 }

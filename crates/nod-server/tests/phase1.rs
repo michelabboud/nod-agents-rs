@@ -131,4 +131,134 @@ async fn intake_claim_settle_and_replay() {
         .await
         .expect("read status");
     assert_eq!(status, "cancelled");
+
+    // Stranded-at-startup: a running turn left by a previous process is
+    // failed with the closed/restarted interruption cause.
+    let stranded_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO turns(id, owner_id, thread_id, session_id, source, prompt, status, fence_token, lease_expires_at) \
+         VALUES($1, $2, $3, $3, 'user', 'stranded', 'running', 3, now() + interval '60 seconds')",
+    )
+    .bind(stranded_id)
+    .bind(&owner)
+    .bind(thread_id)
+    .execute(&pool)
+    .await
+    .expect("insert stranded");
+    assert_eq!(
+        thread::fail_stranded_at_startup(&pool, &owner)
+            .await
+            .expect("fail stranded"),
+        1
+    );
+    let (status,): (String,) = sqlx::query_as("SELECT status FROM turns WHERE id = $1")
+        .bind(stranded_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read stranded status");
+    assert_eq!(status, "failed");
+
+    // Lease sweep: expired lease with no live executor fails interrupted.
+    let expired_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO turns(id, owner_id, thread_id, session_id, source, prompt, status, fence_token, lease_expires_at) \
+         VALUES($1, $2, $3, $3, 'user', 'expired', 'running', 1, now() - interval '1 second')",
+    )
+    .bind(expired_id)
+    .bind(&owner)
+    .bind(thread_id)
+    .execute(&pool)
+    .await
+    .expect("insert expired");
+    assert_eq!(
+        thread::sweep_expired_turns(&pool, &owner, false, &std::collections::HashMap::new(),)
+            .await
+            .expect("sweep expired"),
+        1
+    );
+
+    // Live executor renews instead of failing.
+    let live_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO turns(id, owner_id, thread_id, session_id, source, prompt, status, fence_token, lease_expires_at) \
+         VALUES($1, $2, $3, $3, 'user', 'live', 'running', 5, now() - interval '1 second')",
+    )
+    .bind(live_id)
+    .bind(&owner)
+    .bind(thread_id)
+    .execute(&pool)
+    .await
+    .expect("insert live");
+    let mut live = std::collections::HashMap::new();
+    live.insert(live_id, 5);
+    assert_eq!(
+        thread::sweep_expired_turns(&pool, &owner, false, &live)
+            .await
+            .expect("sweep renews live"),
+        0
+    );
+    let (status,): (String,) = sqlx::query_as("SELECT status FROM turns WHERE id = $1")
+        .bind(live_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read live status");
+    assert_eq!(status, "running");
+    // Cleanup so later claims are unaffected.
+    sqlx::query("UPDATE turns SET status='cancelled', finished_at=now() WHERE id=$1")
+        .bind(live_id)
+        .execute(&pool)
+        .await
+        .expect("cancel live fixture");
+
+    // Read-only retry requeue: side-effect-free claimed turn requeues
+    // once with a retry event; a second attempt is refused.
+    let retry_submit = thread::submit_user_message(&pool, &owner, "retry me", None, None, 0)
+        .await
+        .expect("submit retry fixture");
+    let claimed_retry = thread::claim_turns(&pool, &owner, thread_id)
+        .await
+        .expect("claim retry fixture");
+    assert_eq!(claimed_retry.len(), 1);
+    let retry_at = thread::requeue_read_only_retry(
+        &pool,
+        &owner,
+        thread_id,
+        retry_submit.turn_id,
+        Some(claimed_retry[0].fence_token),
+        "offline (ETIMEDOUT)",
+    )
+    .await
+    .expect("requeue retry");
+    assert!(retry_at.is_some());
+    let (status, retry_count): (String, i32) =
+        sqlx::query_as("SELECT status, retry_count FROM turns WHERE id = $1")
+            .bind(retry_submit.turn_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read retry status");
+    assert_eq!(status, "queued");
+    assert_eq!(retry_count, 1);
+    let refused = thread::requeue_read_only_retry(
+        &pool,
+        &owner,
+        thread_id,
+        retry_submit.turn_id,
+        None,
+        "again",
+    )
+    .await
+    .expect("second requeue refused gracefully");
+    assert!(refused.is_none());
+
+    // Reconcile finds the due queued retry turn for its thread (make
+    // its 2 s retry delay due first).
+    sqlx::query("UPDATE turns SET start_after = now() WHERE id = $1")
+        .bind(retry_submit.turn_id)
+        .execute(&pool)
+        .await
+        .expect("make retry due");
+    let due = thread::reconcile_queued_turns(&pool, &owner)
+        .await
+        .expect("reconcile");
+    assert!(due.contains(&thread_id));
 }
