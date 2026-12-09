@@ -12,9 +12,11 @@ pub mod account;
 pub mod approvals;
 pub mod artifacts;
 pub mod composition;
+pub mod cron;
 pub mod db;
 pub mod events;
 pub mod history;
+pub mod jobs;
 pub mod learned_skills;
 pub mod ledger;
 pub mod memory;
@@ -25,6 +27,10 @@ pub mod memory_recall;
 pub mod memory_tree;
 pub mod objects;
 pub mod payments;
+pub mod schedule_ideas;
+pub mod schedules;
+pub mod task_classification;
+pub mod tasks;
 pub mod thread;
 pub mod trust;
 pub mod trust_jev;
@@ -78,6 +84,10 @@ pub struct AppState {
     pub payments: Option<Arc<payments::Payments>>,
     pub memory: Option<Arc<memory::MemoryService>>,
     pub learned_skills: Option<Arc<crate::learned_skills::LearnedSkills>>,
+    pub schedules: Option<Arc<schedules::Schedules>>,
+    pub tasks: Option<Arc<tasks::Tasks>>,
+    pub schedule_ideas: Option<Arc<schedule_ideas::ScheduleIdeas>>,
+    pub task_classification: Option<Arc<task_classification::TaskClassification>>,
 }
 
 impl AppState {
@@ -100,6 +110,10 @@ impl AppState {
             payments: None,
             memory: None,
             learned_skills: None,
+            schedules: None,
+            tasks: None,
+            schedule_ideas: None,
+            task_classification: None,
         }
     }
 
@@ -111,6 +125,10 @@ impl AppState {
             )
         })
     }
+}
+
+pub(crate) fn status_code(status: u16) -> StatusCode {
+    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 pub struct ApiError {
@@ -137,6 +155,12 @@ impl ApiError {
     fn internal(context: &str, error: impl std::fmt::Display) -> Self {
         tracing::error!(event = "request_failed", context, error = %error, "request failed");
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "Request failed.")
+    }
+}
+
+impl From<sqlx::Error> for ApiError {
+    fn from(error: sqlx::Error) -> Self {
+        ApiError::internal("database", error)
     }
 }
 
@@ -748,6 +772,9 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(ledger::set_limit_handler),
         )
         .route("/api/{*path}", get(api_not_found).post(api_not_found))
+        .merge(schedules::routes())
+        .merge(tasks::routes())
+        .merge(schedule_ideas::routes())
         .merge(payments::routes())
         .merge(memory::routes())
         .merge(learned_skills::routes())

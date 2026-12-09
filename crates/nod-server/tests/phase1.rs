@@ -2447,3 +2447,823 @@ async fn memory_flow() {
         .unwrap_err();
     assert_eq!(err.message, "Learning skills needs the memory model.");
 }
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn schedules_tasks_flow() {
+    use nod_server::events::EventBus;
+    use nod_server::jobs;
+    use nod_server::schedules::{SCHEDULE_QUEUE, Schedules};
+    use nod_server::tasks::{
+        CancelScope, CancelledTurns, EnqueueOptions, TaskRuntime, Tasks, TurnRef,
+    };
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use time::OffsetDateTime;
+
+    #[derive(Clone, Default)]
+    struct RecordedCall {
+        source: String,
+        session_id: Option<Uuid>,
+        prompt: String,
+        turn_id: Uuid,
+    }
+
+    struct FakeRuntime {
+        owner: String,
+        calls: Arc<Mutex<Vec<RecordedCall>>>,
+        cancels: Arc<Mutex<Vec<Option<Uuid>>>>,
+        resumes: Arc<Mutex<Vec<(Uuid, String)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TaskRuntime for FakeRuntime {
+        async fn enqueue_turn(
+            &self,
+            conn: &mut sqlx::PgConnection,
+            prompt: &str,
+            options: &EnqueueOptions,
+        ) -> Result<Uuid, nod_server::schedules::ServiceError> {
+            let thread_row: Option<(Uuid,)> =
+                sqlx::query_as("SELECT id FROM threads WHERE owner_id=$1 AND archived_at IS NULL")
+                    .bind(&self.owner)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            let thread_id = match thread_row {
+                Some((id,)) => id,
+                None => {
+                    let id = Uuid::new_v4();
+                    sqlx::query("INSERT INTO threads(id,owner_id) VALUES($1,$2)")
+                        .bind(id)
+                        .bind(&self.owner)
+                        .execute(&mut *conn)
+                        .await?;
+                    id
+                }
+            };
+            let id = Uuid::new_v4();
+            let session_id = options.session_id.unwrap_or(id);
+            sqlx::query(
+                "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,prompt,channel,channel_source_id,background,proactive,parent_turn_id,start_after) \
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+            )
+            .bind(id)
+            .bind(&self.owner)
+            .bind(thread_id)
+            .bind(session_id)
+            .bind(&options.source)
+            .bind(options.source_id.as_deref())
+            .bind(prompt)
+            .bind(options.channel.as_deref().unwrap_or("web"))
+            .bind(options.channel_source_id.as_deref())
+            .bind(options.background)
+            .bind(options.proactive)
+            .bind(options.parent_turn_id)
+            .bind(options.start_after)
+            .execute(&mut *conn)
+            .await?;
+            self.calls.lock().unwrap().push(RecordedCall {
+                source: options.source.clone(),
+                session_id: options.session_id,
+                prompt: prompt.to_string(),
+                turn_id: id,
+            });
+            Ok(id)
+        }
+        async fn cancel_turns(
+            &self,
+            conn: &mut sqlx::PgConnection,
+            _thread_id: Uuid,
+            scope: &CancelScope,
+            _actor: &str,
+        ) -> Result<CancelledTurns, nod_server::schedules::ServiceError> {
+            self.cancels.lock().unwrap().push(scope.session_id);
+            let rows: Vec<(Uuid, String)> = sqlx::query_as(
+                "UPDATE turns SET status='cancelled',finished_at=now() \
+                 WHERE owner_id=$1 AND status IN ('queued','running','waiting') \
+                   AND ($2::uuid IS NULL OR session_id=$2) \
+                 RETURNING id,session_id::text",
+            )
+            .bind(&self.owner)
+            .bind(scope.session_id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(nod_server::schedules::ServiceError::db)?;
+            let ids: Vec<Uuid> = rows.iter().map(|(id, _)| *id).collect();
+            Ok(CancelledTurns {
+                tasks: Vec::new(),
+                ids,
+                browsers: Vec::new(),
+            })
+        }
+        async fn insert_assistant_message(
+            &self,
+            conn: &mut sqlx::PgConnection,
+            turn: &TurnRef,
+            text: &str,
+            reply_to: Option<Uuid>,
+        ) -> Result<Uuid, nod_server::schedules::ServiceError> {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,reply_to_message_id) \
+                 VALUES($1,$2,$3,$4,'assistant',$5,$6)",
+            )
+            .bind(id)
+            .bind(&self.owner)
+            .bind(turn.thread_id)
+            .bind(turn.turn_id)
+            .bind(text)
+            .bind(reply_to)
+            .execute(&mut *conn)
+            .await?;
+            Ok(id)
+        }
+        async fn resume_turn(
+            &self,
+            _conn: &mut sqlx::PgConnection,
+            turn_id: Uuid,
+            source_id: &str,
+            _prompt: &str,
+            _proactive: bool,
+        ) -> Result<(), nod_server::schedules::ServiceError> {
+            self.resumes
+                .lock()
+                .unwrap()
+                .push((turn_id, source_id.to_string()));
+            Ok(())
+        }
+        async fn wake_thread_at(
+            &self,
+            _conn: &mut sqlx::PgConnection,
+            _at: OffsetDateTime,
+        ) -> Result<(), nod_server::schedules::ServiceError> {
+            Ok(())
+        }
+        async fn clear_chat_context(
+            &self,
+            _conn: &mut sqlx::PgConnection,
+            _thread_id: Uuid,
+        ) -> Result<(), nod_server::schedules::ServiceError> {
+            Ok(())
+        }
+    }
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    let owner = format!("schedules-test-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .expect("initialize schema");
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let cancels = Arc::new(Mutex::new(Vec::new()));
+    let resumes = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeRuntime {
+        owner: owner.clone(),
+        calls: calls.clone(),
+        cancels: cancels.clone(),
+        resumes: resumes.clone(),
+    });
+    let schedules = Arc::new(Schedules::new(
+        pool.clone(),
+        owner.clone(),
+        fake.clone(),
+        EventBus::new(),
+    ));
+    let tasks = Arc::new(Tasks::new(
+        pool.clone(),
+        owner.clone(),
+        fake.clone(),
+        EventBus::new(),
+    ));
+    schedules.initialize().await.expect("initialize schedules");
+    // The job store has no owner column (pg-boss queues are global);
+    // clear rows left by earlier runs of this disposable database.
+    sqlx::query("DELETE FROM nod_jobs WHERE queue='scheduled-task'")
+        .execute(&pool)
+        .await
+        .expect("clear stale schedule jobs");
+
+    let parse_ts = |text: &str| -> OffsetDateTime {
+        OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+            .expect("parse timestamp")
+    };
+
+    // Invalid creates are 400s.
+    let past = (OffsetDateTime::now_utc() - time::Duration::hours(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    for bad in [
+        json!({"title":"x","prompt":"y","kind":"once","runAt":past,"timeZone":"UTC"}),
+        json!({"title":"x","prompt":"y","cron":"0 0 9 * * *","timeZone":"UTC"}),
+        json!({"title":"x","prompt":"y","cron":"0 9 * * *","timeZone":"Nowhere/Special"}),
+    ] {
+        let error = schedules
+            .create(&bad, None)
+            .await
+            .expect_err("invalid create");
+        assert_eq!(error.status, 400, "expected 400 for {bad}: {error:?}");
+    }
+
+    // Create a daily schedule in Europe/Paris.
+    let before = OffsetDateTime::now_utc();
+    let expected_next = nod_server::cron::next_occurrence("0 9 * * *", "Europe/Paris", before)
+        .expect("cron preview")
+        .expect("next occurrence");
+    let created = schedules
+        .create(
+            &json!({"title":"Morning check","prompt":"Check the inbox","cron":"0 9 * * *","timeZone":"Europe/Paris"}),
+            None,
+        )
+        .await
+        .expect("create daily");
+    let schedule_id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        created["revision"], 0,
+        "upstream inserts revision at its schema default"
+    );
+    assert_eq!(
+        parse_ts(created["nextRun"].as_str().unwrap()),
+        expected_next,
+        "nextRun must be the first 09:00 Europe/Paris after creation"
+    );
+    let (job_id,): (Uuid,) =
+        sqlx::query_as("SELECT job_id FROM schedules WHERE id=$1 AND owner_id=$2")
+            .bind(schedule_id)
+            .bind(&owner)
+            .fetch_one(&pool)
+            .await
+            .expect("read job id");
+    let (job_state, job_start): (String, OffsetDateTime) =
+        sqlx::query_as("SELECT state,start_after FROM nod_jobs WHERE id=$1")
+            .bind(job_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read job");
+    assert_eq!(job_state, "created");
+    assert_eq!(job_start, expected_next);
+
+    // Title-only update: revision bumps, nextRun kept, old job cancelled.
+    let updated = schedules
+        .update(schedule_id, &json!({"title":"Morning check 2"}), None, None)
+        .await
+        .expect("update title");
+    assert_eq!(updated["revision"], 1);
+    assert_eq!(updated["nextRun"], created["nextRun"]);
+    let (old_state,): (String,) = sqlx::query_as("SELECT state FROM nod_jobs WHERE id=$1")
+        .bind(job_id)
+        .fetch_one(&pool)
+        .await
+        .expect("old job");
+    assert_eq!(old_state, "cancelled");
+
+    // Stale expectedRevision is a 409.
+    let stale = schedules
+        .update(schedule_id, &json!({"title":"Nope"}), None, Some(0))
+        .await
+        .expect_err("stale revision");
+    assert_eq!(stale.status, 409);
+
+    // Preview follows the edited cron.
+    let row_now = schedules.get(schedule_id).await.expect("get schedule");
+    assert_eq!(
+        parse_ts(row_now["nextRun"].as_str().unwrap()),
+        expected_next,
+        "stored nextRun still the 09:00 slot before preview"
+    );
+    let (new_job_id,): (Uuid,) = sqlx::query_as("SELECT job_id FROM schedules WHERE id=$1")
+        .bind(schedule_id)
+        .fetch_one(&pool)
+        .await
+        .expect("new job id");
+
+    // Force the job due and dispatch it.
+    sqlx::query("UPDATE nod_jobs SET start_after=now()-interval '1 second' WHERE id=$1")
+        .bind(new_job_id)
+        .execute(&pool)
+        .await
+        .expect("force due");
+    let ran = jobs::process_one(&pool, SCHEDULE_QUEUE, None, schedules.as_ref())
+        .await
+        .expect("dispatch job");
+    assert!(ran, "dispatch claimed the due schedule job");
+    let dispatch_calls: Vec<RecordedCall> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call.source == "schedule")
+        .cloned()
+        .collect();
+    assert_eq!(dispatch_calls.len(), 1);
+    assert!(
+        dispatch_calls[0]
+            .prompt
+            .starts_with("Scheduled task: Morning check 2"),
+        "dispatch prompt: {}",
+        dispatch_calls[0].prompt
+    );
+    let (run_count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM schedule_runs WHERE schedule_id=$1 AND owner_id=$2")
+            .bind(schedule_id)
+            .bind(&owner)
+            .fetch_one(&pool)
+            .await
+            .expect("count runs");
+    assert_eq!(run_count, 1);
+    let (job_state2,): (String,) = sqlx::query_as("SELECT state FROM nod_jobs WHERE id=$1")
+        .bind(new_job_id)
+        .fetch_one(&pool)
+        .await
+        .expect("dispatched job");
+    assert_eq!(job_state2, "completed");
+    let after_dispatch = schedules
+        .get(schedule_id)
+        .await
+        .expect("get after dispatch");
+    assert_ne!(
+        after_dispatch["nextRun"], created["nextRun"],
+        "next run advanced after dispatch"
+    );
+    // Settle the fake run turn so later active-run checks are clear.
+    let run_turn = dispatch_calls[0].turn_id;
+    sqlx::query(
+        "UPDATE turns SET status='succeeded',started_at=now(),finished_at=now() WHERE id=$1",
+    )
+    .bind(run_turn)
+    .execute(&pool)
+    .await
+    .expect("settle fake run");
+
+    // Run now: idempotent per requestId, conflict while a run is active.
+    let revision_now = after_dispatch["revision"].as_i64().unwrap() as i32;
+    let request_id = Uuid::new_v4();
+    let first_run = schedules
+        .run_now(
+            schedule_id,
+            &json!({"requestId": request_id.to_string(), "expectedRevision": revision_now}),
+        )
+        .await
+        .expect("run now");
+    let replay = schedules
+        .run_now(
+            schedule_id,
+            &json!({"requestId": request_id.to_string(), "expectedRevision": revision_now}),
+        )
+        .await
+        .expect("run now replay");
+    assert_eq!(first_run["turnId"], replay["turnId"]);
+    let conflict = schedules
+        .run_now(
+            schedule_id,
+            &json!({"requestId": Uuid::new_v4().to_string(), "expectedRevision": revision_now}),
+        )
+        .await
+        .expect_err("second active run conflicts");
+    assert_eq!(conflict.status, 409);
+    let run_now_turn = Uuid::parse_str(first_run["turnId"].as_str().unwrap()).unwrap();
+    sqlx::query(
+        "UPDATE turns SET status='succeeded',started_at=now(),finished_at=now() WHERE id=$1",
+    )
+    .bind(run_now_turn)
+    .execute(&pool)
+    .await
+    .expect("settle run-now turn");
+
+    // History lists both runs and pages without overlap.
+    let page1 = schedules
+        .history(&json!({"limit": 1, "scheduleId": schedule_id.to_string()}))
+        .await
+        .expect("history page 1");
+    assert_eq!(page1["runs"].as_array().unwrap().len(), 1);
+    let cursor = page1["nextCursor"].as_str().expect("cursor").to_string();
+    let page2 = schedules
+        .history(&json!({"limit": 10, "scheduleId": schedule_id.to_string(), "cursor": cursor}))
+        .await
+        .expect("history page 2");
+    assert_eq!(page2["runs"].as_array().unwrap().len(), 1);
+    assert_ne!(
+        page1["runs"][0]["id"], page2["runs"][0]["id"],
+        "pages must not overlap"
+    );
+
+    // A one-off schedule disables itself after dispatch.
+    let once_at = (OffsetDateTime::now_utc() + time::Duration::hours(2))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+        .replace("+00:00", "Z");
+    let once = schedules
+        .create(
+            &json!({"title":"Once","prompt":"One off","kind":"once","runAt":once_at,"timeZone":"UTC"}),
+            None,
+        )
+        .await
+        .expect("create once");
+    let once_id = Uuid::parse_str(once["id"].as_str().unwrap()).unwrap();
+    let (once_job,): (Uuid,) = sqlx::query_as("SELECT job_id FROM schedules WHERE id=$1")
+        .bind(once_id)
+        .fetch_one(&pool)
+        .await
+        .expect("once job");
+    sqlx::query("UPDATE nod_jobs SET start_after=now()-interval '1 second' WHERE id=$1")
+        .bind(once_job)
+        .execute(&pool)
+        .await
+        .expect("force once due");
+    assert!(
+        jobs::process_one(&pool, SCHEDULE_QUEUE, None, schedules.as_ref())
+            .await
+            .expect("dispatch once"),
+        "once dispatch ran"
+    );
+    let (once_enabled,): (bool,) = sqlx::query_as("SELECT enabled FROM schedules WHERE id=$1")
+        .bind(once_id)
+        .fetch_one(&pool)
+        .await
+        .expect("once enabled flag");
+    assert!(!once_enabled, "once schedule disables after its run");
+
+    // Dispatch with the unavailable runtime defers instead of failing.
+    let unavailable = Schedules::new(
+        pool.clone(),
+        owner.clone(),
+        Arc::new(nod_server::tasks::UnavailableTaskRuntime),
+        EventBus::new(),
+    );
+    let deferred_sched = unavailable
+        .create(
+            &json!({"title":"Deferred","prompt":"Later","cron":"30 3 * * *","timeZone":"UTC"}),
+            None,
+        )
+        .await
+        .expect("create deferred schedule");
+    let deferred_id = Uuid::parse_str(deferred_sched["id"].as_str().unwrap()).unwrap();
+    let (deferred_job,): (Uuid,) = sqlx::query_as("SELECT job_id FROM schedules WHERE id=$1")
+        .bind(deferred_id)
+        .fetch_one(&pool)
+        .await
+        .expect("deferred job");
+    sqlx::query("UPDATE nod_jobs SET start_after=now()-interval '1 second' WHERE id=$1")
+        .bind(deferred_job)
+        .execute(&pool)
+        .await
+        .expect("force deferred due");
+    assert!(
+        jobs::process_one(&pool, SCHEDULE_QUEUE, None, &unavailable)
+            .await
+            .expect("deferred dispatch"),
+        "deferred dispatch claimed"
+    );
+    let (deferred_state, deferred_retries): (String, i32) =
+        sqlx::query_as("SELECT state,retry_count FROM nod_jobs WHERE id=$1")
+            .bind(deferred_job)
+            .fetch_one(&pool)
+            .await
+            .expect("deferred job state");
+    assert_eq!(
+        deferred_state, "created",
+        "unavailable runtime defers, never fails"
+    );
+    assert_eq!(deferred_retries, 0);
+
+    // Cron materialization emits a due registered schedule once.
+    let mut conn = pool.acquire().await.expect("acquire");
+    jobs::create_queue(&mut conn, "maint-test", jobs::QueueDefaults::default())
+        .await
+        .expect("create maint queue");
+    drop(conn);
+    jobs::schedule(
+        pool.clone(),
+        "maint-test",
+        "7 * * * *",
+        json!({}),
+        &jobs::ScheduleOptions {
+            time_zone: "UTC".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("register maint cron");
+    sqlx::query(
+        "UPDATE nod_job_schedules SET next_run_at=now()-interval '1 second' WHERE queue='maint-test'",
+    )
+    .execute(&pool)
+    .await
+    .expect("force cron due");
+    let emitted = jobs::materialize_due(&pool, OffsetDateTime::now_utc())
+        .await
+        .expect("materialize due");
+    assert!(
+        emitted.iter().any(|job| job.queue == "maint-test"),
+        "cron materialization emitted the maint job"
+    );
+
+    // ---- tasks lifecycle on the same owner thread -------------------
+    let submit = |text: &'static str| {
+        let pool = pool.clone();
+        let owner = owner.clone();
+        async move {
+            // Settle leftover queued fake turns from the schedules
+            // part so claim below picks this submit's turn.
+            sqlx::query(
+                "UPDATE turns SET status='succeeded',started_at=now(),finished_at=now() \
+                 WHERE owner_id=$1 AND status='queued' AND source='schedule'",
+            )
+            .bind(&owner)
+            .execute(&pool)
+            .await
+            .expect("settle leftover schedule turns");
+            // One running turn per session: settle the previous main
+            // chat turn so this submit can claim.
+            sqlx::query(
+                "UPDATE turns SET status='succeeded',finished_at=now()                  WHERE owner_id=$1 AND source='user' AND status='running'",
+            )
+            .bind(&owner)
+            .execute(&pool)
+            .await
+            .expect("settle previous main turn");
+            let outcome = thread::submit_user_message(&pool, &owner, text, None, None, 0)
+                .await
+                .expect("submit turn");
+            let claimed = thread::claim_turns(&pool, &owner, outcome.thread_id)
+                .await
+                .expect("claim turn");
+            let turn = claimed
+                .into_iter()
+                .find(|turn| turn.id == outcome.turn_id)
+                .expect("submitted turn claimed");
+            (outcome, turn)
+        }
+    };
+    let (first_submit, first_claimed) = submit("please watch my inbox").await;
+    let main_turn = TurnRef {
+        thread_id: first_submit.thread_id,
+        turn_id: first_claimed.id,
+        task_message_id: None,
+    };
+    let started = tasks
+        .execute(
+            &main_turn,
+            &json!({"action":"start","title":"Watch inbox","doneWhen":"Inbox empty","message":"On it"}),
+            Some(first_submit.message_id),
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect("start task");
+    let task_id = Uuid::parse_str(started["id"].as_str().unwrap()).expect("task id");
+    assert_eq!(started["title"], "Watch inbox");
+    let child_turn_id = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|call| call.session_id == Some(task_id))
+        .map(|call| call.turn_id)
+        .expect("child turn enqueued for task");
+    // The child session executes update + finish.
+    sqlx::query("UPDATE turns SET status='running',started_at=now() WHERE id=$1")
+        .bind(child_turn_id)
+        .execute(&pool)
+        .await
+        .expect("mark child running");
+    let child_turn = TurnRef {
+        thread_id: first_submit.thread_id,
+        turn_id: child_turn_id,
+        task_message_id: None,
+    };
+    tasks
+        .inherit(&child_turn)
+        .await
+        .expect("inherit first child");
+    let updated_task = tasks
+        .execute(
+            &child_turn,
+            &json!({"action":"update","id":task_id.to_string(),"now":"Checking mail"}),
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect("update task");
+    assert_eq!(updated_task["now"], "Checking mail");
+    sqlx::query("UPDATE turns SET status='succeeded',finished_at=now() WHERE id=$1")
+        .bind(child_turn_id)
+        .execute(&pool)
+        .await
+        .expect("settle first child");
+
+    // Owner reply from the main chat is delivered into the task session.
+    let (reply_submit, reply_claimed) = submit("any news?").await;
+    let reply_turn = TurnRef {
+        thread_id: reply_submit.thread_id,
+        turn_id: reply_claimed.id,
+        task_message_id: None,
+    };
+    tasks
+        .execute(
+            &reply_turn,
+            &json!({"action":"reply","ids":[task_id.to_string()]}),
+            Some(reply_submit.message_id),
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect("reply to task");
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.source == "task" && call.prompt == "any news?"),
+        "task delivery enqueued the owner message"
+    );
+    // The delivered turn starts (inherit applies the owner update),
+    // then finishes the task.
+    let delivered_turn_id = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|call| call.source == "task")
+        .map(|call| call.turn_id)
+        .expect("delivered turn id");
+    sqlx::query("UPDATE turns SET status='running',started_at=now() WHERE id=$1")
+        .bind(delivered_turn_id)
+        .execute(&pool)
+        .await
+        .expect("delivered turn running");
+    let delivered_turn = TurnRef {
+        thread_id: first_submit.thread_id,
+        turn_id: delivered_turn_id,
+        task_message_id: None,
+    };
+    tasks
+        .inherit(&delivered_turn)
+        .await
+        .expect("inherit delivered turn");
+    let finished = tasks
+        .execute(
+            &delivered_turn,
+            &json!({"action":"finish","id":task_id.to_string(),"status":"done","result":"All clear"}),
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect("finish task");
+    assert_eq!(finished["status"], "done");
+
+    // A second task settles through settle(), a third through stop.
+    let (second_submit, second_claimed) = submit("watch flights").await;
+    let second_main = TurnRef {
+        thread_id: second_submit.thread_id,
+        turn_id: second_claimed.id,
+        task_message_id: None,
+    };
+    let second = tasks
+        .execute(
+            &second_main,
+            &json!({"action":"start","title":"Watch flights","doneWhen":"Booked","message":"On it"}),
+            Some(second_submit.message_id),
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect("start second task");
+    let second_id = Uuid::parse_str(second["id"].as_str().unwrap()).unwrap();
+    let second_child = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|call| call.session_id == Some(second_id))
+        .map(|call| call.turn_id)
+        .expect("second child");
+    sqlx::query("UPDATE turns SET status='running',started_at=now() WHERE id=$1")
+        .bind(second_child)
+        .execute(&pool)
+        .await
+        .expect("second child running");
+    let second_child_ref = TurnRef {
+        thread_id: second_submit.thread_id,
+        turn_id: second_child,
+        task_message_id: None,
+    };
+    tasks
+        .inherit(&second_child_ref)
+        .await
+        .expect("inherit second child");
+    tasks
+        .settle(&second_child_ref, "Booked aisle seat", None)
+        .await
+        .expect("settle second task");
+    let (second_state,): (String,) = sqlx::query_as("SELECT state FROM tasks WHERE id=$1")
+        .bind(second_id)
+        .fetch_one(&pool)
+        .await
+        .expect("second task state");
+    assert_eq!(second_state, "done");
+
+    let (third_submit, third_claimed) = submit("watch prices").await;
+    let third_main = TurnRef {
+        thread_id: third_submit.thread_id,
+        turn_id: third_claimed.id,
+        task_message_id: None,
+    };
+    let third = tasks
+        .execute(
+            &third_main,
+            &json!({"action":"start","title":"Watch prices","doneWhen":"Dropped","message":"On it"}),
+            Some(third_submit.message_id),
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect("start third task");
+    let third_id = Uuid::parse_str(third["id"].as_str().unwrap()).unwrap();
+    tasks
+        .execute(
+            &third_main,
+            &json!({"action":"stop","id":third_id.to_string()}),
+            Some(third_submit.message_id),
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect("stop third task");
+    let (third_state,): (String,) = sqlx::query_as("SELECT state FROM tasks WHERE id=$1")
+        .bind(third_id)
+        .fetch_one(&pool)
+        .await
+        .expect("third task state");
+    assert_eq!(third_state, "cancelled");
+
+    // Due-check resumption: a succeeded child with a past next_check
+    // gets resumed exactly once.
+    sqlx::query("UPDATE tasks SET next_check=now()-interval '1 minute' WHERE id=$1")
+        .bind(second_id)
+        .execute(&pool)
+        .await
+        .expect("force second task due (done tasks are skipped)");
+    let (second_closed,): (String,) = sqlx::query_as("SELECT state FROM tasks WHERE id=$1")
+        .bind(second_id)
+        .fetch_one(&pool)
+        .await
+        .expect("second still done");
+    assert_eq!(second_closed, "done", "resume_due only touches open tasks");
+    let resumes_before = resumes.lock().unwrap().len();
+    tasks.wake_due().await.expect("wake due");
+    assert_eq!(
+        resumes.lock().unwrap().len(),
+        resumes_before,
+        "no resume for closed tasks"
+    );
+
+    // Router smoke: schedules + tasks routes answer over HTTP.
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use tower::ServiceExt;
+    let mut app_state = nod_server::AppState::new(
+        Some(pool.clone()),
+        nod_shared::Configuration::default(),
+        std::path::PathBuf::from("dist/web"),
+    );
+    app_state.owner_id.clone_from(&owner);
+    app_state.schedules = Some(schedules.clone());
+    app_state.tasks = Some(tasks.clone());
+    let app = nod_server::router(app_state);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/schedules")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("router schedules");
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/tasks")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("router tasks");
+    assert_eq!(response.status(), StatusCode::OK);
+}

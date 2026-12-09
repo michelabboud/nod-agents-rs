@@ -239,6 +239,10 @@ impl MemoryService {
         Ok(self.load_tree().await?.enabled)
     }
 
+    pub async fn sensitive(&self) -> MemoryResult<bool> {
+        Ok(self.load_tree().await?.sensitive)
+    }
+
     /// CAS edit loop (memory.ts edit): reload mutable each attempt,
     /// skip the write when bytes are unchanged (or the tree is the
     /// empty tree and nothing is stored), retry only on conflict.

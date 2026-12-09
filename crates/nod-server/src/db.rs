@@ -491,6 +491,12 @@ const REMAINING_STATEMENTS: &[&str] = &[
     // Feedback (feedback.ts:103-108).
     "CREATE TABLE IF NOT EXISTS feedback_submissions ( owner_id text NOT NULL, id uuid NOT NULL, request_hash text NOT NULL, payload_hash text NOT NULL, status text NOT NULL, issue_url text, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(owner_id,id) )",
     "ALTER TABLE feedback_submissions ADD COLUMN IF NOT EXISTS attempt integer NOT NULL DEFAULT 0",
+    // In-schema job store replacing pg-boss (jobs.rs).
+    "CREATE TABLE IF NOT EXISTS nod_job_queues ( name text PRIMARY KEY, retry_limit integer NOT NULL DEFAULT 0, retry_delay_secs integer NOT NULL DEFAULT 0, retry_backoff boolean NOT NULL DEFAULT false, expire_in_secs integer NOT NULL DEFAULT 900, created_at timestamptz NOT NULL DEFAULT now() )",
+    "CREATE TABLE IF NOT EXISTS nod_jobs ( id uuid PRIMARY KEY, queue text NOT NULL, name text NOT NULL DEFAULT '', data jsonb NOT NULL DEFAULT '{}'::jsonb, priority integer NOT NULL DEFAULT 0, retry_limit integer NOT NULL DEFAULT 0, retry_delay_secs integer NOT NULL DEFAULT 0, retry_backoff boolean NOT NULL DEFAULT false, expire_in_secs integer NOT NULL DEFAULT 900, heartbeat_in_secs integer, singleton_key text, singleton_on text, state text NOT NULL DEFAULT 'created' CHECK (state IN ('created','active','completed','failed','cancelled')), start_after timestamptz NOT NULL DEFAULT now(), started_at timestamptz, completed_at timestamptz, heartbeat_at timestamptz, retry_count integer NOT NULL DEFAULT 0, last_error text, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now() )",
+    "CREATE INDEX IF NOT EXISTS nod_jobs_ready ON nod_jobs(queue,priority DESC,start_after,created_at) WHERE state='created'",
+    "CREATE INDEX IF NOT EXISTS nod_jobs_singleton ON nod_jobs(queue,singleton_key) WHERE singleton_key IS NOT NULL AND state IN ('created','active')",
+    "CREATE TABLE IF NOT EXISTS nod_job_schedules ( queue text NOT NULL, name text NOT NULL, cron text NOT NULL, time_zone text NOT NULL DEFAULT 'UTC', data jsonb NOT NULL DEFAULT '{}'::jsonb, key text NOT NULL DEFAULT '', retry_limit integer, retry_delay_secs integer, retry_backoff boolean, expire_in_secs integer, next_run_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(queue,name,key) )",
 ];
 
 /// Artifacts Phase C statements (db.ts:260-272), run under the

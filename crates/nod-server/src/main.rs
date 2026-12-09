@@ -189,6 +189,163 @@ async fn run() -> anyhow::Result<()> {
             state.wake.clone(),
             sweep_shutdown,
         ));
+        // Phase 2 slice G: tasks/schedules over the in-schema job
+        // store. The turn runtime port is Phase 4 — until then every
+        // runtime action fails closed (dispatch defers instead of
+        // burning retries).
+        let runtime: std::sync::Arc<dyn nod_server::tasks::TaskRuntime> =
+            std::sync::Arc::new(nod_server::tasks::UnavailableTaskRuntime);
+        let tasks_service = std::sync::Arc::new(nod_server::tasks::Tasks::new(
+            pool.clone(),
+            config.owner_id.clone(),
+            runtime.clone(),
+            state.events.clone(),
+        ));
+        state.tasks = Some(tasks_service);
+        let mut schedule_ports = nod_server::schedules::SchedulePorts {
+            analytics: Some(std::sync::Arc::new(
+                nod_server::schedules::NoopScheduleAnalytics,
+            )),
+            ..Default::default()
+        };
+        schedule_ports.approvals.clone_from(&state.approvals);
+        let schedules_service = std::sync::Arc::new(nod_server::schedules::Schedules::with_ports(
+            pool.clone(),
+            config.owner_id.clone(),
+            runtime,
+            state.events.clone(),
+            schedule_ports,
+        ));
+        state.schedules = Some(schedules_service.clone());
+        nod_server::schedules::spawn_awake_ticker();
+        schedules_service
+            .initialize()
+            .await
+            .context("initialize schedules")?;
+        // Schedule ideas + task classification services (curator and
+        // analytics consent ports land with Phases 3-4; both fail
+        // closed until then).
+        if let Some(memory_service) = &state.memory {
+            state.schedule_ideas = Some(std::sync::Arc::new(
+                nod_server::schedule_ideas::ScheduleIdeas::new(
+                    pool.clone(),
+                    config.owner_id.clone(),
+                    nod_server::schedule_ideas::ScheduleIdeasPorts {
+                        curator: std::sync::Arc::new(nod_server::memory::UnconfiguredCurator),
+                        memory_state: std::sync::Arc::new(IdeasMemoryStateImpl(
+                            memory_service.clone(),
+                        )),
+                        limit_reached: std::sync::Arc::new(PreparationLimitImpl(
+                            pool.clone(),
+                            config.owner_id.clone(),
+                        )),
+                        apps: std::sync::Arc::new(NoApps),
+                    },
+                ),
+            ));
+        }
+        state.task_classification = Some(std::sync::Arc::new(
+            nod_server::task_classification::TaskClassification::new(
+                pool.clone(),
+                config.owner_id.clone(),
+                nod_server::task_classification::TaskClassificationPorts {
+                    curator: None,
+                    analytics: std::sync::Arc::new(nod_server::schedules::NoopScheduleAnalytics),
+                    consent: std::sync::Arc::new(DisabledConsent),
+                    redact: std::sync::Arc::new(|text: &str| text.to_string()),
+                },
+            ),
+        ));
+        // Job queues: schedules dispatch, hourly memory maintenance,
+        // and the triage heartbeat (handler lands with Phase 4
+        // triage; jobs defer untouched until then).
+        {
+            let mut conn = pool.acquire().await.context("acquire job connection")?;
+            nod_server::jobs::create_queue(
+                &mut conn,
+                "memory-maintenance",
+                nod_server::jobs::QueueDefaults {
+                    retry_limit: 0,
+                    ..Default::default()
+                },
+            )
+            .await
+            .context("create memory-maintenance queue")?;
+            nod_server::jobs::create_queue(
+                &mut conn,
+                "heartbeat",
+                nod_server::jobs::QueueDefaults {
+                    retry_limit: 0,
+                    ..Default::default()
+                },
+            )
+            .await
+            .context("create heartbeat queue")?;
+        }
+        nod_server::jobs::schedule(
+            pool.clone(),
+            "memory-maintenance",
+            "7 * * * *",
+            serde_json::json!({}),
+            &nod_server::jobs::ScheduleOptions {
+                time_zone: "UTC".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .context("schedule memory maintenance")?;
+        let heartbeat_minute = heartbeat_minute_for(&config.owner_id);
+        nod_server::jobs::schedule(
+            pool.clone(),
+            "heartbeat",
+            &format!("{heartbeat_minute}-59/5 * * * *"),
+            serde_json::json!({}),
+            &nod_server::jobs::ScheduleOptions {
+                time_zone: "UTC".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .context("schedule heartbeat")?;
+        if let Some(memory_service) = &state.memory {
+            let learning = std::sync::Arc::new(nod_server::memory_learning::MemoryLearning::new(
+                pool.clone(),
+                config.owner_id.clone(),
+                memory_service.clone(),
+                std::sync::Arc::new(nod_server::memory::UnconfiguredCurator),
+            ));
+            let handler: std::sync::Arc<dyn nod_server::jobs::JobHandler> =
+                std::sync::Arc::new(MemoryLearningJobHandler { learning });
+            tokio::spawn(nod_server::jobs::run_worker(
+                pool.clone(),
+                "memory-maintenance".to_string(),
+                None,
+                handler,
+                shutdown.clone(),
+            ));
+        }
+        let deferred: std::sync::Arc<dyn nod_server::jobs::JobHandler> =
+            std::sync::Arc::new(DeferredJobHandler);
+        tokio::spawn(nod_server::jobs::run_worker(
+            pool.clone(),
+            "heartbeat".to_string(),
+            None,
+            deferred,
+            shutdown.clone(),
+        ));
+        let schedule_handler: std::sync::Arc<dyn nod_server::jobs::JobHandler> =
+            schedules_service.clone();
+        tokio::spawn(nod_server::jobs::run_worker(
+            pool.clone(),
+            nod_server::schedules::SCHEDULE_QUEUE.to_string(),
+            None,
+            schedule_handler,
+            shutdown.clone(),
+        ));
+        tokio::spawn(nod_server::jobs::run_maintenance(
+            pool.clone(),
+            shutdown.clone(),
+        ));
     }
     let app = nod_server::router(state);
 
@@ -230,4 +387,102 @@ async fn shutdown_signal() {
         _ = ctrl_c => tracing::info!("received Ctrl+C, shutting down"),
         _ = terminate => tracing::info!("received SIGTERM, shutting down"),
     }
+}
+
+/// Hourly memory maintenance job handler (upstream
+/// `initializeMemoryLearning` work callback).
+struct MemoryLearningJobHandler {
+    learning: std::sync::Arc<nod_server::memory_learning::MemoryLearning>,
+}
+
+#[async_trait::async_trait]
+impl nod_server::jobs::JobHandler for MemoryLearningJobHandler {
+    async fn handle(
+        &self,
+        _job: &nod_server::jobs::Job,
+    ) -> Result<(), nod_server::jobs::JobFailure> {
+        self.learning
+            .run()
+            .await
+            .map_err(|error| nod_server::jobs::JobFailure::Failed(error.to_string()))
+    }
+}
+
+/// Placeholder handler for queues whose service lands in Phase 4:
+/// jobs defer untouched instead of failing.
+struct DeferredJobHandler;
+
+#[async_trait::async_trait]
+impl nod_server::jobs::JobHandler for DeferredJobHandler {
+    async fn handle(
+        &self,
+        _job: &nod_server::jobs::Job,
+    ) -> Result<(), nod_server::jobs::JobFailure> {
+        Err(nod_server::jobs::JobFailure::Defer {
+            until: nod_server::jobs::now_plus(300),
+            message: "handler not yet ported (Rust migration, Phase 4)".to_string(),
+        })
+    }
+}
+
+struct IdeasMemoryStateImpl(std::sync::Arc<nod_server::memory::MemoryService>);
+
+#[async_trait::async_trait]
+impl nod_server::schedule_ideas::IdeasMemoryState for IdeasMemoryStateImpl {
+    async fn state(&self) -> (bool, bool) {
+        (
+            self.0.enabled().await.unwrap_or(false),
+            self.0.sensitive().await.unwrap_or(false),
+        )
+    }
+}
+
+struct PreparationLimitImpl(sqlx::PgPool, String);
+
+#[async_trait::async_trait]
+impl nod_server::schedule_ideas::LimitReachedPort for PreparationLimitImpl {
+    async fn limit_reached(&self) -> bool {
+        match nod_server::ledger::preparation_limit(&self.0, &self.1).await {
+            Ok(value) => value
+                .get("reached")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            Err(error) => {
+                tracing::error!(event = "preparation_limit_failed", error = %error, "preparation limit check failed");
+                false
+            }
+        }
+    }
+}
+
+struct NoApps;
+
+#[async_trait::async_trait]
+impl nod_server::schedule_ideas::AppsPort for NoApps {
+    async fn apps(&self) -> Vec<String> {
+        // Connected-app slugs land with the Phase 4 connection port.
+        Vec::new()
+    }
+}
+
+struct DisabledConsent;
+
+impl nod_server::task_classification::ConsentPort for DisabledConsent {
+    fn consent(&self) -> nod_server::task_classification::Consent {
+        // Analytics consent is owned by the Phase 3 account/analytics
+        // port; until then classification stays off.
+        nod_server::task_classification::Consent {
+            enabled: false,
+            version: 0,
+            revision: None,
+            aborted: false,
+        }
+    }
+}
+
+/// Upstream triage heartbeat minute: sha256(ownerId)[0] % 5.
+fn heartbeat_minute_for(owner_id: &str) -> u8 {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(owner_id.as_bytes());
+    digest[0] % 5
 }
