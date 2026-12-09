@@ -1,7 +1,8 @@
 //! Trust check (ports of `src/server/trust.ts`, `trust-basis.ts`,
 //! `trust-review.ts`, `trust-dimensions.ts`, `trust-facts.ts`).
-//! The Jev in-process inference port lands in the next slice; this
-//! module carries the LLM-fallback and structured dimensions paths.
+//! This module carries the LLM-fallback and structured dimensions
+//! paths; the Jev in-process inference port lives in
+//! [`crate::trust_jev`].
 
 use std::sync::Arc;
 
@@ -1254,7 +1255,7 @@ pub fn check_jev_model(raw: &Value, selection: &DecisionSelection) -> Result<Val
     Ok(raw.clone())
 }
 
-fn words_from_input(input: &Value) -> TrustWords {
+pub(crate) fn words_from_input(input: &Value) -> TrustWords {
     serde_json::from_value(input.clone()).unwrap_or_default()
 }
 
@@ -1406,32 +1407,51 @@ impl TrustReview {
             }
         } else {
             let q = question.expect("question present in non-gate path");
+            let mut question = q.clone();
+            if question.name == "readOnly" && question.min_probability.is_none() {
+                question.min_probability = Some(0.99);
+            }
             DecisionRequest {
                 instructions: instructions.to_string(),
                 input: input.clone(),
-                question: q.clone(),
+                question,
                 additional_questions: Vec::new(),
                 include_model: false,
             }
         };
         let jev_capture = jev_selection.clone();
         let request_for_model = request.clone();
+        let jev_input = input.clone();
+        let is_read_only = question.is_some_and(|q| q.name == "readOnly");
+        let read_only_min = question.and_then(|q| q.min_probability);
         let for_model: nod_ports::ForModel = Arc::new(move |selection: &DecisionSelection| {
-            if is_jev(selection) {
-                *jev_capture.lock().unwrap() = Some(selection.clone());
-                // NOTE(phase2-slice-2d2): the Jev inference port
-                // replaces this request with jevRequest(input) once
-                // trust-jev-policy/effects/time land. Until then the
-                // gate evaluation below conservatively requires
-                // confirmation for Jev selections.
+            if !is_jev(selection) {
+                return request_for_model.clone();
             }
-            request_for_model.clone()
+            *jev_capture.lock().unwrap() = Some(selection.clone());
+            if gate {
+                crate::trust_jev::jev_request(&jev_input)
+            } else if is_read_only {
+                let mut rewritten = request_for_model.clone();
+                rewritten.include_model = true;
+                rewritten.question.min_probability = Some(read_only_min.unwrap_or(0.8));
+                rewritten
+            } else {
+                let mut rewritten = request_for_model.clone();
+                rewritten.include_model = true;
+                rewritten
+            }
         });
         let answer = decisions.check(request, Some(for_model)).await?;
         if answer.get("refused").and_then(|v| v.as_bool()) == Some(true) {
             return Ok(None);
         }
         let jev = jev_selection.lock().unwrap().clone();
+        if gate && let Some(selection) = &jev {
+            let result =
+                crate::trust_jev::check_jev_trust(&decisions, &input, &answer, selection).await?;
+            return Ok(result);
+        }
         if !gate {
             if let Some(selection) = &jev {
                 let checked = check_jev_model(&answer, selection)?;
@@ -1449,9 +1469,14 @@ impl TrustReview {
                     if positive < threshold {
                         return Ok(Some(json!({ "readOnly": false })));
                     }
-                    // Effect predicates land with the Jev port (2d2);
-                    // stay conservative (not read-only) until then.
-                    return Ok(Some(json!({ "readOnly": false })));
+                    let action = input.get("action").cloned().unwrap_or(Value::Null);
+                    let Some(effects) =
+                        crate::trust_jev::check_jev_effects(&decisions, &action, selection, true)
+                            .await?
+                    else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(json!({ "readOnly": effects >= threshold })));
                 }
             }
             if probability_of(Some(&answer)).is_none() {
@@ -1459,9 +1484,8 @@ impl TrustReview {
             }
             return Ok(Some(answer));
         }
-        // Gate path (structured dimensions). With a Jev selection the
-        // answer shape differs; dimensions evaluation then yields
-        // undefined (uncertain) until the Jev port lands.
+        // Gate path (structured dimensions). Jev selections were
+        // handled above via trust_jev::check_jev_trust.
         let details = &answer;
         let permission = details.pointer("/additional/permission");
         let preparation = details.pointer("/additional/preparation");

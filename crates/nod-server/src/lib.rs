@@ -18,6 +18,7 @@ pub mod ledger;
 pub mod objects;
 pub mod thread;
 pub mod trust;
+pub mod trust_jev;
 pub mod vault;
 
 use std::convert::Infallible;
