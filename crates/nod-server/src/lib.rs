@@ -8,6 +8,7 @@
 //! mirroring upstream registration order.
 
 pub mod access;
+pub mod account;
 pub mod composition;
 pub mod db;
 pub mod events;
@@ -376,6 +377,37 @@ pub fn router(state: AppState) -> Router {
         .route("/api/configuration", get(configuration))
         .route("/api/access", axum::routing::post(access_exchange))
         .route("/api/privacy", get(privacy))
+        .route("/api/session", get(account::session))
+        .route(
+            "/api/account/model-setup",
+            axum::routing::post(account::model_setup),
+        )
+        .route("/api/account", axum::routing::patch(account::patch_account))
+        .route(
+            "/api/account/survey-seen",
+            axum::routing::post(account::survey_seen),
+        )
+        .route(
+            "/api/account/welcome",
+            axum::routing::post(account::welcome),
+        )
+        .route(
+            "/api/preferences",
+            get(account::get_preferences).patch(account::patch_preferences),
+        )
+        .route(
+            "/api/onboarding/profile",
+            axum::routing::post(account::onboarding_profile),
+        )
+        .route(
+            "/api/phone-offer",
+            axum::routing::post(account::phone_offer),
+        )
+        .route("/api/sleep-notice", get(account::sleep_notice))
+        .route(
+            "/api/sleep-notice/seen",
+            axum::routing::post(account::sleep_notice_seen),
+        )
         .route("/api/state", get(chat_state))
         .route("/api/messages", get(list_messages))
         .route("/api/thread/stop", axum::routing::post(stop_chat))

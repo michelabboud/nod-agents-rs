@@ -1,0 +1,724 @@
+//! Account settings, session response and preferences (ports of
+//! `src/server/account-store.ts`, `account.ts` session response, and the
+//! preferences slice of `triage.ts`/`preferences.ts`).
+//!
+//! Default traps preserved from upstream: the `usage_data` column
+//! DEFAULT is false, but the application default is **true** (missing
+//! row reads as usageData=true, revision=1); `proactive_paused`
+//! defaults true; `speech_reply` null reads as `auto`.
+
+use axum::{Json, extract::State, http::StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+use crate::{ApiError, ApiResult, AppState};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub theme: String,
+    pub usage_data: bool,
+    pub traces: bool,
+    pub seen_surveys: Vec<String>,
+    pub team_bots_notified: bool,
+    pub team_bots_dismissed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsRow {
+    pub settings: Settings,
+    pub usage_data_revision: i64,
+    pub onboarding_completed: bool,
+}
+
+impl Default for Settings {
+    /// Application defaults for a missing row (NOT the column defaults).
+    fn default() -> Self {
+        Self {
+            theme: "system".to_string(),
+            usage_data: true,
+            traces: false,
+            seen_surveys: Vec::new(),
+            team_bots_notified: false,
+            team_bots_dismissed: false,
+        }
+    }
+}
+
+pub async fn read_settings(pool: &PgPool, owner_id: &str) -> Result<SettingsRow, sqlx::Error> {
+    #[allow(clippy::type_complexity)]
+    let row: Option<(String, bool, i64, bool, Vec<String>, bool, bool, bool)> = sqlx::query_as(
+        "SELECT theme, usage_data, usage_data_revision, traces, seen_surveys, \
+         team_bots_notified, team_bots_dismissed, onboarding_completed \
+         FROM account_settings WHERE owner_id = $1",
+    )
+    .bind(owner_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(match row {
+        Some((theme, usage_data, revision, traces, seen, notified, dismissed, onboarding)) => {
+            SettingsRow {
+                settings: Settings {
+                    theme,
+                    usage_data,
+                    traces,
+                    seen_surveys: seen,
+                    team_bots_notified: notified,
+                    team_bots_dismissed: dismissed,
+                },
+                usage_data_revision: revision,
+                onboarding_completed: onboarding,
+            }
+        }
+        None => SettingsRow {
+            settings: Settings::default(),
+            usage_data_revision: 1,
+            onboarding_completed: false,
+        },
+    })
+}
+
+pub async fn save_settings(
+    pool: &PgPool,
+    owner_id: &str,
+    settings: &Settings,
+) -> Result<(), sqlx::Error> {
+    let revision: i64 = if settings.usage_data { 1 } else { 2 };
+    sqlx::query(
+        "INSERT INTO account_settings(owner_id, theme, usage_data, usage_data_revision, traces, seen_surveys, team_bots_notified, team_bots_dismissed) \
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8) \
+         ON CONFLICT(owner_id) DO UPDATE SET theme=EXCLUDED.theme, usage_data=EXCLUDED.usage_data, \
+           usage_data_revision=EXCLUDED.usage_data_revision, traces=EXCLUDED.traces, \
+           seen_surveys=EXCLUDED.seen_surveys, team_bots_notified=EXCLUDED.team_bots_notified, \
+           team_bots_dismissed=EXCLUDED.team_bots_dismissed, updated_at=now()",
+    )
+    .bind(owner_id)
+    .bind(&settings.theme)
+    .bind(settings.usage_data)
+    .bind(revision)
+    .bind(settings.traces)
+    .bind(&settings.seen_surveys)
+    .bind(settings.team_bots_notified)
+    .bind(settings.team_bots_dismissed)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Append a seen survey, keeping the last 99 (upstream array cap).
+pub fn mark_seen_in(settings: &mut Settings, survey: &str) {
+    settings.seen_surveys.push(survey.to_string());
+    let excess = settings.seen_surveys.len().saturating_sub(99);
+    if excess > 0 {
+        settings.seen_surveys.drain(0..excess);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preferences {
+    pub notification_rule: String,
+    pub rules: String,
+    pub time_zone: Option<String>,
+    pub quiet_start: String,
+    pub quiet_end: String,
+    pub quiet_hours_enabled: bool,
+    pub speech_voice: Option<String>,
+    pub speech_reply: String,
+    pub proactive_paused: bool,
+    pub local_files_enabled: bool,
+    pub computer_use: bool,
+    pub local_keep_out: Vec<String>,
+    pub computer_keep_out: Vec<String>,
+    pub locale: Option<String>,
+    pub hour_cycle: String,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            notification_rule: String::new(),
+            rules: String::new(),
+            time_zone: None,
+            quiet_start: "22:00".to_string(),
+            quiet_end: "08:00".to_string(),
+            quiet_hours_enabled: true,
+            speech_voice: None,
+            speech_reply: "auto".to_string(),
+            proactive_paused: true,
+            local_files_enabled: false,
+            computer_use: false,
+            local_keep_out: Vec::new(),
+            computer_keep_out: Vec::new(),
+            locale: None,
+            hour_cycle: "auto".to_string(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefs_from_row(
+    notification_rule: Option<String>,
+    rules: Option<String>,
+    time_zone: Option<String>,
+    quiet_start: Option<String>,
+    quiet_end: Option<String>,
+    quiet_hours_enabled: Option<bool>,
+    speech_voice: Option<String>,
+    speech_reply: Option<String>,
+    proactive_paused: Option<bool>,
+    local_files_enabled: Option<bool>,
+    computer_use: Option<bool>,
+    local_keep_out: Vec<String>,
+    computer_keep_out: Vec<String>,
+    locale: Option<String>,
+    hour_cycle: Option<String>,
+) -> Preferences {
+    let defaults = Preferences::default();
+    Preferences {
+        notification_rule: notification_rule.unwrap_or_default(),
+        rules: rules.unwrap_or_default(),
+        time_zone,
+        quiet_start: quiet_start.unwrap_or(defaults.quiet_start),
+        quiet_end: quiet_end.unwrap_or(defaults.quiet_end),
+        quiet_hours_enabled: quiet_hours_enabled.unwrap_or(true),
+        speech_voice,
+        speech_reply: speech_reply.unwrap_or_else(|| "auto".to_string()),
+        proactive_paused: proactive_paused.unwrap_or(true),
+        local_files_enabled: local_files_enabled.unwrap_or(false),
+        computer_use: computer_use.unwrap_or(false),
+        local_keep_out,
+        computer_keep_out,
+        locale,
+        hour_cycle: hour_cycle.unwrap_or_else(|| "auto".to_string()),
+    }
+}
+
+pub async fn read_preferences(pool: &PgPool, owner_id: &str) -> Result<Preferences, sqlx::Error> {
+    #[allow(clippy::type_complexity)]
+    let row: Option<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<bool>,
+        Option<String>,
+        Option<String>,
+        Option<bool>,
+        Option<bool>,
+        Option<bool>,
+        Vec<String>,
+        Vec<String>,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT notification_rule, rules, time_zone, quiet_start, quiet_end, quiet_hours_enabled, \
+         speech_voice, speech_reply, proactive_paused, local_files_enabled, computer_use, \
+         local_keep_out, computer_keep_out, locale, hour_cycle \
+         FROM preferences WHERE owner_id = $1",
+    )
+    .bind(owner_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(match row {
+        Some((
+            notification_rule,
+            rules,
+            time_zone,
+            quiet_start,
+            quiet_end,
+            quiet_hours_enabled,
+            speech_voice,
+            speech_reply,
+            proactive_paused,
+            local_files_enabled,
+            computer_use,
+            local_keep_out,
+            computer_keep_out,
+            locale,
+            hour_cycle,
+        )) => prefs_from_row(
+            notification_rule,
+            rules,
+            time_zone,
+            quiet_start,
+            quiet_end,
+            quiet_hours_enabled,
+            speech_voice,
+            speech_reply,
+            proactive_paused,
+            local_files_enabled,
+            computer_use,
+            local_keep_out,
+            computer_keep_out,
+            locale,
+            hour_cycle,
+        ),
+        None => Preferences::default(),
+    })
+}
+
+pub async fn upsert_preferences(
+    pool: &PgPool,
+    owner_id: &str,
+    prefs: &Preferences,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO preferences(owner_id, notification_rule, rules, time_zone, quiet_start, quiet_end, \
+           quiet_hours_enabled, speech_voice, speech_reply, proactive_paused, local_files_enabled, \
+           computer_use, local_keep_out, computer_keep_out, locale, hour_cycle) \
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) \
+         ON CONFLICT(owner_id) DO UPDATE SET notification_rule=EXCLUDED.notification_rule, rules=EXCLUDED.rules, \
+           time_zone=EXCLUDED.time_zone, quiet_start=EXCLUDED.quiet_start, quiet_end=EXCLUDED.quiet_end, \
+           quiet_hours_enabled=EXCLUDED.quiet_hours_enabled, speech_voice=EXCLUDED.speech_voice, \
+           speech_reply=EXCLUDED.speech_reply, proactive_paused=EXCLUDED.proactive_paused, \
+           local_files_enabled=EXCLUDED.local_files_enabled, computer_use=EXCLUDED.computer_use, \
+           local_keep_out=EXCLUDED.local_keep_out, computer_keep_out=EXCLUDED.computer_keep_out, \
+           locale=EXCLUDED.locale, hour_cycle=EXCLUDED.hour_cycle",
+    )
+    .bind(owner_id)
+    .bind(&prefs.notification_rule)
+    .bind(&prefs.rules)
+    .bind(&prefs.time_zone)
+    .bind(&prefs.quiet_start)
+    .bind(&prefs.quiet_end)
+    .bind(prefs.quiet_hours_enabled)
+    .bind(&prefs.speech_voice)
+    .bind(&prefs.speech_reply)
+    .bind(prefs.proactive_paused)
+    .bind(prefs.local_files_enabled)
+    .bind(prefs.computer_use)
+    .bind(&prefs.local_keep_out)
+    .bind(&prefs.computer_keep_out)
+    .bind(&prefs.locale)
+    .bind(&prefs.hour_cycle)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+fn valid_hhmm(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 5
+        && bytes[2] == b':'
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit()
+        && value
+            .get(..2)
+            .is_some_and(|hour| hour.parse::<u32>().is_ok_and(|h| h <= 23))
+        && value
+            .get(3..)
+            .is_some_and(|min| min.parse::<u32>().is_ok_and(|m| m <= 59))
+}
+
+fn str_field<'a>(object: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(format!("{key} must be a string.")),
+    }
+}
+
+fn bool_field(object: &Value, key: &str) -> Result<Option<bool>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("{key} must be a boolean.")),
+    }
+}
+
+/// Apply a JSON patch to preferences with upstream zod limits.
+/// Unknown keys are stripped (zod default behaviour); explicit null
+/// clears nullable fields (timeZone, speechVoice, locale) and resets
+/// speechReply reads to the `auto` default.
+pub fn apply_preferences_patch(
+    current: &Preferences,
+    patch: &Value,
+) -> Result<Preferences, String> {
+    let Some(object) = patch.as_object() else {
+        return Err("Preferences must be an object.".to_string());
+    };
+    let mut next = current.clone();
+    if let Some(value) = str_field(patch, "notificationRule")? {
+        let trimmed = value.trim();
+        if trimmed.chars().count() > 2000 {
+            return Err("notificationRule must be at most 2000 characters.".to_string());
+        }
+        next.notification_rule = trimmed.to_string();
+    }
+    if let Some(value) = str_field(patch, "rules")? {
+        let trimmed = value.trim();
+        if trimmed.chars().count() > 10000 {
+            return Err("rules must be at most 10000 characters.".to_string());
+        }
+        next.rules = trimmed.to_string();
+    }
+    if object.contains_key("timeZone") {
+        match str_field(patch, "timeZone")? {
+            None => next.time_zone = None,
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() || trimmed.chars().count() > 128 {
+                    return Err("timeZone must be 1 to 128 characters.".to_string());
+                }
+                next.time_zone = Some(trimmed.to_string());
+            }
+        }
+    }
+    for key in ["quietStart", "quietEnd"] {
+        if let Some(value) = str_field(patch, key)? {
+            if !valid_hhmm(value) {
+                return Err(format!("{key} must be an HH:MM time."));
+            }
+            if key == "quietStart" {
+                next.quiet_start = value.to_string();
+            } else {
+                next.quiet_end = value.to_string();
+            }
+        }
+    }
+    if let Some(value) = bool_field(patch, "quietHoursEnabled")? {
+        next.quiet_hours_enabled = value;
+    }
+    if object.contains_key("speechVoice") {
+        match str_field(patch, "speechVoice")? {
+            None => next.speech_voice = None,
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.chars().count() > 128 {
+                    return Err("speechVoice must be at most 128 characters.".to_string());
+                }
+                next.speech_voice = Some(trimmed.to_string());
+            }
+        }
+    }
+    if object.contains_key("speechReply") {
+        match str_field(patch, "speechReply")? {
+            None => next.speech_reply = "auto".to_string(),
+            Some(value) if ["auto", "voice", "always", "never"].contains(&value) => {
+                next.speech_reply = value.to_string();
+            }
+            Some(_) => {
+                return Err("speechReply must be auto, voice, always, or never.".to_string());
+            }
+        }
+    }
+    if let Some(value) = bool_field(patch, "proactivePaused")? {
+        next.proactive_paused = value;
+    }
+    if let Some(value) = bool_field(patch, "localFilesEnabled")? {
+        next.local_files_enabled = value;
+    }
+    if let Some(value) = bool_field(patch, "computerUse")? {
+        next.computer_use = value;
+    }
+    if object.contains_key("locale") {
+        match str_field(patch, "locale")? {
+            None => next.locale = None,
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.chars().count() > 64 {
+                    return Err("locale must be at most 64 characters.".to_string());
+                }
+                next.locale = Some(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(value) = str_field(patch, "hourCycle")? {
+        if !["auto", "h12", "h23"].contains(&value) {
+            return Err("hourCycle must be auto, h12, or h23.".to_string());
+        }
+        next.hour_cycle = value.to_string();
+    }
+    Ok(next)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionResponse {
+    pub theme: String,
+    pub usage_data: bool,
+    pub usage_data_revision: i64,
+    pub traces: bool,
+    pub seen_surveys: Vec<String>,
+    pub team_bots_notified: bool,
+    pub team_bots_dismissed: bool,
+    pub onboarding_completed: bool,
+    pub preferences: Preferences,
+}
+
+pub async fn session_response(
+    pool: &PgPool,
+    owner_id: &str,
+) -> Result<SessionResponse, sqlx::Error> {
+    let row = read_settings(pool, owner_id).await?;
+    let preferences = read_preferences(pool, owner_id).await?;
+    Ok(SessionResponse {
+        theme: row.settings.theme,
+        usage_data: row.settings.usage_data,
+        usage_data_revision: row.usage_data_revision,
+        traces: row.settings.traces,
+        seen_surveys: row.settings.seen_surveys,
+        team_bots_notified: row.settings.team_bots_notified,
+        team_bots_dismissed: row.settings.team_bots_dismissed,
+        onboarding_completed: row.onboarding_completed,
+        preferences,
+    })
+}
+
+fn bad_request(message: String) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, &message)
+}
+
+async fn session_json(state: &AppState) -> ApiResult<SessionResponse> {
+    let pool = state.require_pool()?;
+    session_response(pool, &state.owner_id)
+        .await
+        .map(Json)
+        .map_err(|e| ApiError::internal("session", e))
+}
+
+pub async fn session(State(state): State<AppState>) -> ApiResult<SessionResponse> {
+    session_json(&state).await
+}
+
+fn valid_theme(value: &str) -> bool {
+    ["light", "dark", "system"].contains(&value)
+}
+
+pub async fn model_setup(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<SessionResponse> {
+    let pool = state.require_pool()?.clone();
+    let mut row = read_settings(&pool, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("model_setup_read", e))?;
+    if let Some(theme) = str_field(&body, "theme").map_err(bad_request)? {
+        if !valid_theme(theme) {
+            return Err(bad_request(
+                "theme must be light, dark, or system.".to_string(),
+            ));
+        }
+        row.settings.theme = theme.to_string();
+    }
+    if let Some(survey) = str_field(&body, "surveySeen").map_err(bad_request)?
+        && !survey.trim().is_empty()
+    {
+        mark_seen_in(&mut row.settings, survey.trim());
+    }
+    save_settings(&pool, &state.owner_id, &row.settings)
+        .await
+        .map_err(|e| ApiError::internal("model_setup_save", e))?;
+    session_json(&state).await
+}
+
+pub async fn patch_account(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<SessionResponse> {
+    let pool = state.require_pool()?.clone();
+    let mut row = read_settings(&pool, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("patch_account_read", e))?;
+    if let Some(theme) = str_field(&body, "theme").map_err(bad_request)? {
+        if !valid_theme(theme) {
+            return Err(bad_request(
+                "theme must be light, dark, or system.".to_string(),
+            ));
+        }
+        row.settings.theme = theme.to_string();
+    }
+    if let Some(value) = bool_field(&body, "usageData").map_err(bad_request)? {
+        row.settings.usage_data = value;
+    }
+    if let Some(value) = bool_field(&body, "traces").map_err(bad_request)? {
+        row.settings.traces = value;
+    }
+    if let Some(value) = bool_field(&body, "teamBotsNotified").map_err(bad_request)? {
+        row.settings.team_bots_notified = value;
+    }
+    if let Some(value) = bool_field(&body, "teamBotsDismissed").map_err(bad_request)? {
+        row.settings.team_bots_dismissed = value;
+    }
+    save_settings(&pool, &state.owner_id, &row.settings)
+        .await
+        .map_err(|e| ApiError::internal("patch_account_save", e))?;
+    session_json(&state).await
+}
+
+pub async fn survey_seen(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<SessionResponse> {
+    let pool = state.require_pool()?.clone();
+    let survey = str_field(&body, "survey").map_err(bad_request)?;
+    let Some(survey) = survey.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(bad_request("survey is required.".to_string()));
+    };
+    let mut row = read_settings(&pool, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("survey_seen_read", e))?;
+    mark_seen_in(&mut row.settings, survey);
+    save_settings(&pool, &state.owner_id, &row.settings)
+        .await
+        .map_err(|e| ApiError::internal("survey_seen_save", e))?;
+    session_json(&state).await
+}
+
+pub async fn welcome(State(state): State<AppState>) -> ApiResult<SessionResponse> {
+    let pool = state.require_pool()?.clone();
+    sqlx::query(
+        "INSERT INTO account_settings(owner_id, usage_data, usage_data_revision) VALUES($1,true,1) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&state.owner_id)
+    .execute(&pool)
+    .await
+    .map_err(|e| ApiError::internal("welcome_seed", e))?;
+    sqlx::query(
+        "UPDATE account_settings SET onboarding_completed=true, updated_at=now() WHERE owner_id=$1",
+    )
+    .bind(&state.owner_id)
+    .execute(&pool)
+    .await
+    .map_err(|e| ApiError::internal("welcome_update", e))?;
+    session_json(&state).await
+}
+
+pub async fn get_preferences(State(state): State<AppState>) -> ApiResult<Preferences> {
+    let pool = state.require_pool()?;
+    read_preferences(pool, &state.owner_id)
+        .await
+        .map(Json)
+        .map_err(|e| ApiError::internal("get_preferences", e))
+}
+
+pub async fn patch_preferences(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Preferences> {
+    let pool = state.require_pool()?.clone();
+    let current = read_preferences(&pool, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("patch_preferences_read", e))?;
+    let next = apply_preferences_patch(&current, &body).map_err(bad_request)?;
+    upsert_preferences(&pool, &state.owner_id, &next)
+        .await
+        .map_err(|e| ApiError::internal("patch_preferences_save", e))?;
+    Ok(Json(next))
+}
+
+pub async fn onboarding_profile(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Preferences> {
+    // Only profile fields apply here; forward present keys only so
+    // absent fields never clear stored values.
+    let mut patch = serde_json::Map::new();
+    for key in ["timeZone", "locale", "hourCycle"] {
+        if let Some(value) = body.get(key) {
+            patch.insert(key.to_string(), value.clone());
+        }
+    }
+    patch_preferences(State(state), Json(Value::Object(patch))).await
+}
+
+pub async fn phone_offer(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Preferences> {
+    let pool = state.require_pool()?.clone();
+    if bool_field(&body, "dismissed").map_err(bad_request)? == Some(true) {
+        sqlx::query(
+            "INSERT INTO preferences(owner_id, phone_offer_dismissed) VALUES($1,true) \
+             ON CONFLICT(owner_id) DO UPDATE SET phone_offer_dismissed=true",
+        )
+        .bind(&state.owner_id)
+        .execute(&pool)
+        .await
+        .map_err(|e| ApiError::internal("phone_offer", e))?;
+    }
+    get_preferences(State(state)).await
+}
+
+pub async fn sleep_notice(State(state): State<AppState>) -> ApiResult<Value> {
+    let pool = state.require_pool()?;
+    let _seen: Option<(bool,)> =
+        sqlx::query_as("SELECT sleep_notice_seen FROM preferences WHERE owner_id = $1")
+            .bind(&state.owner_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| ApiError::internal("sleep_notice", e))?;
+    // The show condition also needs the in-process computer-use sleep
+    // pause state, which lands with the desktop port (Phase 5); until
+    // then the notice never shows. The seen flag is honoured either way.
+    Ok(Json(json!({ "show": false })))
+}
+
+pub async fn sleep_notice_seen(State(state): State<AppState>) -> ApiResult<Value> {
+    let pool = state.require_pool()?.clone();
+    sqlx::query(
+        "INSERT INTO preferences(owner_id, sleep_notice_seen) VALUES($1,true) \
+         ON CONFLICT(owner_id) DO UPDATE SET sleep_notice_seen=true",
+    )
+    .bind(&state.owner_id)
+    .execute(&pool)
+    .await
+    .map_err(|e| ApiError::internal("sleep_notice_seen", e))?;
+    Ok(Json(json!({ "show": false })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferences_defaults_match_upstream_missing_row() {
+        let prefs = Preferences::default();
+        assert_eq!(prefs.quiet_start, "22:00");
+        assert_eq!(prefs.quiet_end, "08:00");
+        assert!(prefs.quiet_hours_enabled);
+        assert!(prefs.proactive_paused);
+        assert_eq!(prefs.speech_reply, "auto");
+        assert!(!prefs.local_files_enabled);
+        assert!(!prefs.computer_use);
+    }
+
+    #[test]
+    fn patch_validates_limits_and_clears_nullables() {
+        let current = Preferences::default();
+        let patched = apply_preferences_patch(
+            &current,
+            &json!({ "quietStart": "23:15", "timeZone": " Europe/Paris ", "speechReply": null }),
+        )
+        .unwrap();
+        assert_eq!(patched.quiet_start, "23:15");
+        assert_eq!(patched.time_zone.as_deref(), Some("Europe/Paris"));
+        assert_eq!(patched.speech_reply, "auto");
+
+        assert!(apply_preferences_patch(&current, &json!({ "quietStart": "24:00" })).is_err());
+        assert!(apply_preferences_patch(&current, &json!({ "quietEnd": "8:00" })).is_err());
+        assert!(apply_preferences_patch(&current, &json!({ "speechReply": "loud" })).is_err());
+        assert!(apply_preferences_patch(&current, &json!({ "hourCycle": "h24" })).is_err());
+        assert!(apply_preferences_patch(&current, &json!({ "rules": 42 })).is_err());
+
+        let cleared = apply_preferences_patch(&patched, &json!({ "timeZone": null })).unwrap();
+        assert_eq!(cleared.time_zone, None);
+    }
+
+    #[test]
+    fn survey_cap_keeps_last_99() {
+        let mut settings = Settings::default();
+        for i in 0..150 {
+            mark_seen_in(&mut settings, &format!("s{i}"));
+        }
+        assert_eq!(settings.seen_surveys.len(), 99);
+        assert_eq!(settings.seen_surveys[0], "s51");
+        assert_eq!(settings.seen_surveys[98], "s149");
+    }
+}

@@ -14,31 +14,51 @@ use sqlx::PgPool;
 /// Apply the full schema and startup recoveries for `owner_id`.
 /// Idempotent: safe on fresh databases, upgrades, and restarts.
 pub async fn initialize_database(pool: &PgPool, owner_id: &str) -> Result<(), sqlx::Error> {
+    // Serialize concurrent initializers (parallel tests, overlapping
+    // deploys) on one session advisory lock held across the whole DDL
+    // sequence; released before the connection returns to the pool.
+    let mut conn = pool.acquire().await?;
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(727272727i64)
+        .execute(&mut *conn)
+        .await?;
+    let result = initialize_locked(&mut conn, owner_id).await;
+    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(727272727i64)
+        .execute(&mut *conn)
+        .await;
+    result
+}
+
+async fn initialize_locked(
+    conn: &mut sqlx::PgConnection,
+    owner_id: &str,
+) -> Result<(), sqlx::Error> {
     // Schedules freshness probe (upstream schedules.ts:723-725): must
     // run before first_briefs is created.
     let fresh_briefs: (bool,) = sqlx::query_as("SELECT to_regclass('first_briefs') IS NULL")
-        .fetch_one(pool)
+        .fetch_one(&mut *conn)
         .await?;
 
     for statement in CORE_STATEMENTS.iter().chain(REMAINING_STATEMENTS.iter()) {
         // Statements are compile-time constants from this module; no
         // external input reaches them.
         sqlx::raw_sql(sqlx::AssertSqlSafe(*statement))
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
     }
 
     // Seed the per-owner model_settings row (model-store.ts:103-106).
     sqlx::query("INSERT INTO model_settings(owner_id) VALUES($1) ON CONFLICT DO NOTHING")
         .bind(owner_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
 
     if fresh_briefs.0 {
         sqlx::query(
             "INSERT INTO first_briefs(owner_id) SELECT DISTINCT owner_id FROM messages ON CONFLICT DO NOTHING",
         )
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
     }
 
@@ -49,12 +69,12 @@ pub async fn initialize_database(pool: &PgPool, owner_id: &str) -> Result<(), sq
          WHERE owner_id=$1 AND source='event' AND starts_with(source_id,'activity-check:') AND status='queued'",
     )
     .bind(owner_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     // Phase C (db.ts:254-282): artifacts migration under ACCESS
     // EXCLUSIVE lock; expire orphan artifacts only on first introduction.
-    let mut tx = pool.begin().await?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     sqlx::query("LOCK TABLE artifacts IN ACCESS EXCLUSIVE MODE")
         .execute(tx.as_mut())
         .await?;
@@ -91,7 +111,7 @@ pub async fn initialize_database(pool: &PgPool, owner_id: &str) -> Result<(), sq
            AND o.state IN ('preparing','sending')",
     )
     .bind(owner_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     // Discovered OAuth proposals interrupted mid-completion fail closed.
     // (Per-row grant removal lands with the Phase 2 vault grants port;
@@ -101,7 +121,7 @@ pub async fn initialize_database(pool: &PgPool, owner_id: &str) -> Result<(), sq
          WHERE owner_id=$1 AND oauth_status='completing' RETURNING id",
     )
     .bind(owner_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     if !interrupted.is_empty() {
         tracing::warn!(
@@ -113,10 +133,10 @@ pub async fn initialize_database(pool: &PgPool, owner_id: &str) -> Result<(), sq
     // app grants are deleted (vault-use.ts:86-89, vault-app-grants.ts:23).
     sqlx::query("UPDATE vault_uses SET status='uncertain' WHERE owner_id=$1 AND status='running'")
         .bind(owner_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
     sqlx::query("DELETE FROM vault_app_grants WHERE expires_at<=now()")
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
     Ok(())
 }

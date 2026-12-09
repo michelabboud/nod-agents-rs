@@ -40,15 +40,15 @@ launched only by the composition root.
 
 ### Phase 1 — Server core parity
 
-> **Status (0.2.0): Phase 1a landed.** Core schema init (threads, turns,
-> messages, turn events, traces, preferences, locks, private objects),
-> access control with literal exemption table, `/api/state`,
-> `/api/messages`, `/api/thread/stop`, `/api/events` SSE, transactional
-> intake with burst coalescing, bounded claim worker, and fenced stub
-> settlement are implemented and live-verified. **Phase 1b remains:**
-> remaining domain tables, uploads/artifacts, rate limiting
-> (120/min on message POST), full Origin/fetch-site checks, account/
-> session routes, and read-only retry + lease sweep.
+> **Status (0.5.0): Phases 1a + 1b core landed.** Complete schema
+> (55 tables, startup recoveries), access hardening (Host/Origin/
+> cross-site/security headers/rate limit), lease sweep + stranded
+> startup failure + read-only retry gate, account/session/preferences
+> routes, `/api/state`, `/api/messages`, `/api/thread/stop`,
+> `/api/events` SSE, transactional intake with burst coalescing,
+> bounded claim worker, and fenced stub settlement are implemented
+> and live-verified. **Phase 1b remains:** uploads/artifacts routes
+> and the remaining route inventory (see §03).
 
 - Apply the full original DDL (all tables/indexes in §03) idempotently
   at startup via SQLx; bind `owner_id` scoping on every query.

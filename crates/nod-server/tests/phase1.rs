@@ -262,3 +262,105 @@ async fn intake_claim_settle_and_replay() {
         .expect("reconcile");
     assert!(due.contains(&thread_id));
 }
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn http_account_and_preferences_flow() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use tower::ServiceExt;
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    let owner = format!("account-test-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .expect("initialize schema");
+
+    let mut state = nod_server::AppState::new(
+        Some(pool.clone()),
+        nod_shared::Configuration::default(),
+        std::path::PathBuf::from("dist/web"),
+    );
+    state.owner_id.clone_from(&owner);
+    let app = nod_server::router(state);
+
+    async fn call(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let request = builder
+            .body(Body::from(body.unwrap_or_default().to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    // Session defaults for a missing row: usageData true, revision 1.
+    let (status, body) = call(&app, Method::GET, "/api/session", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["usageData"], true);
+    assert_eq!(body["usageDataRevision"], 1);
+    assert_eq!(body["theme"], "system");
+    assert_eq!(body["onboardingCompleted"], false);
+    assert_eq!(body["preferences"]["quietStart"], "22:00");
+    assert_eq!(body["preferences"]["proactivePaused"], true);
+
+    // Invalid quiet time is a 400 with the field named.
+    let (status, body) = call(
+        &app,
+        Method::PATCH,
+        "/api/preferences",
+        Some(r#"{"quietStart":"24:00"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("quietStart"));
+
+    // Valid patch persists and reads back.
+    let (status, body) = call(
+        &app,
+        Method::PATCH,
+        "/api/preferences",
+        Some(r#"{"quietStart":"23:00","timeZone":"Europe/Paris"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["quietStart"], "23:00");
+    assert_eq!(body["timeZone"], "Europe/Paris");
+    let (status, body) = call(&app, Method::GET, "/api/session", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["preferences"]["quietStart"], "23:00");
+
+    // Welcome flips onboardingCompleted; survey-seen records the survey.
+    let (status, body) = call(&app, Method::POST, "/api/account/welcome", Some("{}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["onboardingCompleted"], true);
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/account/survey-seen",
+        Some(r#"{"survey":"onboarding-v1"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["seenSurveys"], serde_json::json!(["onboarding-v1"]));
+
+    // Sleep notice never shows in this build (desktop state is Phase 5).
+    let (status, body) = call(&app, Method::GET, "/api/sleep-notice", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["show"], false);
+}
