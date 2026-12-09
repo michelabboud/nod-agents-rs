@@ -18,6 +18,7 @@ homepage = "https://github.com/michelabboud/nod-agents-rs"
 [workspace.dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+unicode-normalization = "0.1.26"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 thiserror = "2.0.21"
 anyhow = "1.0.105"

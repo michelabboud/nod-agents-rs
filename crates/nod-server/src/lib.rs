@@ -14,7 +14,15 @@ pub mod artifacts;
 pub mod composition;
 pub mod db;
 pub mod events;
+pub mod history;
+pub mod learned_skills;
 pub mod ledger;
+pub mod memory;
+pub mod memory_learning;
+pub mod memory_lint;
+pub mod memory_ops;
+pub mod memory_recall;
+pub mod memory_tree;
 pub mod objects;
 pub mod payments;
 pub mod thread;
@@ -68,6 +76,8 @@ pub struct AppState {
     pub vault_keys: Option<Arc<vault::CheckedKeyStore>>,
     pub approvals: Option<Arc<approvals::Approvals>>,
     pub payments: Option<Arc<payments::Payments>>,
+    pub memory: Option<Arc<memory::MemoryService>>,
+    pub learned_skills: Option<Arc<crate::learned_skills::LearnedSkills>>,
 }
 
 impl AppState {
@@ -88,6 +98,8 @@ impl AppState {
             vault_keys: None,
             approvals: None,
             payments: None,
+            memory: None,
+            learned_skills: None,
         }
     }
 
@@ -737,6 +749,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/{*path}", get(api_not_found).post(api_not_found))
         .merge(payments::routes())
+        .merge(memory::routes())
+        .merge(learned_skills::routes())
         .merge(
             Router::new()
                 .route(

@@ -2101,3 +2101,349 @@ async fn payments_flow() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"], json!("Check the payment fields."), "{body}");
 }
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn memory_flow() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use serde_json::json;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    let owner = format!("memory-test-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .expect("initialize schema");
+
+    let memory = Arc::new(nod_server::memory::MemoryService::new(
+        pool.clone(),
+        owner.clone(),
+        Arc::new(nod_server::memory::NoopMemorySink),
+    ));
+    let skills = Arc::new(nod_server::learned_skills::LearnedSkills::new(
+        memory.clone(),
+        Arc::new(nod_server::memory::UnconfiguredCurator),
+        Vec::new(),
+        Arc::new(|text: &str| text.to_string()),
+    ));
+    let mut state = nod_server::AppState::new(
+        Some(pool.clone()),
+        nod_shared::Configuration::default(),
+        std::path::PathBuf::from("dist/web"),
+    );
+    state.owner_id.clone_from(&owner);
+    state.memory = Some(memory.clone());
+    state.learned_skills = Some(skills.clone());
+    let app = nod_server::router(state);
+
+    async fn call(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let request = builder
+            .body(Body::from(body.unwrap_or_default().to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    // Empty view first.
+    let (status, body) = call(&app, Method::GET, "/api/memory", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["saving"], json!(true), "{body}");
+    assert_eq!(body["notes"].as_array().unwrap().len(), 0, "{body}");
+
+    // Add a note; slug derived from text words.
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/memory/notes",
+        Some(r#"{"area":"about","text":"Lives in Lisbon"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["path"], json!("about/lives-in-lisbon"), "{body}");
+    assert_eq!(body["notes"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["notes"][0]["status"], json!("stated"), "{body}");
+
+    // Duplicate text in the same area is refused.
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/memory/notes",
+        Some(r#"{"area":"about","text":"Lives in Lisbon"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"],
+        json!("You already have this note."),
+        "{body}"
+    );
+
+    // Secret text is refused.
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/memory/notes",
+        Some(r#"{"area":"about","text":"Card 4111 1111 1111 1111"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("can’t be saved as notes"),
+        "{body}"
+    );
+
+    // Import: one good note, one unsafe (skipped).
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/memory/import",
+        Some(
+            r#"{"notes":[{"area":"people","text":"Ana is my sister"},{"area":"about","text":"Card 4111 1111 1111 1111"}]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["imported"]["added"], json!(1), "{body}");
+    assert_eq!(body["imported"]["skipped"], json!(1), "{body}");
+
+    // Change the note text; unchanged PATCH without confirm is a no-op 200.
+    let (status, body) = call(
+        &app,
+        Method::PATCH,
+        "/api/memory/notes/about/lives-in-lisbon",
+        Some(r#"{"text":"Lives in Lisbon"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        &app,
+        Method::PATCH,
+        "/api/memory/notes/about/lives-in-lisbon",
+        Some(r#"{"text":"Lives in Porto now"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let texts: Vec<&str> = body["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["text"].as_str())
+        .collect();
+    assert!(texts.contains(&"Lives in Porto now"), "{body}");
+    assert_eq!(body["archive"].as_array().unwrap().len(), 1, "{body}");
+
+    // Export markdown.
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/memory/export")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cache = response
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(cache.contains("no-store"), "{cache}");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let markdown = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(
+        markdown.contains("# What Nod remembers about you"),
+        "{markdown}"
+    );
+    assert!(markdown.contains("Lives in Porto now"), "{markdown}");
+
+    // Archive then restore the Porto note.
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/memory/notes/about/lives-in-lisbon/archive",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let archived_at = body["archive"][0]["archived"].as_str().unwrap().to_string();
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/memory/archive/restore",
+        Some(
+            serde_json::to_string(&json!({
+                "path": "about/lives-in-lisbon",
+                "archived": archived_at,
+            }))
+            .unwrap()
+            .as_str(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["path"], json!("about/lives-in-lisbon"), "{body}");
+
+    // Forget removes the note and its archive chain.
+    let (status, body) = call(
+        &app,
+        Method::DELETE,
+        "/api/memory/notes/about/lives-in-lisbon",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let remaining: Vec<&str> = body["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["path"].as_str())
+        .collect();
+    assert!(!remaining.contains(&"about/lives-in-lisbon"), "{body}");
+
+    // Settings toggle round-trips through the view.
+    let (status, body) = call(
+        &app,
+        Method::PATCH,
+        "/api/memory",
+        Some(r#"{"saving":false}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["saving"], json!(false), "{body}");
+    let (status, body) = call(
+        &app,
+        Method::PATCH,
+        "/api/memory",
+        Some(r#"{"saving":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["saving"], json!(true), "{body}");
+
+    // Skills: seed one through the service, then owner patch/restore/delete.
+    memory
+        .edit(true, |tree| {
+            tree.skills.push(nod_server::memory_tree::Skill {
+                name: "book-flights".into(),
+                description: "Use when booking flights".into(),
+                body: "1. Search fares\n2. Pick the morning flight".into(),
+                learned: "2026-11-01T09:00:00.000Z".into(),
+                updated: "2026-11-01T09:00:00.000Z".into(),
+                used: None,
+                edited: None,
+                turn: None,
+                overlay_for: None,
+                version: Some(1),
+                history: None,
+                failures: None,
+                stale: None,
+            });
+            Ok(())
+        })
+        .await
+        .expect("seed skill");
+
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        "/api/memory/skills/book-flights/history",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["version"], json!(1), "{body}");
+
+    let (status, body) = call(
+        &app,
+        Method::PATCH,
+        "/api/memory/skills/book-flights",
+        Some(r#"{"body":"1. Search fares\n2. Pick the cheapest flight"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let skill = body["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == json!("book-flights"))
+        .expect("skill in view")
+        .clone();
+    assert_eq!(skill["version"], json!(2), "{skill}");
+    assert_eq!(skill["history"].as_array().unwrap().len(), 1, "{skill}");
+
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/memory/skills/book-flights/restore",
+        Some(r#"{"version":1}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let skill = body["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == json!("book-flights"))
+        .expect("skill in view")
+        .clone();
+    assert!(
+        skill["body"].as_str().unwrap().contains("morning flight"),
+        "{skill}"
+    );
+    assert_eq!(skill["version"], json!(3), "{skill}");
+
+    let (status, body) = call(
+        &app,
+        Method::DELETE,
+        "/api/memory/skills/book-flights",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["skills"].as_array().unwrap().len(), 0, "{body}");
+
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        "/api/memory/skills/book-flights/history",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Learning is unavailable without a curator: learn() fails closed.
+    let err = skills
+        .learn(
+            &json!({
+                "action": "save", "name": "book-flights",
+                "description": "Use when booking flights", "body": "Steps"
+            }),
+            "",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.message, "Learning skills needs the memory model.");
+}

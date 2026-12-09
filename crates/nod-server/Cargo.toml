@@ -16,6 +16,7 @@ nod-ports = { path = "../nod-ports" }
 nod-providers = { path = "../nod-providers" }
 serde.workspace = true
 serde_json.workspace = true
+unicode-normalization.workspace = true
 time.workspace = true
 uuid.workspace = true
 sha2.workspace = true

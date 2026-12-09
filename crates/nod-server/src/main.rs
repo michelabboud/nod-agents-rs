@@ -130,6 +130,25 @@ async fn run() -> anyhow::Result<()> {
             std::sync::Arc::new(nod_server::payments::UnavailableResume),
             std::sync::Arc::new(nod_server::payments::NoopAnalytics),
         )));
+        // Memory curator (LLM) wiring lands with the Phase 3
+        // providers; until then reflection/skill preparation fail
+        // closed while deterministic memory/skill routes work. The
+        // built-in skill catalog lands with the Phase 4 skill
+        // library, so overlay validation sees an empty catalog.
+        let memory_service = std::sync::Arc::new(nod_server::memory::MemoryService::new(
+            pool.clone(),
+            config.owner_id.clone(),
+            std::sync::Arc::new(nod_server::memory::NoopMemorySink),
+        ));
+        state.memory = Some(memory_service.clone());
+        state.learned_skills = Some(std::sync::Arc::new(
+            nod_server::learned_skills::LearnedSkills::new(
+                memory_service,
+                std::sync::Arc::new(nod_server::memory::UnconfiguredCurator),
+                Vec::new(),
+                std::sync::Arc::new(|text: &str| text.to_string()),
+            ),
+        ));
     }
     state.burst_coalesce_ms = config.burst_coalesce_ms;
     state.privacy_notice.clone_from(&config.privacy_notice);
