@@ -95,7 +95,7 @@ async fn run() -> anyhow::Result<()> {
 
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     if let Some(pool) = &pool {
-        nod_server::db::initialize_database(pool)
+        nod_server::db::initialize_database(pool, &config.owner_id)
             .await
             .context("initialize database")?;
         let worker_shutdown = shutdown.clone();

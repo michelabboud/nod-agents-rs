@@ -17,11 +17,44 @@ async fn intake_claim_settle_and_replay() {
         .connect(&url)
         .await
         .expect("connect to disposable Postgres");
-    nod_server::db::initialize_database(&pool)
-        .await
-        .expect("initialize core schema");
-
     let owner = format!("phase1-test-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .expect("initialize full schema");
+    // Idempotent: a second run (restart) must also succeed.
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .expect("initialize is idempotent");
+    let (table_count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")
+            .fetch_one(&pool)
+            .await
+            .expect("count tables");
+    assert!(
+        table_count >= 54,
+        "expected the complete schema (>=54 tables), got {table_count}"
+    );
+    for spot in [
+        "approvals",
+        "tasks",
+        "schedules",
+        "vault_entries",
+        "model_usage",
+        "app_connections",
+        "channel_outbox",
+        "proactive_issues",
+        "feedback_submissions",
+        "first_briefs",
+    ] {
+        let (exists,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM pg_tables WHERE schemaname='public' AND tablename=$1)",
+        )
+        .bind(spot)
+        .fetch_one(&pool)
+        .await
+        .expect("spot-check table");
+        assert!(exists, "missing table {spot}");
+    }
     let client_id = Uuid::new_v4();
 
     let outcome =
