@@ -975,6 +975,52 @@ impl TelegramClient {
         .await
     }
 
+    /// `sendVoice` for Ogg/Opus voice notes (upstream audio
+    /// special-case in `post`).
+    pub async fn send_voice(
+        &self,
+        chat_id: &str,
+        bytes: &[u8],
+        caption: Option<&str>,
+        reply_to_message_id: Option<i64>,
+    ) -> Result<i64, TelegramError> {
+        self.send_media(
+            "sendVoice",
+            "voice",
+            chat_id,
+            bytes,
+            "voice.ogg",
+            "audio/ogg",
+            caption,
+            reply_to_message_id,
+        )
+        .await
+    }
+
+    /// `sendAudio` for non-Ogg audio files (upstream audio
+    /// special-case in `post`).
+    pub async fn send_audio(
+        &self,
+        chat_id: &str,
+        bytes: &[u8],
+        file_name: &str,
+        mime_type: &str,
+        caption: Option<&str>,
+        reply_to_message_id: Option<i64>,
+    ) -> Result<i64, TelegramError> {
+        self.send_media(
+            "sendAudio",
+            "audio",
+            chat_id,
+            bytes,
+            file_name,
+            mime_type,
+            caption,
+            reply_to_message_id,
+        )
+        .await
+    }
+
     fn edit_swallowed(error: &TelegramError) -> bool {
         let TelegramError::Api(api) = error else {
             return false;

@@ -3,31 +3,34 @@
 //! `speech-settings.ts`): cloud STT/TTS validation wrapper, vendor
 //! dispatch, and the `/api/speech*` HTTP surface.
 //!
-//! Checkpoint 1.19.0 decisions carried here (plan §12/§13):
-//! - D-local-1: no local speech engine. The router's local slot is
-//!   absent; `local:*` synthesis fails loud, transcription falls
-//!   through to the cloud chain, and prepare 404s cloud-only.
+//! Checkpoint 1.19.0 decisions carried here (plan §12/§13), as
+//! amended by Phase 4 Slice 7 (channels + audio):
+//! - D-local-1 superseded: the router has an optional local slot
+//!   (`SpeechRouter::with_local`) holding the sidecar provider from
+//!   `nod-providers` (`LocalSpeechProvider`). Absent the slot,
+//!   `local:*` synthesis still fails loud and transcription uses the
+//!   cloud chain; with the slot installed, `local:*` is forced to it
+//!   (fail-closed, never a silent cloud substitute).
 //! - D-inputfmt-1: no `transcriptionFormat` field in payloads.
 //! - D-ledger-1: ledger is record-only (no synchronous spending
 //!   check exists in Rust `ledger.rs`); the preparation-block
 //!   clause belongs to Phase 4 thread plumbing.
-//! - D-audiomsg-1 (Phase 3 gate): `POST /api/messages/audio` is
-//!   deferred. The `audio_messages` table exists (db.rs), but the
-//!   Rust submit path (`thread::submit_user_message`) has no
-//!   attachment-preparation, persistence-hook, verification or
-//!   intake-signal equivalents to host it without thread surgery;
-//!   per plan §8.5 it splits out explicitly instead of landing a
-//!   divergent shape.
+//! - D-audiomsg-1 superseded: `POST /api/messages/audio` lands here
+//!   (Slice 7 research upstream §5.1 / rust §3.4) over the landed
+//!   `prepare_attachments`/`persist_submission` intake hooks. The
+//!   verification-code pre-submit path remains unwired on this
+//!   route (see `submit_audio_message`).
 //! - `automatic_speech_voice` is stubbed to the router default
 //!   (Phase 4 owns language matching, plan §8.2).
 //! - Char counts use Rust scalar counts, not upstream UTF-16
 //!   lengths (V-truncate-1 conscious choice; differs only for
 //!   astral-plane characters at the caps).
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Multipart, State};
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
@@ -35,7 +38,9 @@ pub use nod_ports::speech::{
     GeneratedAudio, SpeechAudioInput, SpeechProvider, SpeechProviderError, SpeechSynthesisOptions,
     SpeechUsageEvent, SpeechUsageReporter,
 };
+use sha2::{Digest, Sha256};
 pub use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use nod_shared::speech::SpeechVoice;
 use serde_json::{Map, Value, json};
@@ -132,14 +137,15 @@ impl std::fmt::Display for SpeechError {
 }
 impl std::error::Error for SpeechError {}
 
-/// Vendor dispatch (port of `speech-router.ts` with the local slot
-/// removed, D-local-1). Holds the three TTS providers plus the
-/// separate OpenRouter STT-only provider.
+/// Vendor dispatch (port of `speech-router.ts`). Holds the three
+/// TTS providers plus the separate OpenRouter STT-only provider and
+/// the optional Slice 7 local sidecar slot.
 pub struct SpeechRouter {
     openai: Arc<dyn SpeechProvider>,
     openrouter_tts: Arc<dyn SpeechProvider>,
     openrouter_stt: Arc<dyn SpeechProvider>,
     elevenlabs: Arc<dyn SpeechProvider>,
+    local: Option<Arc<dyn SpeechProvider>>,
 }
 
 impl SpeechRouter {
@@ -154,15 +160,33 @@ impl SpeechRouter {
             openrouter_tts,
             openrouter_stt,
             elevenlabs,
+            local: None,
         }
     }
 
+    /// Install the local sidecar provider (Slice 7 seam B). Without
+    /// it, `local:*` voices keep the pre-Slice-7 fail-loud/cloud
+    /// behavior exactly.
+    pub fn with_local(mut self, local: Arc<dyn SpeechProvider>) -> Self {
+        self.local = Some(local);
+        self
+    }
+
     pub fn configured(&self) -> bool {
-        self.openrouter_tts.configured() || self.openai.configured() || self.elevenlabs.configured()
+        self.openrouter_tts.configured()
+            || self.openai.configured()
+            || self.elevenlabs.configured()
+            || self.local.as_ref().is_some_and(|local| local.configured())
     }
 
     pub fn transcription_configured(&self) -> bool {
-        self.openai.configured() || self.openrouter_stt.configured() || self.elevenlabs.configured()
+        self.openai.configured()
+            || self.openrouter_stt.configured()
+            || self.elevenlabs.configured()
+            || self
+                .local
+                .as_ref()
+                .is_some_and(|local| local.transcription_configured())
     }
 
     /// Concatenation order: ElevenLabs-direct, OpenRouter, OpenAI —
@@ -178,6 +202,11 @@ impl SpeechRouter {
         if self.openai.configured() {
             voices.extend(self.openai.voices());
         }
+        if let Some(local) = &self.local
+            && local.configured()
+        {
+            voices.extend(local.voices());
+        }
         voices
     }
 
@@ -190,6 +219,10 @@ impl SpeechRouter {
             self.openai.default_voice()
         } else if self.elevenlabs.configured() {
             self.elevenlabs.default_voice()
+        } else if let Some(local) = &self.local
+            && local.configured()
+        {
+            local.default_voice()
         } else {
             None
         }
@@ -212,11 +245,18 @@ impl SpeechRouter {
     ) -> Result<GeneratedAudio, SpeechProviderError> {
         let selected: &dyn SpeechProvider = match options.voice.as_deref() {
             Some(voice) if voice.starts_with("local:") => {
-                // D-localvoice-1: fail loud, never silently route a
-                // local voice to a cloud vendor.
-                return Err(SpeechProviderError::Message(
-                    VOICE_UNAVAILABLE_MESSAGE.to_string(),
-                ));
+                // Upstream dispatch: `local:` goes to the local
+                // provider only. With no local slot installed it
+                // fails loud (D-localvoice-1) — never silently route
+                // a local voice to a cloud vendor.
+                match &self.local {
+                    Some(local) => &**local,
+                    None => {
+                        return Err(SpeechProviderError::Message(
+                            VOICE_UNAVAILABLE_MESSAGE.to_string(),
+                        ));
+                    }
+                }
             }
             Some(voice) if voice.starts_with("elevenlabs-direct:") => &*self.elevenlabs,
             Some(voice) if voice.starts_with("openai:") => &*self.openai,
@@ -228,6 +268,10 @@ impl SpeechRouter {
                     &*self.openai
                 } else if self.elevenlabs.configured() {
                     &*self.elevenlabs
+                } else if let Some(local) = &self.local
+                    && local.configured()
+                {
+                    &**local
                 } else {
                     return Err(SpeechProviderError::Message(
                         VOICE_UNAVAILABLE_MESSAGE.to_string(),
@@ -245,9 +289,16 @@ impl SpeechRouter {
         saved_voice: Option<&str>,
         report: Option<SpeechUsageReporter>,
     ) -> Result<String, SpeechProviderError> {
-        // `local:` saved voice uses the cloud chain (D-localvoice-1):
-        // a saved on-device voice must not break transcription when
-        // a cloud key exists.
+        // Upstream: a saved `local:` voice forces the local provider
+        // (its setup error surfaces, no silent cloud fallback). That
+        // forcing applies only when a local slot is installed; with
+        // none, the saved voice uses the cloud chain (D-localvoice-1)
+        // so a stale preference cannot break transcription.
+        if saved_voice.is_some_and(|v| v.starts_with("local:"))
+            && let Some(local) = &self.local
+        {
+            return local.transcribe(audio, token, report).await;
+        }
         let selected: &dyn SpeechProvider =
             if saved_voice.is_some_and(|v| v.starts_with("elevenlabs-direct:")) {
                 &*self.elevenlabs
@@ -257,6 +308,10 @@ impl SpeechRouter {
                 &*self.openrouter_stt
             } else if self.elevenlabs.configured() {
                 &*self.elevenlabs
+            } else if let Some(local) = &self.local
+                && local.transcription_configured()
+            {
+                &**local
             } else {
                 return Err(SpeechProviderError::NotConfigured {
                     message: "Voice transcription is not configured.".to_string(),
@@ -364,6 +419,13 @@ pub struct SpeechService {
     router: Arc<SpeechRouter>,
     ledger: Option<SpeechUsageReporter>,
     preview_slot: Arc<Mutex<Option<Arc<CancellationToken>>>>,
+    /// Slice 7 audio `pause()` registry (upstream
+    /// `audio-messages.ts:55-76`): in-flight audio submissions hold
+    /// a token here; `pause()` cancels them all (route maps the
+    /// cancellation to 409) and rejects new submissions while
+    /// suspended. Wired to process shutdown in `main.rs`.
+    audio_tokens: Arc<Mutex<Vec<Arc<CancellationToken>>>>,
+    audio_suspended: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SpeechService {
@@ -372,6 +434,8 @@ impl SpeechService {
             router: Arc::new(router),
             ledger: None,
             preview_slot: Arc::new(Mutex::new(None)),
+            audio_tokens: Arc::new(Mutex::new(Vec::new())),
+            audio_suspended: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -381,6 +445,8 @@ impl SpeechService {
             router: Arc::new(router),
             ledger: Some(ledger_reporter(pool, owner_id)),
             preview_slot: Arc::new(Mutex::new(None)),
+            audio_tokens: Arc::new(Mutex::new(Vec::new())),
+            audio_suspended: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -571,6 +637,78 @@ impl SpeechService {
             slot_token: token,
             slot: Arc::clone(&self.preview_slot),
         })
+    }
+
+    /// Suspend audio intake (upstream audio `pause()`): cancels
+    /// every in-flight transcription token and rejects new audio
+    /// submissions until the process ends (shutdown wiring in
+    /// `main.rs`). Idempotent.
+    pub fn pause(&self) {
+        self.audio_suspended
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let tokens = match self.audio_tokens.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for token in tokens.iter() {
+            token.cancel();
+        }
+    }
+
+    pub fn audio_paused(&self) -> bool {
+        self.audio_suspended
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Begin one audio submission; `None` while suspended (route
+    /// maps that to 409). The guard unregisters on drop without
+    /// cancelling — only `pause()` cancels.
+    pub fn begin_audio(&self) -> Option<AudioGuard> {
+        if self.audio_paused() {
+            return None;
+        }
+        let token = Arc::new(CancellationToken::new());
+        {
+            let mut tokens = match self.audio_tokens.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            // Re-check under the lock so a racing `pause()` either
+            // sees this token in its sweep or this call refuses.
+            if self.audio_paused() {
+                return None;
+            }
+            tokens.push(token.clone());
+        }
+        Some(AudioGuard {
+            token: (*token).clone(),
+            slot_token: token,
+            tokens: Arc::clone(&self.audio_tokens),
+        })
+    }
+}
+
+/// Registration handle for one in-flight audio submission (see
+/// `SpeechService::begin_audio`).
+pub struct AudioGuard {
+    token: CancellationToken,
+    slot_token: Arc<CancellationToken>,
+    tokens: Arc<Mutex<Vec<Arc<CancellationToken>>>>,
+}
+
+impl AudioGuard {
+    pub fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
+}
+
+impl Drop for AudioGuard {
+    fn drop(&mut self) {
+        let mut tokens = match self.tokens.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        tokens.retain(|current| !Arc::ptr_eq(current, &self.slot_token));
     }
 }
 
@@ -862,6 +1000,625 @@ async fn preview_handler(State(state): State<AppState>, body: Bytes) -> Result<R
     Ok(response)
 }
 
+/// Upstream audio route caps (`audio-messages.ts:94-102`): one
+/// audio part ≤25 MiB (the `MAX_RECORDING_BYTES` gate above), one
+/// `message` field ≤8 MiB, two parts total.
+const AUDIO_MESSAGE_FIELD_BYTES: usize = 8 * 1024 * 1024;
+const AUDIO_TEXT_CHARS: usize = 100_000;
+const AUDIO_OVERALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const AUDIO_CHOOSE_MESSAGE: &str = "Choose an audio recording to send.";
+const AUDIO_CONFLICT_MESSAGE: &str =
+    "This recording may already be in the conversation. Reload before sending another recording.";
+const AUDIO_CANCELLED_MESSAGE: &str = "This voice message was cancelled.";
+
+fn audio_bad_request(message: &str) -> ApiError {
+    ApiError::new(crate::status_code(400), message)
+}
+
+fn audio_conflict() -> ApiError {
+    ApiError::new(crate::status_code(409), AUDIO_CONFLICT_MESSAGE)
+}
+
+/// Upstream fingerprint (`audio-messages.ts:141-145`):
+/// `sha256(JSON{input, mimeType, name} ‖ 0x00 ‖ bytes)`, hex.
+fn audio_fingerprint(input: &Value, mime_type: &str, name: &str, bytes: &[u8]) -> String {
+    let header = json!({ "input": input, "mimeType": mime_type, "name": name }).to_string();
+    let mut hasher = Sha256::new();
+    hasher.update(header.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[derive(Debug, Default)]
+struct AudioMessageInput {
+    text: String,
+    display_text: Option<String>,
+    attachment_ids: Vec<Uuid>,
+    reply_to_message_id: Option<Uuid>,
+    reply_quote: Option<String>,
+    seen_message_id: Option<Uuid>,
+    question_answer: Option<Value>,
+    client_message_id: Uuid,
+    thread_id: Uuid,
+    chat_cleared_at: Option<Option<time::OffsetDateTime>>,
+    raw: Value,
+}
+
+/// Strict `message` field parse (upstream `messageInput` + required
+/// `clientMessageId`/`threadId` extension): unknown fields, a second
+/// id shape, `approvalAnswer`, `cardChoice`, or a `questionAnswer`
+/// carrying `choiceIds` are all 400. `chatClearedAt` arrives as an
+/// RFC3339 string; a present-but-null value pins the pre-clear NULL.
+fn parse_audio_input(raw: &Value) -> Result<AudioMessageInput, ApiError> {
+    let object = raw
+        .as_object()
+        .ok_or_else(|| audio_bad_request(GENERIC_SUPPLIED_MESSAGE))?;
+    const ALLOWED: &[&str] = &[
+        "text",
+        "displayText",
+        "attachmentIds",
+        "replyToMessageId",
+        "questionAnswer",
+        "cardChoice",
+        "approvalAnswer",
+        "replyQuote",
+        "seenMessageId",
+        "clientMessageId",
+        "threadId",
+        "chatClearedAt",
+        "verificationRequestId",
+    ];
+    if object.keys().any(|key| !ALLOWED.contains(&key.as_str())) {
+        return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE));
+    }
+    let required_uuid = |key: &str| -> Result<Uuid, ApiError> {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or_else(|| audio_bad_request(GENERIC_SUPPLIED_MESSAGE))
+    };
+    let optional_uuid = |key: &str| -> Result<Option<Uuid>, ApiError> {
+        match object.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Uuid::parse_str(value)
+                .map(Some)
+                .map_err(|_| audio_bad_request(GENERIC_SUPPLIED_MESSAGE)),
+            Some(_) => Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE)),
+        }
+    };
+    let optional_string = |key: &str| -> Result<Option<String>, ApiError> {
+        match object.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE)),
+        }
+    };
+    if object.get("approvalAnswer").is_some_and(|v| !v.is_null()) {
+        return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE));
+    }
+    if object.get("cardChoice").is_some_and(|v| !v.is_null()) {
+        return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE));
+    }
+    let text = optional_string("text")?.unwrap_or_default();
+    let text = text.trim().to_string();
+    if text.chars().count() > AUDIO_TEXT_CHARS || text == "/clear" {
+        return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE));
+    }
+    let reply_quote = optional_string("replyQuote")?;
+    if reply_quote
+        .as_deref()
+        .is_some_and(|quote| quote.chars().count() > 4000)
+    {
+        return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE));
+    }
+    let mut attachment_ids = Vec::new();
+    match object.get("attachmentIds") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                let id = item
+                    .as_str()
+                    .and_then(|value| Uuid::parse_str(value).ok())
+                    .ok_or_else(|| audio_bad_request(GENERIC_SUPPLIED_MESSAGE))?;
+                attachment_ids.push(id);
+            }
+        }
+        Some(_) => return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE)),
+    }
+    let question_answer = match object.get("questionAnswer") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.clone()),
+    };
+    let reply_to_message_id = optional_uuid("replyToMessageId")?;
+    if let Some(answer) = &question_answer {
+        let carries_choices = answer
+            .as_object()
+            .is_some_and(|map| map.get("choiceIds").is_some_and(|v| !v.is_null()));
+        if carries_choices || reply_to_message_id.is_none() {
+            return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE));
+        }
+    }
+    let chat_cleared_at = match object.get("chatClearedAt") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(value)) => Some(Some(
+            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| audio_bad_request(GENERIC_SUPPLIED_MESSAGE))?,
+        )),
+        Some(_) => return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE)),
+    };
+    Ok(AudioMessageInput {
+        text,
+        display_text: optional_string("displayText")?,
+        attachment_ids,
+        reply_to_message_id,
+        reply_quote,
+        seen_message_id: optional_uuid("seenMessageId")?,
+        question_answer,
+        client_message_id: required_uuid("clientMessageId")?,
+        thread_id: required_uuid("threadId")?,
+        chat_cleared_at,
+        raw: raw.clone(),
+    })
+}
+
+/// In-transaction audio artifact store (upstream
+/// `prepareAttachments` → `storeArtifact` inside the submission tx,
+/// `audio-messages.ts:270-282`). Writes the file `create_new` 0600
+/// under `data_root/<owner>/` (the `artifacts::store_upload`
+/// pattern) and inserts the thread-bound `artifacts` row on the
+/// caller's connection, so row + file + turn + message commit or
+/// roll back together. Residual: a rollback after the file write
+/// leaves an orphan file no row references; the artifact expiry
+/// sweep owns that class (no two-phase protocol is invented here).
+struct AudioPrepare {
+    owner_id: String,
+    data_root: PathBuf,
+    bytes: Vec<u8>,
+    mime_type: String,
+    name: String,
+}
+
+#[async_trait::async_trait]
+impl crate::thread::PrepareAttachments for AudioPrepare {
+    async fn prepare(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        thread_id: Uuid,
+    ) -> Result<Vec<Value>, crate::thread::IntakeError> {
+        let id = Uuid::new_v4();
+        let directory = self.data_root.join(&self.owner_id);
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| crate::thread::IntakeError::BadRequest(error.to_string()))?;
+        let location = directory.join(id.to_string());
+        write_audio_file(&location, &self.bytes)
+            .map_err(|error| crate::thread::IntakeError::BadRequest(error.to_string()))?;
+        let row: Result<(String, String, i32), sqlx::Error> = sqlx::query_as(
+            "INSERT INTO artifacts(id, owner_id, thread_id, name, mime_type, size, storage_path) \
+             VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING name, mime_type, size",
+        )
+        .bind(id)
+        .bind(&self.owner_id)
+        .bind(thread_id)
+        .bind(&self.name)
+        .bind(&self.mime_type)
+        .bind(self.bytes.len() as i32)
+        .bind(location.to_string_lossy().as_ref())
+        .fetch_one(conn)
+        .await;
+        match row {
+            Ok((name, mime_type, size)) => Ok(vec![json!({
+                "id": id,
+                "name": name,
+                "mimeType": mime_type,
+                "size": size,
+                "url": format!("/api/artifacts/{id}"),
+            })]),
+            Err(error) => {
+                let _ = std::fs::remove_file(&location);
+                Err(crate::thread::IntakeError::Db(error))
+            }
+        }
+    }
+}
+
+fn write_audio_file(location: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(location)?;
+    file.write_all(bytes)
+}
+
+/// In-transaction replay receipt (upstream `persistSubmission`,
+/// `audio-messages.ts:233-241`): stores the submit response on the
+/// `audio_messages` claim row and attributes collected speech usage
+/// ids to the new turn — same tx as turn + message, all-or-nothing.
+struct AudioPersist {
+    owner_id: String,
+    message_id: Uuid,
+    usage_ids: Arc<Mutex<Vec<String>>>,
+    response_holder: Arc<Mutex<Option<Value>>>,
+    message_text: String,
+    display_text: Option<String>,
+    audio_caption: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl crate::thread::PersistSubmission for AudioPersist {
+    async fn persist(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        result: &crate::thread::SubmitOutcome,
+    ) -> Result<(), crate::thread::IntakeError> {
+        let response = json!({
+            "messageId": result.message_id,
+            "turnId": result.turn_id,
+            "threadId": result.thread_id,
+            "messageText": self.message_text,
+            "displayText": self.display_text,
+            "audioCaption": self.audio_caption,
+        });
+        sqlx::query("UPDATE audio_messages SET response=$3 WHERE owner_id=$1 AND message_id=$2")
+            .bind(&self.owner_id)
+            .bind(self.message_id)
+            .bind(&response)
+            .execute(&mut *conn)
+            .await?;
+        let usage_ids = match self.usage_ids.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        for usage_id in &usage_ids {
+            sqlx::query("UPDATE model_usage SET turn_id=$2 WHERE id=$1 AND owner_id=$3")
+                .bind(usage_id)
+                .bind(result.turn_id)
+                .bind(&self.owner_id)
+                .execute(&mut *conn)
+                .await?;
+        }
+        match self.response_holder.lock() {
+            Ok(mut holder) => *holder = Some(response),
+            Err(poisoned) => *poisoned.into_inner() = Some(response),
+        }
+        Ok(())
+    }
+}
+
+/// `POST /api/messages/audio` (upstream `audio-messages.ts`): one
+/// audio part ≤25 MiB + one `message` field; fingerprint claim in
+/// Phase A (replay verbatim / 409 on reuse-with-different-content),
+/// transcription outside any transaction under the `pause()`
+/// registry, then Phase B submit whose prepare hook stores the
+/// artifact and whose persist hook stores the replay receipt — all
+/// in the submission transaction. Rate limit (120/min) and auth are
+/// applied by the route assembly in `lib.rs`, like `/api/messages`.
+///
+/// Unwired parity gaps, recorded rather than approximated: the
+/// upstream verification-code pre-submit acceptance
+/// (`verification.accept`) has no Rust owner on this route, so a
+/// security-code transcript submits as an ordinary message; the
+/// model-ready pre-check likewise defers to the worker's
+/// fail-closed settle. Both are Slice 7 follow-ups for their owners.
+async fn submit_audio_message(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> Result<Response, ApiError> {
+    let pool = state.require_pool()?.clone();
+    let service = require_service(&state)?;
+
+    // --- multipart shape: exactly one file + one message field ---
+    let mut audio: Option<(Vec<u8>, String, String)> = None;
+    let mut message_field: Option<Bytes> = None;
+    let mut parts = 0usize;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| audio_bad_request(AUDIO_CHOOSE_MESSAGE))?
+    {
+        parts += 1;
+        if parts > 2 {
+            return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE));
+        }
+        match field.name() {
+            Some("file") => {
+                if audio.is_some() {
+                    return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE));
+                }
+                let mime_type = field.content_type().unwrap_or("").to_string();
+                let name = field.file_name().unwrap_or("recording").to_string();
+                let mut field = field;
+                let mut bytes: Vec<u8> = Vec::new();
+                while let Some(chunk) = field
+                    .chunk()
+                    .await
+                    .map_err(|_| audio_bad_request(AUDIO_CHOOSE_MESSAGE))?
+                {
+                    if bytes.len() + chunk.len() > MAX_RECORDING_BYTES {
+                        return Err(audio_bad_request(AUDIO_CHOOSE_MESSAGE));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                audio = Some((bytes, mime_type, name));
+            }
+            Some("message") => {
+                if message_field.is_some() {
+                    return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE));
+                }
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|_| audio_bad_request(GENERIC_SUPPLIED_MESSAGE))?;
+                if bytes.len() > AUDIO_MESSAGE_FIELD_BYTES {
+                    return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE));
+                }
+                message_field = Some(bytes);
+            }
+            _ => return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE)),
+        }
+    }
+    let (bytes, mime_type, name) = audio.ok_or_else(|| audio_bad_request(AUDIO_CHOOSE_MESSAGE))?;
+    if bytes.is_empty() || !mime_type.starts_with("audio/") {
+        return Err(audio_bad_request(AUDIO_CHOOSE_MESSAGE));
+    }
+    let message_field = message_field.ok_or_else(|| audio_bad_request(GENERIC_SUPPLIED_MESSAGE))?;
+    let raw_input: Value = serde_json::from_slice(&message_field)
+        .map_err(|_| audio_bad_request(GENERIC_SUPPLIED_MESSAGE))?;
+    let input = parse_audio_input(&raw_input)?;
+    let fingerprint = audio_fingerprint(&input.raw, &mime_type, &name, &bytes);
+
+    // --- Phase A: thread pin + fingerprint claim (commits) ---
+    let active_thread_id = crate::thread::active_thread(&pool, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("audio_thread", e))?;
+    if active_thread_id != input.thread_id {
+        return Err(ApiError::new(
+            crate::status_code(409),
+            "This conversation has been reset. Reload it before continuing.",
+        ));
+    }
+    {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| ApiError::internal("audio_tx", e))?;
+        for attachment_id in &input.attachment_ids {
+            let found: Option<(i32,)> = sqlx::query_as(
+                "SELECT 1 FROM artifacts WHERE id=$1 AND owner_id=$2 AND deleting_at IS NULL",
+            )
+            .bind(attachment_id)
+            .bind(&state.owner_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|e| ApiError::internal("audio_attachments", e))?;
+            if found.is_none() {
+                return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE));
+            }
+        }
+        if let Some(reply_to) = input.reply_to_message_id {
+            let owner_thread: Option<(Uuid,)> =
+                sqlx::query_as("SELECT thread_id FROM messages WHERE id=$1 AND owner_id=$2")
+                    .bind(reply_to)
+                    .bind(&state.owner_id)
+                    .fetch_optional(tx.as_mut())
+                    .await
+                    .map_err(|e| ApiError::internal("audio_reply", e))?;
+            match owner_thread {
+                Some((thread_id,)) if thread_id == input.thread_id => {}
+                _ => return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE)),
+            }
+        }
+        let claimed = sqlx::query(
+            "INSERT INTO audio_messages(owner_id, message_id, thread_id, fingerprint) \
+             VALUES($1,$2,$3,$4) ON CONFLICT(owner_id, message_id) DO NOTHING",
+        )
+        .bind(&state.owner_id)
+        .bind(input.client_message_id)
+        .bind(input.thread_id)
+        .bind(&fingerprint)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|e| ApiError::internal("audio_claim", e))?;
+        if claimed.rows_affected() == 0 {
+            let stored: Option<(String, Option<Value>)> = sqlx::query_as(
+                "SELECT fingerprint, response FROM audio_messages \
+                 WHERE owner_id=$1 AND message_id=$2",
+            )
+            .bind(&state.owner_id)
+            .bind(input.client_message_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|e| ApiError::internal("audio_claim_read", e))?;
+            return match stored {
+                Some((stored_fingerprint, Some(response))) if stored_fingerprint == fingerprint => {
+                    tx.commit()
+                        .await
+                        .map_err(|e| ApiError::internal("audio_commit", e))?;
+                    Ok(Json(response).into_response())
+                }
+                _ => Err(audio_conflict()),
+            };
+        }
+        if !service.transcription_configured() {
+            // Rolling back drops the claim: safe to retry after setup.
+            return Err(route_error(SpeechError::Setup));
+        }
+        let existing: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM messages WHERE id=$1 AND owner_id=$2")
+                .bind(input.client_message_id)
+                .bind(&state.owner_id)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(|e| ApiError::internal("audio_existing", e))?;
+        if existing.is_some() {
+            return Err(audio_conflict());
+        }
+        tx.commit()
+            .await
+            .map_err(|e| ApiError::internal("audio_commit", e))?;
+    }
+
+    // --- transcription, outside any tx, under pause() ---
+    let Some(guard) = service.begin_audio() else {
+        return Err(ApiError::new(
+            crate::status_code(409),
+            "Work is stopping. Reload and try again.",
+        ));
+    };
+    let token = guard.token();
+    let usage_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let collector_ids = Arc::clone(&usage_ids);
+    let collector: SpeechUsageReporter = Arc::new(move |event: SpeechUsageEvent| {
+        let mut ids = match collector_ids.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        ids.push(event.id);
+    });
+    let saved_voice = read_prefs(&state).await?.speech_voice;
+    let transcript = match tokio::time::timeout(
+        AUDIO_OVERALL_TIMEOUT,
+        service.transcribe(
+            SpeechAudioInput {
+                bytes: bytes.clone(),
+                mime_type: mime_type.clone(),
+                name: name.clone(),
+            },
+            token.clone(),
+            saved_voice.as_deref(),
+            Some(collector),
+        ),
+    )
+    .await
+    {
+        Err(_) => {
+            token.cancel();
+            return Err(ApiError::new(
+                crate::status_code(409),
+                AUDIO_CANCELLED_MESSAGE,
+            ));
+        }
+        Ok(Err(SpeechError::Cancelled)) => {
+            return Err(ApiError::new(
+                crate::status_code(409),
+                AUDIO_CANCELLED_MESSAGE,
+            ));
+        }
+        Ok(Err(error)) => return Err(route_error(error)),
+        Ok(Ok(transcript)) => transcript,
+    };
+
+    let merged_text = [input.text.as_str(), transcript.as_str()]
+        .iter()
+        .filter(|part| !part.trim().is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if merged_text.chars().count() > AUDIO_TEXT_CHARS {
+        return Err(route_error(SpeechError::TooLong));
+    }
+    let audio_caption = (!input.text.is_empty()).then(|| input.text.clone());
+
+    // --- Phase B: submit with in-tx prepare + persist hooks ---
+    let response_holder: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let options = crate::thread::SubmitUserMessageOptions {
+        chat_cleared_at: input.chat_cleared_at,
+        thread_id: Some(input.thread_id),
+        channel: Some("web".to_string()),
+        display_text: input.display_text.clone(),
+        reply_to_message_id: input.reply_to_message_id,
+        reply_quote: input.reply_quote.clone(),
+        seen_message_id: input.seen_message_id,
+        client_message_id: Some(input.client_message_id),
+        question_answer: input.question_answer.clone(),
+        audio_caption: audio_caption.clone(),
+        attachments: input
+            .attachment_ids
+            .iter()
+            .map(|id| json!({ "id": id }))
+            .collect(),
+        prepare_attachments: Some(Arc::new(AudioPrepare {
+            owner_id: state.owner_id.clone(),
+            data_root: state.data_root.clone(),
+            bytes: bytes.clone(),
+            mime_type: mime_type.clone(),
+            name: if name.is_empty() {
+                "recording".to_string()
+            } else {
+                name.clone()
+            },
+        })),
+        persist_submission: Some(Arc::new(AudioPersist {
+            owner_id: state.owner_id.clone(),
+            message_id: input.client_message_id,
+            usage_ids: Arc::clone(&usage_ids),
+            response_holder: Arc::clone(&response_holder),
+            message_text: merged_text.clone(),
+            display_text: input.display_text.clone(),
+            audio_caption: audio_caption.clone(),
+        })),
+        ..crate::thread::SubmitUserMessageOptions::default()
+    };
+    let outcome = crate::thread::submit_user_message_with_options(
+        &pool,
+        &state.owner_id,
+        &merged_text,
+        &options,
+        state.burst_coalesce_ms,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::thread::IntakeError::Conflict(message) => {
+            ApiError::new(crate::status_code(409), &message)
+        }
+        crate::thread::IntakeError::BadRequest(message) => {
+            ApiError::new(crate::status_code(400), &message)
+        }
+        crate::thread::IntakeError::Db(db_error) => ApiError::internal("audio_submit", db_error),
+    })?;
+    drop(guard);
+    state.events.refresh();
+    state.wake.notify_waiters();
+    let response = match response_holder.lock() {
+        Ok(holder) => holder.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    Ok(Json(response.unwrap_or_else(|| {
+        json!({
+            "messageId": outcome.message_id,
+            "turnId": outcome.turn_id,
+            "threadId": outcome.thread_id,
+            "messageText": merged_text,
+            "displayText": input.display_text,
+            "audioCaption": audio_caption,
+        })
+    }))
+    .into_response())
+}
+
+/// Audio route assembly: body limit disabled (the handler enforces
+/// the 25 MiB / 8 MiB caps itself while streaming). Auth and the
+/// 120/min limiter are layered by `lib.rs` beside `/api/messages`.
+pub fn audio_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/messages/audio",
+            axum::routing::post(submit_audio_message),
+        )
+        .layer(axum::extract::DefaultBodyLimit::disable())
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/speech", axum::routing::get(get_speech))
@@ -892,6 +1649,22 @@ pub fn build_service(
     models: Option<Arc<crate::models::Models>>,
     pool: Option<PgPool>,
     owner_id: String,
+) -> Arc<SpeechService> {
+    build_service_with_local(models, pool, owner_id, None, PathBuf::new())
+}
+
+/// Slice 7 composition: `build_service` plus the optional local
+/// sidecar slot. `local_bin` is the sidecar executable (composition
+/// in `main.rs` resolves it from `NOD_LOCAL_SPEECH_BIN`, absent =
+/// no local slot, fail-closed); `local_cache_dir` is
+/// `<data_root>/speech` (upstream composition cache dir), passed to
+/// the sidecar as its single argv.
+pub fn build_service_with_local(
+    models: Option<Arc<crate::models::Models>>,
+    pool: Option<PgPool>,
+    owner_id: String,
+    local_bin: Option<PathBuf>,
+    local_cache_dir: PathBuf,
 ) -> Arc<SpeechService> {
     let key_getter = |provider: &'static str| -> SpeechKeyGetter {
         match &models {
@@ -964,6 +1737,12 @@ pub fn build_service(
         ));
 
     let router = SpeechRouter::new(openai, openrouter_tts, openrouter_stt, elevenlabs);
+    let router = match local_bin {
+        Some(binary) => router.with_local(Arc::new(
+            nod_providers::speech::LocalSpeechProvider::new(binary, local_cache_dir),
+        )),
+        None => router,
+    };
     Arc::new(match pool {
         Some(pool) => SpeechService::with_ledger(router, pool, owner_id),
         None => SpeechService::new(router),

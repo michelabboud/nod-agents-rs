@@ -1,0 +1,1122 @@
+//! Channel drain, webhook entry, and transport supervision
+//! (Phase 4 Slice 7 Part B; upstream `src/server/channels.ts`):
+//! Telegram/WhatsApp webhook handlers, the single-flight inbox
+//! accept path (pairing, commands, approval pre-read, native-reply
+//! resolution, `submit` intake in the caller's transaction),
+//! approval/interaction tap routing through the approvals answer
+//! paths, reaction replies, the hot-swap supervisor that spawns
+//! the Telegram long-poll loop when configured, and a compact
+//! outbox tick (discovery of channel-turn assistant replies, then
+//! claim → present → post → sent).
+//!
+//! Wire concerns (secret/signature gates, normalization, provider
+//! sends, poll cursor) live in `channel_transports` (Part A) over
+//! the `nod-providers` clients; this module owns persistence and
+//! routing. Fail-closed throughout: unconfigured providers have
+//! no handler (404), bad secrets refuse (401), strangers drop
+//! without a turn, and media that cannot be stored (the normalized
+//! metadata carries no provider file id, so bytes cannot be
+//! downloaded here) is tombstoned `discarded` rather than
+//! submitted as a fabricated transcript. Voice-note transcription
+//! needs the provider file id threaded through normalization —
+//! recorded as a Part A seam gap, not papered over.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use nod_ports::ChannelProvider;
+use nod_providers::telegram::TapResult;
+
+use crate::channel_settings::ChannelSettings;
+use crate::channel_transports::{
+    ApprovalAck, ApprovalDelivery, InboundMessage, InboundReaction, MessagingTransport,
+    NormalizedUpdate, OutboundMessage, PollSink, TelegramConfig, TelegramMode, TelegramTransport,
+    TransportError, WhatsAppCloudTransport, WhatsAppConfig, contains_private_link,
+    conversation_channel, inbound_message_id, normalize_telegram_update,
+    normalize_whatsapp_envelope, reaction_reply_source_id, run_telegram_poll_loop,
+    telegram_webhook_authorized, verify_whatsapp_challenge,
+};
+use crate::events::EventBus;
+use crate::{AppState, thread};
+
+fn provider_error(message: impl std::fmt::Display) -> TransportError {
+    TransportError::Provider(message.to_string())
+}
+
+/// Live re-evaluation of the upstream `permitted()` gate against
+/// the current settings environment (hot-swap safe): provider
+/// configured and sender linked. Telegram normalization already
+/// gates its sender; WhatsApp Cloud relies on this gate.
+fn permitted(env: &BTreeMap<String, String>, provider: ChannelProvider, sender_id: &str) -> bool {
+    match provider {
+        ChannelProvider::Telegram => TelegramConfig::from_environment(env)
+            .ok()
+            .flatten()
+            .is_some_and(|config| config.allowed_user_id.as_deref() == Some(sender_id)),
+        ChannelProvider::Whatsapp => WhatsAppConfig::from_environment(env)
+            .ok()
+            .flatten()
+            .is_some_and(|config| {
+                config.allowed_number == sender_id
+                    || env
+                        .get("WHATSAPP_ALLOWED_LID")
+                        .is_some_and(|lid| lid == sender_id)
+            }),
+    }
+}
+
+/// The drain: owns inbox/outbox persistence and turn routing for
+/// both ingress paths (webhook handlers and the poll loop sink).
+/// One `Arc` is shared by the supervisor-spawned poll loop and
+/// built per-request by the webhook handlers from `AppState`.
+pub struct ChannelDrain {
+    pool: PgPool,
+    owner_id: String,
+    settings: Arc<ChannelSettings>,
+    approvals: Option<Arc<crate::approvals::Approvals>>,
+    events: EventBus,
+    wake: Arc<Notify>,
+    burst_coalesce_ms: u64,
+}
+
+impl ChannelDrain {
+    pub fn from_state(state: &AppState) -> Option<Arc<Self>> {
+        Some(Arc::new(Self {
+            pool: state.pool.clone()?,
+            owner_id: state.owner_id.clone(),
+            settings: state.channel_settings.clone()?,
+            approvals: state.approvals.clone(),
+            events: state.events.clone(),
+            wake: state.wake.clone(),
+            burst_coalesce_ms: state.burst_coalesce_ms,
+        }))
+    }
+
+    async fn environment(&self) -> Result<BTreeMap<String, String>, TransportError> {
+        self.settings
+            .environment()
+            .await
+            .map_err(|error| provider_error(format!("{error:?}")))
+    }
+
+    /// Accept one normalized batch (poll sink and webhook share
+    /// this; upstream replays poll updates through `receive`).
+    /// A `Dropped` update is an ACK outcome, never an error.
+    pub async fn accept_updates(
+        &self,
+        events: Vec<NormalizedUpdate>,
+    ) -> Result<(), TransportError> {
+        let env = self.environment().await?;
+        for event in events {
+            match event {
+                NormalizedUpdate::Dropped { reason } => {
+                    tracing::debug!(
+                        event = "channel_inbound_dropped",
+                        reason,
+                        "channel update dropped"
+                    );
+                }
+                NormalizedUpdate::Pairing(request) => match self.settings.pair(&request).await {
+                    Ok(redeemed) => {
+                        tracing::info!(
+                            event = "channel_pairing_completed",
+                            redeemed,
+                            "channel pairing processed"
+                        );
+                    }
+                    Err(error) => {
+                        return Err(provider_error(format!("{error:?}")));
+                    }
+                },
+                NormalizedUpdate::Message(message) => {
+                    self.accept_message(&env, &message).await?;
+                }
+                NormalizedUpdate::Reaction(reaction) => {
+                    self.accept_reaction(&env, &reaction).await?;
+                }
+                NormalizedUpdate::Approval(tap) => {
+                    self.accept_approval(&env, &tap).await;
+                }
+                NormalizedUpdate::Interaction(tap) => {
+                    self.accept_interaction(&env, &tap).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Tombstone an inbox row (`discarded`): dedupes redelivery
+    /// and records attribution without creating a turn.
+    async fn insert_discarded(
+        &self,
+        msg: &InboundMessage,
+        source_id: &str,
+        channel: &str,
+        message_uuid: Uuid,
+    ) -> Result<(), TransportError> {
+        let received_at = received_at(msg.sent_at_secs);
+        sqlx::query(
+            "INSERT INTO channel_inbox(source_id, provider, account_id, sender_id, thread_id, \
+             text, received_at, state, message_id, owner_id, channel, provider_reply_id, attachments) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,'discarded',$8,$9,$10,$11,$12) \
+             ON CONFLICT (source_id) DO NOTHING",
+        )
+        .bind(source_id)
+        .bind(msg.provider.as_str())
+        .bind(&msg.account_id)
+        .bind(&msg.sender_id)
+        .bind(&msg.thread_id)
+        .bind(&msg.text)
+        .bind(received_at)
+        .bind(message_uuid)
+        .bind(&self.owner_id)
+        .bind(channel)
+        .bind(msg.reply_to_provider_id.as_deref())
+        .bind(attachments_json(msg))
+        .execute(&self.pool)
+        .await
+        .map_err(provider_error)?;
+        Ok(())
+    }
+}
+
+fn received_at(sent_at_secs: i64) -> time::OffsetDateTime {
+    time::OffsetDateTime::from_unix_timestamp(sent_at_secs)
+        .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
+}
+
+impl ChannelDrain {
+    async fn accept_message(
+        &self,
+        env: &BTreeMap<String, String>,
+        msg: &InboundMessage,
+    ) -> Result<(), TransportError> {
+        let source_id = msg.source_id();
+        let channel = conversation_channel(msg.provider, &msg.account_id, &msg.sender_id);
+        let message_uuid = Uuid::parse_str(&inbound_message_id(&self.owner_id, &source_id))
+            .map_err(provider_error)?;
+
+        if !permitted(env, msg.provider, &msg.sender_id) {
+            self.insert_discarded(msg, &source_id, &channel, message_uuid)
+                .await?;
+            return Ok(());
+        }
+
+        // Voice/media without text cannot be submitted honestly:
+        // normalization carries no provider file id, so the bytes
+        // (and thus a transcript or stored artifact) are
+        // unavailable here. Tombstone instead of fabricating.
+        let has_voice = msg.attachments.iter().any(|item| item.voice);
+        if msg.text.trim().is_empty() {
+            tracing::warn!(
+                event = "channel_media_unavailable",
+                has_voice,
+                "channel message has media but no text; discarded without a turn"
+            );
+            self.insert_discarded(msg, &source_id, &channel, message_uuid)
+                .await?;
+            return Ok(());
+        }
+
+        if msg.text.trim() == "/clear" {
+            return self
+                .accept_clear(msg, &source_id, &channel, message_uuid)
+                .await;
+        }
+
+        // Native-reply resolution: quoted provider id -> sent
+        // outbox row -> assistant message id.
+        let reply_to = match &msg.reply_to_provider_id {
+            Some(provider_id) => self.resolve_reply(provider_id).await?,
+            None => None,
+        };
+
+        // Approval pre-read (lib.rs submit replica): a plain reply
+        // answering a waiting confirmation routes through
+        // `accept_chat` in its own transaction first.
+        if let Some(approvals) = &self.approvals
+            && self
+                .try_accept_answer(approvals, msg, &source_id, &channel, message_uuid, reply_to)
+                .await?
+        {
+            return Ok(());
+        }
+
+        // Ordinary submit: inbox row + turn in ONE caller-owned tx.
+        let mut tx = self.pool.begin().await.map_err(provider_error)?;
+        let inserted = sqlx::query(
+            "INSERT INTO channel_inbox(source_id, provider, account_id, sender_id, thread_id, \
+             text, received_at, state, message_id, owner_id, channel, provider_reply_id, attachments) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,'pending',$8,$9,$10,$11,$12) \
+             ON CONFLICT (source_id) DO NOTHING",
+        )
+        .bind(&source_id)
+        .bind(msg.provider.as_str())
+        .bind(&msg.account_id)
+        .bind(&msg.sender_id)
+        .bind(&msg.thread_id)
+        .bind(&msg.text)
+        .bind(received_at(msg.sent_at_secs))
+        .bind(message_uuid)
+        .bind(&self.owner_id)
+        .bind(&channel)
+        .bind(msg.reply_to_provider_id.as_deref())
+        .bind(attachments_json(msg))
+        .execute(tx.as_mut())
+        .await
+        .map_err(provider_error)?;
+        if inserted.rows_affected() == 0 {
+            tx.commit().await.map_err(provider_error)?;
+            return Ok(());
+        }
+        let options = thread::SubmitUserMessageOptions {
+            source_id: Some(source_id.clone()),
+            channel: Some(channel),
+            client_message_id: Some(message_uuid),
+            reply_to_message_id: reply_to,
+            ..thread::SubmitUserMessageOptions::default()
+        };
+        let outcome = thread::submit_user_message_on_conn(
+            tx.as_mut(),
+            &self.owner_id,
+            &msg.text,
+            &options,
+            self.burst_coalesce_ms,
+        )
+        .await
+        .map_err(|error| provider_error(format!("{error}")))?;
+        if outcome.inserted {
+            sqlx::query(
+                "UPDATE channel_inbox SET state='submitted', turn_id=$2, message_id=$3 \
+                 WHERE source_id=$1",
+            )
+            .bind(&source_id)
+            .bind(outcome.turn_id)
+            .bind(outcome.message_id)
+            .execute(tx.as_mut())
+            .await
+            .map_err(provider_error)?;
+        }
+        tx.commit().await.map_err(provider_error)?;
+        self.events.refresh();
+        self.wake.notify_waiters();
+        Ok(())
+    }
+
+    async fn accept_clear(
+        &self,
+        msg: &InboundMessage,
+        source_id: &str,
+        channel: &str,
+        message_uuid: Uuid,
+    ) -> Result<(), TransportError> {
+        let mut tx = self.pool.begin().await.map_err(provider_error)?;
+        self.insert_discarded_tx(&mut tx, msg, source_id, channel, message_uuid)
+            .await?;
+        thread::clear_chat_context_with_message_on_conn(
+            tx.as_mut(),
+            &self.owner_id,
+            message_uuid,
+            channel,
+            false,
+            None,
+        )
+        .await
+        .map_err(|error| provider_error(format!("{error}")))?;
+        tx.commit().await.map_err(provider_error)?;
+        self.events.refresh();
+        self.wake.notify_waiters();
+        Ok(())
+    }
+
+    async fn insert_discarded_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        msg: &InboundMessage,
+        source_id: &str,
+        channel: &str,
+        message_uuid: Uuid,
+    ) -> Result<(), TransportError> {
+        sqlx::query(
+            "INSERT INTO channel_inbox(source_id, provider, account_id, sender_id, thread_id, \
+             text, received_at, state, message_id, owner_id, channel, provider_reply_id, attachments) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,'discarded',$8,$9,$10,$11,$12) \
+             ON CONFLICT (source_id) DO NOTHING",
+        )
+        .bind(source_id)
+        .bind(msg.provider.as_str())
+        .bind(&msg.account_id)
+        .bind(&msg.sender_id)
+        .bind(&msg.thread_id)
+        .bind(&msg.text)
+        .bind(received_at(msg.sent_at_secs))
+        .bind(message_uuid)
+        .bind(&self.owner_id)
+        .bind(channel)
+        .bind(msg.reply_to_provider_id.as_deref())
+        .bind(attachments_json(msg))
+        .execute(tx.as_mut())
+        .await
+        .map_err(provider_error)?;
+        Ok(())
+    }
+
+    /// Returns `true` when the pre-read consumed the message as an
+    /// approval answer (inbox linked to the confirmed turn).
+    #[allow(clippy::too_many_arguments)]
+    async fn try_accept_answer(
+        &self,
+        approvals: &crate::approvals::Approvals,
+        msg: &InboundMessage,
+        source_id: &str,
+        channel: &str,
+        message_uuid: Uuid,
+        reply_to: Option<Uuid>,
+    ) -> Result<bool, TransportError> {
+        let thread_id = thread::active_thread(&self.pool, &self.owner_id)
+            .await
+            .map_err(provider_error)?;
+        let mut input = crate::approvals::ChatAnswerInput {
+            text: msg.text.clone(),
+            display_text: None,
+            channel: channel.to_string(),
+            thread_id,
+            reply_to_message_id: reply_to,
+            seen_message_id: None,
+            client_message_id: Some(message_uuid),
+            source_id: Some(source_id.to_string()),
+            has_attachments: !msg.attachments.is_empty(),
+            answer: None,
+            clicked: false,
+        };
+        if let Some(classified) = approvals
+            .answer_chat(&input)
+            .await
+            .map_err(provider_error)?
+        {
+            input.answer = Some(classified);
+        }
+        if input.answer.is_none() {
+            return Ok(false);
+        }
+        let mut tx = self.pool.begin().await.map_err(provider_error)?;
+        thread::lock_thread(&mut tx, &self.owner_id)
+            .await
+            .map_err(provider_error)?;
+        let accepted = approvals
+            .accept_chat(&mut tx, &input)
+            .await
+            .map_err(provider_error)?;
+        match accepted {
+            Some(crate::approvals::AcceptOutcome::Confirmed {
+                turn_id,
+                message_id,
+            }) => {
+                sqlx::query(
+                    "INSERT INTO channel_inbox(source_id, provider, account_id, sender_id, thread_id, \
+                     text, received_at, state, turn_id, message_id, owner_id, channel, provider_reply_id, attachments) \
+                     VALUES($1,$2,$3,$4,$5,$6,$7,'submitted',$8,$9,$10,$11,$12,$13) \
+                     ON CONFLICT (source_id) DO NOTHING",
+                )
+                .bind(source_id)
+                .bind(msg.provider.as_str())
+                .bind(&msg.account_id)
+                .bind(&msg.sender_id)
+                .bind(&msg.thread_id)
+                .bind(&msg.text)
+                .bind(received_at(msg.sent_at_secs))
+                .bind(turn_id)
+                .bind(message_id)
+                .bind(&self.owner_id)
+                .bind(channel)
+                .bind(msg.reply_to_provider_id.as_deref())
+                .bind(attachments_json(msg))
+                .execute(tx.as_mut())
+                .await
+                .map_err(provider_error)?;
+                tx.commit().await.map_err(provider_error)?;
+                self.events.refresh();
+                self.wake.notify_waiters();
+                Ok(true)
+            }
+            Some(crate::approvals::AcceptOutcome::Waiting { .. }) | None => {
+                tx.rollback().await.ok();
+                Ok(false)
+            }
+        }
+    }
+
+    async fn resolve_reply(
+        &self,
+        provider_message_id: &str,
+    ) -> Result<Option<Uuid>, TransportError> {
+        let row: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT o.message_id FROM channel_outbox o \
+             JOIN channel_inbox i ON i.source_id = o.source_id \
+             WHERE i.owner_id = $1 AND o.state = 'sent' \
+               AND (o.provider_message_id = $2 OR o.provider_message_ids @> ARRAY[$2]) \
+             LIMIT 1",
+        )
+        .bind(&self.owner_id)
+        .bind(provider_message_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(provider_error)?;
+        Ok(row.map(|(message_id,)| message_id))
+    }
+
+    async fn accept_reaction(
+        &self,
+        env: &BTreeMap<String, String>,
+        reaction: &InboundReaction,
+    ) -> Result<(), TransportError> {
+        if !permitted(env, reaction.provider, &reaction.sender_id) {
+            return Ok(());
+        }
+        let Some(emoji) = reaction.emoji.as_deref().filter(|e| !e.is_empty()) else {
+            return Ok(());
+        };
+        let channel =
+            conversation_channel(reaction.provider, &reaction.account_id, &reaction.sender_id);
+        let source_id = reaction_reply_source_id(&format!(
+            "{}:{}:{}",
+            reaction.provider.as_str(),
+            reaction.provider_message_id,
+            emoji
+        ));
+        let options = thread::SubmitUserMessageOptions {
+            source_id: Some(source_id),
+            channel: Some(channel),
+            ..thread::SubmitUserMessageOptions::default()
+        };
+        let outcome = thread::submit_user_message_with_options(
+            &self.pool,
+            &self.owner_id,
+            emoji,
+            &options,
+            self.burst_coalesce_ms,
+        )
+        .await
+        .map_err(|error| provider_error(format!("{error}")))?;
+        if outcome.inserted {
+            self.events.refresh();
+            self.wake.notify_waiters();
+        }
+        Ok(())
+    }
+
+    async fn accept_approval(
+        &self,
+        env: &BTreeMap<String, String>,
+        tap: &crate::channel_transports::InboundApproval,
+    ) {
+        let result = self.resolve_approval_tap(tap).await;
+        self.acknowledge_tap(
+            env,
+            &tap.callback_id,
+            &tap.thread_id,
+            tap.chat_id,
+            tap.bot_message_id,
+            result,
+        )
+        .await;
+    }
+
+    async fn resolve_approval_tap(
+        &self,
+        tap: &crate::channel_transports::InboundApproval,
+    ) -> TapResult {
+        let Some(approvals) = &self.approvals else {
+            return TapResult::Unavailable;
+        };
+        let composite = format!("{}:{}", tap.chat_id, tap.bot_message_id);
+        let row: Option<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT a.id, a.confirmation_message_id FROM approvals a \
+             JOIN channel_outbox o ON o.message_id = a.confirmation_message_id \
+             JOIN channel_inbox i ON i.source_id = o.source_id \
+             WHERE i.owner_id = $1 AND a.owner_id = $1 AND o.provider_message_id = $2 \
+               AND a.status = 'pending' LIMIT 1",
+        )
+        .bind(&self.owner_id)
+        .bind(&composite)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+        let Some((approval_id, confirmation_message_id)) = row else {
+            return TapResult::Unavailable;
+        };
+        let thread_id = match thread::active_thread(&self.pool, &self.owner_id).await {
+            Ok(thread_id) => thread_id,
+            Err(_) => return TapResult::Unavailable,
+        };
+        let channel =
+            conversation_channel(ChannelProvider::Telegram, &tap.account_id, &tap.sender_id);
+        let input = crate::approvals::ChatAnswerInput {
+            text: if tap.approved {
+                "Approve".to_string()
+            } else {
+                "Cancel".to_string()
+            },
+            display_text: None,
+            channel,
+            thread_id,
+            reply_to_message_id: Some(confirmation_message_id),
+            seen_message_id: None,
+            client_message_id: None,
+            source_id: None,
+            has_attachments: false,
+            answer: Some(crate::approvals::AnswerSelection {
+                approval_id,
+                approved: Some(tap.approved),
+            }),
+            clicked: true,
+        };
+        let mut tx = match self.pool.begin().await {
+            Ok(tx) => tx,
+            Err(_) => return TapResult::Unavailable,
+        };
+        if thread::lock_thread(&mut tx, &self.owner_id).await.is_err() {
+            return TapResult::Unavailable;
+        }
+        match approvals.accept_chat(&mut tx, &input).await {
+            Ok(Some(crate::approvals::AcceptOutcome::Confirmed { .. })) => {
+                if tx.commit().await.is_err() {
+                    return TapResult::Unavailable;
+                }
+                self.events.refresh();
+                self.wake.notify_waiters();
+                TapResult::Recorded
+            }
+            Ok(_) => {
+                tx.rollback().await.ok();
+                TapResult::Unavailable
+            }
+            Err(error) => {
+                tracing::error!(event = "channel_approval_tap_failed", error = %error, "approval tap failed");
+                TapResult::Unavailable
+            }
+        }
+    }
+
+    async fn accept_interaction(
+        &self,
+        env: &BTreeMap<String, String>,
+        tap: &crate::channel_transports::InboundInteraction,
+    ) {
+        let result = self.resolve_interaction_tap(tap).await;
+        self.acknowledge_tap(
+            env,
+            &tap.callback_id,
+            &tap.thread_id,
+            tap.chat_id,
+            tap.bot_message_id,
+            result,
+        )
+        .await;
+    }
+
+    async fn resolve_interaction_tap(
+        &self,
+        tap: &crate::channel_transports::InboundInteraction,
+    ) -> TapResult {
+        let interaction_uuid = match Uuid::parse_str(&tap.interaction_id) {
+            Ok(id) => id,
+            Err(_) => return TapResult::Unavailable,
+        };
+        let row: Option<(Uuid, Value)> = sqlx::query_as(
+            "SELECT message_id, options FROM card_interactions \
+             WHERE id = $1 AND owner_id = $2 AND status = 'open'",
+        )
+        .bind(interaction_uuid)
+        .bind(&self.owner_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+        let Some((message_id, options)) = row else {
+            return TapResult::Unavailable;
+        };
+        let option = options
+            .as_array()
+            .and_then(|items| items.get(tap.option_index));
+        let choice_id = option
+            .and_then(|item| item.get("id"))
+            .and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .or_else(|| {
+                option
+                    .and_then(Value::as_str)
+                    .and_then(|value| Uuid::parse_str(value).ok())
+            });
+        let Some(choice_id) = choice_id else {
+            return TapResult::Unavailable;
+        };
+        let channel =
+            conversation_channel(ChannelProvider::Telegram, &tap.account_id, &tap.sender_id);
+        let options = thread::SubmitUserMessageOptions {
+            source_id: Some(format!("interaction:{interaction_uuid}:{choice_id}")),
+            channel: Some(channel),
+            reply_to_message_id: Some(message_id),
+            question_answer: Some(json!({ "choiceIds": [choice_id] })),
+            card_choice: true,
+            ..thread::SubmitUserMessageOptions::default()
+        };
+        match thread::submit_user_message_with_options(
+            &self.pool,
+            &self.owner_id,
+            "Selected an answer.",
+            &options,
+            self.burst_coalesce_ms,
+        )
+        .await
+        {
+            Ok(_) => {
+                self.events.refresh();
+                self.wake.notify_waiters();
+                TapResult::Recorded
+            }
+            Err(error) => {
+                tracing::error!(event = "channel_interaction_tap_failed", error = %error, "interaction tap failed");
+                TapResult::Unavailable
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn acknowledge_tap(
+        &self,
+        env: &BTreeMap<String, String>,
+        callback_id: &str,
+        thread_id: &str,
+        chat_id: i64,
+        bot_message_id: i64,
+        result: TapResult,
+    ) {
+        let Some(config) = TelegramConfig::from_environment(env).ok().flatten() else {
+            return;
+        };
+        let transport = TelegramTransport::new(config);
+        let ack = ApprovalAck {
+            callback_id: callback_id.to_string(),
+            thread_id: thread_id.to_string(),
+            bot_provider_message_id: format!("{chat_id}:{bot_message_id}"),
+            result,
+        };
+        if let Err(error) = transport.acknowledge_approval(&ack).await {
+            tracing::warn!(event = "channel_tap_ack_failed", error = %error, "tap acknowledgement failed");
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PollSink for ChannelDrain {
+    async fn accept(&self, events: Vec<NormalizedUpdate>) -> Result<(), TransportError> {
+        self.accept_updates(events).await
+    }
+}
+
+fn attachments_json(msg: &InboundMessage) -> Value {
+    Value::Array(
+        msg.attachments
+            .iter()
+            .map(|item| {
+                json!({
+                    "name": item.name,
+                    "mimeType": item.mime_type,
+                    "size": item.size,
+                    "voice": item.voice,
+                })
+            })
+            .collect(),
+    )
+}
+
+// ---- Webhook entry (merged outside auth in lib.rs; the paths
+// ---- are already auth-exempt in access.rs) ------------------------
+
+fn json_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
+
+async fn telegram_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(drain) = ChannelDrain::from_state(&state) else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Channel drain unavailable.",
+        );
+    };
+    let env = match drain.environment().await {
+        Ok(env) => env,
+        Err(error) => {
+            tracing::error!(event = "channel_webhook_env_failed", error = %error, "channel environment failed");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Request failed.");
+        }
+    };
+    let config = match TelegramConfig::from_environment(&env) {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            return json_error(StatusCode::NOT_FOUND, "Route not found.");
+        }
+        Err(error) => {
+            tracing::warn!(event = "channel_webhook_unconfigured", error = %error, "telegram webhook not configured");
+            return json_error(StatusCode::NOT_FOUND, "Route not found.");
+        }
+    };
+    let presented = headers
+        .get("x-telegram-bot-api-secret-token")
+        .and_then(|value| value.to_str().ok());
+    if !telegram_webhook_authorized(&config, presented) {
+        return json_error(StatusCode::UNAUTHORIZED, "Invalid webhook.");
+    }
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => return Json(json!({ "ok": true })).into_response(),
+    };
+    let update = normalize_telegram_update(&config, &parsed);
+    match drain.accept_updates(vec![update]).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(error) => {
+            tracing::error!(event = "channel_webhook_accept_failed", error = %error, "channel webhook accept failed");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Request failed.")
+        }
+    }
+}
+
+async fn whatsapp_verify(
+    State(state): State<AppState>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let query = Value::Object(
+        params
+            .into_iter()
+            .map(|(key, value)| (key, Value::String(value)))
+            .collect(),
+    );
+    let Some(drain) = ChannelDrain::from_state(&state) else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Channel drain unavailable.",
+        );
+    };
+    let env = match drain.environment().await {
+        Ok(env) => env,
+        Err(_) => return json_error(StatusCode::NOT_FOUND, "Route not found."),
+    };
+    let config = match WhatsAppConfig::from_environment(&env) {
+        Ok(Some(config)) => config,
+        _ => return json_error(StatusCode::NOT_FOUND, "Route not found."),
+    };
+    match verify_whatsapp_challenge(&config, &query) {
+        Ok(challenge) => (StatusCode::OK, challenge).into_response(),
+        Err(_) => json_error(StatusCode::FORBIDDEN, "Forbidden."),
+    }
+}
+
+async fn whatsapp_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(drain) = ChannelDrain::from_state(&state) else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Channel drain unavailable.",
+        );
+    };
+    let env = match drain.environment().await {
+        Ok(env) => env,
+        Err(_) => return json_error(StatusCode::NOT_FOUND, "Route not found."),
+    };
+    let config = match WhatsAppConfig::from_environment(&env) {
+        Ok(Some(config)) => config,
+        _ => return json_error(StatusCode::NOT_FOUND, "Route not found."),
+    };
+    let signature = headers
+        .get("x-hub-signature-256")
+        .and_then(|value| value.to_str().ok());
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => return Json(json!({ "ok": true })).into_response(),
+    };
+    let events = match normalize_whatsapp_envelope(&config, &body, signature, &parsed) {
+        Ok(events) => events,
+        Err(TransportError::InvalidWebhook) => {
+            return json_error(StatusCode::UNAUTHORIZED, "Invalid webhook.");
+        }
+        Err(error) => {
+            tracing::error!(event = "channel_webhook_normalize_failed", error = %error, "whatsapp normalize failed");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Request failed.");
+        }
+    };
+    match drain.accept_updates(events).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(error) => {
+            tracing::error!(event = "channel_webhook_accept_failed", error = %error, "channel webhook accept failed");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Request failed.")
+        }
+    }
+}
+
+/// Channel webhook routes, merged outside `require_auth` beside
+/// the integrations webhooks (paths pre-exempted in `access.rs`).
+/// Each handler gates on its own secret/signature before any DB
+/// write beyond the drain's inbox insert; accept failures return
+/// 500 so the provider retries (deduped by `source_id`).
+pub fn webhook_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/webhooks/telegram",
+            axum::routing::post(telegram_webhook),
+        )
+        .route(
+            "/api/webhooks/whatsapp",
+            axum::routing::get(whatsapp_verify).post(whatsapp_webhook),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(256 * 1024))
+}
+
+// ---- Supervisor: hot-swap poll supervision + outbox tick --------
+
+/// Watch the applied settings environment; on change, cancel the
+/// running Telegram poll loop and rebuild from the new snapshot
+/// (`RebuildingApplyHook` revision changes funnel through the
+/// environment map, so map equality is the change signal here).
+/// Also ticks the outbox drain every pass. Shutdown-flag gated,
+/// 2 s cadence (upstream drain tick).
+pub async fn run_supervisor(
+    pool: PgPool,
+    settings: Arc<ChannelSettings>,
+    drain: Arc<ChannelDrain>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut previous: Option<BTreeMap<String, String>> = None;
+    let mut poll_token: Option<CancellationToken> = None;
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            if let Some(token) = poll_token.take() {
+                token.cancel();
+            }
+            return;
+        }
+        match settings.environment().await {
+            Ok(env) => {
+                if previous.as_ref() != Some(&env) {
+                    previous = Some(env.clone());
+                    if let Some(token) = poll_token.take() {
+                        token.cancel();
+                    }
+                    match TelegramConfig::from_environment(&env) {
+                        Ok(Some(config)) if config.mode == TelegramMode::Polling => {
+                            let token = CancellationToken::new();
+                            poll_token = Some(token.clone());
+                            let sink: Arc<dyn PollSink> = drain.clone();
+                            tokio::spawn(run_telegram_poll_loop(
+                                pool.clone(),
+                                Arc::new(TelegramTransport::new(config)),
+                                token,
+                                sink,
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!(event = "channel_supervisor_config_invalid", error = %error, "channel configuration invalid; transport absent");
+                        }
+                    }
+                }
+                if let Err(error) = drain.outbox_tick(&env).await {
+                    tracing::warn!(event = "channel_outbox_tick_failed", error = %error, "outbox tick failed");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(event = "channel_supervisor_env_failed", error = %format!("{error:?}"), "channel environment failed");
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+impl ChannelDrain {
+    /// One outbox step: discover assistant replies to channel
+    /// turns (upstream `enqueueOutbox`, exact-join arm), claim the
+    /// oldest pending row, gate on permission/private links, post
+    /// through the provider transport, and settle
+    /// `sent`/`blocked`/`uncertain`. A started-but-unconfirmed
+    /// post is `uncertain`, never blindly resent (startup
+    /// recovery maps stale `sending` the same way). Errors are
+    /// logged by the caller and retried next tick.
+    async fn outbox_tick(&self, env: &BTreeMap<String, String>) -> Result<(), TransportError> {
+        sqlx::query(
+            "INSERT INTO channel_outbox(message_id, source_id) \
+             SELECT m.id, i.source_id FROM messages m \
+             JOIN turns t ON t.id = m.turn_id AND t.owner_id = m.owner_id \
+             JOIN channel_inbox i ON i.turn_id = t.id AND i.owner_id = m.owner_id \
+               AND i.state = 'submitted' \
+             WHERE m.owner_id = $1 AND m.role = 'assistant' \
+               AND t.channel IS NOT NULL AND t.channel <> 'web' \
+             ON CONFLICT (message_id) DO NOTHING",
+        )
+        .bind(&self.owner_id)
+        .execute(&self.pool)
+        .await
+        .map_err(provider_error)?;
+
+        let claim: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT message_id FROM channel_outbox WHERE state = 'pending' \
+             ORDER BY created_at LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(provider_error)?;
+        let Some((message_id,)) = claim else {
+            return Ok(());
+        };
+        let claim_id = Uuid::new_v4();
+        let claimed = sqlx::query(
+            "UPDATE channel_outbox SET state = 'preparing', claim_id = $2 \
+             WHERE message_id = $1 AND state = 'pending'",
+        )
+        .bind(message_id)
+        .bind(claim_id)
+        .execute(&self.pool)
+        .await
+        .map_err(provider_error)?;
+        if claimed.rows_affected() == 0 {
+            return Ok(());
+        }
+
+        let row: Option<(String, String, String, String, String, String)> = sqlx::query_as(
+            "SELECT m.text, i.provider, i.account_id, i.sender_id, i.thread_id, \
+                        i.source_id \
+                 FROM messages m \
+                 JOIN channel_outbox o ON o.message_id = m.id \
+                 JOIN channel_inbox i ON i.source_id = o.source_id \
+                 WHERE m.id = $1 AND o.claim_id = $2",
+        )
+        .bind(message_id)
+        .bind(claim_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(provider_error)?;
+        let Some((text, provider, account_id, sender_id, thread_id, source_id)) = row else {
+            return Ok(());
+        };
+        // Provider message id rides in the source id suffix
+        // (`channel:{provider}:{account}:{providerMessageId}`);
+        // there is no dedicated inbox column for it.
+        let user_provider_id = source_id.splitn(4, ':').nth(3).map(str::to_string);
+        let provider_kind = ChannelProvider::parse(&provider);
+        let blocked = match provider_kind {
+            Some(kind) if permitted(env, kind, &sender_id) => None,
+            _ => Some("channel_access_changed"),
+        };
+        let blocked =
+            blocked.or_else(|| contains_private_link(&text).then_some("presentation_unavailable"));
+        if let Some(reason) = blocked {
+            sqlx::query(
+                "UPDATE channel_outbox SET state = 'blocked', reason = $3, claim_id = NULL \
+                 WHERE message_id = $1 AND claim_id = $2",
+            )
+            .bind(message_id)
+            .bind(claim_id)
+            .bind(reason)
+            .execute(&self.pool)
+            .await
+            .map_err(provider_error)?;
+            return Ok(());
+        }
+        let Some(kind) = provider_kind else {
+            return Ok(());
+        };
+        let transport: Arc<dyn MessagingTransport> = match kind {
+            ChannelProvider::Telegram => {
+                let Some(config) = TelegramConfig::from_environment(env)
+                    .ok()
+                    .flatten()
+                    .filter(|config| config.account_id == account_id)
+                else {
+                    return Ok(());
+                };
+                Arc::new(TelegramTransport::new(config))
+            }
+            ChannelProvider::Whatsapp => {
+                let Some(config) = WhatsAppConfig::from_environment(env)
+                    .ok()
+                    .flatten()
+                    .filter(|config| config.phone_number_id == account_id)
+                else {
+                    return Ok(());
+                };
+                Arc::new(WhatsAppCloudTransport::new(config))
+            }
+        };
+        sqlx::query(
+            "UPDATE channel_outbox SET state = 'sending' \
+             WHERE message_id = $1 AND claim_id = $2 AND state = 'preparing'",
+        )
+        .bind(message_id)
+        .bind(claim_id)
+        .execute(&self.pool)
+        .await
+        .map_err(provider_error)?;
+        let mut outbound = OutboundMessage::text_only(thread_id, text);
+        outbound.reply_to_provider_id = user_provider_id;
+        match transport.post(&outbound).await {
+            Ok(report) => {
+                let delivery = match report.approval_delivery {
+                    Some(ApprovalDelivery::Buttons) => Some("buttons"),
+                    Some(ApprovalDelivery::Written) => Some("written"),
+                    None => None,
+                };
+                sqlx::query(
+                    "UPDATE channel_outbox SET state = 'sent', \
+                       provider_message_id = $3, provider_message_ids = $4, \
+                       approval_delivery = $5, claim_id = NULL, updated_at = now() \
+                     WHERE message_id = $1 AND claim_id = $2",
+                )
+                .bind(message_id)
+                .bind(claim_id)
+                .bind(report.provider_message_ids.first().cloned())
+                .bind(&report.provider_message_ids)
+                .bind(delivery)
+                .execute(&self.pool)
+                .await
+                .map_err(provider_error)?;
+                self.events.refresh();
+            }
+            Err(error) => {
+                tracing::warn!(event = "channel_outbox_post_failed", error = %error, "channel post failed; row marked uncertain");
+                sqlx::query(
+                    "UPDATE channel_outbox SET state = 'uncertain', reason = 'send_not_confirmed', \
+                       claim_id = NULL, updated_at = now() \
+                     WHERE message_id = $1 AND claim_id = $2",
+                )
+                .bind(message_id)
+                .bind(claim_id)
+                .execute(&self.pool)
+                .await
+                .map_err(provider_error)?;
+            }
+        }
+        Ok(())
+    }
+}

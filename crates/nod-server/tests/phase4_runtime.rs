@@ -5,9 +5,22 @@
 //! No live model calls: scripted fake `Agent`s only, injected
 //! through the same `execute_claimed` entry the worker calls.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::AtomicBool;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use nod_ports::ChannelProvider;
+use nod_ports::speech::{
+    GeneratedAudio, SpeechAudioInput, SpeechProvider, SpeechProviderError, SpeechSynthesisOptions,
+    SpeechUsageReporter,
+};
+use nod_server::channel_settings::{ChannelSettings, RebuildingApplyHook};
+use nod_server::speech::{CancellationToken, SpeechRouter, SpeechService};
+use nod_server::{AppState, router};
+use tower::ServiceExt;
 
 use nod_ports::agent::{SummarizeRequest, Summarizer};
 use nod_ports::{
@@ -4084,4 +4097,519 @@ async fn discovered_reconnect_required_persists_and_blocks_binding() {
         reconnect_required,
         "flag persists with no poll loop running"
     );
+}
+
+// ---- Slice 7 Part B: channels + audio (Tier 2) -------------------
+//
+// Synthetic updates only; no live provider calls. Telegram
+// ingress is driven through the real axum router (webhook secret
+// gate included); WhatsApp is driven through the shared drain
+// with a normalized message (the signed-envelope path is covered
+// by the provider signature tests and the GET handshake below);
+// audio drives `POST /api/messages/audio` with a fake speech
+// provider.
+
+const TELEGRAM_SECRET: &str = "0123456789abcdef0123456789abcdef0123456789ab";
+const TELEGRAM_ALLOWED: &str = "424242";
+
+async fn channel_test_state(pool: &PgPool, owner: &str) -> AppState {
+    let mut managed: BTreeMap<ChannelProvider, BTreeMap<String, String>> = BTreeMap::new();
+    let mut telegram: BTreeMap<String, String> = BTreeMap::new();
+    telegram.insert("TELEGRAM_ENABLED".to_string(), "true".to_string());
+    telegram.insert(
+        "TELEGRAM_BOT_TOKEN".to_string(),
+        "123456:testtokenvalue1234567890".to_string(),
+    );
+    telegram.insert(
+        "TELEGRAM_ALLOWED_USER_ID".to_string(),
+        TELEGRAM_ALLOWED.to_string(),
+    );
+    telegram.insert(
+        "TELEGRAM_WEBHOOK_SECRET_TOKEN".to_string(),
+        TELEGRAM_SECRET.to_string(),
+    );
+    telegram.insert("TELEGRAM_MODE".to_string(), "webhook".to_string());
+    managed.insert(ChannelProvider::Telegram, telegram);
+    let mut whatsapp: BTreeMap<String, String> = BTreeMap::new();
+    whatsapp.insert("WHATSAPP_ENABLED".to_string(), "true".to_string());
+    whatsapp.insert("WHATSAPP_MODE".to_string(), "cloud".to_string());
+    whatsapp.insert("WHATSAPP_POLICY_CONFIRMED".to_string(), "true".to_string());
+    whatsapp.insert("WHATSAPP_ACCESS_TOKEN".to_string(), "tok".to_string());
+    whatsapp.insert("WHATSAPP_APP_SECRET".to_string(), "secret".to_string());
+    whatsapp.insert("WHATSAPP_PHONE_NUMBER_ID".to_string(), "109876".to_string());
+    whatsapp.insert(
+        "WHATSAPP_ALLOWED_NUMBER".to_string(),
+        "4915112345678".to_string(),
+    );
+    whatsapp.insert(
+        "WHATSAPP_VERIFY_TOKEN".to_string(),
+        "verify-token".to_string(),
+    );
+    managed.insert(ChannelProvider::Whatsapp, whatsapp);
+
+    let verifier: Arc<dyn nod_ports::ChannelSetupVerifier> =
+        Arc::new(nod_providers::ChatSdkSetupVerifier::new());
+    let service = Arc::new(
+        ChannelSettings::new(
+            pool.clone(),
+            owner.to_string(),
+            None,
+            verifier,
+            managed,
+            Arc::new(RebuildingApplyHook::new()),
+            None,
+        )
+        .expect("channel settings"),
+    );
+    service.initialize().await.expect("initialize channels");
+    let mut state = AppState::new(
+        Some(pool.clone()),
+        nod_shared::Configuration::default(),
+        PathBuf::from("dist/web"),
+    );
+    state.owner_id = owner.to_string();
+    state.channel_settings = Some(service);
+    state.data_root = std::env::temp_dir().join(format!("nod-slice7-test-{}", Uuid::new_v4()));
+    state
+}
+
+async fn post_json(
+    app: &axum::Router,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> (StatusCode, serde_json::Value) {
+    let mut builder = Request::builder().method("POST").uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let response = app
+        .clone()
+        .oneshot(builder.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let value = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    };
+    (status, value)
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn telegram_webhook_message_creates_turn_and_links_inbox() {
+    let (pool, owner) = setup("slice7-telegram").await;
+    let state = channel_test_state(&pool, &owner).await;
+    let app = router(state);
+    let update = json!({
+        "update_id": 9001,
+        "message": {
+            "message_id": 77,
+            "from": { "id": 424242, "is_bot": false, "first_name": "Ada" },
+            "chat": { "id": 424242, "type": "private" },
+            "date": 1735689600,
+            "text": "hello from telegram"
+        }
+    });
+    let body = update.to_string().into_bytes();
+    let (status, response) = post_json(
+        &app,
+        "/api/webhooks/telegram",
+        &[("x-telegram-bot-api-secret-token", TELEGRAM_SECRET)],
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {response}");
+    assert_eq!(response["ok"], true);
+
+    let row: (String, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT state, turn_id, message_id FROM channel_inbox \
+         WHERE source_id = 'channel:telegram:123456:424242:77'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inbox row linked");
+    assert_eq!(row.0, "submitted");
+    let turn_id = row.1.expect("turn linked");
+    assert!(row.2.is_some(), "message linked");
+    let (channel,): (String,) = sqlx::query_as("SELECT channel FROM turns WHERE id = $1")
+        .bind(turn_id)
+        .fetch_one(&pool)
+        .await
+        .expect("turn row");
+    assert!(
+        channel.starts_with("telegram:"),
+        "turn channel is the conversation channel: {channel}"
+    );
+
+    // Redelivery dedupes on source_id: still exactly one turn.
+    let (status, _) = post_json(
+        &app,
+        "/api/webhooks/telegram",
+        &[("x-telegram-bot-api-secret-token", TELEGRAM_SECRET)],
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (turns,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM turns WHERE owner_id = $1 AND source_id = \
+         'channel:telegram:123456:424242:77'",
+    )
+    .bind(&owner)
+    .fetch_one(&pool)
+    .await
+    .expect("count turns");
+    assert_eq!(turns, 1);
+
+    // Wrong secret refuses before any write.
+    let stranger = json!({
+        "update_id": 9002,
+        "message": {
+            "message_id": 78,
+            "from": { "id": 424242, "is_bot": false, "first_name": "Ada" },
+            "chat": { "id": 424242, "type": "private" },
+            "date": 1735689600,
+            "text": "should not land"
+        }
+    });
+    let (status, _) = post_json(
+        &app,
+        "/api/webhooks/telegram",
+        &[(
+            "x-telegram-bot-api-secret-token",
+            "wrong-secret-value-0123456789",
+        )],
+        stranger.to_string().into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (inbox_rows,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM channel_inbox WHERE owner_id = $1")
+            .bind(&owner)
+            .fetch_one(&pool)
+            .await
+            .expect("count inbox");
+    assert_eq!(inbox_rows, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn whatsapp_synthetic_message_creates_turn_and_links_inbox() {
+    let (pool, owner) = setup("slice7-whatsapp").await;
+    let state = channel_test_state(&pool, &owner).await;
+    // GET handshake through the real router.
+    let app = router(state.clone());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=verify-token&hub.challenge=12345")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&bytes), "12345");
+
+    // Normalized text message through the shared drain.
+    let drain = nod_server::channels::ChannelDrain::from_state(&state).expect("drain from state");
+    let message = nod_server::channel_transports::InboundMessage {
+        provider: ChannelProvider::Whatsapp,
+        account_id: "109876".to_string(),
+        sender_id: "4915112345678".to_string(),
+        thread_id: "whatsapp:4915112345678".to_string(),
+        provider_message_id: "wamid.synthetic1".to_string(),
+        reply_to_provider_id: None,
+        text: "hello from whatsapp".to_string(),
+        attachments: Vec::new(),
+        sent_at_secs: 1735689600,
+    };
+    drain
+        .accept_updates(vec![
+            nod_server::channel_transports::NormalizedUpdate::Message(message),
+        ])
+        .await
+        .expect("accept whatsapp message");
+    let row: (String, Option<Uuid>) = sqlx::query_as(
+        "SELECT state, turn_id FROM channel_inbox \
+         WHERE source_id = 'channel:whatsapp:109876:wamid.synthetic1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inbox row linked");
+    assert_eq!(row.0, "submitted");
+    assert!(row.1.is_some(), "turn linked");
+}
+
+struct FakeSpeech {
+    configured: bool,
+    transcript: String,
+    calls: Arc<AtomicUsize>,
+    entered: Arc<AtomicBool>,
+    gate: Option<Arc<Notify>>,
+}
+
+#[async_trait::async_trait]
+impl SpeechProvider for FakeSpeech {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn configured(&self) -> bool {
+        self.configured
+    }
+    async fn synthesize(
+        &self,
+        _text: &str,
+        _signal: CancellationToken,
+        _report: Option<SpeechUsageReporter>,
+        _options: SpeechSynthesisOptions,
+    ) -> Result<GeneratedAudio, SpeechProviderError> {
+        Err(SpeechProviderError::message("no synth in fake"))
+    }
+    async fn transcribe(
+        &self,
+        _audio: SpeechAudioInput,
+        signal: CancellationToken,
+        _report: Option<SpeechUsageReporter>,
+    ) -> Result<String, SpeechProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.store(true, Ordering::SeqCst);
+        if let Some(gate) = &self.gate {
+            tokio::select! {
+                _ = signal.cancelled() => {
+                    return Err(SpeechProviderError::Cancelled);
+                }
+                _ = gate.notified() => {}
+            }
+        }
+        if signal.is_cancelled() {
+            return Err(SpeechProviderError::Cancelled);
+        }
+        Ok(self.transcript.clone())
+    }
+}
+
+fn fake_speech_service(
+    configured: bool,
+    gated: bool,
+    transcript: &str,
+) -> (
+    Arc<SpeechService>,
+    Arc<AtomicUsize>,
+    Arc<AtomicBool>,
+    Arc<Notify>,
+) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(Notify::new());
+    let make = |configured: bool| {
+        Arc::new(FakeSpeech {
+            configured,
+            transcript: transcript.to_string(),
+            calls: calls.clone(),
+            entered: entered.clone(),
+            gate: gated.then(|| gate.clone()),
+        }) as Arc<dyn SpeechProvider>
+    };
+    let router = SpeechRouter::new(make(configured), make(false), make(false), make(false));
+    (Arc::new(SpeechService::new(router)), calls, entered, gate)
+}
+
+fn audio_multipart(audio: &[u8], message: &serde_json::Value, extra_part: bool) -> Vec<u8> {
+    let boundary = "slice7testboundary";
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.ogg\"\r\nContent-Type: audio/ogg\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(audio);
+    body.extend_from_slice(
+        format!(
+            "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"message\"\r\n\r\n{}\r\n",
+            message
+        )
+        .as_bytes(),
+    );
+    if extra_part {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"message\"\r\n\r\n{{}}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+async fn seed_thread_id(pool: &PgPool, owner: &str) -> Uuid {
+    let outcome = thread::submit_user_message(pool, owner, "seed", None, None, 0)
+        .await
+        .expect("seed submit");
+    outcome.thread_id
+}
+
+const AUDIO_BOUNDARY_HEADERS: &[(&str, &str)] = &[(
+    "content-type",
+    "multipart/form-data; boundary=slice7testboundary",
+)];
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn audio_message_transcribes_stores_artifact_and_turn_atomically() {
+    let (pool, owner) = setup("slice7-audio").await;
+    let thread_id = seed_thread_id(&pool, &owner).await;
+    let (service, calls, _entered, _gate) = fake_speech_service(true, false, "hello transcript");
+    let mut state = channel_test_state(&pool, &owner).await;
+    state.speech = Some(service.clone());
+    let app = router(state);
+    let client_message_id = Uuid::new_v4();
+    let message = json!({
+        "text": "my caption",
+        "clientMessageId": client_message_id,
+        "threadId": thread_id,
+    });
+    let body = audio_multipart(b"synthetic-audio-bytes", &message, false);
+    let (status, response) = post_json(
+        &app,
+        "/api/messages/audio",
+        AUDIO_BOUNDARY_HEADERS,
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {response}");
+    assert_eq!(response["messageText"], "my caption\n\nhello transcript");
+    assert_eq!(response["audioCaption"], "my caption");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "transcribed exactly once");
+
+    let row: (String, Option<String>) =
+        sqlx::query_as("SELECT text, audio_caption FROM messages WHERE id = $1")
+            .bind(client_message_id)
+            .fetch_one(&pool)
+            .await
+            .expect("audio message row");
+    assert!(row.0.contains("hello transcript"), "merged text: {}", row.0);
+    assert_eq!(row.1.as_deref(), Some("my caption"));
+    let (artifacts,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM artifacts WHERE owner_id = $1 AND thread_id = $2")
+            .bind(&owner)
+            .bind(thread_id)
+            .fetch_one(&pool)
+            .await
+            .expect("artifact count");
+    assert_eq!(artifacts, 1, "artifact stored in the submit transaction");
+    let (stored,): (Option<serde_json::Value>,) = sqlx::query_as(
+        "SELECT response FROM audio_messages WHERE owner_id = $1 AND message_id = $2",
+    )
+    .bind(&owner)
+    .bind(client_message_id)
+    .fetch_one(&pool)
+    .await
+    .expect("audio claim row");
+    assert!(stored.is_some(), "replay receipt stored in the same tx");
+
+    // Verbatim replay: same response, no second transcription.
+    let (status, replay) = post_json(
+        &app,
+        "/api/messages/audio",
+        AUDIO_BOUNDARY_HEADERS,
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {replay}");
+    assert_eq!(replay, response);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "replay must not re-transcribe"
+    );
+
+    // Reused client id with different content: 409.
+    let other = audio_multipart(b"different-audio-bytes", &message, false);
+    let (status, _) = post_json(&app, "/api/messages/audio", AUDIO_BOUNDARY_HEADERS, other).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Extra part: 400.
+    let extra = audio_multipart(b"synthetic-audio-bytes", &message, true);
+    let (status, _) = post_json(&app, "/api/messages/audio", AUDIO_BOUNDARY_HEADERS, extra).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn audio_without_speech_setup_fails_closed() {
+    let (pool, owner) = setup("slice7-audio-nospeech").await;
+    let thread_id = seed_thread_id(&pool, &owner).await;
+    let (service, _calls, _entered, _gate) = fake_speech_service(false, false, "unused");
+    let mut state = channel_test_state(&pool, &owner).await;
+    state.speech = Some(service);
+    let app = router(state);
+    let message = json!({
+        "text": "",
+        "clientMessageId": Uuid::new_v4(),
+        "threadId": thread_id,
+    });
+    let body = audio_multipart(b"synthetic-audio-bytes", &message, false);
+    let (status, response) =
+        post_json(&app, "/api/messages/audio", AUDIO_BOUNDARY_HEADERS, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {response}");
+    assert_eq!(
+        response["error"],
+        "Set up audio in Settings > Voice & audio. Choose free voices or connect a voice service."
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn audio_pause_during_transcription_returns_409() {
+    let (pool, owner) = setup("slice7-audio-pause").await;
+    let thread_id = seed_thread_id(&pool, &owner).await;
+    let (service, _calls, entered, _gate) = fake_speech_service(true, true, "late transcript");
+    let mut state = channel_test_state(&pool, &owner).await;
+    state.speech = Some(service.clone());
+    let app = router(state);
+    let message = json!({
+        "text": "",
+        "clientMessageId": Uuid::new_v4(),
+        "threadId": thread_id,
+    });
+    let body = audio_multipart(b"synthetic-audio-bytes", &message, false);
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/messages/audio")
+        .header(
+            "content-type",
+            "multipart/form-data; boundary=slice7testboundary",
+        )
+        .body(Body::from(body))
+        .unwrap();
+    let in_flight = tokio::spawn(async move { app.oneshot(request).await.unwrap() });
+    // Wait until transcription is actually in flight, then pause.
+    for _ in 0..200 {
+        if entered.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(entered.load(Ordering::SeqCst), "transcription entered");
+    service.pause();
+    let response = in_flight.await.expect("request task");
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["error"], "This voice message was cancelled.");
 }

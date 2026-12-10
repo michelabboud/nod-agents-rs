@@ -13,6 +13,8 @@ pub mod analytics;
 pub mod approvals;
 pub mod artifacts;
 pub mod channel_settings;
+pub mod channel_transports;
+pub mod channels;
 pub mod composition;
 pub mod cron;
 pub mod curator;
@@ -872,6 +874,7 @@ pub fn router(state: AppState) -> Router {
     // inside auth on this sub-router: auth outermost, as upstream
     // onRequest runs before per-route limits.
     let submit_route = Router::new()
+        .merge(speech::audio_routes())
         .route("/api/messages", axum::routing::post(submit_message))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -890,6 +893,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .merge(integrations::webhook_routes(&state))
+        .merge(channels::webhook_routes())
         .merge(protected)
         .fallback_service(ServeDir::new(state.web_root.clone()).fallback(ServeFile::new(index)))
         .with_state(state)

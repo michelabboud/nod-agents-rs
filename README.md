@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.25.0): core PostgreSQL schema, local access (file
+(checkpoint/1.26.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -136,17 +136,39 @@ into proactive signals that enqueue event turns, and the
 integrations 5-second loop (drain, prune, sync watches, inbox
 poll, activity poll) runs beside the job workers behind the
 shared shutdown gate. Channel settings apply through a rebuilding
-hook that swaps the applied environment (concrete transports land
-with the channel slice), feedback reports read the current model
+hook that swaps the applied environment (the concrete transports
+landed with the channel slice below and are supervised against
+that applied environment), feedback reports read the current model
 selection live, schedule ideas see connected-app slugs, and
 learned-skill overlay validation knows the built-in guide
-catalog. Configuration is read only in the composition root,
+catalog. Live channel transports and audio messages are wired:
+Telegram (webhook and long-poll) and WhatsApp Cloud (webhook)
+transports behind a server-local `MessagingTransport` trait feed a
+single-flight inbox drain (pairing, commands, approval and
+interaction taps routed through the approvals answer paths,
+native-reply resolution, and `submit` intake in the caller's
+transaction) and an outbox tick (discovery, claim, present, post,
+sent), with a supervisor that hot-swaps the poll loop against
+channel settings; unconfigured providers and bad secrets fail
+closed with no turn created. `POST /api/messages/audio` accepts
+one audio part (up to 25 MiB) plus one `message` field under the
+120/min limiter, claims by content fingerprint (replay verbatim,
+409 on reuse with different content), transcribes outside any
+transaction under a `pause()` registry, and stores the artifact
+and the replay receipt inside the submission transaction.
+Recorded seams, not approximations: channel voice and media notes
+are tombstoned `discarded` because normalization does not yet
+carry a provider file id to download, so no transcript is
+fabricated; the local speech sidecar is composition input
+(`NOD_LOCAL_SPEECH_BIN`, absent means no local slot, fail-closed);
+and the audio route has no verification-code pre-submit owner yet,
+so a security-code transcript submits as an ordinary message while
+the model-ready pre-check defers to the worker's fail-closed
+settle. Configuration is read only in the composition root,
 exactly as the original reads environment only in
 `src/server/composition.ts`. Remaining work: Phase 3e-3g provider
-edges (discovered/direct apps service, the
-audio-message intake route and on-device local speech),
-the live channel
-transports and inbound routing with Phase 4, the remaining Phase 4 native runtime slices,
+edges (discovered/direct apps service),
+the remaining Phase 4 native runtime slices,
 browser and workspace commands, Phase 5 web serving and desktop,
 and Phase 6 evals plus self-host release. The plan is in
 [docs/05-migration-plan.md](docs/05-migration-plan.md).

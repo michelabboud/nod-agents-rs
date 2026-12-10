@@ -1603,6 +1603,331 @@ impl SpeechProvider for OpenRouterTranscriptionProvider {
     }
 }
 
+/// Slice 7 local speech seam (upstream `local-speech/index.ts` +
+/// `worker.ts`): upstream forks a Node ONNX worker over IPC
+/// (`{id, method, …}` ⇄ `{id, type: ready|audio|text|progress|failed}`),
+/// which has no Rust equivalent in this workspace. This provider keeps
+/// the same contract against an external sidecar binary speaking the
+/// JSON-lines adaptation used here: one request line
+/// `{id, method: prepare|synthesize|transcribe, text?, voice?,
+/// bytesBase64?, mimeType?}` on stdin, response lines on stdout until
+/// the terminal line for that id. The binary receives the cache dir
+/// as its single argv (upstream `fork(workerPath, [cacheDir])`) with
+/// cwd = cache dir and an allowlisted environment only (upstream
+/// `{PATH, SystemRoot, TMPDIR, TMP, TEMP, LANG}`).
+///
+/// Fail-closed everywhere, mirroring upstream: a missing/unspawnable
+/// binary is `NotConfigured` ("Local speech could not start.") and is
+/// never silently replaced by a cloud provider at this layer; the
+/// server router likewise never routes an explicit `local:` voice
+/// elsewhere. Timeouts/cancellation kill the child (upstream `stop()`
+/// SIGKILL path): 180 s per request, 900 s for `prepare`. Model
+/// download/verification inside the cache dir is the sidecar's job
+/// (upstream `worker.ts` prepare manifest); `configured()` here only
+/// proves the binary exists — a sidecar with unprepared models fails
+/// its first request instead of fabricating audio or transcripts.
+pub struct LocalSpeechProvider {
+    binary: std::path::PathBuf,
+    cache_dir: std::path::PathBuf,
+}
+
+const LOCAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+const LOCAL_PREPARE_TIMEOUT: Duration = Duration::from_secs(900);
+const LOCAL_AUDIO_LIMIT: usize = 50 * 1024 * 1024;
+
+impl LocalSpeechProvider {
+    pub fn new(binary: std::path::PathBuf, cache_dir: std::path::PathBuf) -> Self {
+        Self { binary, cache_dir }
+    }
+
+    fn binary_present(&self) -> bool {
+        self.binary.metadata().is_ok_and(|meta| meta.is_file())
+    }
+
+    /// Upstream `prepare`: download + verify the pinned Whisper/Kokoro
+    /// models into the cache dir (900 s budget). Not part of the
+    /// `SpeechProvider` port; composition calls it from the prepare
+    /// route when the sidecar is installed.
+    pub async fn prepare(&self, token: CancellationToken) -> SpeechResult<()> {
+        if !self.binary_present() {
+            return Err(SpeechProviderError::not_configured(
+                "Local speech could not start.",
+            ));
+        }
+        let response = self
+            .run_sidecar(
+                serde_json::json!({"id": 1, "method": "prepare"}),
+                LOCAL_PREPARE_TIMEOUT,
+                &token,
+            )
+            .await?;
+        match response.get("type").and_then(Value::as_str) {
+            Some("ready") => Ok(()),
+            _ => Err(SpeechProviderError::provider("Local speech failed.")),
+        }
+    }
+
+    async fn run_sidecar(
+        &self,
+        request: Value,
+        timeout: Duration,
+        token: &CancellationToken,
+    ) -> SpeechResult<Value> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        check_cancelled(token)?;
+        std::fs::create_dir_all(&self.cache_dir)
+            .map_err(|_| SpeechProviderError::provider("Local speech could not start."))?;
+        let mut command = tokio::process::Command::new(&self.binary);
+        command
+            .arg(&self.cache_dir)
+            .current_dir(&self.cache_dir)
+            .env_clear()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        for key in ["PATH", "SystemRoot", "TMPDIR", "TMP", "TEMP", "LANG"] {
+            if let Ok(value) = std::env::var(key) {
+                command.env(key, value);
+            }
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|_| SpeechProviderError::provider("Local speech could not start."))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| SpeechProviderError::provider("Local speech could not start."))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| SpeechProviderError::provider("Local speech could not start."))?;
+        let mut request_line = serde_json::to_string(&request)
+            .map_err(|_| SpeechProviderError::provider("Local speech could not start."))?;
+        request_line.push('\n');
+        if stdin.write_all(request_line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+            child.start_kill().ok();
+            return Err(SpeechProviderError::provider(
+                "Local speech stopped. Try again.",
+            ));
+        }
+        drop(stdin);
+        let request_id = request.get("id").and_then(Value::as_u64).unwrap_or(1);
+        let deadline = Instant::now() + timeout;
+        let mut lines = BufReader::new(stdout).lines();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                child.start_kill().ok();
+                return Err(SpeechProviderError::provider(
+                    "Local speech stopped. Try again.",
+                ));
+            }
+            let line = tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    child.start_kill().ok();
+                    return Err(SpeechProviderError::Cancelled);
+                }
+                next = tokio::time::timeout(remaining, lines.next_line()) => {
+                    match next {
+                        Ok(Ok(Some(line))) => line,
+                        Ok(Ok(None)) | Ok(Err(_)) => {
+                            child.start_kill().ok();
+                            return Err(SpeechProviderError::provider(
+                                "Local speech stopped. Try again.",
+                            ));
+                        }
+                        Err(_) => {
+                            child.start_kill().ok();
+                            return Err(SpeechProviderError::provider(
+                                "Local speech stopped. Try again.",
+                            ));
+                        }
+                    }
+                }
+            };
+            let parsed: Value = match serde_json::from_str(&line) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            if parsed.get("id").and_then(Value::as_u64) != Some(request_id) {
+                continue;
+            }
+            match parsed.get("type").and_then(Value::as_str) {
+                Some("progress") => continue,
+                Some("failed") => {
+                    return Err(SpeechProviderError::provider(local_failure_message(
+                        &parsed,
+                    )));
+                }
+                _ => return Ok(parsed),
+            }
+        }
+    }
+}
+
+fn local_failure_message(response: &Value) -> String {
+    match response.get("reason").and_then(Value::as_str) {
+        Some("silence") => {
+            "No speech was detected. Check your microphone and record again.".to_string()
+        }
+        Some("length") => "That text is too long for on-device voices.".to_string(),
+        Some("tokens") => "That text is too long for on-device voices.".to_string(),
+        Some("format") => "The recording cannot be transcribed on this device.".to_string(),
+        _ => response
+            .get("detail")
+            .and_then(Value::as_str)
+            .filter(|detail| !detail.is_empty())
+            .unwrap_or("Local speech failed.")
+            .to_string(),
+    }
+}
+
+#[async_trait]
+impl SpeechProvider for LocalSpeechProvider {
+    fn id(&self) -> &str {
+        "local"
+    }
+
+    fn configured(&self) -> bool {
+        self.binary_present()
+    }
+
+    fn voices(&self) -> Vec<SpeechVoice> {
+        if !self.binary_present() {
+            return Vec::new();
+        }
+        SPEECH_VOICES
+            .iter()
+            .filter(|voice| voice.source == SpeechVoiceSource::Local)
+            .cloned()
+            .collect()
+    }
+
+    fn default_voice(&self) -> Option<String> {
+        self.binary_present().then(|| "local:af_heart".to_string())
+    }
+
+    async fn synthesize(
+        &self,
+        text: &str,
+        signal: CancellationToken,
+        report: Option<SpeechUsageReporter>,
+        options: SpeechSynthesisOptions,
+    ) -> SpeechResult<GeneratedAudio> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let mut timer = UsageTimer::new(
+            "local",
+            SpeechUsageOperation::Synthesize,
+            "kokoro-82m".to_string(),
+            signal.clone(),
+            report,
+        );
+        let result = async {
+            if !self.binary_present() {
+                return Err(SpeechProviderError::not_configured(
+                    "Local speech could not start.",
+                ));
+            }
+            let voice = options
+                .voice
+                .as_deref()
+                .map(|voice| voice.strip_prefix("local:").unwrap_or(voice))
+                .unwrap_or("af_heart")
+                .to_string();
+            let response = self
+                .run_sidecar(
+                    serde_json::json!({
+                        "id": 1,
+                        "method": "synthesize",
+                        "text": text,
+                        "voice": voice,
+                    }),
+                    LOCAL_REQUEST_TIMEOUT,
+                    &signal,
+                )
+                .await?;
+            let encoded = response
+                .get("bytesBase64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| SpeechProviderError::provider("Local speech failed."))?;
+            if encoded.len() > LOCAL_AUDIO_LIMIT / 3 * 4 + 4 {
+                return Err(SpeechProviderError::message(
+                    "The speech response is too large.",
+                ));
+            }
+            let bytes = STANDARD
+                .decode(encoded)
+                .map_err(|_| SpeechProviderError::provider("Local speech failed."))?;
+            if bytes.is_empty() || bytes.len() > LOCAL_AUDIO_LIMIT {
+                return Err(SpeechProviderError::message(
+                    "The speech response is too large.",
+                ));
+            }
+            timer.event.cost_usd = Some(0.0);
+            timer.event.pricing = SpeechUsagePricing::Reported;
+            check_cancelled(&signal)?;
+            Ok(GeneratedAudio {
+                bytes,
+                mime_type: "audio/ogg".to_string(),
+                file_name: "reply.ogg".to_string(),
+            })
+        }
+        .await;
+        let succeeded = result.is_ok();
+        timer.finish(succeeded);
+        result
+    }
+
+    async fn transcribe(
+        &self,
+        audio: SpeechAudioInput,
+        signal: CancellationToken,
+        report: Option<SpeechUsageReporter>,
+    ) -> SpeechResult<String> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let mut timer = UsageTimer::new(
+            "local",
+            SpeechUsageOperation::Transcribe,
+            "whisper-base".to_string(),
+            signal.clone(),
+            report,
+        );
+        let result = async {
+            if !self.binary_present() {
+                return Err(SpeechProviderError::not_configured(
+                    "Local speech could not start.",
+                ));
+            }
+            let response = self
+                .run_sidecar(
+                    serde_json::json!({
+                        "id": 1,
+                        "method": "transcribe",
+                        "bytesBase64": STANDARD.encode(&audio.bytes),
+                        "mimeType": audio.mime_type,
+                    }),
+                    LOCAL_REQUEST_TIMEOUT,
+                    &signal,
+                )
+                .await?;
+            let text = response
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| SpeechProviderError::provider("Local speech failed."))?;
+            timer.event.cost_usd = Some(0.0);
+            timer.event.pricing = SpeechUsagePricing::Reported;
+            check_cancelled(&signal)?;
+            Ok(text.to_string())
+        }
+        .await;
+        let succeeded = result.is_ok();
+        timer.finish(succeeded);
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

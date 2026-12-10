@@ -928,7 +928,7 @@ fn owner_settings(provider: ChannelProvider, request: &PairingRequest) -> BTreeM
     out
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairingRequest {
     pub channel_id: String,
     pub sender_id: String,

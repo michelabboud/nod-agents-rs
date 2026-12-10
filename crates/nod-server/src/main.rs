@@ -542,10 +542,20 @@ async fn run() -> anyhow::Result<()> {
     // the model connections, assembled even without a database or
     // Models so the /api/speech routes are never half-registered;
     // credential getters answer None until connections exist.
-    state.speech = Some(nod_server::speech::build_service(
+    // Slice 7 local speech seam: the sidecar binary is composition
+    // input (`NOD_LOCAL_SPEECH_BIN`, absent = no local slot,
+    // fail-closed); its cache dir is `<data_root>/speech` per
+    // upstream composition wiring.
+    let local_speech_bin = std::env::var("NOD_LOCAL_SPEECH_BIN")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    state.speech = Some(nod_server::speech::build_service_with_local(
         state.models.clone(),
         pool.clone(),
         config.owner_id.clone(),
+        local_speech_bin,
+        config.data_root.join("speech"),
     ));
     state.burst_coalesce_ms = config.burst_coalesce_ms;
     state.privacy_notice.clone_from(&config.privacy_notice);
@@ -923,7 +933,29 @@ async fn run() -> anyhow::Result<()> {
                     .spawn_loop(nod_server::integrations::LoopGate::new(shutdown.clone())),
             );
         }
+        // Slice 7 channel supervision: watches the applied
+        // settings environment and (re)spawns the Telegram
+        // long-poll loop when polling is configured, cancels it
+        // on hot-swap to webhook/disabled, and ticks the outbox
+        // drain. Webhook ingress rides the axum routes; both
+        // paths share one drain built from the same state fields
+        // the handlers use. No settings service (no pool) = no
+        // supervisor, fail-closed.
+        if let (Some(channel_settings), Some(drain)) = (
+            state.channel_settings.clone(),
+            nod_server::channels::ChannelDrain::from_state(&state),
+        ) {
+            tokio::spawn(nod_server::channels::run_supervisor(
+                pool.clone(),
+                channel_settings,
+                drain,
+                shutdown.clone(),
+            ));
+        }
     }
+    // Slice 7 audio pause(): keep a handle for shutdown, after
+    // `state` moves into the router.
+    let speech_service = state.speech.clone();
     let app = nod_server::router(state);
 
     let listener = tokio::net::TcpListener::bind((config.host.as_str(), config.port))
@@ -945,6 +977,11 @@ async fn run() -> anyhow::Result<()> {
     // stranded by `fail_stranded_at_startup` on the next boot —
     // the same outcome the pre-runtime loops already had.
     shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Slice 7 audio pause(): in-flight transcriptions cancel and
+    // their routes answer 409 instead of writing after shutdown.
+    if let Some(speech) = &speech_service {
+        speech.pause();
+    }
     if let Some(registry) = &turn_registry {
         registry.cancel_all();
     }
