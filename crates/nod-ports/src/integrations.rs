@@ -696,6 +696,8 @@ pub struct ConnectedApp {
         rename = "connectionId"
     )]
     pub connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "accountId")]
+    pub account_id: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -838,6 +840,9 @@ pub trait IntegrationProvider: Send + Sync {
     }
     fn supports_subscriptions(&self) -> Vec<String> {
         Vec::new()
+    }
+    fn has_authorize(&self) -> bool {
+        true
     }
     async fn authorize(
         &self,

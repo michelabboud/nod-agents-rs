@@ -1740,7 +1740,7 @@ fn without_comments(value: &str) -> String {
     plain
 }
 
-pub(crate) fn valid_email(address: &str) -> bool {
+pub fn valid_email(address: &str) -> bool {
     if address.chars().count() > 320 {
         return false;
     }

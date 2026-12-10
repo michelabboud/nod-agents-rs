@@ -68,13 +68,18 @@ and setup verification, and the Composio integrations provider
 client (signed proxy transport with Ed25519 identity, service
 catalog cache, tool-router sessions with search/execute/upload,
 account identity and reconnect, Gmail inbox polling, and
-Gmail/Calendar proactivity activity readers). Claimed turns currently settle
+Gmail/Calendar proactivity activity readers), and the server
+integrations service (connection lifecycle with OAuth callback
+claiming, catalog and setup-status routes, reconnect and
+disconnect, webhook intake, and the DB-backed identity
+checkpoint). Claimed turns currently settle
 with an explicit "agent runtime not yet ported (Phase 4)" message —
 never a fake success. Scheduler dispatch likewise defers until the
 runtime lands. Configuration is read only in the composition root,
 exactly as the original reads environment only in
 `src/server/composition.ts`. Remaining work: Phase 3e-3g provider
-edges (MCP/keychain, speech cloud), the live channel
+edges (MCP/keychain, speech cloud, discovered/direct apps),
+the live channel
 transports and inbound routing with Phase 4, Phase 4 native runtime,
 browser and workspace commands, Phase 5 web serving and desktop,
 and Phase 6 evals plus self-host release. The plan is in

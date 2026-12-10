@@ -134,6 +134,7 @@ async fn run() -> anyhow::Result<()> {
                     can_create,
                 ))
             };
+        let inner_for_proxy = inner.clone();
         state.vault_keys = Some(std::sync::Arc::new(
             nod_server::vault::CheckedKeyStore::new(inner, pool.clone(), config.owner_id.clone()),
         ));
@@ -277,6 +278,60 @@ async fn run() -> anyhow::Result<()> {
             }
         }
         state.channel_settings = Some(channel_service);
+        // Integrations (Phase 3f): Composio proxy identity
+        // (DB checkpoint) + provider + connection service.
+        // The hosted connection browser lands with Phase 5
+        // web serving; until then the proxy runs browserless
+        // and connect fails with upstream's no-browser error.
+        let integration_checkpoint =
+            nod_server::integration_identity::IntegrationIdentityCheckpointDb::new(
+                pool.clone(),
+                config.owner_id.clone(),
+            );
+        let integration_proxy = std::sync::Arc::new(
+            nod_providers::composio::ComposioProxy::new(
+                std::env::var("NOD_COMPOSIO_PROXY_URL").ok().as_deref(),
+                config.owner_id.clone(),
+                config.data_root.clone(),
+                inner_for_proxy,
+                integration_checkpoint,
+                None,
+            )
+            .map_err(anyhow::Error::msg)
+            .context("create integration proxy")?,
+        );
+        integration_proxy
+            .initialize()
+            .await
+            .map_err(anyhow::Error::msg)
+            .context("initialize integration identity")?;
+        let integration_provider: std::sync::Arc<dyn nod_ports::IntegrationProvider> =
+            nod_providers::composio_provider::ComposioProvider::new(integration_proxy);
+        let integration_base_url = config
+            .public_url
+            .clone()
+            .unwrap_or_else(|| format!("http://{}:{}", config.host, config.port));
+        let integrations_service = std::sync::Arc::new(
+            nod_server::integrations::Integrations::new(
+                pool.clone(),
+                config.owner_id.clone(),
+                integration_provider,
+                integration_base_url,
+                config.desktop,
+                state.events.clone(),
+                Some(analytics_service.clone()),
+                state.vault_keys.clone(),
+                state.link_previews.clone(),
+            )
+            .map_err(|error| anyhow::anyhow!("{error:?}"))
+            .context("create integrations")?,
+        );
+        integrations_service
+            .ready()
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))
+            .context("initialize integrations")?;
+        state.integrations = Some(integrations_service);
         nod_server::analytics::sync_from_settings(
             &analytics_service,
             state.traces.as_deref(),

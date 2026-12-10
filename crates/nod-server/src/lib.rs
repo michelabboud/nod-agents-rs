@@ -20,6 +20,9 @@ pub mod db;
 pub mod events;
 pub mod feedback;
 pub mod history;
+pub mod integration_connection;
+pub mod integration_identity;
+pub mod integrations;
 pub mod jobs;
 pub mod learned_skills;
 pub mod ledger;
@@ -103,6 +106,7 @@ pub struct AppState {
     pub link_previews: Option<Arc<link_previews::CachedIcons>>,
     pub feedback: Option<Arc<feedback::FeedbackService>>,
     pub channel_settings: Option<Arc<channel_settings::ChannelSettings>>,
+    pub integrations: Option<Arc<integrations::Integrations>>,
 }
 
 impl AppState {
@@ -135,6 +139,7 @@ impl AppState {
             link_previews: None,
             feedback: None,
             channel_settings: None,
+            integrations: None,
         }
     }
 
@@ -812,6 +817,7 @@ pub fn router(state: AppState) -> Router {
         .merge(learned_skills::routes())
         .merge(feedback::routes())
         .merge(channel_settings::routes())
+        .merge(integrations::routes())
         .merge(
             Router::new()
                 .route(
@@ -870,6 +876,7 @@ pub fn router(state: AppState) -> Router {
         ));
     Router::new()
         .route("/api/health", get(health))
+        .merge(integrations::webhook_routes(&state))
         .merge(protected)
         .fallback_service(ServeDir::new(state.web_root.clone()).fallback(ServeFile::new(index)))
         .with_state(state)
