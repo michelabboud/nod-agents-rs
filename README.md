@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.17.0): core PostgreSQL schema, local access (file
+(checkpoint/1.18.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -50,8 +50,9 @@ usage forecasts, approvals, the trust engine with the vendored Jev
 classifier, payments, memory (tree, reflection, recall, lint,
 learning), schedules and tasks over an in-schema job queue, the
 model-connections service with live catalog acquisition (API-key
-and endpoint connect, refresh; OAuth sign-in and Bedrock/Vertex
-catalogs still pending), native provider HTTP clients (Anthropic,
+and endpoint connect, refresh; OAuth sign-in for OpenAI
+ChatGPT, OpenRouter, and Claude Code CLI delegation with lazy
+credential refresh; Bedrock/Vertex catalogs still pending), native provider HTTP clients (Anthropic,
 OpenAI, Google, OpenAI-compatible), the production memory curator,
 the span-based secret redactor, the consent-gated analytics
 service (PostHog delivery, per-owner revisions, route-table

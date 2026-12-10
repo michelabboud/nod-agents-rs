@@ -3370,6 +3370,8 @@ async fn models_flow() {
         owner.clone(),
         Some(keys.clone()),
         EventBus::new(),
+        false,
+        "http://127.0.0.1:8080".to_string(),
     ));
     models.initialize().await.expect("initialize models");
 
@@ -3842,4 +3844,402 @@ async fn vault_icon_and_link_opened_flow() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn models_oauth_flow() {
+    use nod_server::events::EventBus;
+    use nod_server::models::{ModelDefinition, Models};
+    use serde_json::json;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    let owner = format!("models-oauth-test-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .expect("initialize schema");
+    let keys = Arc::new(nod_server::vault::CheckedKeyStore::new(
+        Arc::new(nod_server::vault::EnvKeyStore {
+            value: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_string()),
+        }),
+        pool.clone(),
+        owner.clone(),
+    ));
+    let models = Arc::new(Models::new(
+        pool.clone(),
+        owner.clone(),
+        Some(keys.clone()),
+        EventBus::new(),
+        false,
+        "http://127.0.0.1:8080".to_string(),
+    ));
+    models.initialize().await.expect("initialize models");
+
+    let definition = |id: &str| {
+        ModelDefinition::from_value(&json!({
+            "choice": {"id": id, "name": id, "efforts": ["low", "medium"]},
+            "spec": {"provider": "openai"}
+        }))
+    };
+    let oauth_credential = |account: &str| {
+        json!({
+            "type": "oauth", "access": "access-token-value",
+            "refresh": "refresh-token-value", "expires": 9_999_999_999_999i64,
+            "accountId": account, "clientId": "client-1", "idToken": "id-token-value"
+        })
+    };
+
+    // T7 (begin half): anthropic without desktop → 400 desktop
+    // text, before storage/DB work and with no attempt created.
+    let error = models
+        .oauth_begin("anthropic", None)
+        .await
+        .expect_err("desktop gate");
+    assert_eq!(error.status, 400);
+    assert!(error.message.contains("desktop app"), "{}", error.message);
+
+    // T23 (begin half): unknown connectionId and api_key-method
+    // connectionId are both refused as unavailable.
+    let error = models
+        .oauth_begin("openai", Some(Uuid::new_v4()))
+        .await
+        .expect_err("unknown connectionId");
+    assert_eq!(error.message, "This model connection is unavailable.");
+    let api_key_id = models
+        .save_connection(
+            "openai",
+            "api_key",
+            json!({ "type": "api_key", "key": "sk-test-key-1234" }),
+            vec![definition("gpt-test")],
+        )
+        .await
+        .expect("seed api_key row");
+    let error = models
+        .oauth_begin("openai", Some(api_key_id))
+        .await
+        .expect_err("api_key method refused");
+    assert_eq!(error.message, "This model connection is unavailable.");
+
+    // Reconnect begin against an oauth row: loopback bind only.
+    let oauth_id = models
+        .save_connection(
+            "openai",
+            "subscription",
+            oauth_credential("acct-1"),
+            vec![definition("gpt-test")],
+        )
+        .await
+        .expect("seed oauth row");
+    let started = models
+        .oauth_begin("openai", Some(oauth_id))
+        .await
+        .expect("reconnect begin");
+    let attempt1 = started["attempt"].as_str().expect("attempt").to_string();
+    assert!(
+        started["url"]
+            .as_str()
+            .is_some_and(|url| url.contains(&format!("state={attempt1}"))),
+        "authorize url carries the attempt state"
+    );
+    let poll = models.oauth_status(&attempt1).await.expect("poll");
+    assert_eq!(poll["status"], "waiting");
+
+    // T24: cancel live attempt → generic failed poll; cancel of an
+    // unknown attempt is an idempotent no-op.
+    models.oauth_cancel(&attempt1).await.expect("cancel live");
+    let poll = models
+        .oauth_status(&attempt1)
+        .await
+        .expect("poll after cancel");
+    assert_eq!(poll["status"], "failed");
+    assert_eq!(poll["error"], "Sign-in expired. Start a new connection.");
+    models
+        .oauth_cancel(&"z".repeat(43))
+        .await
+        .expect("cancel unknown is idempotent");
+
+    // T3: a second openai begin supersedes the first waiting one.
+    let first = models
+        .oauth_begin("openai", None)
+        .await
+        .expect("first begin");
+    let first_attempt = first["attempt"].as_str().expect("attempt").to_string();
+    let second = models
+        .oauth_begin("openai", None)
+        .await
+        .expect("second begin");
+    let second_attempt = second["attempt"].as_str().expect("attempt").to_string();
+    let poll = models
+        .oauth_status(&first_attempt)
+        .await
+        .expect("poll superseded");
+    assert_eq!(poll["error"], "Sign-in expired. Start a new connection.");
+    let poll = models
+        .oauth_status(&second_attempt)
+        .await
+        .expect("poll second");
+    assert_eq!(poll["status"], "waiting");
+    models
+        .oauth_cancel(&second_attempt)
+        .await
+        .expect("cancel second");
+
+    // T3/T6: concurrent openrouter begins coexist; authorize URL
+    // carries callback_url/S256/key_label=Nod and its state.
+    // (Manual query parsing: the `url` crate is not a dev-dependency.)
+    let query_param = |url: &str, key: &str| -> String {
+        let query = url.split('?').nth(1).expect("query string");
+        for pair in query.split('&') {
+            let mut parts = pair.splitn(2, '=');
+            if parts.next() == Some(key) {
+                let raw = parts.next().unwrap_or("");
+                let mut decoded = Vec::new();
+                let bytes = raw.as_bytes();
+                let mut index = 0;
+                while index < bytes.len() {
+                    if bytes[index] == b'%' && index + 2 < bytes.len() {
+                        let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("00");
+                        decoded.push(u8::from_str_radix(hex, 16).unwrap_or(b'?'));
+                        index += 3;
+                    } else {
+                        decoded.push(bytes[index]);
+                        index += 1;
+                    }
+                }
+                return String::from_utf8_lossy(&decoded).into_owned();
+            }
+        }
+        panic!("missing query param {key} in {url}");
+    };
+    for _ in 0..2 {
+        let started = models
+            .oauth_begin("openrouter", None)
+            .await
+            .expect("openrouter begin");
+        let authorize = started["url"].as_str().expect("url");
+        assert_eq!(
+            query_param(authorize, "callback_url"),
+            "http://127.0.0.1:8080/api/models/oauth/callback"
+        );
+        assert_eq!(query_param(authorize, "key_label"), "Nod");
+        assert_eq!(query_param(authorize, "code_challenge_method"), "S256");
+        let attempt = started["attempt"].as_str().expect("attempt").to_string();
+        assert_eq!(query_param(authorize, "state"), attempt);
+        let poll = models.oauth_status(&attempt).await.expect("poll");
+        assert_eq!(poll["status"], "waiting", "openrouter attempts coexist");
+        models
+            .oauth_cancel(&attempt)
+            .await
+            .expect("cancel openrouter");
+    }
+
+    // T16 (driver): non-callback path → 404 page and the listener
+    // survives; a wrong-state callback → 400 page and the attempt
+    // is cancelled (poll reports the generic expired failure).
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let started = models
+            .oauth_begin("openai", None)
+            .await
+            .expect("loopback begin");
+        let attempt = started["attempt"].as_str().expect("attempt").to_string();
+        let authorize = started["url"].as_str().expect("url");
+        let redirect = query_param(authorize, "redirect_uri");
+        // redirect looks like http://127.0.0.1:<port>/auth/callback
+        let authority = redirect
+            .split("://")
+            .nth(1)
+            .expect("redirect authority")
+            .split('/')
+            .next()
+            .expect("redirect authority")
+            .to_string();
+        let exchange = |request: String| {
+            let authority = authority.clone();
+            async move {
+                let mut stream = tokio::net::TcpStream::connect(&authority)
+                    .await
+                    .expect("connect loopback");
+                stream
+                    .write_all(request.as_bytes())
+                    .await
+                    .expect("write request");
+                let mut response = Vec::new();
+                stream
+                    .read_to_end(&mut response)
+                    .await
+                    .expect("read response");
+                String::from_utf8_lossy(&response).into_owned()
+            }
+        };
+        let not_found = exchange(
+            "GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".to_string(),
+        )
+        .await;
+        assert!(not_found.starts_with("HTTP/1.1 404"), "{not_found}");
+        let bad_state = exchange(format!(
+            "GET /auth/callback?state={}&code=x&client_id=y HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            "b".repeat(43)
+        ))
+        .await;
+        assert!(bad_state.starts_with("HTTP/1.1 400"), "{bad_state}");
+        let poll = models
+            .oauth_status(&attempt)
+            .await
+            .expect("poll after bad callback");
+        assert_eq!(poll["error"], "Sign-in expired. Start a new connection.");
+    }
+
+    // T19 (corrupt-credential leg): an invalid stored credential
+    // flips the row to reconnect with an authentication-kind
+    // attention error and no vault write (credential unchanged).
+    {
+        let invalid = json!({
+            "type": "oauth", "access": "a".repeat(32_001),
+            "expires": 1, "accountId": "acct-bad"
+        });
+        let bad_id = models
+            .save_connection(
+                "openai",
+                "subscription",
+                invalid,
+                vec![definition("gpt-test")],
+            )
+            .await
+            .expect("seed corrupt credential row");
+        let (_, version_before) =
+            nod_server::vault::grant_read_versioned(&pool, &keys, &owner, &bad_id.to_string())
+                .await
+                .expect("read grant version")
+                .expect("grant exists");
+        let error = models.read(bad_id).await.expect_err("corrupt credential");
+        assert_eq!(error.status, 400);
+        assert_eq!(
+            error.extra,
+            Some(json!({ "failure": { "kind": "authentication" } }))
+        );
+        let (status,): (String,) =
+            sqlx::query_as("SELECT status FROM model_connections WHERE id=$1")
+                .bind(bad_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read status");
+        assert_eq!(status, "reconnect");
+        let (_, version_after) =
+            nod_server::vault::grant_read_versioned(&pool, &keys, &owner, &bad_id.to_string())
+                .await
+                .expect("read grant version")
+                .expect("grant exists");
+        assert_eq!(
+            version_before, version_after,
+            "status-only flip writes no vault row"
+        );
+        // A reconnect row reads back as attention with no provider call.
+        let again = models.read(bad_id).await.expect_err("reconnect row");
+        assert_eq!(again.message, error.message);
+    }
+
+    // T26 regression: view() never exposes credential material.
+    {
+        let view = models.view().await.expect("view");
+        let text = view.to_string();
+        for leaked in [
+            "access-token-value",
+            "refresh-token-value",
+            "id-token-value",
+            "\"access\":",
+            "\"refresh\":",
+            "\"idToken\":",
+        ] {
+            assert!(!text.contains(leaked), "view leaks {leaked}");
+        }
+    }
+
+    // T21: absent grant → initialize flips to reconnect; corrupt
+    // grant → reload errors and the DB status is NOT flipped.
+    {
+        let ghost_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO model_connections(id,owner_id,provider,method,label,status,models,managed) \
+             VALUES($1,$2,'openai','subscription','ghost','connected','[]',false)",
+        )
+        .bind(ghost_id)
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .expect("insert grant-less row");
+        models
+            .initialize()
+            .await
+            .expect("initialize with absent grant");
+        let (status,): (String,) =
+            sqlx::query_as("SELECT status FROM model_connections WHERE id=$1")
+                .bind(ghost_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read ghost status");
+        assert_eq!(status, "reconnect");
+
+        let victim = models
+            .save_connection(
+                "openai",
+                "subscription",
+                oauth_credential("acct-vault"),
+                vec![definition("gpt-test")],
+            )
+            .await
+            .expect("seed victim row");
+        sqlx::query("UPDATE vault_app_grants SET ciphertext='not-a-sealed-value' WHERE id=$1")
+            .bind(victim)
+            .execute(&pool)
+            .await
+            .expect("corrupt grant");
+        assert!(
+            models.reload().await.is_err(),
+            "corrupt grant must error loudly"
+        );
+        let (status,): (String,) =
+            sqlx::query_as("SELECT status FROM model_connections WHERE id=$1")
+                .bind(victim)
+                .fetch_one(&pool)
+                .await
+                .expect("read victim status");
+        assert_eq!(
+            status, "connected",
+            "corrupt grant must not persist reconnect"
+        );
+
+        // keys=None with existing rows fails closed.
+        let keyless = Arc::new(Models::new(
+            pool.clone(),
+            owner.clone(),
+            None,
+            EventBus::new(),
+            false,
+            "http://127.0.0.1:8080".to_string(),
+        ));
+        assert!(
+            keyless.reload().await.is_err(),
+            "keys=None must fail closed"
+        );
+    }
+
+    // T25: close() blocks begins and polls generic failures.
+    models.close().await;
+    let error = models
+        .oauth_begin("openai", None)
+        .await
+        .expect_err("begin after close");
+    assert_eq!(error.message, "Model connections have stopped.");
+    let poll = models
+        .oauth_status(&"z".repeat(43))
+        .await
+        .expect("poll after close");
+    assert_eq!(poll["error"], "Sign-in expired. Start a new connection.");
 }

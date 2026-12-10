@@ -4,20 +4,22 @@
 //! Persisted connections, selection, lane routes and backups live in
 //! `model_connections`/`model_settings`; credentials are sealed in
 //! the app-grant vault exactly as upstream. Catalog acquisition
-//! (API-key connect, OAuth sign-in, endpoint probing) needs the
-//! provider catalog backend and lands with the Phase 3b provider
-//! clients / Phase 4 runtime — those routes answer 503 until then.
+//! (API-key connect, OAuth sign-in, endpoint probing) runs over the
+//! Phase 3b provider clients; the OAuth sign-in routes are live
+//! (in-memory attempt registry, loopback/CLI drivers, lazy refresh).
+//! Only the Bedrock/Vertex catalog backends still answer 503.
 //! Everything the schedules/tasks ports consume (validateChoice,
 //! pricing, pricing thresholds, paused) is implemented here over the
 //! stored catalog.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use sha2::Digest;
 use sqlx::{PgConnection, PgPool};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::events::EventBus;
@@ -495,6 +497,7 @@ pub struct Cached {
     pub selection: Option<Selection>,
     pub routes: Value,
     pub backups: Vec<Selection>,
+    pub host_id: Uuid,
 }
 
 pub struct Models {
@@ -503,6 +506,12 @@ pub struct Models {
     keys: Option<Arc<CheckedKeyStore>>,
     events: EventBus,
     cache: RwLock<Cached>,
+    oauth_attempts: Arc<OAuthAttempts>,
+    oauth_start_lock: Arc<tokio::sync::Mutex<()>>,
+    oauth: nod_providers::ModelOAuth,
+    desktop: bool,
+    origin: String,
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl Models {
@@ -511,6 +520,30 @@ impl Models {
         owner_id: String,
         keys: Option<Arc<CheckedKeyStore>>,
         events: EventBus,
+        desktop: bool,
+        origin: String,
+    ) -> Self {
+        Self::new_with_oauth_client(
+            pool,
+            owner_id,
+            keys,
+            events,
+            desktop,
+            origin,
+            nod_providers::ModelOAuth::new(),
+        )
+    }
+
+    /// Test constructor: injects a `ModelOAuth` pointed at mock
+    /// token/JWKS endpoints (see `nod_providers::oauth`).
+    pub fn new_with_oauth_client(
+        pool: PgPool,
+        owner_id: String,
+        keys: Option<Arc<CheckedKeyStore>>,
+        events: EventBus,
+        desktop: bool,
+        origin: String,
+        oauth: nod_providers::ModelOAuth,
     ) -> Self {
         Self {
             pool,
@@ -518,6 +551,12 @@ impl Models {
             keys,
             events,
             cache: RwLock::new(Cached::default()),
+            oauth_attempts: Arc::new(OAuthAttempts::new()),
+            oauth_start_lock: Arc::new(tokio::sync::Mutex::new(())),
+            oauth,
+            desktop,
+            origin,
+            closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -533,13 +572,44 @@ impl Models {
         let mut connections: Vec<ModelRecord> = Vec::new();
         for (id, provider, method, label, status, models, managed, failures) in rows {
             let mut credential: Option<Value> = None;
-            if !managed
-                && let Some(keys) = &self.keys
-                && let Ok(Some(text)) =
-                    vault::grant_read_on(conn, keys, &self.owner_id, &id.to_string()).await
-                && let Ok(parsed) = serde_json::from_str::<Value>(&text)
-            {
-                credential = Some(parsed);
+            if !managed {
+                // Absent grant (`Ok(None)`) leaves the credential
+                // unset; `initialize()` derives `reconnect` only for
+                // that case. A vault-decrypt or JSON-parse failure
+                // propagates instead of silently dropping the
+                // credential, so a transient store failure can never
+                // be persisted as `reconnect` at startup.
+                let Some(keys) = &self.keys else {
+                    return Err(ServiceError::internal(
+                        "The credential store is not configured.",
+                    ));
+                };
+                match vault::grant_read_on(conn, keys, &self.owner_id, &id.to_string()).await {
+                    Ok(Some(text)) => match serde_json::from_str::<Value>(&text) {
+                        Ok(parsed) => credential = Some(parsed),
+                        Err(error) => {
+                            tracing::error!(
+                                connection_id = %id,
+                                error = %error,
+                                "stored model credential is not valid JSON"
+                            );
+                            return Err(ServiceError::internal(
+                                "The model credential store could not be read.",
+                            ));
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::error!(
+                            connection_id = %id,
+                            error = %error,
+                            "stored model credential could not be opened"
+                        );
+                        return Err(ServiceError::internal(
+                            "The model credential store could not be read.",
+                        ));
+                    }
+                }
             }
             connections.push(ModelRecord {
                 id,
@@ -739,6 +809,7 @@ impl Models {
                 selection: state.selection,
                 routes: state.routes,
                 backups: state.backups,
+                host_id: state.host_id,
             };
         }
         self.events.refresh();
@@ -1353,6 +1424,23 @@ impl Models {
     }
 
     pub async fn remove(&self, id: Uuid) -> ServiceResult<()> {
+        // Cancel in-flight sign-ins for this connection first
+        // (sequential, before the change transaction), mirroring
+        // upstream `remove()` (§2.5 cancel callers).
+        let targets: Vec<Arc<OAuthAttempt>> = self
+            .oauth_attempts
+            .snapshot_all()
+            .into_iter()
+            .filter(|attempt| attempt.connection_id() == Some(id))
+            .collect();
+        for target in &targets {
+            cancel_registered(
+                &self.oauth_attempts,
+                target,
+                CancelReason::ConnectionRemoved,
+            )
+            .await;
+        }
         self.change(async move |state| {
             if state
                 .connections
@@ -1396,9 +1484,9 @@ impl Models {
 // reqwest clients in `nod-providers::llm`. Pi's bundled catalog is
 // replaced by the public models.dev snapshot (the dataset Pi itself
 // builds from); provider endpoints are still queried live so a bad
-// key fails the connect. OAuth sign-in flows and the Bedrock/Vertex
-// catalogs remain unavailable (503) until their provider clients
-// land; see docs/06-status.md.
+// key fails the connect. OAuth sign-in (five routes, §2 of the
+// 1.18.0 plan) is live below; only the Bedrock/Vertex catalogs
+// remain unavailable (503) until their provider clients land.
 
 use nod_providers::llm::{
     ChatClient, DiscoveredModel, ProviderError, fetch_models_dev, get_json,
@@ -2801,6 +2889,38 @@ impl Models {
                 })?;
             (row.record.provider.clone(), row.record.credential.clone())
         };
+        // First lazy-refresh caller (§4.4): a reconnect-flagged or
+        // unrefreshable connection surfaces its attention/unavailable
+        // error here and cannot catalog-refresh until re-sign-in.
+        // `read()` reloads the cache, so the credential re-read below
+        // is the rotated one.
+        let managed = {
+            let cache = self.snapshot();
+            cache
+                .rows
+                .iter()
+                .find(|row| row.record.id == id)
+                .is_some_and(|row| row.record.managed)
+        };
+        if !managed {
+            self.read(id).await?;
+            let cache = self.snapshot();
+            if let Some(row) = cache.rows.iter().find(|row| row.record.id == id) {
+                return self
+                    .refresh_catalog_with(id, &provider, row.record.credential.clone())
+                    .await;
+            }
+        }
+        self.refresh_catalog_with(id, &provider, credential).await
+    }
+
+    async fn refresh_catalog_with(
+        &self,
+        id: Uuid,
+        provider: &str,
+        credential: Option<Value>,
+    ) -> ServiceResult<()> {
+        let provider = provider.to_string();
         let (resolved, definitions) = self.acquire_catalog(&provider, credential.as_ref()).await?;
         self.change(async move |state| {
             let Some(row) = state.connections.iter_mut().find(|row| row.id == id) else {
@@ -2835,6 +2955,1534 @@ impl Models {
             })
             .collect();
         Ok(json!({ "models": models }))
+    }
+}
+
+// ---- OAuth sign-in (five routes; 1.18.0 plan §2–§5, §7) ------------------
+//
+// Port of upstream `server/models.ts` `begin`/`complete`/
+// `completeCallback`/`finish`/`signInStatus`/`cancel` plus the
+// `ModelAccess.read()` lazy refresh. Provider protocol details
+// (authorize URLs, token exchange, JWT verify, Claude CLI parsing)
+// live in `nod-providers` (`oauth`/`claude_cli`); this section owns
+// the in-memory attempt registry (600s TTL, supersede-cancel,
+// serialized starts), the loopback + CLI drivers, credential
+// persistence through the existing diff-gated `change()` path, and
+// the three-surface error masking of §5. Attempts are memory-only:
+// a restart loses them and poll then reports the generic expired
+// failure, exactly as upstream.
+
+use nod_providers::oauth::{OAuthError, RefreshError};
+use tokio_util::sync::CancellationToken;
+
+const OAUTH_ATTEMPT_TTL: Duration = Duration::from_secs(600);
+const OAUTH_START_TIMEOUT: Duration = Duration::from_secs(15);
+const OAUTH_LOOPBACK_PREFERRED_PORT: u16 = 1455;
+const REFRESH_OAUTH_MARGIN_MS: i64 = 300_000;
+const REFRESH_CLAUDE_CHECK_MS: i64 = 600_000;
+const LOOPBACK_REQUEST_CAP: usize = 64_000;
+
+const SUPPLIED_VALUES: &str = "Check the supplied values.";
+const STOPPED: &str = "Model connections have stopped.";
+const EXPIRED_REQUEST: &str = "This sign-in request has expired. Start a new connection.";
+const EXPIRED_POLL: &str = "Sign-in expired. Start a new connection.";
+const SIGN_IN_FAILED_GENERIC: &str = "Sign-in failed. Start a new connection.";
+const CATALOG_SOFT_FAIL_GENERIC: &str =
+    "Account connected. Refresh the connection to load its models.";
+const CONNECTION_UNAVAILABLE: &str = "This model connection is unavailable.";
+const CONNECTION_REMOVED: &str = "This model connection was removed. Start a new connection.";
+const CONNECTION_CAP: &str = "Remove an unused model connection before adding another.";
+const DESKTOP_ONLY: &str = "Claude plan sign-in is available only in the Nod desktop app, on the computer with Claude Code.";
+const CONFIGURE_VAULT: &str =
+    "Configure NOD_VAULT_KEY in server settings before saving a connection.";
+const VAULT_OPEN_FAIL: &str =
+    "Nod cannot open its credential storage. Check your server settings, then try again.";
+const CLAUDE_WINDOW: &str = "This sign-in finishes in the Claude Code window.";
+const CANNOT_COMPLETE: &str = "This sign-in cannot be completed. Start a new connection.";
+const CALLBACK_INVALID: &str = "This sign-in callback is invalid.";
+const CHATGPT_DECLINED: &str =
+    "OpenAI didn’t approve this connection. Use a ChatGPT Plus or Pro plan, or add an API key.";
+const CHATGPT_DIDNT_FINISH: &str = "ChatGPT sign-in didn’t finish. Try again.";
+const CHATGPT_CANCELED: &str = "ChatGPT sign-in was canceled.";
+const CHATGPT_START_FAIL: &str = "ChatGPT sign-in couldn’t start. Try again.";
+const CLAUDE_CANCELED: &str = "Claude sign-in was canceled.";
+const CLAUDE_INSTALL_HINT: &str = "Claude Code is not installed. Install it with `npm install -g @anthropic-ai/claude-code`, run `claude auth login`, then connect again.";
+const NO_MODELS: &str = "This connection has no supported models.";
+
+fn supplied_values() -> ServiceError {
+    ServiceError::bad_request(SUPPLIED_VALUES)
+}
+
+fn now_ms() -> i64 {
+    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+/// Strict-`>` reuse margins (§4.2): equality means refresh is due.
+fn oauth_refresh_due(expires_ms: i64, now_ms: i64) -> bool {
+    expires_ms <= now_ms + REFRESH_OAUTH_MARGIN_MS
+}
+
+fn claude_refresh_due(checked_at_ms: Option<i64>, now_ms: i64) -> bool {
+    checked_at_ms.is_none_or(|checked| checked <= now_ms - REFRESH_CLAUDE_CHECK_MS)
+}
+
+/// `attention()` (upstream `models.ts:309-321`) as a `ServiceError`.
+fn attention_error(provider: &str, method: &str, managed: bool, status: &str) -> ServiceError {
+    let name = format!("the {} connection", model_source(provider, method));
+    let message = if status == "loading" {
+        format!("Load the models for {name} in {SETTINGS_MODELS}.")
+    } else if managed {
+        format!("Refresh {name} in {SETTINGS_MODELS}.")
+    } else if method == "api_key" {
+        format!("Remove {name} and add it again in {SETTINGS_MODELS}.")
+    } else {
+        format!("Reconnect {name} in {SETTINGS_MODELS}.")
+    };
+    let extra = (status == "reconnect").then(|| json!({ "failure": { "kind": "authentication" } }));
+    ServiceError {
+        status: 400,
+        message,
+        code: None,
+        not_run: false,
+        extra,
+    }
+}
+
+fn failure_error(message: &str, kind: &str) -> ServiceError {
+    ServiceError {
+        status: 400,
+        message: message.to_string(),
+        code: None,
+        not_run: false,
+        extra: Some(json!({ "failure": { "kind": kind } })),
+    }
+}
+
+/// §5 finish mapping: provider `OAuthError` → wire `ServiceError`.
+/// Connection/Auth-class outcomes are 400 with the real message;
+/// transient outcomes are internal (500-path, poll-masked).
+fn oauth_error_service_error(provider: &str, error: OAuthError) -> ServiceError {
+    match error {
+        OAuthError::Message(message) => ServiceError::bad_request(&message),
+        OAuthError::Rejected { code, .. } if provider == "openai" => {
+            if code == "invalid_grant" {
+                ServiceError::bad_request(CHATGPT_DECLINED)
+            } else {
+                ServiceError::bad_request(CHATGPT_DIDNT_FINISH)
+            }
+        }
+        OAuthError::Rejected { .. } => ServiceError::internal("OpenRouter sign-in was rejected."),
+        OAuthError::Network(message) => ServiceError::internal(&message),
+        OAuthError::Cancelled => ServiceError::bad_request(EXPIRED_REQUEST),
+        OAuthError::InvalidCallback => ServiceError::internal(CALLBACK_INVALID),
+    }
+}
+
+/// Poll-facing text (§5): real message for Connection/Auth-class
+/// (400-class) errors, the generic mask otherwise.
+fn poll_mask(error: &ServiceError) -> String {
+    if error.status < 500 {
+        error.message.clone()
+    } else {
+        SIGN_IN_FAILED_GENERIC.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptStatus {
+    Waiting,
+    Completing,
+    Connected,
+    Failed,
+}
+
+/// First-writer-wins completion cell: provider drivers settle
+/// exactly once; `complete`/`completeCallback`/cancel wait on it.
+struct Completion {
+    cell: Mutex<Option<Result<(), ServiceError>>>,
+    notify: tokio::sync::Notify,
+}
+
+impl Completion {
+    fn new() -> Self {
+        Self {
+            cell: Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn settle(&self, result: Result<(), ServiceError>) {
+        {
+            let mut cell = self.cell.lock().unwrap();
+            if cell.is_none() {
+                *cell = Some(result);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    async fn wait(&self) -> Result<(), ServiceError> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if let Some(result) = self.cell.lock().unwrap().clone() {
+                return result;
+            }
+            notified.await;
+        }
+    }
+}
+
+enum AttemptSecret {
+    OpenAi {
+        verifier: String,
+        nonce: String,
+        redirect_uri: String,
+        expected: url::Url,
+        expected_account_id: Option<String>,
+        saved_client_id: Option<String>,
+    },
+    OpenRouter {
+        state: String,
+        verifier: String,
+        redirect_uri: String,
+    },
+    Anthropic {
+        // Kept with the attempt secret (wiped by `finish()`); the
+        // driver carries its own copy for the login spawn.
+        #[allow(dead_code)]
+        config_dir: Option<String>,
+    },
+}
+
+struct AttemptInner {
+    status: AttemptStatus,
+    error: Option<String>,
+    secret: Option<AttemptSecret>,
+    cancelled: bool,
+    connection_id: Option<Uuid>,
+    completion_started: bool,
+    exchange_tx: Option<tokio::sync::oneshot::Sender<(String, String)>>,
+    expiry_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+pub struct OAuthAttempt {
+    state: String,
+    generation: Uuid,
+    provider: String,
+    token: CancellationToken,
+    completion: Completion,
+    expires_at: Instant,
+    inner: Mutex<AttemptInner>,
+}
+
+impl OAuthAttempt {
+    fn is_expired(&self) -> bool {
+        self.is_expired_at(Instant::now())
+    }
+
+    fn is_expired_at(&self, now: Instant) -> bool {
+        self.expires_at < now
+    }
+
+    fn status(&self) -> AttemptStatus {
+        self.inner.lock().unwrap().status
+    }
+
+    fn connection_id(&self) -> Option<Uuid> {
+        self.inner.lock().unwrap().connection_id
+    }
+
+    fn set_connection_id(&self, id: Uuid) {
+        self.inner.lock().unwrap().connection_id = Some(id);
+    }
+
+    /// Waiting → Completing once; returns false when not waiting.
+    fn begin_completing(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.status == AttemptStatus::Waiting {
+            inner.status = AttemptStatus::Completing;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn set_terminal(&self, status: AttemptStatus, error: Option<String>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.status = status;
+        inner.error = error;
+    }
+
+    fn set_catalog_error(&self, error: String) {
+        self.inner.lock().unwrap().error = Some(error);
+    }
+
+    fn take_secret(&self) -> Option<AttemptSecret> {
+        self.inner.lock().unwrap().secret.take()
+    }
+
+    fn abort_expiry(&self) {
+        if let Some(handle) = self.inner.lock().unwrap().expiry_task.take() {
+            handle.abort();
+        }
+    }
+
+    /// Claims the manual-complete channel (exactly one winner).
+    fn claim_exchange(&self) -> Option<tokio::sync::oneshot::Sender<(String, String)>> {
+        self.inner.lock().unwrap().exchange_tx.take()
+    }
+
+    fn openai_peek(&self) -> Option<(url::Url, Option<String>)> {
+        let inner = self.inner.lock().unwrap();
+        match &inner.secret {
+            Some(AttemptSecret::OpenAi {
+                expected,
+                saved_client_id,
+                ..
+            }) => Some((expected.clone(), saved_client_id.clone())),
+            _ => None,
+        }
+    }
+
+    fn openrouter_peek(&self) -> Option<(String, String, String)> {
+        let inner = self.inner.lock().unwrap();
+        match &inner.secret {
+            Some(AttemptSecret::OpenRouter {
+                state,
+                verifier,
+                redirect_uri,
+            }) => Some((state.clone(), verifier.clone(), redirect_uri.clone())),
+            _ => None,
+        }
+    }
+
+    fn completion_started(&self) -> bool {
+        self.inner.lock().unwrap().completion_started
+    }
+
+    fn mark_completion_started(&self) {
+        self.inner.lock().unwrap().completion_started = true;
+    }
+
+    /// Poll wire view (§2.5): `completing` collapses to `waiting`;
+    /// `error` present only when set (catalog soft-fail / failure).
+    fn poll_view(&self) -> Value {
+        let inner = self.inner.lock().unwrap();
+        let status = match inner.status {
+            AttemptStatus::Waiting | AttemptStatus::Completing => "waiting",
+            AttemptStatus::Connected => "connected",
+            AttemptStatus::Failed => "failed",
+        };
+        let mut out = json!({ "status": status });
+        if let Some(error) = &inner.error {
+            out["error"] = json!(error);
+        }
+        out
+    }
+}
+
+pub struct OAuthAttempts {
+    map: Mutex<HashMap<String, Arc<OAuthAttempt>>>,
+}
+
+impl OAuthAttempts {
+    fn new() -> Self {
+        Self {
+            map: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn register(&self, attempt: Arc<OAuthAttempt>) {
+        self.map
+            .lock()
+            .unwrap()
+            .insert(attempt.state.clone(), attempt);
+    }
+
+    fn get(&self, state: &str) -> Option<Arc<OAuthAttempt>> {
+        self.map.lock().unwrap().get(state).cloned()
+    }
+
+    /// Deletes the entry only when it is still the same attempt
+    /// generation (upstream object-identity guard).
+    fn remove_if_generation(&self, state: &str, generation: Uuid) -> bool {
+        let mut map = self.map.lock().unwrap();
+        if map.get(state).is_some_and(|a| a.generation == generation) {
+            map.remove(state);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn snapshot_all(&self) -> Vec<Arc<OAuthAttempt>> {
+        self.map.lock().unwrap().values().cloned().collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelReason {
+    ClientCancelled,
+    Timeout,
+    Superseded,
+    CallbackRejected,
+    ConnectionRemoved,
+    Shutdown,
+}
+
+impl CancelReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            CancelReason::ClientCancelled => "client_cancelled",
+            CancelReason::Timeout => "timeout",
+            CancelReason::Superseded => "superseded",
+            CancelReason::CallbackRejected => "callback_rejected",
+            CancelReason::ConnectionRemoved => "connection_removed",
+            CancelReason::Shutdown => "shutdown",
+        }
+    }
+}
+
+/// Cancel one attempt (§2.5): mark cancelled-once, cancel the
+/// token, abort the expiry task, await completion settlement
+/// (swallowing its error) when a driver exists, then delete the
+/// entry if it is still the same generation. Never holds the
+/// registry or attempt lock across the await (deadlock rule:
+/// drivers settle through `oauth_finish`, which needs the lock).
+async fn cancel_registered(
+    registry: &OAuthAttempts,
+    attempt: &Arc<OAuthAttempt>,
+    reason: CancelReason,
+) {
+    let (started, expiry) = {
+        let mut inner = attempt.inner.lock().unwrap();
+        if !inner.cancelled {
+            inner.cancelled = true;
+            if matches!(
+                inner.status,
+                AttemptStatus::Waiting | AttemptStatus::Completing
+            ) {
+                inner.status = AttemptStatus::Failed;
+            }
+        }
+        (inner.completion_started, inner.expiry_task.take())
+    };
+    attempt.token.cancel();
+    if let Some(handle) = expiry {
+        handle.abort();
+    }
+    if started {
+        let _ = attempt.completion.wait().await;
+    }
+    registry.remove_if_generation(&attempt.state, attempt.generation);
+    tracing::debug!(provider = %attempt.provider, reason = reason.as_str(), "model sign-in attempt cancelled");
+}
+
+/// Begin-time supersede sweep targets (§2.5): expired attempts of
+/// any provider, plus — only when the new provider is `openai` or
+/// `anthropic` — same-provider waiting/completing attempts.
+/// OpenRouter attempts are never superseded; terminal attempts
+/// stay pollable until expiry/cancel.
+fn supersede_targets(
+    new_provider: &str,
+    attempts: &[Arc<OAuthAttempt>],
+    now: Instant,
+) -> Vec<Arc<OAuthAttempt>> {
+    let gate = matches!(new_provider, "openai" | "anthropic");
+    attempts
+        .iter()
+        .filter(|attempt| {
+            attempt.is_expired_at(now)
+                || (gate
+                    && attempt.provider == new_provider
+                    && (attempt.token.is_cancelled()
+                        || matches!(
+                            attempt.status(),
+                            AttemptStatus::Waiting | AttemptStatus::Completing
+                        )))
+        })
+        .cloned()
+        .collect()
+}
+
+fn sign_in_csp(nonce: &str) -> String {
+    format!(
+        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    )
+}
+
+/// Port of upstream `shared/sign-in-page.ts` (body verbatim).
+/// Returns `(nonce, html)` so callers can set the CSP header.
+fn sign_in_page(succeeded: bool, provider_label: Option<&str>) -> (String, String) {
+    let nonce = Uuid::new_v4().to_string();
+    let title = if succeeded {
+        "Signed in"
+    } else {
+        "Sign-in failed"
+    };
+    let heading = if succeeded {
+        format!("{} is connected", provider_label.unwrap_or("Your model"))
+    } else {
+        "Sign-in didn’t finish".to_string()
+    };
+    let paragraph = if succeeded {
+        "You can close this tab and return to Nod."
+    } else {
+        "Return to Nod and try connecting again."
+    };
+    let button = if succeeded {
+        r#"<button type="button" id="close">Close page</button>"#
+    } else {
+        ""
+    };
+    let script_tail = if succeeded {
+        "document.getElementById('close').addEventListener('click', () => window.close()); window.close();"
+    } else {
+        ""
+    };
+    let html = format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{title} · Nod</title>
+  <style nonce="{nonce}">
+    :root {{ color-scheme: light dark; --background: #fdfcfe; --foreground: #211c28; --muted: #6d6273; }}
+    * {{ box-sizing: border-box; }}
+    body {{ margin: 0; min-height: 100svh; display: grid; place-items: center; padding: 32px 24px; background: var(--background); color: var(--foreground); font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; -webkit-font-smoothing: antialiased; }}
+    main {{ width: min(100%, 400px); text-align: center; }}
+    .brand {{ display: flex; align-items: center; justify-content: center; gap: 10px; margin-bottom: 40px; font-size: 26px; font-weight: 650; letter-spacing: -1px; }}
+    .brand svg {{ width: 36px; height: 36px; }}
+    h1 {{ margin: 0 0 12px; font-size: 28px; font-weight: 600; letter-spacing: -.8px; line-height: 1.2; }}
+    p {{ margin: 0; color: var(--muted); font-size: 15px; line-height: 1.7; }}
+    button {{ margin-top: 24px; border: 0; border-radius: 999px; padding: 12px 20px; background: #ff91ac; color: #191919; font: inherit; cursor: pointer; }}
+    button:hover {{ background: #ffd0d9; }}
+    button:focus-visible {{ outline: 2px solid currentColor; outline-offset: 4px; }}
+    @media (prefers-color-scheme: dark) {{ :root {{ --background: #1e1b21; --foreground: #f5f1f6; --muted: #ada4b6; }} }}
+  </style>
+</head>
+<body>
+  <main aria-labelledby="title">
+    <div class="brand"><svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><circle cx="16" cy="16" r="10" stroke="currentColor" stroke-width="4"/><circle cx="25" cy="6" r="4" fill="#ff91ac"/></svg><span>Nod</span></div>
+    <h1 id="title">{heading}</h1>
+    <p>{paragraph}</p>
+    {button}
+  </main>
+  <script nonce="{nonce}">
+    try {{ history.replaceState(null, '', location.pathname); }} catch {{}}
+    {script_tail}
+  </script>
+</body>
+</html>"##
+    );
+    (nonce, html)
+}
+
+/// R1 body (§2.1): strict `{provider, connectionId?}`.
+fn parse_oauth_begin_body(body: &Value) -> ServiceResult<(String, Option<Uuid>)> {
+    let map = body.as_object().ok_or_else(supplied_values)?;
+    if map
+        .keys()
+        .any(|key| !matches!(key.as_str(), "provider" | "connectionId"))
+    {
+        return Err(supplied_values());
+    }
+    let provider = map
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|provider| matches!(*provider, "openai" | "anthropic" | "openrouter"))
+        .ok_or_else(supplied_values)?
+        .to_string();
+    let connection_id = match map.get("connectionId") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .and_then(|text| Uuid::parse_str(text).ok())
+                .ok_or_else(supplied_values)?,
+        ),
+    };
+    Ok((provider, connection_id))
+}
+
+/// R4 body (§2.1): strict `{url}`, string ≤64000 chars, absolute URL.
+fn parse_oauth_complete_body(body: &Value) -> ServiceResult<url::Url> {
+    let map = body.as_object().ok_or_else(supplied_values)?;
+    if map.len() != 1 {
+        return Err(supplied_values());
+    }
+    let text = map
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|text| text.chars().count() <= 64_000)
+        .ok_or_else(supplied_values)?;
+    url::Url::parse(text).map_err(|_| supplied_values())
+}
+
+/// R2/R3 attempt shape (§2.1): 32–128 chars of `[A-Za-z0-9_-]`.
+fn valid_attempt_shape(attempt: &str) -> bool {
+    (32..=128).contains(&attempt.len())
+        && attempt
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn new_attempt(
+    state: String,
+    provider: &str,
+    connection_id: Option<Uuid>,
+    secret: AttemptSecret,
+    exchange_tx: Option<tokio::sync::oneshot::Sender<(String, String)>>,
+    completion_started: bool,
+) -> Arc<OAuthAttempt> {
+    Arc::new(OAuthAttempt {
+        state,
+        generation: Uuid::new_v4(),
+        provider: provider.to_string(),
+        token: CancellationToken::new(),
+        completion: Completion::new(),
+        expires_at: Instant::now() + OAUTH_ATTEMPT_TTL,
+        inner: Mutex::new(AttemptInner {
+            status: AttemptStatus::Waiting,
+            error: None,
+            secret: Some(secret),
+            cancelled: false,
+            connection_id,
+            completion_started,
+            exchange_tx,
+            expiry_task: None,
+        }),
+    })
+}
+
+enum PreparedDriver {
+    Loopback {
+        listener: tokio::net::TcpListener,
+        granted: tokio::sync::oneshot::Receiver<(String, String)>,
+    },
+    Anthropic {
+        command: std::path::PathBuf,
+        config_dir: Option<String>,
+        shortcut: Option<Value>,
+    },
+    None,
+}
+
+struct PreparedAttempt {
+    attempt: Arc<OAuthAttempt>,
+    driver: PreparedDriver,
+    response: Value,
+}
+
+/// Sign-in version gate (upstream `claudeSignIn`): a parseable
+/// version below `[2,1,280]` is rejected; an unparseable version
+/// slips through. Runs `--version` server-side because the
+/// plan's `claude_precheck` signature cannot carry this error.
+async fn claude_version_gate(command: &std::path::Path) -> ServiceResult<()> {
+    let mut version_command = tokio::process::Command::new(command);
+    version_command
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = version_command.output();
+    let text = match tokio::time::timeout(Duration::from_secs(8), output).await {
+        Ok(Ok(output)) => {
+            String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(65_536)]).into_owned()
+        }
+        _ => return Ok(()),
+    };
+    if let Some(version) = nod_providers::claude_cli::parse_version_triple(&text)
+        && version < [2, 1, 280]
+    {
+        return Err(ServiceError::bad_request(&format!(
+            "Claude Code {}.{}.{} is too old. Run `claude update`, then connect again.",
+            version[0], version[1], version[2]
+        )));
+    }
+    Ok(())
+}
+
+impl Models {
+    fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn attempt_active(&self, attempt: &OAuthAttempt) -> bool {
+        !self.is_closed()
+            && !attempt.token.is_cancelled()
+            && !attempt.is_expired()
+            && self
+                .oauth_attempts
+                .get(&attempt.state)
+                .is_some_and(|live| live.generation == attempt.generation)
+    }
+
+    /// R1 service path (`begin()`, §2.2 gate order). Starts are
+    /// serialized across providers on `oauth_start_lock`.
+    pub async fn oauth_begin(
+        self: &Arc<Self>,
+        provider: &str,
+        connection_id: Option<Uuid>,
+    ) -> ServiceResult<Value> {
+        let _start_guard = self.oauth_start_lock.lock().await;
+        if self.is_closed() {
+            return Err(ServiceError::bad_request(STOPPED));
+        }
+        if provider == "anthropic" && !self.desktop {
+            return Err(ServiceError::bad_request(DESKTOP_ONLY));
+        }
+        match &self.keys {
+            None => return Err(ServiceError::bad_request(CONFIGURE_VAULT)),
+            Some(keys) => {
+                if keys.get_key().await.is_err() {
+                    return Err(ServiceError::bad_request(VAULT_OPEN_FAIL));
+                }
+            }
+        }
+        let snapshot = self.snapshot();
+        let mut previous: Option<Value> = None;
+        if let Some(cid) = connection_id {
+            let row = snapshot.rows.iter().find(|row| {
+                row.record.id == cid
+                    && row.record.provider == provider
+                    && row.record.method != "api_key"
+            });
+            match row {
+                Some(row) => previous = row.record.credential.clone(),
+                None => return Err(ServiceError::bad_request(CONNECTION_UNAVAILABLE)),
+            }
+        }
+        let sweep_now = Instant::now();
+        for target in supersede_targets(provider, &self.oauth_attempts.snapshot_all(), sweep_now) {
+            let reason = if target.is_expired_at(sweep_now) {
+                CancelReason::Timeout
+            } else {
+                CancelReason::Superseded
+            };
+            cancel_registered(&self.oauth_attempts, &target, reason).await;
+        }
+        if self.is_closed() {
+            return Err(ServiceError::bad_request(STOPPED));
+        }
+        let host_id = snapshot.host_id;
+        let canceled_text = if provider == "anthropic" {
+            CLAUDE_CANCELED
+        } else {
+            CHATGPT_CANCELED
+        };
+        let prepared = tokio::time::timeout(
+            OAUTH_START_TIMEOUT,
+            self.oauth_provider_begin(provider, connection_id, previous, host_id),
+        )
+        .await
+        .map_err(|_| ServiceError::bad_request(canceled_text))??;
+        self.oauth_attempts.register(prepared.attempt.clone());
+        // Per-attempt expiry task (600s → cancel/timeout), mirroring
+        // upstream's `timer.unref()` watchdog.
+        {
+            let registry = self.oauth_attempts.clone();
+            let attempt = prepared.attempt.clone();
+            let handle = tokio::spawn(async move {
+                tokio::time::sleep(OAUTH_ATTEMPT_TTL).await;
+                cancel_registered(&registry, &attempt, CancelReason::Timeout).await;
+            });
+            prepared.attempt.inner.lock().unwrap().expiry_task = Some(handle);
+        }
+        match prepared.driver {
+            PreparedDriver::Loopback { listener, granted } => {
+                let models = self.clone();
+                let attempt = prepared.attempt.clone();
+                let oauth = self.oauth.clone();
+                tokio::spawn(async move {
+                    openai_loopback_driver(models, attempt, listener, granted, oauth).await;
+                });
+            }
+            PreparedDriver::Anthropic {
+                command,
+                config_dir,
+                shortcut,
+            } => {
+                let models = self.clone();
+                let attempt = prepared.attempt.clone();
+                tokio::spawn(async move {
+                    anthropic_driver(models, attempt, command, config_dir, shortcut).await;
+                });
+            }
+            PreparedDriver::None => {}
+        }
+        Ok(prepared.response)
+    }
+
+    async fn oauth_provider_begin(
+        &self,
+        provider: &str,
+        connection_id: Option<Uuid>,
+        previous: Option<Value>,
+        host_id: Uuid,
+    ) -> ServiceResult<PreparedAttempt> {
+        match provider {
+            "openai" => {
+                let listener = match tokio::net::TcpListener::bind((
+                    "127.0.0.1",
+                    OAUTH_LOOPBACK_PREFERRED_PORT,
+                ))
+                .await
+                {
+                    Ok(listener) => listener,
+                    Err(_) => tokio::net::TcpListener::bind(("127.0.0.1", 0u16))
+                        .await
+                        .map_err(|_| ServiceError::bad_request(CHATGPT_START_FAIL))?,
+                };
+                let bound_port = listener
+                    .local_addr()
+                    .map_err(|_| ServiceError::bad_request(CHATGPT_START_FAIL))?
+                    .port();
+                let expected =
+                    url::Url::parse(&format!("http://127.0.0.1:{bound_port}/auth/callback"))
+                        .map_err(|_| ServiceError::bad_request(CHATGPT_START_FAIL))?;
+                let saved_client_id = previous
+                    .as_ref()
+                    .and_then(|value| value.get("clientId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let expected_account_id = previous
+                    .as_ref()
+                    .and_then(|value| value.get("accountId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let saved = previous
+                    .as_ref()
+                    .and_then(|value| nod_providers::oauth::parse_chatgpt_credential(value).ok());
+                let params = nod_providers::oauth::OpenAiBeginParams {
+                    redirect_uri: expected.to_string(),
+                    host_id,
+                    saved,
+                };
+                let begin = self.oauth.openai_authorize_url(&params);
+                let (tx, granted) = tokio::sync::oneshot::channel();
+                let attempt = new_attempt(
+                    begin.state.clone(),
+                    "openai",
+                    connection_id,
+                    AttemptSecret::OpenAi {
+                        verifier: begin.verifier,
+                        nonce: begin.nonce,
+                        redirect_uri: begin.redirect_uri,
+                        expected,
+                        expected_account_id,
+                        saved_client_id,
+                    },
+                    Some(tx),
+                    true,
+                );
+                Ok(PreparedAttempt {
+                    attempt,
+                    driver: PreparedDriver::Loopback { listener, granted },
+                    response: json!({ "attempt": begin.state, "url": begin.url }),
+                })
+            }
+            "anthropic" => {
+                let Some(command) = nod_providers::claude_cli::resolve_claude_cli() else {
+                    return Err(ServiceError::bad_request(CLAUDE_INSTALL_HINT));
+                };
+                claude_version_gate(&command).await?;
+                let config_dir = previous
+                    .as_ref()
+                    .and_then(|value| value.get("configDir"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let shortcut =
+                    nod_providers::claude_cli::claude_precheck(&command, config_dir.as_deref())
+                        .await;
+                let state = nod_providers::claude_cli::mint_claude_state();
+                let attempt = new_attempt(
+                    state.clone(),
+                    "anthropic",
+                    connection_id,
+                    AttemptSecret::Anthropic {
+                        config_dir: config_dir.clone(),
+                    },
+                    None,
+                    true,
+                );
+                Ok(PreparedAttempt {
+                    attempt,
+                    driver: PreparedDriver::Anthropic {
+                        command,
+                        config_dir,
+                        shortcut,
+                    },
+                    // No `url` key for anthropic (C6).
+                    response: json!({ "attempt": state }),
+                })
+            }
+            "openrouter" => {
+                let callback_url = format!(
+                    "{}/api/models/oauth/callback",
+                    self.origin.trim_end_matches('/')
+                );
+                let begin = self.oauth.openrouter_authorize_url(&callback_url);
+                let attempt = new_attempt(
+                    begin.state.clone(),
+                    "openrouter",
+                    connection_id,
+                    AttemptSecret::OpenRouter {
+                        state: begin.state.clone(),
+                        verifier: begin.verifier,
+                        redirect_uri: callback_url,
+                    },
+                    None,
+                    false,
+                );
+                Ok(PreparedAttempt {
+                    attempt,
+                    driver: PreparedDriver::None,
+                    response: json!({ "attempt": begin.state, "url": begin.url }),
+                })
+            }
+            _ => Err(supplied_values()),
+        }
+    }
+
+    /// R2 poll (§2.5): missing/expired/closed attempts are
+    /// indistinguishable from never-existed ones.
+    pub async fn oauth_status(&self, attempt_id: &str) -> ServiceResult<Value> {
+        let dead = || json!({ "status": "failed", "error": EXPIRED_POLL });
+        if self.is_closed() {
+            return Ok(dead());
+        }
+        match self.oauth_attempts.get(attempt_id) {
+            Some(attempt) if !attempt.is_expired() => Ok(attempt.poll_view()),
+            _ => Ok(dead()),
+        }
+    }
+
+    /// R3 cancel (§2.5): idempotent; unknown attempts are a no-op.
+    pub async fn oauth_cancel(&self, attempt_id: &str) -> ServiceResult<()> {
+        if let Some(attempt) = self.oauth_attempts.get(attempt_id) {
+            cancel_registered(
+                &self.oauth_attempts,
+                &attempt,
+                CancelReason::ClientCancelled,
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    async fn cancel_attempt_state(&self, state: &str, reason: CancelReason) {
+        if let Some(attempt) = self.oauth_attempts.get(state) {
+            cancel_registered(&self.oauth_attempts, &attempt, reason).await;
+        }
+    }
+
+    /// Service `close()`: mark closed, wait out any in-flight
+    /// begin (start lock), then cancel every attempt (`shutdown`).
+    pub async fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _start_guard = self.oauth_start_lock.lock().await;
+        for attempt in self.oauth_attempts.snapshot_all() {
+            cancel_registered(&self.oauth_attempts, &attempt, CancelReason::Shutdown).await;
+        }
+    }
+
+    fn expired_request() -> ServiceError {
+        ServiceError::bad_request(EXPIRED_REQUEST)
+    }
+
+    /// R4 `complete()` (§2.4). Returns the settled outcome error
+    /// unmasked (§5: Connection-class 400 real, other ≥500).
+    pub async fn oauth_complete(self: &Arc<Self>, url: &url::Url) -> ServiceResult<()> {
+        let state = url
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_default();
+        let Some(attempt) = self.oauth_attempts.get(&state) else {
+            return Err(Self::expired_request());
+        };
+        if attempt.status() != AttemptStatus::Waiting
+            || attempt.is_expired()
+            || self.is_closed()
+            || attempt.token.is_cancelled()
+        {
+            return Err(Self::expired_request());
+        }
+        attempt.begin_completing();
+        match attempt.provider.as_str() {
+            "anthropic" => Err(ServiceError::bad_request(CLAUDE_WINDOW)),
+            "openai" => {
+                let Some((expected, saved_client_id)) = attempt.openai_peek() else {
+                    self.cancel_attempt_state(&attempt.state, CancelReason::CallbackRejected)
+                        .await;
+                    return Err(ServiceError::bad_request(CANNOT_COMPLETE));
+                };
+                let validated = nod_providers::oauth::validate_openai_callback(
+                    url,
+                    &expected,
+                    &attempt.state,
+                    saved_client_id.as_deref(),
+                );
+                let (code, client_id) = match validated {
+                    Ok(pair) => pair,
+                    Err(OAuthError::Message(message)) => {
+                        // User-declined callback: upstream rethrows
+                        // the canceled ModelAuthError after cancel.
+                        self.cancel_attempt_state(&attempt.state, CancelReason::CallbackRejected)
+                            .await;
+                        return Err(ServiceError::bad_request(&message));
+                    }
+                    Err(_) => {
+                        self.cancel_attempt_state(&attempt.state, CancelReason::CallbackRejected)
+                            .await;
+                        return Err(ServiceError::bad_request(CALLBACK_INVALID));
+                    }
+                };
+                let claimed = match attempt.claim_exchange() {
+                    Some(tx) => tx.send((code, client_id)).is_ok(),
+                    None => false,
+                };
+                if claimed {
+                    attempt.completion.wait().await
+                } else {
+                    self.cancel_attempt_state(&attempt.state, CancelReason::CallbackRejected)
+                        .await;
+                    Err(ServiceError::bad_request(CANNOT_COMPLETE))
+                }
+            }
+            "openrouter" => {
+                let Some((state_text, verifier, redirect_uri)) = attempt.openrouter_peek() else {
+                    return Err(Self::expired_request());
+                };
+                let secret = nod_providers::oauth::OpenRouterSecret {
+                    state: state_text,
+                    verifier,
+                    redirect_uri,
+                };
+                attempt.mark_completion_started();
+                let result = match nod_providers::oauth::validate_openrouter_callback(url, &secret)
+                {
+                    Ok(code) => self.oauth.openrouter_exchange(&code, &secret).await,
+                    Err(error) => Err(error),
+                };
+                self.oauth_finish(&attempt, result).await;
+                attempt.completion.wait().await
+            }
+            _ => Err(Self::expired_request()),
+        }
+    }
+
+    /// R5 `completeCallback()` (§2.4): a refreshed browser callback
+    /// re-awaits the existing outcome instead of re-entering
+    /// `complete()`. Returns the provider id on success (drives the
+    /// page label); errors are swallowed by the handler into the
+    /// failure page.
+    pub async fn oauth_complete_callback(
+        self: &Arc<Self>,
+        url: &url::Url,
+    ) -> Result<Option<String>, ServiceError> {
+        let state = url
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_default();
+        let existing = self.oauth_attempts.get(&state);
+        if let Some(attempt) = &existing
+            && attempt.completion_started()
+            && attempt.status() != AttemptStatus::Waiting
+            && !self.is_closed()
+            && !attempt.is_expired()
+        {
+            return attempt
+                .completion
+                .wait()
+                .await
+                .map(|()| Some(attempt.provider.clone()));
+        }
+        self.oauth_complete(url)
+            .await
+            .map(|()| existing.map(|attempt| attempt.provider.clone()))
+    }
+
+    /// Lazy credential refresh (§4, upstream `ModelAccess.read()`).
+    /// The whole decision runs inside one `change()` closure; the
+    /// reconnect flip commits (row write, no vault write when the
+    /// credential JSON is unchanged) before the attention error is
+    /// thrown to the caller.
+    pub async fn read(&self, id: Uuid) -> ServiceResult<Option<Value>> {
+        enum ReadOutcome {
+            Value(Option<Value>),
+            Reconnect(ModelRecord),
+        }
+        let oauth = self.oauth.clone();
+        let outcome = self
+            .change(async move |state| {
+                let now = now_ms();
+                let Some(row) = state.connections.iter_mut().find(|row| row.id == id) else {
+                    return Ok(ReadOutcome::Value(None));
+                };
+                if row.status == "reconnect" {
+                    return Ok(ReadOutcome::Reconnect(row.clone()));
+                }
+                let Some(current) = row.credential.clone() else {
+                    return Ok(ReadOutcome::Value(None));
+                };
+                let kind = current.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+                if kind != "oauth" && kind != "claude_cli" {
+                    return Ok(ReadOutcome::Value(Some(current)));
+                }
+                // Caps validation first; failure flips to reconnect
+                // without any provider call.
+                let valid = if kind == "oauth" {
+                    nod_providers::oauth::parse_chatgpt_credential(&current).is_ok()
+                } else {
+                    nod_providers::claude_cli::parse_claude_cli_credential(&current).is_ok()
+                };
+                if !valid {
+                    row.status = "reconnect".to_string();
+                    return Ok(ReadOutcome::Reconnect(row.clone()));
+                }
+                let due = if kind == "oauth" {
+                    let expires = current
+                        .get("expires")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    oauth_refresh_due(expires, now)
+                } else {
+                    let checked = current.get("checkedAt").and_then(Value::as_i64);
+                    claude_refresh_due(checked, now)
+                };
+                if !due {
+                    return Ok(ReadOutcome::Value(Some(current)));
+                }
+                let refreshed = if kind == "oauth" {
+                    oauth.openai_refresh(&current).await
+                } else {
+                    nod_providers::claude_cli::claude_refresh(&current).await
+                };
+                match refreshed {
+                    Ok(next) => {
+                        row.credential = Some(next.clone());
+                        Ok(ReadOutcome::Value(Some(next)))
+                    }
+                    Err(RefreshError::Reconnect(message)) => {
+                        tracing::debug!(connection_id = %id, error = %message, "model credential needs reconnect");
+                        row.status = "reconnect".to_string();
+                        Ok(ReadOutcome::Reconnect(row.clone()))
+                    }
+                    Err(RefreshError::Unavailable(message)) => {
+                        Err(failure_error(&message, "unavailable"))
+                    }
+                }
+            })
+            .await?;
+        match outcome {
+            ReadOutcome::Reconnect(row) => Err(attention_error(
+                &row.provider,
+                &row.method,
+                row.managed,
+                &row.status,
+            )),
+            ReadOutcome::Value(value) => Ok(value),
+        }
+    }
+
+    /// Credential persistence step of `finish()` (§2.3 step 3):
+    /// replace-by-id / same-account update in place at `loading`
+    /// (models and request failures kept), else insert with the
+    /// 80-connection cap. `change()` seals via diff-gated
+    /// `grant_put_on`.
+    async fn persist_oauth_credential(
+        &self,
+        provider: &str,
+        method: &str,
+        credential: Value,
+        connection_id: Option<Uuid>,
+    ) -> ServiceResult<Uuid> {
+        let label = connection_label(provider, method, &credential);
+        let provider_owned = provider.to_string();
+        let method_owned = method.to_string();
+        self.change(async move |state| {
+            let existing = match connection_id {
+                Some(cid) => {
+                    let row = state.connections.iter_mut().find(|row| row.id == cid);
+                    match row {
+                        Some(row) => Some(row),
+                        None => {
+                            return Err(ServiceError::bad_request(CONNECTION_REMOVED));
+                        }
+                    }
+                }
+                None => state
+                    .connections
+                    .iter_mut()
+                    .find(|row| same_account(row, &provider_owned, &method_owned, &credential)),
+            };
+            if let Some(row) = existing {
+                row.credential = Some(credential);
+                row.label = label;
+                row.status = "loading".to_string();
+                return Ok(row.id);
+            }
+            if state.connections.len() >= 80 {
+                return Err(ServiceError::bad_request(CONNECTION_CAP));
+            }
+            let id = Uuid::new_v4();
+            state.connections.push(ModelRecord {
+                id,
+                provider: provider_owned,
+                method: method_owned,
+                label,
+                status: "loading".to_string(),
+                models: Vec::new(),
+                managed: false,
+                credential: Some(credential),
+                request_failures: json!({}),
+            });
+            Ok(id)
+        })
+        .await
+    }
+
+    /// Catalog step of `finish()` (§2.3 step 5): sets models +
+    /// `connected` + cleared failures. `claude_cli` credentials
+    /// use models.dev-only definitions (plan decision 6 — no live
+    /// Anthropic API call); other credentials go through the
+    /// existing live acquisition.
+    async fn oauth_update_catalog(
+        &self,
+        id: Uuid,
+        provider: &str,
+        credential: &Value,
+    ) -> ServiceResult<()> {
+        let (saved_credential, definitions) = if credential.get("type").and_then(Value::as_str)
+            == Some("claude_cli")
+        {
+            let snapshot = self.models_dev_snapshot().await;
+            (
+                credential.clone(),
+                self.models_dev_only(provider, snapshot.as_ref()),
+            )
+        } else {
+            let (resolved, definitions) = self.acquire_catalog(provider, Some(credential)).await?;
+            let saved = if resolved.is_null() {
+                credential.clone()
+            } else {
+                resolved
+            };
+            (saved, definitions)
+        };
+        if definitions.is_empty() {
+            return Err(ServiceError::bad_request(NO_MODELS));
+        }
+        self.change(async move |state| {
+            let Some(row) = state.connections.iter_mut().find(|row| row.id == id) else {
+                return Err(ServiceError::bad_request(CONNECTION_UNAVAILABLE));
+            };
+            row.models = definitions;
+            row.status = "connected".to_string();
+            row.request_failures = json!({});
+            row.credential = Some(saved_credential);
+            Ok(())
+        })
+        .await
+    }
+
+    /// `finish()` (§2.3): persist credential first, then catalog
+    /// with soft-fail (attempt still ends `connected`), settle the
+    /// completion exactly once, always wipe the attempt secret.
+    async fn oauth_finish(
+        self: &Arc<Self>,
+        attempt: &Arc<OAuthAttempt>,
+        result: Result<Value, OAuthError>,
+    ) {
+        let outcome: Result<(), ServiceError> = async {
+            let credential =
+                result.map_err(|error| oauth_error_service_error(&attempt.provider, error))?;
+            if !self.attempt_active(attempt) {
+                return Err(Self::expired_request());
+            }
+            attempt.begin_completing();
+            let method = if attempt.provider == "openrouter" {
+                "oauth"
+            } else {
+                "subscription"
+            };
+            let secrets: Vec<String> = ["access", "refresh", "idToken", "key"]
+                .iter()
+                .filter_map(|field| credential.get(*field).and_then(Value::as_str))
+                .filter(|secret| secret.len() >= 4)
+                .map(str::to_string)
+                .collect();
+            let id = self
+                .persist_oauth_credential(
+                    &attempt.provider,
+                    method,
+                    credential.clone(),
+                    attempt.connection_id(),
+                )
+                .await?;
+            attempt.set_connection_id(id);
+            if !self.attempt_active(attempt) {
+                return Err(Self::expired_request());
+            }
+            match self
+                .oauth_update_catalog(id, &attempt.provider, &credential)
+                .await
+            {
+                Ok(()) => {}
+                Err(error) => {
+                    if !self.attempt_active(attempt) {
+                        return Err(Self::expired_request());
+                    }
+                    let poll_error = if error.status < 500 {
+                        redact_catalog_error(error, &secrets).message
+                    } else {
+                        CATALOG_SOFT_FAIL_GENERIC.to_string()
+                    };
+                    attempt.set_catalog_error(poll_error);
+                }
+            }
+            if !self.attempt_active(attempt) {
+                return Err(Self::expired_request());
+            }
+            Ok(())
+        }
+        .await;
+        match &outcome {
+            Ok(()) => {
+                let catalog_error = attempt.inner.lock().unwrap().error.clone();
+                attempt.set_terminal(AttemptStatus::Connected, catalog_error);
+            }
+            Err(error) => {
+                attempt.set_terminal(AttemptStatus::Failed, Some(poll_mask(error)));
+            }
+        }
+        let _ = attempt.take_secret();
+        attempt.abort_expiry();
+        attempt.completion.settle(outcome);
+    }
+}
+
+/// Anthropic login driver: the precheck shortcut settles
+/// immediately; otherwise the provider login helper spawns
+/// `claude auth login`, drains output, kills the child on token
+/// cancel, and re-reads auth status into a credential.
+async fn anthropic_driver(
+    models: Arc<Models>,
+    attempt: Arc<OAuthAttempt>,
+    command: std::path::PathBuf,
+    config_dir: Option<String>,
+    shortcut: Option<Value>,
+) {
+    if let Some(credential) = shortcut {
+        models.oauth_finish(&attempt, Ok(credential)).await;
+        return;
+    }
+    let result =
+        nod_providers::claude_cli::claude_login(&command, config_dir.as_deref(), &attempt.token)
+            .await;
+    models.oauth_finish(&attempt, result).await;
+}
+
+async fn respond_sign_in(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    succeeded: bool,
+    label: Option<&str>,
+) {
+    use tokio::io::AsyncWriteExt;
+    let (nonce, html) = sign_in_page(succeeded, label);
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        _ => "Not Found",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        sign_in_csp(&nonce),
+        html.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(html.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+/// Reads until the header terminator (64_000-byte cap, §3.5/V9).
+async fn read_request_head(stream: &mut tokio::net::TcpStream) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let reading = async {
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if buffer.windows(4).any(|window| window == b"\r\n\r\n")
+                        || buffer.len() >= LOOPBACK_REQUEST_CAP
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        buffer
+    };
+    let buffer = tokio::time::timeout(Duration::from_secs(10), reading)
+        .await
+        .ok()?;
+    if buffer.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buffer).into_owned())
+}
+
+fn request_url(expected: &url::Url, target: &str) -> Option<url::Url> {
+    if let Ok(url) = url::Url::parse(target) {
+        return Some(url);
+    }
+    url::Url::parse(&format!(
+        "{}{}",
+        expected.origin().ascii_serialization(),
+        target
+    ))
+    .ok()
+}
+
+/// Runs the token exchange for a claimed grant, then finishes.
+async fn openai_exchange_and_finish(
+    models: &Arc<Models>,
+    attempt: &Arc<OAuthAttempt>,
+    oauth: &nod_providers::ModelOAuth,
+    code: String,
+    client_id: String,
+) -> Result<(), ServiceError> {
+    let secret = attempt.take_secret();
+    let Some(AttemptSecret::OpenAi {
+        verifier,
+        nonce,
+        redirect_uri,
+        expected_account_id,
+        ..
+    }) = secret
+    else {
+        models
+            .oauth_finish(attempt, Err(OAuthError::Cancelled))
+            .await;
+        return Err(Models::expired_request());
+    };
+    let exchange = nod_providers::oauth::OpenAiExchange {
+        code,
+        client_id,
+        verifier,
+        nonce,
+        redirect_uri,
+        expected_account_id,
+    };
+    let result = tokio::select! {
+        biased;
+        _ = attempt.token.cancelled() => Err(OAuthError::Cancelled),
+        exchanged = oauth.openai_exchange(&exchange, &attempt.token) => exchanged,
+    };
+    models.oauth_finish(attempt, result).await;
+    attempt.completion.wait().await
+}
+
+/// OpenAI loopback driver (§3.5): owns the listener until the
+/// exchange settles or the attempt token fires. Non-callback
+/// requests get the 404 page and the listener survives (V9); a
+/// validation failure cancels the attempt (callback-rejected).
+async fn openai_loopback_driver(
+    models: Arc<Models>,
+    attempt: Arc<OAuthAttempt>,
+    listener: tokio::net::TcpListener,
+    mut granted: tokio::sync::oneshot::Receiver<(String, String)>,
+    oauth: nod_providers::ModelOAuth,
+) {
+    let expected = match attempt.openai_peek() {
+        Some((expected, _)) => expected,
+        None => {
+            models
+                .oauth_finish(&attempt, Err(OAuthError::Cancelled))
+                .await;
+            return;
+        }
+    };
+    let saved_client_id = attempt.openai_peek().and_then(|(_, saved)| saved);
+    loop {
+        tokio::select! {
+            biased;
+            _ = attempt.token.cancelled() => {
+                models.oauth_finish(&attempt, Err(OAuthError::Cancelled)).await;
+                return;
+            }
+            grant = &mut granted => {
+                match grant {
+                    Ok((code, client_id)) => {
+                        let _ = openai_exchange_and_finish(
+                            &models, &attempt, &oauth, code, client_id,
+                        ).await;
+                    }
+                    Err(_) => {
+                        models.oauth_finish(&attempt, Err(OAuthError::Cancelled)).await;
+                    }
+                }
+                return;
+            }
+            accepted = listener.accept() => {
+                let Ok((mut stream, _)) = accepted else { continue };
+                let Some(head) = read_request_head(&mut stream).await else { continue };
+                let mut parts = head.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("/");
+                let Some(callback) = request_url(&expected, target) else {
+                    respond_sign_in(&mut stream, 404, false, Some("ChatGPT")).await;
+                    continue;
+                };
+                if method != "GET" || callback.path() != expected.path() {
+                    respond_sign_in(&mut stream, 404, false, Some("ChatGPT")).await;
+                    continue;
+                }
+                let validated = nod_providers::oauth::validate_openai_callback(
+                    &callback,
+                    &expected,
+                    &attempt.state,
+                    saved_client_id.as_deref(),
+                );
+                let (code, client_id) = match validated {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        models.oauth_finish(&attempt, Err(error)).await;
+                        respond_sign_in(&mut stream, 400, false, Some("ChatGPT")).await;
+                        models.cancel_attempt_state(&attempt.state, CancelReason::CallbackRejected).await;
+                        return;
+                    }
+                };
+                // First claim wins: a manual complete that already
+                // claimed the channel owns the exchange via `granted`.
+                if attempt.claim_exchange().is_none() {
+                    respond_sign_in(&mut stream, 400, false, Some("ChatGPT")).await;
+                    continue;
+                }
+                let outcome = openai_exchange_and_finish(
+                    &models, &attempt, &oauth, code, client_id,
+                ).await;
+                let succeeded = outcome.is_ok();
+                respond_sign_in(
+                    &mut stream,
+                    if succeeded { 200 } else { 400 },
+                    succeeded,
+                    Some("ChatGPT"),
+                ).await;
+                return;
+            }
+        }
     }
 }
 
@@ -2925,8 +4573,101 @@ async fn delete_handler(
     Ok(Json(service.view().await?))
 }
 
-async fn unavailable_handler() -> Result<Json<Value>, crate::ApiError> {
-    Err(backend_unavailable().into())
+async fn oauth_begin_handler(
+    State(state): State<crate::AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, crate::ApiError> {
+    let service = svc(&state)?;
+    let (provider, connection_id) = parse_oauth_begin_body(&body)?;
+    Ok(Json(service.oauth_begin(&provider, connection_id).await?))
+}
+
+async fn oauth_status_handler(
+    State(state): State<crate::AppState>,
+    Path(attempt): Path<String>,
+) -> Result<(axum::http::HeaderMap, Json<Value>), crate::ApiError> {
+    if !valid_attempt_shape(&attempt) {
+        return Err(supplied_values().into());
+    }
+    let service = svc(&state)?;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok((headers, Json(service.oauth_status(&attempt).await?)))
+}
+
+async fn oauth_cancel_handler(
+    State(state): State<crate::AppState>,
+    Path(attempt): Path<String>,
+) -> Result<Json<Value>, crate::ApiError> {
+    if !valid_attempt_shape(&attempt) {
+        return Err(supplied_values().into());
+    }
+    let service = svc(&state)?;
+    service.oauth_cancel(&attempt).await?;
+    Ok(Json(service.view().await?))
+}
+
+async fn oauth_complete_handler(
+    State(state): State<crate::AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, crate::ApiError> {
+    let service = svc(&state)?;
+    let url = parse_oauth_complete_body(&body)?;
+    service.oauth_complete(&url).await?;
+    Ok(Json(service.view().await?))
+}
+
+fn sign_in_html_response(succeeded: bool, label: Option<&str>) -> axum::response::Response {
+    let (nonce, html) = sign_in_page(succeeded, label);
+    let status = if succeeded {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::BAD_REQUEST
+    };
+    axum::response::Response::builder()
+        .status(status)
+        .header(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(axum::http::header::CACHE_CONTROL, "no-store")
+        .header(axum::http::header::REFERRER_POLICY, "no-referrer")
+        .header(
+            axum::http::header::HeaderName::from_static("content-security-policy"),
+            sign_in_csp(&nonce),
+        )
+        .body(axum::body::Body::from(html))
+        .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty()))
+}
+
+/// R5 callback: builds the callback `Url` from the service origin
+/// plus path + raw query (upstream row: `new URL(request.url,
+/// options.origin)`) and always answers the HTML sign-in page —
+/// 200 on success with the provider label, generic 400 otherwise.
+async fn oauth_callback_handler(
+    State(state): State<crate::AppState>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> axum::response::Response {
+    let failure = || sign_in_html_response(false, None);
+    let Ok(service) = svc(&state) else {
+        return failure();
+    };
+    let target = format!(
+        "{}/api/models/oauth/callback{}",
+        service.origin.trim_end_matches('/'),
+        query
+            .as_deref()
+            .map(|raw| format!("?{raw}"))
+            .unwrap_or_default()
+    );
+    let Ok(url) = url::Url::parse(&target) else {
+        return failure();
+    };
+    match service.oauth_complete_callback(&url).await {
+        Ok(Some(provider)) if provider == "openai" => sign_in_html_response(true, Some("ChatGPT")),
+        Ok(_) => sign_in_html_response(true, Some("OpenRouter")),
+        Err(_) => failure(),
+    }
 }
 
 async fn keys_handler(
@@ -2975,16 +4716,376 @@ pub fn routes() -> Router<crate::AppState> {
         .route("/api/models/keys", post(keys_handler))
         .route("/api/models/endpoints", post(endpoints_handler))
         .route("/api/models/azure", get(azure_handler))
-        .route("/api/models/oauth", post(unavailable_handler))
+        .route("/api/models/oauth", post(oauth_begin_handler))
         .route(
             "/api/models/oauth/status/{attempt}",
-            get(unavailable_handler),
+            get(oauth_status_handler),
         )
-        .route("/api/models/oauth/{attempt}", delete(unavailable_handler))
-        .route("/api/models/oauth/complete", post(unavailable_handler))
-        .route("/api/models/oauth/callback", get(unavailable_handler))
+        .route("/api/models/oauth/{attempt}", delete(oauth_cancel_handler))
+        .route("/api/models/oauth/complete", post(oauth_complete_handler))
+        .route("/api/models/oauth/callback", get(oauth_callback_handler))
         .route(
             "/api/models/connections/{id}/refresh",
             post(refresh_handler),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_attempt(provider: &str, expires_at: Instant) -> Arc<OAuthAttempt> {
+        Arc::new(OAuthAttempt {
+            state: "a".repeat(43),
+            generation: Uuid::new_v4(),
+            provider: provider.to_string(),
+            token: CancellationToken::new(),
+            completion: Completion::new(),
+            expires_at,
+            inner: Mutex::new(AttemptInner {
+                status: AttemptStatus::Waiting,
+                error: None,
+                secret: None,
+                cancelled: false,
+                connection_id: None,
+                completion_started: false,
+                exchange_tx: None,
+                expiry_task: None,
+            }),
+        })
+    }
+
+    fn test_models() -> Arc<Models> {
+        let pool = PgPool::connect_lazy("postgres://nod:nod@127.0.0.1:1/nod").expect("lazy pool");
+        Arc::new(Models::new(
+            pool,
+            "test-owner".to_string(),
+            None,
+            crate::events::EventBus::new(),
+            false,
+            "http://127.0.0.1:8080".to_string(),
+        ))
+    }
+
+    // T17: strict margins, boundary-exact.
+    #[test]
+    fn refresh_margin_boundaries() {
+        let now = 1_700_000_000_000i64;
+        assert!(oauth_refresh_due(now + 300_000, now), "equality refreshes");
+        assert!(!oauth_refresh_due(now + 300_001, now), "+1ms reuses");
+        assert!(oauth_refresh_due(now, now));
+        assert!(
+            claude_refresh_due(Some(now - 600_000), now),
+            "equality refreshes"
+        );
+        assert!(
+            !claude_refresh_due(Some(now - 600_000 + 1), now),
+            "+1ms reuses"
+        );
+        assert!(claude_refresh_due(None, now), "missing checkedAt refreshes");
+    }
+
+    // T1: dead and never-existed polls are indistinguishable.
+    #[tokio::test]
+    async fn poll_unknown_attempt_is_generic_failure() {
+        let models = test_models();
+        let view = models
+            .oauth_status(&"z".repeat(43))
+            .await
+            .expect("poll never errors");
+        assert_eq!(view["status"], "failed");
+        assert_eq!(view["error"], EXPIRED_POLL);
+    }
+
+    #[test]
+    fn attempt_shape_validation() {
+        assert!(valid_attempt_shape(&"a".repeat(32)));
+        assert!(valid_attempt_shape(&"a".repeat(43)));
+        assert!(valid_attempt_shape(&"A9_-".repeat(32)));
+        assert!(!valid_attempt_shape(&"a".repeat(31)));
+        assert!(!valid_attempt_shape(&"a".repeat(129)));
+        assert!(!valid_attempt_shape(&format!("{}!", "a".repeat(42))));
+        assert!(!valid_attempt_shape(""));
+    }
+
+    // T2 (unit part): lazy expiry check + generation-guarded removal.
+    #[test]
+    fn expired_attempt_is_dead_and_removal_is_generation_guarded() {
+        let now = Instant::now();
+        let past = now - Duration::from_secs(1);
+        let attempt = test_attempt("openai", past);
+        assert!(attempt.is_expired_at(now));
+        assert!(!test_attempt("openai", now + Duration::from_secs(600)).is_expired_at(now));
+        // Boundary: expires_at == now is not dead (`<` semantics).
+        assert!(!attempt.is_expired_at(past));
+
+        let registry = OAuthAttempts::new();
+        registry.register(attempt.clone());
+        assert!(!registry.remove_if_generation(&attempt.state, Uuid::new_v4()));
+        assert!(registry.get(&attempt.state).is_some());
+        assert!(registry.remove_if_generation(&attempt.state, attempt.generation));
+        assert!(registry.get(&attempt.state).is_none());
+    }
+
+    // T3: supersede scope — openai/anthropic only for same-provider
+    // waiting/completing; openrouter never; terminal untouched.
+    #[test]
+    fn supersede_scope_matrix() {
+        let now = Instant::now();
+        let future = now + Duration::from_secs(600);
+        let openai_waiting = test_attempt("openai", future);
+        let openai_terminal = test_attempt("openai", future);
+        openai_terminal.set_terminal(AttemptStatus::Connected, None);
+        let openrouter_waiting = test_attempt("openrouter", future);
+        let anthropic_waiting = test_attempt("anthropic", future);
+        let expired_openrouter = test_attempt("openrouter", now - Duration::from_secs(1));
+        let attempts = vec![
+            openai_waiting.clone(),
+            openai_terminal.clone(),
+            openrouter_waiting.clone(),
+            anthropic_waiting.clone(),
+            expired_openrouter.clone(),
+        ];
+        let for_openai = supersede_targets("openai", &attempts, now);
+        assert!(
+            for_openai
+                .iter()
+                .any(|a| a.generation == openai_waiting.generation)
+        );
+        assert!(
+            !for_openai
+                .iter()
+                .any(|a| a.generation == openai_terminal.generation)
+        );
+        assert!(
+            !for_openai
+                .iter()
+                .any(|a| a.generation == openrouter_waiting.generation)
+        );
+        assert!(
+            !for_openai
+                .iter()
+                .any(|a| a.generation == anthropic_waiting.generation)
+        );
+        assert!(
+            for_openai
+                .iter()
+                .any(|a| a.generation == expired_openrouter.generation)
+        );
+
+        let for_openrouter = supersede_targets("openrouter", &attempts, now);
+        assert_eq!(for_openrouter.len(), 1, "only the expired attempt is swept");
+        assert_eq!(for_openrouter[0].generation, expired_openrouter.generation);
+
+        let for_anthropic = supersede_targets("anthropic", &attempts, now);
+        assert!(
+            for_anthropic
+                .iter()
+                .any(|a| a.generation == anthropic_waiting.generation)
+        );
+        assert!(
+            !for_anthropic
+                .iter()
+                .any(|a| a.generation == openai_waiting.generation)
+        );
+    }
+
+    // T4: poll maps completing → waiting.
+    #[test]
+    fn poll_maps_completing_to_waiting() {
+        let attempt = test_attempt("openai", Instant::now() + Duration::from_secs(600));
+        assert_eq!(attempt.poll_view()["status"], "waiting");
+        assert!(attempt.begin_completing());
+        assert!(
+            !attempt.begin_completing(),
+            "completing is a once transition"
+        );
+        let view = attempt.poll_view();
+        assert_eq!(view["status"], "waiting");
+        assert!(view.get("error").is_none());
+        attempt.set_terminal(AttemptStatus::Connected, Some("soft".to_string()));
+        let view = attempt.poll_view();
+        assert_eq!(view["status"], "connected");
+        assert_eq!(view["error"], "soft");
+    }
+
+    // T5: R1/R4 strict body validation.
+    #[test]
+    fn begin_and_complete_body_validation() {
+        for bad in [
+            json!({}),
+            json!({ "provider": "google" }),
+            json!({ "provider": "openai", "extra": 1 }),
+            json!({ "provider": "openai", "connectionId": "not-a-uuid" }),
+            json!({ "provider": "openai", "connectionId": null }),
+            json!({ "provider": 3 }),
+            json!(["openai"]),
+        ] {
+            let error = parse_oauth_begin_body(&bad).expect_err("rejected");
+            assert_eq!(error.status, 400);
+            assert_eq!(error.message, SUPPLIED_VALUES);
+        }
+        let (provider, connection_id) =
+            parse_oauth_begin_body(&json!({ "provider": "openai" })).expect("ok");
+        assert_eq!(provider, "openai");
+        assert!(connection_id.is_none());
+        let id = Uuid::new_v4();
+        let (_, connection_id) = parse_oauth_begin_body(
+            &json!({ "provider": "anthropic", "connectionId": id.to_string() }),
+        )
+        .expect("ok");
+        assert_eq!(connection_id, Some(id));
+
+        for bad in [
+            json!({}),
+            json!({ "url": "http://127.0.0.1/cb", "extra": 1 }),
+            json!({ "url": "/relative/path" }),
+            json!({ "url": 42 }),
+        ] {
+            assert_eq!(
+                parse_oauth_complete_body(&bad)
+                    .expect_err("rejected")
+                    .message,
+                SUPPLIED_VALUES
+            );
+        }
+        let long = format!("http://127.0.0.1/{}", "a".repeat(64_001));
+        assert!(parse_oauth_complete_body(&json!({ "url": long })).is_err());
+        let url = parse_oauth_complete_body(
+            &json!({ "url": "http://127.0.0.1:1455/auth/callback?state=x" }),
+        )
+        .expect("ok");
+        assert_eq!(url.path(), "/auth/callback");
+    }
+
+    // §5 masking: provider errors → wire classes + poll text.
+    #[test]
+    fn oauth_error_mapping_surfaces() {
+        let declined = oauth_error_service_error(
+            "openai",
+            OAuthError::Rejected {
+                status: 400,
+                code: "invalid_grant".to_string(),
+            },
+        );
+        assert_eq!(declined.status, 400);
+        assert_eq!(declined.message, CHATGPT_DECLINED);
+        assert_eq!(poll_mask(&declined), CHATGPT_DECLINED);
+
+        let other = oauth_error_service_error(
+            "openai",
+            OAuthError::Rejected {
+                status: 500,
+                code: "server_error".to_string(),
+            },
+        );
+        assert_eq!(other.message, CHATGPT_DIDNT_FINISH);
+
+        let message = oauth_error_service_error(
+            "anthropic",
+            OAuthError::Message("provider text".to_string()),
+        );
+        assert_eq!(poll_mask(&message), "provider text");
+
+        let network = oauth_error_service_error("openai", OAuthError::Network("boom".to_string()));
+        assert!(network.status >= 500);
+        assert_eq!(poll_mask(&network), SIGN_IN_FAILED_GENERIC);
+    }
+
+    // §5.1 attention texts + failure extra.
+    #[test]
+    fn attention_error_branches() {
+        let loading = attention_error("openai", "subscription", false, "loading");
+        assert_eq!(
+            loading.message,
+            "Load the models for the ChatGPT plan connection in Settings > Models."
+        );
+        assert!(loading.extra.is_none());
+        let managed = attention_error("openai", "api_key", true, "connected");
+        assert_eq!(
+            managed.message,
+            "Refresh the OpenAI API connection in Settings > Models."
+        );
+        let api_key = attention_error("openrouter", "api_key", false, "connected");
+        assert_eq!(
+            api_key.message,
+            "Remove the OpenRouter connection and add it again in Settings > Models."
+        );
+        let reconnect = attention_error("anthropic", "subscription", false, "reconnect");
+        assert_eq!(
+            reconnect.message,
+            "Reconnect the Claude plan connection in Settings > Models."
+        );
+        assert_eq!(
+            reconnect.extra,
+            Some(json!({ "failure": { "kind": "authentication" } }))
+        );
+        let unavailable = failure_error("try later", "unavailable");
+        assert_eq!(
+            unavailable.extra,
+            Some(json!({ "failure": { "kind": "unavailable" } }))
+        );
+    }
+
+    // Sign-in page (upstream `shared/sign-in-page.ts` parity).
+    #[test]
+    fn sign_in_page_shapes() {
+        let (nonce, html) = sign_in_page(true, Some("ChatGPT"));
+        assert!(html.contains("<title>Signed in · Nod</title>"));
+        assert!(html.contains("<h1 id=\"title\">ChatGPT is connected</h1>"));
+        assert!(html.contains(r#"<button type="button" id="close">Close page</button>"#));
+        assert!(html.contains("window.close()"));
+        assert!(html.contains(&format!("nonce=\"{nonce}\"")));
+        assert!(sign_in_csp(&nonce).contains(&format!("script-src 'nonce-{nonce}'")));
+
+        let (_, html) = sign_in_page(true, None);
+        assert!(html.contains("Your model is connected"));
+
+        let (nonce, html) = sign_in_page(false, None);
+        assert!(html.contains("<title>Sign-in failed · Nod</title>"));
+        assert!(html.contains("Sign-in didn’t finish"));
+        assert!(!html.contains("<button"));
+        assert!(!html.contains("window.close()"));
+        assert!(html.contains("history.replaceState"));
+        assert!(sign_in_csp(&nonce).starts_with("default-src 'none';"));
+    }
+
+    // Completion settles exactly once (first writer wins).
+    #[tokio::test]
+    async fn completion_first_writer_wins() {
+        let completion = Completion::new();
+        completion.settle(Ok(()));
+        completion.settle(Err(ServiceError::internal("late")));
+        completion.wait().await.expect("first outcome wins");
+    }
+
+    // T25 (unit part): begin after close → stopped text; poll
+    // after close → generic failure.
+    #[tokio::test]
+    async fn close_blocks_begin_and_polls_generic() {
+        let models = test_models();
+        models.close().await;
+        let error = models
+            .oauth_begin("openai", None)
+            .await
+            .expect_err("closed service refuses begins");
+        assert_eq!(error.message, STOPPED);
+        let view = models
+            .oauth_status(&"z".repeat(43))
+            .await
+            .expect("poll never errors");
+        assert_eq!(view["error"], EXPIRED_POLL);
+    }
+
+    // T7 (unit part): desktop gate fires before storage/DB work.
+    #[tokio::test]
+    async fn anthropic_begin_requires_desktop() {
+        let models = test_models();
+        let error = models
+            .oauth_begin("anthropic", None)
+            .await
+            .expect_err("non-desktop refuses anthropic");
+        assert_eq!(error.status, 400);
+        assert_eq!(error.message, DESKTOP_ONLY);
+    }
 }

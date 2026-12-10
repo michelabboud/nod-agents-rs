@@ -205,6 +205,14 @@ pub fn origin_verdict(
 }
 
 /// App OAuth callbacks: GET with a single 43-char `state` (access.ts:127-147).
+///
+/// Covers `/api/models/oauth/callback` at upstream parity (plan §6):
+/// the gate is shape-only and never looks up the model-OAuth attempt
+/// registry. Attempt liveness is decided by the handler in
+/// `models.rs`; a dead or unknown 43-char state passes this gate and
+/// receives the handler's masked HTML 400, indistinguishable from a
+/// live attempt's failure page. Generated attempt states are 43-char
+/// base64url by construction, so no widening is needed.
 pub fn is_app_callback(method: &str, path: &str, query: Option<&str>) -> bool {
     if method != "GET" {
         return false;
@@ -722,6 +730,90 @@ mod tests {
         assert!(!is_connection_bridge(
             "POST",
             &format!("/api/apps/connect/{state}/extra")
+        ));
+    }
+
+    /// Plan §6/T15 parity form: the model-OAuth callback exemption is
+    /// shape-only (`GET` + exactly one 43-char `state`). A live attempt
+    /// token has that shape by construction, so it passes; an expired
+    /// or unknown token with the same shape also passes the gate and
+    /// is decided by the handler (masked HTML 400) — it does not fall
+    /// through to auth. Only shape failures fall through to auth.
+    #[test]
+    fn model_oauth_callback_exemption_is_get_single_43_char_state_only() {
+        let path = "/api/models/oauth/callback";
+        let state = "a".repeat(43);
+
+        // Live-attempt shape (and any 43-char state) passes, alone or
+        // alongside the usual `code` callback parameter.
+        assert!(is_app_callback(
+            "GET",
+            path,
+            Some(&format!("state={state}"))
+        ));
+        assert!(is_app_callback(
+            "GET",
+            path,
+            Some(&format!("code=abc&state={state}"))
+        ));
+        assert!(is_app_callback(
+            "GET",
+            path,
+            Some(&format!("state={state}&code=abc"))
+        ));
+
+        // Non-GET is never exempt.
+        for method in ["POST", "PUT", "DELETE", "HEAD", "PATCH"] {
+            assert!(
+                !is_app_callback(method, path, Some(&format!("state={state}"))),
+                "{method} must not be exempt"
+            );
+        }
+
+        // Multiple `state` params are never exempt, even if each is
+        // a well-formed 43-char token.
+        assert!(!is_app_callback(
+            "GET",
+            path,
+            Some(&format!("state={state}&state={state}"))
+        ));
+        assert!(!is_app_callback(
+            "GET",
+            path,
+            Some(&format!("code=x&state={state}&state={}", "b".repeat(43)))
+        ));
+
+        // Wrong length, invalid characters, and missing state fall
+        // through to auth.
+        assert!(!is_app_callback(
+            "GET",
+            path,
+            Some(&format!("state={}", "a".repeat(42)))
+        ));
+        assert!(!is_app_callback(
+            "GET",
+            path,
+            Some(&format!("state={}", "a".repeat(44)))
+        ));
+        assert!(!is_app_callback(
+            "GET",
+            path,
+            Some(&format!("state=+{}", "a".repeat(42)))
+        ));
+        assert!(!is_app_callback("GET", path, Some("code=abc")));
+        assert!(!is_app_callback("GET", path, Some("")));
+        assert!(!is_app_callback("GET", path, None));
+
+        // Other model-OAuth routes are not callback-exempt.
+        assert!(!is_app_callback(
+            "GET",
+            "/api/models/oauth/complete",
+            Some(&format!("state={state}"))
+        ));
+        assert!(!is_app_callback(
+            "GET",
+            "/api/models/oauth/callback/extra",
+            Some(&format!("state={state}"))
         ));
     }
 

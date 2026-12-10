@@ -14,6 +14,7 @@ pub mod format;
 pub mod key_stores;
 pub mod llm;
 pub mod model_error;
+pub mod model_oauth;
 pub mod n8n;
 pub mod posthog;
 pub mod public_web;
@@ -24,6 +25,16 @@ pub mod whatsapp;
 pub use format::{telegram_text, whatsapp_text};
 pub use key_stores::EnvironmentKeyStore;
 pub use llm::{ChatClient, ProviderError};
+/// Plan §3.2/§3.3 module names: the model OAuth module serves as both
+/// `oauth` (OpenAI/OpenRouter) and `claude_cli` (Claude Code delegation).
+pub use model_oauth as claude_cli;
+pub use model_oauth as oauth;
+pub use model_oauth::{
+    AuthStatus, ChatGptCredential, ClaudeCliCredential, ModelOAuth, OAuthError, RefreshError,
+    claude_login, claude_precheck, claude_refresh, mint_claude_state, parse_auth_status_value,
+    parse_chatgpt_credential, parse_claude_cli_credential, parse_version_triple, plan_credential,
+    read_auth_status, resolve_claude_cli,
+};
 pub use n8n::{N8nConfigError, N8nFeedback, N8nOnboardingEmail, N8nTraces, TraceRecord};
 pub use posthog::{CapturedEvent, NoopProductAnalytics, PostHogAnalytics, ProductAnalytics};
 pub use public_web::{

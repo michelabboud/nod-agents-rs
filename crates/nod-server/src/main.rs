@@ -161,6 +161,10 @@ async fn run() -> anyhow::Result<()> {
             config.owner_id.clone(),
             state.vault_keys.clone(),
             state.events.clone(),
+            config.desktop,
+            public_origin
+                .clone()
+                .unwrap_or_else(|| format!("http://127.0.0.1:{}", config.port)),
         ));
         models_service
             .initialize()
