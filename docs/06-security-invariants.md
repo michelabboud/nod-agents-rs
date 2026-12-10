@@ -106,6 +106,17 @@ it. A phase that cannot hold an invariant does not ship.
   detection from `libphonenumber-js` has no selected Rust
   equivalent and is omitted in the personal-data port.
 
+- Link previews (Phase 3d): every fetch re-runs the public-URL
+  guard (https only for previews, ports 80/443, all DNS answers
+  must be public incl. NAT64-embedded checks) and connects to the
+  pinned IP, so DNS rebinding cannot retarget a checked host.
+  Bodies are size-capped per purpose, headers capped at 16 KiB,
+  non-identity encodings refused, redirects (max 3) re-guarded,
+  and images pass full structural raster validation (PNG CRC +
+  chunk rules, JPEG marker/entropy walk, WebP frames) before
+  serving. The head scanner is a small tokenizer rather than a
+  full HTML5 parser; well-formed heads behave identically.
+
 ## Known limits (unchanged by migration)
 
 The server and browser provider can read secret values (no hardware

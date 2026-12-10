@@ -200,6 +200,13 @@ async fn run() -> anyhow::Result<()> {
             Err(_) => tracing::warn!(event = "trace_key_unavailable"),
         }
         state.traces = Some(traces_service);
+        // Link-preview provider (Phase 3d): SSRF-guarded public
+        // fetcher behind the site-icon cache.
+        state.link_previews = Some(std::sync::Arc::new(
+            nod_server::link_previews::CachedIcons::new(std::sync::Arc::new(
+                nod_providers::PublicLinkPreview::new(None, None),
+            )),
+        ));
         nod_server::analytics::sync_from_settings(
             &analytics_service,
             state.traces.as_deref(),

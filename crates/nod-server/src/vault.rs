@@ -2194,13 +2194,76 @@ pub async fn card_number_handler(
     Ok(AxumJson(serde_json::json!({ "cardNumber": number })))
 }
 
-pub async fn icon_handler() -> ApiResult<serde_json::Value> {
-    // The site-icon provider is a Phase 3 link-preview edge; without
-    // it upstream answers the same 404.
-    Err(ApiError::new(
+fn icon_unavailable() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
         StatusCode::NOT_FOUND,
-        "The website icon is unavailable.",
-    ))
+        axum::Json(serde_json::json!({ "error": "The website icon is unavailable." })),
+    )
+        .into_response()
+}
+
+fn loopback_hostname(hostname: &str) -> bool {
+    // Upstream shared/loopback.ts `loopbackHost`.
+    matches!(hostname, "localhost" | "127.0.0.1" | "[::1]" | "::1")
+}
+
+/// `GET /api/vault/{id}/icon`: serves the entry origin's cached
+/// site icon (upstream vault.ts route + `siteIcon` guard).
+pub async fn icon_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(uuid) = Uuid::parse_str(&id).ok() else {
+        return icon_unavailable();
+    };
+    let Some(pool) = &state.pool else {
+        return icon_unavailable();
+    };
+    let origin: Option<String> =
+        sqlx::query_scalar("SELECT origin FROM vault_entries WHERE id=$1 AND owner_id=$2")
+            .bind(uuid.to_string())
+            .bind(&state.owner_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    let Some(origin) = origin else {
+        return icon_unavailable();
+    };
+    let loopback = url::Url::parse(&origin)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .is_some_and(|host| loopback_hostname(&host));
+    if loopback {
+        return icon_unavailable();
+    }
+    let Some(icons) = &state.link_previews else {
+        return icon_unavailable();
+    };
+    let Some(icon) = icons.icon(&origin).await else {
+        return icon_unavailable();
+    };
+    let mut response = axum::body::Body::from(icon.bytes).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_str(&icon.mime_type)
+            .unwrap_or(axum::http::HeaderValue::from_static("image/png")),
+    );
+    headers.insert("x-content-type-options", "nosniff".parse().unwrap());
+    headers.insert(
+        "content-security-policy",
+        "default-src 'none'; sandbox".parse().unwrap(),
+    );
+    headers.insert(
+        "cross-origin-resource-policy",
+        "same-origin".parse().unwrap(),
+    );
+    headers.insert("cache-control", "no-store".parse().unwrap());
+    headers.insert("referrer-policy", "no-referrer".parse().unwrap());
+    response
 }
 
 #[cfg(test)]

@@ -3697,3 +3697,149 @@ async fn models_flow() {
         models.remove(endpoint_id).await.expect("remove endpoint");
     }
 }
+
+#[tokio::test]
+#[ignore = "requires disposable Postgres via TEST_DATABASE_URL"]
+async fn vault_icon_and_link_opened_flow() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use nod_providers::public_web::SiteIcon;
+    use tower::ServiceExt;
+
+    struct StubIcons;
+    #[async_trait::async_trait]
+    impl nod_server::link_previews::SiteIconSource for StubIcons {
+        async fn icon(&self, _origin: &str) -> Option<SiteIcon> {
+            Some(SiteIcon {
+                bytes: vec![
+                    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0,
+                    0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 10, 73, 68, 65, 84, 120, 156,
+                    99, 0, 1, 0, 0, 5, 0, 1, 13, 10, 45, 180, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+                    96, 130,
+                ],
+                mime_type: "image/png".to_string(),
+            })
+        }
+    }
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    let owner = format!("icon-test-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .expect("initialize schema");
+
+    let mut state = nod_server::AppState::new(
+        Some(pool.clone()),
+        nod_shared::Configuration::default(),
+        std::path::PathBuf::from("dist/web"),
+    );
+    state.owner_id.clone_from(&owner);
+    state.link_previews = Some(std::sync::Arc::new(
+        nod_server::link_previews::CachedIcons::new(std::sync::Arc::new(StubIcons)),
+    ));
+    let app = nod_server::router(state);
+
+    let entry_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO vault_entries(id,owner_id,label,origin,username_hint,ciphertext) VALUES($1,$2,'Bank','https://bank.example.com','','x')",
+    )
+    .bind(entry_id.to_string())
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .expect("insert vault entry");
+    let loopback_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO vault_entries(id,owner_id,label,origin,username_hint,ciphertext) VALUES($1,$2,'Local','http://127.0.0.1:3000','','x')",
+    )
+    .bind(loopback_id.to_string())
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .expect("insert loopback entry");
+
+    async fn raw_call(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let request = builder
+            .body(Body::from(body.unwrap_or_default().to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, headers, bytes)
+    }
+
+    let (status, headers, bytes) = raw_call(
+        &app,
+        Method::GET,
+        &format!("/api/vault/{entry_id}/icon"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "image/png");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert!(
+        bytes.starts_with(&[137, 80, 78, 71]),
+        "png signature served"
+    );
+
+    let (status, _, _) = raw_call(
+        &app,
+        Method::GET,
+        &format!("/api/vault/{loopback_id}/icon"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "loopback origins never fetch icons"
+    );
+
+    let (status, _, _) = raw_call(
+        &app,
+        Method::GET,
+        &format!("/api/vault/{}/icon", Uuid::new_v4()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = raw_call(&app, Method::GET, "/api/vault/not-a-uuid/icon", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = raw_call(
+        &app,
+        Method::POST,
+        "/api/link-preview/opened",
+        Some(r#"{"url":"https://example.com/a","source":"text","position":2}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _, _) = raw_call(
+        &app,
+        Method::POST,
+        "/api/link-preview/opened",
+        Some(r#"{"url":"https://example.com/a","source":"banner"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

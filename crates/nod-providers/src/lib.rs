@@ -9,8 +9,13 @@ pub mod key_stores;
 pub mod llm;
 pub mod n8n;
 pub mod posthog;
+pub mod public_web;
 
 pub use key_stores::EnvironmentKeyStore;
 pub use llm::{ChatClient, ProviderError};
 pub use n8n::{N8nConfigError, N8nFeedback, N8nOnboardingEmail, N8nTraces, TraceRecord};
 pub use posthog::{CapturedEvent, NoopProductAnalytics, PostHogAnalytics, ProductAnalytics};
+pub use public_web::{
+    PreviewImage, PublicLinkPreview, SiteIcon, SystemResolver, fetch_pinned, is_public_address,
+    is_public_ipv4_address, public_url, raster_image_type,
+};

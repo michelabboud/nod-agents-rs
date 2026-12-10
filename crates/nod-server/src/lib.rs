@@ -21,6 +21,7 @@ pub mod history;
 pub mod jobs;
 pub mod learned_skills;
 pub mod ledger;
+pub mod link_previews;
 pub mod memory;
 pub mod memory_learning;
 pub mod memory_lint;
@@ -97,6 +98,7 @@ pub struct AppState {
     pub models: Option<Arc<models::Models>>,
     pub analytics: Option<Arc<analytics::AnalyticsService>>,
     pub traces: Option<Arc<traces::ModelTraces>>,
+    pub link_previews: Option<Arc<link_previews::CachedIcons>>,
 }
 
 impl AppState {
@@ -126,6 +128,7 @@ impl AppState {
             models: None,
             analytics: None,
             traces: None,
+            link_previews: None,
         }
     }
 
@@ -828,6 +831,10 @@ pub fn router(state: AppState) -> Router {
                     axum::routing::post(vault::card_number_handler),
                 )
                 .route("/api/vault/{id}/icon", get(vault::icon_handler))
+                .route(
+                    "/api/link-preview/opened",
+                    axum::routing::post(link_previews::opened_handler),
+                )
                 .route_layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .layer(middleware::from_fn_with_state(
