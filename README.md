@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.9.0): core PostgreSQL schema, local access (file
+(checkpoint/1.10.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -68,7 +68,7 @@ never a fake success. Scheduler dispatch likewise defers until the
 runtime lands. Configuration is read only in the composition root,
 exactly as the original reads environment only in
 `src/server/composition.ts`. Remaining work: Phase 3e-3g provider
-edges (Telegram/WhatsApp channels,
+edges (WhatsApp channels,
 Composio/MCP/keychain, speech cloud), Phase 4 native runtime,
 browser and workspace commands, Phase 5 web serving and desktop,
 and Phase 6 evals plus self-host release. The plan is in
