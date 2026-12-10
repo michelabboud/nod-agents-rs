@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.34.0): core PostgreSQL schema, local access (file
+(checkpoint/1.35.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -328,6 +328,36 @@ covered against a stub server (spawn, health/session/state,
 token rejection, early exit, never-ready timeout, shutdown and
 drop); a real-database bundled launch and the windowed GUI run
 remain owner-run manual smokes and are not claimed here.
+Phase 6 slice 2 (checkpoint/1.35.0) lands self-host packaging:
+a multi-stage `Dockerfile` (cargo-chef builder on the pinned
+Rust 1.100.0 to a bookworm-slim runtime, non-root `nod` user,
+glibc-dynamic binary, and a placeholder web shell so the image
+serves API-only until a frontend build ships),
+`docker-compose.yml` (app plus pinned `postgres:17-alpine`,
+explicit `-f docker-compose.yml` because the dev compose file
+wins precedence), `.dockerignore`, a Docker CI workflow
+(`.github/workflows/ci-docker.yml`), and `docs/self-host.md`.
+The first empty-volume boot exposed a fresh-database crash
+from two stacked defects: migrations ran after services that
+assume their tables exist (models `initialize()` failed on the
+missing `model_settings` table), and one
+`ALTER TABLE preferences ... ADD COLUMN rules` preceded its
+`CREATE TABLE`. The fix runs `initialize_database` immediately
+after pool creation, before any service composition (fail-fast
+semantics preserved; an unset `DATABASE_URL` keeps the
+stays-up 503 path), and moves the `preferences` ALTER to after
+its CREATE. Regression coverage is
+`crates/nod-server/tests/fresh_boot.rs`: the real binary boots
+to `GET /api/health` `{"ok":true}` against a genuinely empty
+database, and `initialize_database` succeeds twice on a fresh
+schema. Empty-volume Docker smoke evidence (disposable
+project, cleaned up afterwards): health answered `{"ok":true}`
+HTTP 200 on the second poll, `/` served the placeholder shell,
+`/api/session-shape` answered the expected 401 auth error,
+SIGTERM stopped the app with exit 0, a bogus `DATABASE_URL`
+exits 1 at `initialize database` while an unset one stays up
+at 503, containers/volumes/images were removed, and the dev
+Postgres on 127.0.0.1:54329 was untouched.
 [EVAL LINE — integrator fills from the recorded report before applying:
 manual live-model eval subset run on <date>, scenarios <list/link>,
 result <pass/fail per scenario>, recorded at <link>; trust corpus

@@ -1,0 +1,16 @@
+# Build context exclusions. The placeholder web root is generated inside
+# the builder stage, so a host dist/ is never needed (and must not leak in).
+/target
+/.git
+/.local
+/dist
+/.env
+.env.*
+!.env.example
+*.log
+
+# Packaging files are not application sources.
+Dockerfile
+.dockerignore
+docker-compose.yml
+docker-compose.yaml

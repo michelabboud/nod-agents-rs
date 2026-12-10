@@ -227,7 +227,6 @@ const CORE_STATEMENTS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS messages_thread_time ON messages(thread_id, created_at)",
     "CREATE INDEX IF NOT EXISTS messages_thread_visible_time ON messages(owner_id, thread_id, created_at, id) WHERE hidden_at IS NULL",
     "CREATE INDEX IF NOT EXISTS messages_turn_time ON messages(turn_id, created_at)",
-    "ALTER TABLE preferences ADD COLUMN IF NOT EXISTS rules text NOT NULL DEFAULT ''",
     "CREATE UNIQUE INDEX IF NOT EXISTS turns_proactive_queued ON turns(owner_id, thread_id) WHERE proactive AND source='event' AND status='queued'",
     "CREATE INDEX IF NOT EXISTS turns_withdrawn_message ON turns(message_id) WHERE withdrawn",
     "CREATE INDEX IF NOT EXISTS turns_reaction_message ON turns(owner_id, message_id) WHERE starts_with(source_id, 'reaction-reply:')",
@@ -242,6 +241,7 @@ const CORE_STATEMENTS: &[&str] = &[
         owner_id text PRIMARY KEY, notification_rule text NOT NULL DEFAULT '', rules text NOT NULL DEFAULT '',
         time_zone text, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
     )",
+    "ALTER TABLE preferences ADD COLUMN IF NOT EXISTS rules text NOT NULL DEFAULT ''",
     "CREATE TABLE IF NOT EXISTS private_objects (
         owner_id text NOT NULL, object_key text NOT NULL, version text NOT NULL, bytes bytea NOT NULL,
         PRIMARY KEY (owner_id, object_key)

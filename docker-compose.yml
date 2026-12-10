@@ -1,0 +1,73 @@
+# Self-host stack (Phase 6 slice 2, Part A): nod-server + PostgreSQL.
+#
+# Dev-only database lives in docker-compose.yaml (project nod-agents-rs-local,
+# publishes 127.0.0.1:54329). NOTE: Compose precedence picks
+# docker-compose.yaml over this file, so run this stack explicitly with
+#   docker compose -f docker-compose.yml up -d --build
+#
+# Host-port trap: with no NOD_PUBLIC_URL the server allow-lists only the
+# Host authorities localhost:4310, 127.0.0.1:4310, [::1]:4310. Publishing a
+# different host port passes /api/health but 403s every protected API route,
+# so the publish below keeps the same number on both sides. Behind Caddy
+# (later slice) drop the publish and set NOD_PUBLIC_URL=https://<domain>.
+name: nod-agents-rs
+
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: nod
+      # Local default matches .env.example / the dev compose file. Override
+      # NOD_POSTGRES_PASSWORD in the environment (or a .env file) anywhere
+      # beyond a local machine. The port is not published, so the database
+      # is reachable only from the app service on the compose network.
+      POSTGRES_PASSWORD: ${NOD_POSTGRES_PASSWORD:-nod-local}
+      POSTGRES_DB: nod
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U nod -d nod']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Image version comes from the VERSION file (1.34.0 at time of writing).
+        NOD_VERSION: ${NOD_VERSION:-1.34.0}
+    image: nod-agents-rs:${NOD_VERSION:-1.34.0}
+    restart: unless-stopped
+    stop_grace_period: 15s
+    environment:
+      DATABASE_URL: postgresql://nod:${NOD_POSTGRES_PASSWORD:-nod-local}@postgres:5432/nod
+      NOD_HOST: "0.0.0.0"
+      PORT: "4310"
+      NOD_DATA_ROOT: /data
+      NOD_WEB_ROOT: /app/dist/web
+      NODE_ENV: production
+      DATABASE_POOL_MAX: "12"
+      # Runtime-only secrets; never baked into the image. Empty = the server
+      # falls back to its file key store / auto-generated access key under /data.
+      NOD_VAULT_KEY: ${NOD_VAULT_KEY:-}
+      NOD_PUBLIC_URL: ${NOD_PUBLIC_URL:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:4310:4310"
+    volumes:
+      - nod-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4310/api/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+
+volumes:
+  postgres-data:
+  nod-data:

@@ -313,6 +313,18 @@ async fn run() -> anyhow::Result<()> {
         }
     };
 
+    // Migrations first: every service composed below assumes its
+    // tables exist (models `initialize()` inserts into
+    // `model_settings` fail-fast), so a fresh database must be
+    // migrated before any of them run. Idempotent and
+    // advisory-locked; a `None` pool (unset `DATABASE_URL`) keeps
+    // the stays-up 503 path untouched.
+    if let Some(pool) = &pool {
+        nod_server::db::initialize_database(pool, &config.owner_id)
+            .await
+            .context("initialize database")?;
+    }
+
     let public_origin = config
         .public_url
         .as_deref()
@@ -809,9 +821,6 @@ async fn run() -> anyhow::Result<()> {
     // worker, the lease sweep, and the stop endpoint (`AppState`).
     let mut turn_registry: Option<std::sync::Arc<nod_runtime::registry::TurnRegistry>> = None;
     if let Some(pool) = &pool {
-        nod_server::db::initialize_database(pool, &config.owner_id)
-            .await
-            .context("initialize database")?;
         let registry = std::sync::Arc::new(nod_runtime::registry::TurnRegistry::new());
         state.turn_registry = Some(registry.clone());
         turn_registry = Some(registry.clone());

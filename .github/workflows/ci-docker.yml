@@ -1,0 +1,38 @@
+name: CI Docker
+
+# Image smoke build (Phase 6 slice 2). The checks job in ci.yml
+# builds the nod-server binary and discards it; this workflow proves
+# the self-host Dockerfile still builds end to end. It never logs in
+# to a registry and never pushes an image: publishing (multi-arch,
+# on VERSION tags) is a later release-workflow decision.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker-build:
+    name: Build self-host image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate compose file
+        run: docker compose -f docker-compose.yml config --quiet
+      - name: Build image
+        run: docker build --pull -t nod-agents-rs:ci-smoke .
+      - name: Image contract (non-root user, exec entrypoint)
+        run: |
+          user="$(docker image inspect --format '{{.Config.User}}' nod-agents-rs:ci-smoke)"
+          entrypoint="$(docker image inspect --format '{{json .Config.Entrypoint}}' nod-agents-rs:ci-smoke)"
+          echo "User=$user Entrypoint=$entrypoint"
+          test -n "$user"
+          test "$entrypoint" != "null" && test "$entrypoint" != "[]"
+      - name: Binary and web placeholder present
+        run: >-
+          docker run --rm --entrypoint /bin/sh nod-agents-rs:ci-smoke
+          -c 'test -x /app/nod-server && test -f /app/dist/web/index.html'
