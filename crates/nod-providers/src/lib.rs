@@ -11,6 +11,7 @@ pub mod n8n;
 pub mod posthog;
 pub mod public_web;
 pub mod telegram;
+pub mod whatsapp;
 
 pub use key_stores::EnvironmentKeyStore;
 pub use llm::{ChatClient, ProviderError};
@@ -21,3 +22,4 @@ pub use public_web::{
     is_public_ipv4_address, public_url, raster_image_type,
 };
 pub use telegram::{TelegramClient, TelegramError};
+pub use whatsapp::{WhatsAppClient, WhatsAppError};

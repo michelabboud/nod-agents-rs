@@ -1222,10 +1222,12 @@ name = "nod-providers"
 version = "0.5.0"
 dependencies = [
  "async-trait",
+ "hmac",
  "nod-ports",
  "nod-shared",
  "reqwest",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "unicode-segmentation",
