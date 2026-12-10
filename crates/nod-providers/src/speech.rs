@@ -24,6 +24,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -1604,51 +1605,365 @@ impl SpeechProvider for OpenRouterTranscriptionProvider {
 }
 
 /// Slice 7 local speech seam (upstream `local-speech/index.ts` +
-/// `worker.ts`): upstream forks a Node ONNX worker over IPC
-/// (`{id, method, …}` ⇄ `{id, type: ready|audio|text|progress|failed}`),
-/// which has no Rust equivalent in this workspace. This provider keeps
-/// the same contract against an external sidecar binary speaking the
-/// JSON-lines adaptation used here: one request line
-/// `{id, method: prepare|synthesize|transcribe, text?, voice?,
-/// bytesBase64?, mimeType?}` on stdin, response lines on stdout until
-/// the terminal line for that id. The binary receives the cache dir
-/// as its single argv (upstream `fork(workerPath, [cacheDir])`) with
-/// cwd = cache dir and an allowlisted environment only (upstream
+/// `worker.ts`), GAP-2 B1/B2: upstream forks a Node ONNX worker over
+/// IPC (`{id, method, …}` ⇄ `{id, type: ready|audio|text|progress|
+/// failed}`), which has no Rust equivalent in this workspace. This
+/// provider keeps the same contract against an external sidecar
+/// binary speaking the JSON-lines adaptation used here: request
+/// lines `{id, method: prepare|synthesize|transcribe|decode,
+/// transcription?, text?, voice?, bytesBase64?, mimeType?}` on
+/// stdin, response lines on stdout until the terminal line for that
+/// id. The binary receives the cache dir as its single argv
+/// (upstream `fork(workerPath, [cacheDir])`) with cwd = cache dir
+/// and an allowlisted environment only (upstream
 /// `{PATH, SystemRoot, TMPDIR, TMP, TEMP, LANG}`).
 ///
-/// Fail-closed everywhere, mirroring upstream: a missing/unspawnable
-/// binary is `NotConfigured` ("Local speech could not start.") and is
-/// never silently replaced by a cloud provider at this layer; the
-/// server router likewise never routes an explicit `local:` voice
-/// elsewhere. Timeouts/cancellation kill the child (upstream `stop()`
-/// SIGKILL path): 180 s per request, 900 s for `prepare`. Model
-/// download/verification inside the cache dir is the sidecar's job
-/// (upstream `worker.ts` prepare manifest); `configured()` here only
-/// proves the binary exists — a sidecar with unprepared models fails
-/// its first request instead of fabricating audio or transcripts.
+/// GAP-2 B2 replaces the former spawn-per-request runner with a
+/// persistent-sidecar manager: the child is spawned lazily and
+/// reused across jobs (one active job, bounded queue — the 5th
+/// concurrent caller fails busy), progress lines drive the
+/// `LocalSpeechStatus` state machine, timeout/cancellation kills
+/// the child (upstream `stop()` SIGKILL path), a dead child fails
+/// queued jobs and respawns for the next caller, and an idle child
+/// is recycled after 300 s. `configured()` is cache-ready status
+/// (seeded from the sidecar's `ready.json`/`input-ready.json`
+/// markers at construction), not binary-exists; the sidecar still
+/// owns download + hash verification inside the cache dir
+/// (upstream `worker.ts` prepare manifest) and fails closed on a
+/// corrupt cache. Policy divergence from the GAP-2 pin: the initial
+/// status comes from marker presence only (no file-size/full-sha256
+/// re-verification at startup — that manifest lives sidecar-side).
+/// Queued jobs behind a child death fail with "Local speech
+/// stopped. Try again." via a death-epoch check; the next fresh
+/// caller respawns the sidecar.
+/// On-device preparation state (upstream `LocalSpeechControls`
+/// status shape, `ports/speech.ts:41-50`). GAP-2 B2 pins this type
+/// in `nod-ports`; this slice's file ownership keeps it beside its
+/// only implementation in `nod-providers` with the identical
+/// wire shape (`state` plus optional `progress` while
+/// downloading), consumed by the server from here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LocalSpeechState {
+    #[serde(rename = "not_downloaded")]
+    NotDownloaded,
+    #[serde(rename = "downloading")]
+    Downloading,
+    #[serde(rename = "ready")]
+    Ready,
+    #[serde(rename = "failed")]
+    Failed,
+}
+
+/// Upstream `status()` / `transcriptionStatus()` return shape:
+/// `{state, progress?}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSpeechStatus {
+    pub state: LocalSpeechState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+}
+
+impl LocalSpeechStatus {
+    pub fn new(state: LocalSpeechState) -> Self {
+        Self {
+            state,
+            progress: None,
+        }
+    }
+
+    /// Downloading at `progress` percent (clamped to 0..=100, as
+    /// upstream progress lines are byte ratios).
+    pub fn downloading(progress: u8) -> Self {
+        Self {
+            state: LocalSpeechState::Downloading,
+            progress: Some(progress.min(100)),
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.state == LocalSpeechState::Ready
+    }
+}
+
+/// Local-speech control surface (upstream `LocalSpeechControls`,
+/// `ports/speech.ts:41-50`): prepare/status/close for the on-device
+/// models, separate from the `SpeechProvider` synthesize/transcribe
+/// surface exactly as upstream.
+#[async_trait]
+pub trait LocalSpeechControls: Send + Sync {
+    /// Download + verify the full model set (TTS + input); a full
+    /// prepare also marks transcription ready (upstream coupling).
+    async fn prepare(&self, token: CancellationToken) -> SpeechResult<()>;
+    /// Download + verify only the Whisper input models.
+    async fn prepare_transcription(&self, token: CancellationToken) -> SpeechResult<()>;
+    fn status(&self) -> LocalSpeechStatus;
+    fn transcription_status(&self) -> LocalSpeechStatus;
+    /// Stop the sidecar child (upstream `close()`).
+    async fn close(&self);
+    /// Recent sidecar stderr (failure logging only; never sent to
+    /// clients). Default empty for non-sidecar implementations.
+    fn stderr_tail(&self) -> String {
+        String::new()
+    }
+}
+
+/// One in-flight sidecar job: its reply channel plus the optional
+/// progress callback (prepare jobs only).
+struct PendingJob {
+    tx: tokio::sync::oneshot::Sender<Value>,
+    on_progress: Option<Arc<dyn Fn(u8) + Send + Sync>>,
+    /// Spawn generation of the child this job was sent to: a stale
+    /// reader's EOF drain must never fail a respawned child's job.
+    generation: u64,
+}
+
+/// State shared between the job runner and the stdout/stderr
+/// reader tasks: pending replies demultiplexed by request id, the
+/// stderr tail kept for failure logging, and the child-death epoch
+/// (bumped on stdout EOF so jobs queued behind a death fail
+/// instead of silently retrying).
+struct SidecarShared {
+    pending: Mutex<HashMap<u64, PendingJob>>,
+    stderr_tail: Mutex<String>,
+    death_epoch: std::sync::atomic::AtomicU64,
+    /// Incremented per child spawn; readers act only for their own
+    /// generation (see `PendingJob::generation`).
+    generation: std::sync::atomic::AtomicU64,
+}
+
+/// Child-side state behind the job gate: at most one child, spawned
+/// lazily on the first job and reused until it dies, is killed, or
+/// idles out.
+struct LocalSpeechInner {
+    child: Option<tokio::process::Child>,
+    stdin: Option<tokio::process::ChildStdin>,
+    next_id: u64,
+    last_activity: Option<Instant>,
+}
+
 pub struct LocalSpeechProvider {
     binary: std::path::PathBuf,
     cache_dir: std::path::PathBuf,
+    shared: Arc<SidecarShared>,
+    inner: Arc<tokio::sync::Mutex<LocalSpeechInner>>,
+    /// Serialises sidecar jobs: one active job at a time (the
+    /// upstream worker `busy` flag); waiters count against
+    /// `LOCAL_QUEUE_CAP`.
+    gate: Arc<tokio::sync::Mutex<()>>,
+    /// Active + queued jobs, for the busy bound.
+    job_count: Arc<std::sync::atomic::AtomicUsize>,
+    /// Serialises concurrent prepares so coalesced callers share
+    /// one download instead of racing the sidecar.
+    prepare_gate: Arc<tokio::sync::Mutex<()>>,
+    status: Arc<Mutex<LocalSpeechStatus>>,
+    input_status: Arc<Mutex<LocalSpeechStatus>>,
 }
 
 const LOCAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 const LOCAL_PREPARE_TIMEOUT: Duration = Duration::from_secs(900);
+const LOCAL_IDLE_EXIT: Duration = Duration::from_secs(300);
 const LOCAL_AUDIO_LIMIT: usize = 50 * 1024 * 1024;
+/// GAP-2 C1: decoded-WAV output cap (upstream joins to ≤20 MiB).
+const LOCAL_DECODE_LIMIT: usize = 20 * 1024 * 1024;
+/// Active job + queue bound: the caller that would exceed this
+/// concurrent count fails busy (upstream busy message).
+const LOCAL_QUEUE_CAP: usize = 4;
+/// Stderr tail retained for prepare-failure logging.
+const LOCAL_STDERR_TAIL_CHARS: usize = 2_000;
+
+/// Poison-tolerant lock for the sidecar shared state (a panicked
+/// reader task must not wedge every later speech job).
+fn lock_shared<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Cache-readiness probe (upstream `cached` promise): the sidecar
+/// writes `ready.json` (full model set) and `input-ready.json`
+/// (Whisper only) after downloading and hash-verifying the pinned
+/// files, so marker presence is the Rust-side readiness signal.
+/// Marker contents are the sidecar's manifest contract (cache
+/// compatibility with upstream is preserved by construction).
+fn probe_cache_status(cache_dir: &std::path::Path, transcription_only: bool) -> LocalSpeechStatus {
+    let marker = if transcription_only {
+        "input-ready.json"
+    } else {
+        "ready.json"
+    };
+    if cache_dir.join(marker).is_file() {
+        LocalSpeechStatus::new(LocalSpeechState::Ready)
+    } else {
+        LocalSpeechStatus::new(LocalSpeechState::NotDownloaded)
+    }
+}
 
 impl LocalSpeechProvider {
     pub fn new(binary: std::path::PathBuf, cache_dir: std::path::PathBuf) -> Self {
-        Self { binary, cache_dir }
+        Self {
+            status: Arc::new(Mutex::new(probe_cache_status(&cache_dir, false))),
+            input_status: Arc::new(Mutex::new(probe_cache_status(&cache_dir, true))),
+            binary,
+            cache_dir,
+            shared: Arc::new(SidecarShared {
+                pending: Mutex::new(HashMap::new()),
+                stderr_tail: Mutex::new(String::new()),
+                death_epoch: std::sync::atomic::AtomicU64::new(0),
+                generation: std::sync::atomic::AtomicU64::new(0),
+            }),
+            inner: Arc::new(tokio::sync::Mutex::new(LocalSpeechInner {
+                child: None,
+                stdin: None,
+                next_id: 0,
+                last_activity: None,
+            })),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+            job_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            prepare_gate: Arc::new(tokio::sync::Mutex::new(())),
+        }
     }
 
     fn binary_present(&self) -> bool {
         self.binary.metadata().is_ok_and(|meta| meta.is_file())
     }
 
+    fn current_status(&self) -> LocalSpeechStatus {
+        *lock_shared(&self.status)
+    }
+
+    fn current_input_status(&self) -> LocalSpeechStatus {
+        *lock_shared(&self.input_status)
+    }
+
     /// Upstream `prepare`: download + verify the pinned Whisper/Kokoro
     /// models into the cache dir (900 s budget). Not part of the
-    /// `SpeechProvider` port; composition calls it from the prepare
-    /// route when the sidecar is installed.
+    /// `SpeechProvider` port; the server's prepare route calls it
+    /// through `LocalSpeechControls` when the sidecar is installed.
     pub async fn prepare(&self, token: CancellationToken) -> SpeechResult<()> {
+        self.prepare_inner(token, false).await
+    }
+
+    /// Upstream `prepareTranscription`: download + verify only the
+    /// Whisper input models (`transcription: true` on the wire).
+    pub async fn prepare_transcription(&self, token: CancellationToken) -> SpeechResult<()> {
+        self.prepare_inner(token, true).await
+    }
+
+    async fn prepare_inner(
+        &self,
+        token: CancellationToken,
+        transcription_only: bool,
+    ) -> SpeechResult<()> {
+        if !self.binary_present() {
+            return Err(SpeechProviderError::not_configured(
+                "Local speech could not start.",
+            ));
+        }
+        let ready = |provider: &Self| {
+            if transcription_only {
+                provider.current_input_status().is_ready()
+            } else {
+                provider.current_status().is_ready()
+            }
+        };
+        if ready(self) {
+            return Ok(());
+        }
+        // Coalesce concurrent prepares: serialise on the prepare
+        // gate, then re-check — a caller that waited behind a
+        // successful prepare returns without re-downloading. A
+        // cancelled waiter abandons the queue; the shared prepare
+        // is not caller-counted (divergence from upstream's
+        // last-caller abort: cancelling one route caller leaves
+        // the download running for the next).
+        let _prepare_guard = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(SpeechProviderError::Cancelled),
+            guard = self.prepare_gate.lock() => guard,
+        };
+        if ready(self) {
+            return Ok(());
+        }
+        check_cancelled(&token)?;
+        let progress_arc = if transcription_only {
+            self.input_status.clone()
+        } else {
+            self.status.clone()
+        };
+        let input_arc = self.input_status.clone();
+        *lock_shared(&progress_arc) = LocalSpeechStatus::downloading(0);
+        if !transcription_only {
+            *lock_shared(&input_arc) = LocalSpeechStatus::downloading(0);
+        }
+        let on_progress: Arc<dyn Fn(u8) + Send + Sync> = {
+            let progress_arc = progress_arc.clone();
+            let input_arc = input_arc.clone();
+            Arc::new(move |progress: u8| {
+                *lock_shared(&progress_arc) = LocalSpeechStatus::downloading(progress);
+                if !transcription_only {
+                    *lock_shared(&input_arc) = LocalSpeechStatus::downloading(progress);
+                }
+            })
+        };
+        let result = self
+            .run_sidecar(
+                serde_json::json!({
+                    "method": "prepare",
+                    "transcription": transcription_only,
+                }),
+                LOCAL_PREPARE_TIMEOUT,
+                &token,
+                Some(on_progress),
+            )
+            .await;
+        let mark = |arc: &Arc<Mutex<LocalSpeechStatus>>, state: LocalSpeechState| {
+            *lock_shared(arc) = LocalSpeechStatus::new(state);
+        };
+        match result {
+            Ok(response) if response.get("type").and_then(Value::as_str) == Some("ready") => {
+                if transcription_only {
+                    mark(&self.input_status, LocalSpeechState::Ready);
+                } else {
+                    // Upstream coupling: a full prepare also flips
+                    // the input status ready.
+                    mark(&self.status, LocalSpeechState::Ready);
+                    mark(&self.input_status, LocalSpeechState::Ready);
+                }
+                Ok(())
+            }
+            Ok(_) => {
+                mark(&progress_arc, LocalSpeechState::Failed);
+                if !transcription_only {
+                    mark(&input_arc, LocalSpeechState::Failed);
+                }
+                Err(SpeechProviderError::provider("Local speech failed."))
+            }
+            Err(error) => {
+                mark(&progress_arc, LocalSpeechState::Failed);
+                if !transcription_only {
+                    mark(&input_arc, LocalSpeechState::Failed);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// GAP-2 C1 protocol half: ask the sidecar to decode arbitrary
+    /// recorded audio (browser WebM/Opus etc.) to a finished
+    /// 16 kHz WAV (`method: "decode"`, reply `type: "wav"`), reusing
+    /// the sidecar's bundled decoders. The model-facing native-audio
+    /// request wiring (llm.rs audio part, retention projection)
+    /// lives outside this slice's files and remains deferred; this
+    /// method only exposes the verified decode step. Output is
+    /// capped at `LOCAL_DECODE_LIMIT`.
+    pub async fn decode_audio(
+        &self,
+        bytes: &[u8],
+        mime_type: &str,
+        token: CancellationToken,
+    ) -> SpeechResult<Vec<u8>> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         if !self.binary_present() {
             return Err(SpeechProviderError::not_configured(
                 "Local speech could not start.",
@@ -1656,25 +1971,59 @@ impl LocalSpeechProvider {
         }
         let response = self
             .run_sidecar(
-                serde_json::json!({"id": 1, "method": "prepare"}),
-                LOCAL_PREPARE_TIMEOUT,
+                serde_json::json!({
+                    "method": "decode",
+                    "bytesBase64": STANDARD.encode(bytes),
+                    "mimeType": mime_type,
+                }),
+                LOCAL_REQUEST_TIMEOUT,
                 &token,
+                None,
             )
             .await?;
-        match response.get("type").and_then(Value::as_str) {
-            Some("ready") => Ok(()),
-            _ => Err(SpeechProviderError::provider("Local speech failed.")),
+        let encoded = response
+            .get("bytesBase64")
+            .and_then(Value::as_str)
+            .ok_or_else(|| SpeechProviderError::provider("Local speech failed."))?;
+        if encoded.len() > LOCAL_DECODE_LIMIT / 3 * 4 + 4 {
+            return Err(SpeechProviderError::message(
+                "The speech response is too large.",
+            ));
         }
+        let decoded = STANDARD
+            .decode(encoded)
+            .map_err(|_| SpeechProviderError::provider("Local speech failed."))?;
+        if decoded.is_empty() || decoded.len() > LOCAL_DECODE_LIMIT {
+            return Err(SpeechProviderError::message(
+                "The speech response is too large.",
+            ));
+        }
+        Ok(decoded)
     }
 
-    async fn run_sidecar(
-        &self,
-        request: Value,
-        timeout: Duration,
-        token: &CancellationToken,
-    ) -> SpeechResult<Value> {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        check_cancelled(token)?;
+    /// Ensure a live sidecar child exists (called with the job
+    /// gate held). An idle (>300 s) or exited child is recycled;
+    /// stdout/stderr reader tasks demultiplex replies by id.
+    async fn ensure_child(&self) -> SpeechResult<()> {
+        let mut inner = self.inner.lock().await;
+        let idle = inner
+            .last_activity
+            .is_some_and(|last| last.elapsed() > LOCAL_IDLE_EXIT);
+        if idle {
+            inner.stdin = None;
+            inner.child = None;
+        }
+        let exited = match inner.child.as_mut() {
+            Some(child) => !matches!(child.try_wait(), Ok(None)),
+            None => false,
+        };
+        if exited {
+            inner.stdin = None;
+            inner.child = None;
+        }
+        if inner.child.is_some() {
+            return Ok(());
+        }
         std::fs::create_dir_all(&self.cache_dir)
             .map_err(|_| SpeechProviderError::provider("Local speech could not start."))?;
         let mut command = tokio::process::Command::new(&self.binary);
@@ -1684,7 +2033,7 @@ impl LocalSpeechProvider {
             .env_clear()
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         for key in ["PATH", "SystemRoot", "TMPDIR", "TMP", "TEMP", "LANG"] {
             if let Ok(value) = std::env::var(key) {
@@ -1694,7 +2043,7 @@ impl LocalSpeechProvider {
         let mut child = command
             .spawn()
             .map_err(|_| SpeechProviderError::provider("Local speech could not start."))?;
-        let mut stdin = child
+        let stdin = child
             .stdin
             .take()
             .ok_or_else(|| SpeechProviderError::provider("Local speech could not start."))?;
@@ -1702,44 +2051,138 @@ impl LocalSpeechProvider {
             .stdout
             .take()
             .ok_or_else(|| SpeechProviderError::provider("Local speech could not start."))?;
-        let mut request_line = serde_json::to_string(&request)
-            .map_err(|_| SpeechProviderError::provider("Local speech could not start."))?;
-        request_line.push('\n');
-        if stdin.write_all(request_line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+        let stderr = child.stderr.take();
+        inner.child = Some(child);
+        inner.stdin = Some(stdin);
+        inner.last_activity = Some(Instant::now());
+        let generation = self
+            .shared
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        tokio::spawn(read_sidecar_stdout(stdout, self.shared.clone(), generation));
+        if let Some(stderr) = stderr {
+            tokio::spawn(read_sidecar_stderr(stderr, self.shared.clone()));
+        }
+        Ok(())
+    }
+
+    /// Kill the sidecar child (upstream `stop()` SIGKILL path):
+    /// dropping stdin + child (kill_on_drop) ends the process; the
+    /// stdout reader then fails any pending reply.
+    async fn kill_child(&self) {
+        let mut inner = self.inner.lock().await;
+        inner.stdin = None;
+        if let Some(mut child) = inner.child.take() {
             child.start_kill().ok();
+            let _ = child.wait().await;
+        }
+    }
+
+    /// Last stderr output retained from the sidecar (failure
+    /// logging; never returned to callers verbatim).
+    pub fn stderr_tail(&self) -> String {
+        lock_shared(&self.shared.stderr_tail).clone()
+    }
+
+    /// Run one sidecar job against the persistent child: bounded
+    /// queue (busy past `LOCAL_QUEUE_CAP` concurrent callers),
+    /// single active job under the gate, reply demultiplexed by
+    /// id, progress forwarded to `on_progress`. Timeout or caller
+    /// cancellation kills the child, as upstream `stop()` does.
+    async fn run_sidecar(
+        &self,
+        mut request: Value,
+        timeout: Duration,
+        token: &CancellationToken,
+        on_progress: Option<Arc<dyn Fn(u8) + Send + Sync>>,
+    ) -> SpeechResult<Value> {
+        use std::sync::atomic::Ordering;
+        use tokio::io::AsyncWriteExt;
+        check_cancelled(token)?;
+        let queued = self.job_count.fetch_add(1, Ordering::SeqCst) + 1;
+        if queued > LOCAL_QUEUE_CAP {
+            self.job_count.fetch_sub(1, Ordering::SeqCst);
             return Err(SpeechProviderError::provider(
-                "Local speech stopped. Try again.",
+                "Local speech is busy. Try again shortly.",
             ));
         }
-        drop(stdin);
-        let request_id = request.get("id").and_then(Value::as_u64).unwrap_or(1);
-        let deadline = Instant::now() + timeout;
-        let mut lines = BufReader::new(stdout).lines();
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                child.start_kill().ok();
+        let epoch_at_entry = self.shared.death_epoch.load(Ordering::SeqCst);
+        let gate_guard = tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                self.job_count.fetch_sub(1, Ordering::SeqCst);
+                return Err(SpeechProviderError::Cancelled);
+            }
+            guard = self.gate.lock() => guard,
+        };
+        let result: SpeechResult<Value> = async {
+            // Queued behind a child death: fail like upstream
+            // `stop()` instead of retrying on a fresh child.
+            if self.shared.death_epoch.load(Ordering::SeqCst) != epoch_at_entry {
                 return Err(SpeechProviderError::provider(
                     "Local speech stopped. Try again.",
                 ));
             }
-            let line = tokio::select! {
+            check_cancelled(token)?;
+            self.ensure_child().await?;
+            let request_id = {
+                let mut inner = self.inner.lock().await;
+                inner.next_id += 1;
+                inner.next_id
+            };
+            let object = request
+                .as_object_mut()
+                .ok_or_else(|| SpeechProviderError::provider("Local speech could not start."))?;
+            object.insert("id".to_string(), serde_json::json!(request_id));
+            let (tx, rx) = tokio::sync::oneshot::channel::<Value>();
+            let generation = self.shared.generation.load(Ordering::SeqCst);
+            lock_shared(&self.shared.pending).insert(
+                request_id,
+                PendingJob {
+                    tx,
+                    on_progress,
+                    generation,
+                },
+            );
+            let mut request_line = serde_json::to_string(&request)
+                .map_err(|_| SpeechProviderError::provider("Local speech could not start."))?;
+            request_line.push('\n');
+            let write_result = {
+                let mut inner = self.inner.lock().await;
+                match inner.stdin.as_mut() {
+                    Some(stdin) => match stdin.write_all(request_line.as_bytes()).await {
+                        Ok(()) => stdin.flush().await,
+                        Err(error) => Err(error),
+                    },
+                    None => Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "sidecar stdin closed",
+                    )),
+                }
+            };
+            if write_result.is_err() {
+                lock_shared(&self.shared.pending).remove(&request_id);
+                self.kill_child().await;
+                return Err(SpeechProviderError::provider(
+                    "Local speech stopped. Try again.",
+                ));
+            }
+            let deadline = Instant::now() + timeout;
+            let response = tokio::select! {
                 biased;
                 _ = token.cancelled() => {
-                    child.start_kill().ok();
+                    lock_shared(&self.shared.pending).remove(&request_id);
+                    self.kill_child().await;
                     return Err(SpeechProviderError::Cancelled);
                 }
-                next = tokio::time::timeout(remaining, lines.next_line()) => {
+                next = tokio::time::timeout(
+                    deadline.saturating_duration_since(Instant::now()), rx) => {
                     match next {
-                        Ok(Ok(Some(line))) => line,
-                        Ok(Ok(None)) | Ok(Err(_)) => {
-                            child.start_kill().ok();
-                            return Err(SpeechProviderError::provider(
-                                "Local speech stopped. Try again.",
-                            ));
-                        }
-                        Err(_) => {
-                            child.start_kill().ok();
+                        Ok(Ok(value)) => value,
+                        Ok(Err(_)) | Err(_) => {
+                            lock_shared(&self.shared.pending).remove(&request_id);
+                            self.kill_child().await;
                             return Err(SpeechProviderError::provider(
                                 "Local speech stopped. Try again.",
                             ));
@@ -1747,22 +2190,98 @@ impl LocalSpeechProvider {
                     }
                 }
             };
-            let parsed: Value = match serde_json::from_str(&line) {
-                Ok(value) => value,
-                Err(_) => continue,
-            };
-            if parsed.get("id").and_then(Value::as_u64) != Some(request_id) {
-                continue;
+            {
+                let mut inner = self.inner.lock().await;
+                inner.last_activity = Some(Instant::now());
             }
-            match parsed.get("type").and_then(Value::as_str) {
-                Some("progress") => continue,
-                Some("failed") => {
-                    return Err(SpeechProviderError::provider(local_failure_message(
-                        &parsed,
-                    )));
-                }
-                _ => return Ok(parsed),
+            match response.get("type").and_then(Value::as_str) {
+                Some("failed") => Err(SpeechProviderError::provider(local_failure_message(
+                    &response,
+                ))),
+                _ => Ok(response),
             }
+        }
+        .await;
+        self.job_count.fetch_sub(1, Ordering::SeqCst);
+        drop(gate_guard);
+        result
+    }
+}
+
+/// Stdout reader for one sidecar child: forwards progress lines to
+/// the job's callback (non-terminal) and terminal replies to the
+/// waiting job. On EOF (child death/exit) it bumps the death epoch
+/// and fails every pending reply with the stopped message.
+async fn read_sidecar_stdout(
+    stdout: tokio::process::ChildStdout,
+    shared: Arc<SidecarShared>,
+    generation: u64,
+) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut lines = BufReader::new(stdout).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let parsed: Value = match serde_json::from_str(&line) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let Some(id) = parsed.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        if parsed.get("type").and_then(Value::as_str) == Some("progress") {
+            let progress = parsed
+                .get("progress")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(100) as u8;
+            let callback = lock_shared(&shared.pending)
+                .get(&id)
+                .and_then(|job| job.on_progress.clone());
+            if let Some(callback) = callback {
+                callback(progress);
+            }
+            continue;
+        }
+        let job = lock_shared(&shared.pending).remove(&id);
+        if let Some(job) = job {
+            let _ = job.tx.send(parsed);
+        }
+    }
+    // Generation-scoped EOF handling: only the CURRENT child's
+    // reader bumps the death epoch, and only jobs sent to this
+    // generation are failed — a stale reader draining after a
+    // respawn must not disturb the new child's pending job.
+    if generation == shared.generation.load(Ordering::SeqCst) {
+        shared.death_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+    let stopped: Vec<PendingJob> = {
+        let mut pending = lock_shared(&shared.pending);
+        pending
+            .extract_if(|_, job| job.generation <= generation)
+            .map(|(_, job)| job)
+            .collect()
+    };
+    for job in stopped {
+        let _ = job.tx.send(serde_json::json!({
+            "type": "failed",
+            "reason": "failed",
+            "detail": "Local speech stopped. Try again.",
+        }));
+    }
+}
+
+/// Stderr reader: retains only the last `LOCAL_STDERR_TAIL_CHARS`
+/// characters for failure logging (previously stderr was nulled).
+async fn read_sidecar_stderr(stderr: tokio::process::ChildStderr, shared: Arc<SidecarShared>) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut lines = BufReader::new(stderr).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let mut tail = lock_shared(&shared.stderr_tail);
+        tail.push_str(&line);
+        tail.push('\n');
+        let excess = tail.chars().count().saturating_sub(LOCAL_STDERR_TAIL_CHARS);
+        if excess > 0 {
+            *tail = tail.chars().skip(excess).collect();
         }
     }
 }
@@ -1791,11 +2310,18 @@ impl SpeechProvider for LocalSpeechProvider {
     }
 
     fn configured(&self) -> bool {
-        self.binary_present()
+        // GAP-2 B2: configured = cache-ready (upstream
+        // `index.ts` semantics), not binary-exists — local voices
+        // must not list before the models exist.
+        self.binary_present() && self.current_status().is_ready()
+    }
+
+    fn transcription_configured(&self) -> bool {
+        self.binary_present() && self.current_input_status().is_ready()
     }
 
     fn voices(&self) -> Vec<SpeechVoice> {
-        if !self.binary_present() {
+        if !self.configured() {
             return Vec::new();
         }
         SPEECH_VOICES
@@ -1806,7 +2332,7 @@ impl SpeechProvider for LocalSpeechProvider {
     }
 
     fn default_voice(&self) -> Option<String> {
-        self.binary_present().then(|| "local:af_heart".to_string())
+        self.configured().then(|| "local:af_heart".to_string())
     }
 
     async fn synthesize(
@@ -1830,6 +2356,11 @@ impl SpeechProvider for LocalSpeechProvider {
                     "Local speech could not start.",
                 ));
             }
+            if !self.current_status().is_ready() {
+                // GAP-2 C2: a not-prepared local install fails with
+                // upstream's own message, never a cloud substitute.
+                return Err(SpeechProviderError::provider("Enable local speech first."));
+            }
             let voice = options
                 .voice
                 .as_deref()
@@ -1839,13 +2370,13 @@ impl SpeechProvider for LocalSpeechProvider {
             let response = self
                 .run_sidecar(
                     serde_json::json!({
-                        "id": 1,
                         "method": "synthesize",
                         "text": text,
                         "voice": voice,
                     }),
                     LOCAL_REQUEST_TIMEOUT,
                     &signal,
+                    None,
                 )
                 .await?;
             let encoded = response
@@ -1900,16 +2431,19 @@ impl SpeechProvider for LocalSpeechProvider {
                     "Local speech could not start.",
                 ));
             }
+            if !self.current_input_status().is_ready() {
+                return Err(SpeechProviderError::provider("Enable local speech first."));
+            }
             let response = self
                 .run_sidecar(
                     serde_json::json!({
-                        "id": 1,
                         "method": "transcribe",
                         "bytesBase64": STANDARD.encode(&audio.bytes),
                         "mimeType": audio.mime_type,
                     }),
                     LOCAL_REQUEST_TIMEOUT,
                     &signal,
+                    None,
                 )
                 .await?;
             let text = response
@@ -1925,6 +2459,42 @@ impl SpeechProvider for LocalSpeechProvider {
         let succeeded = result.is_ok();
         timer.finish(succeeded);
         result
+    }
+}
+
+#[async_trait]
+impl LocalSpeechControls for LocalSpeechProvider {
+    async fn prepare(&self, token: CancellationToken) -> SpeechResult<()> {
+        LocalSpeechProvider::prepare(self, token).await
+    }
+
+    async fn prepare_transcription(&self, token: CancellationToken) -> SpeechResult<()> {
+        LocalSpeechProvider::prepare_transcription(self, token).await
+    }
+
+    fn status(&self) -> LocalSpeechStatus {
+        if !self.binary_present() {
+            return LocalSpeechStatus::new(LocalSpeechState::NotDownloaded);
+        }
+        self.current_status()
+    }
+
+    fn transcription_status(&self) -> LocalSpeechStatus {
+        if !self.binary_present() {
+            return LocalSpeechStatus::new(LocalSpeechState::NotDownloaded);
+        }
+        self.current_input_status()
+    }
+
+    async fn close(&self) {
+        // Kill the child directly (not via the job gate): the
+        // stdout reader's EOF drain fails any in-flight reply with
+        // the stopped message, and the next caller respawns.
+        self.kill_child().await;
+    }
+
+    fn stderr_tail(&self) -> String {
+        LocalSpeechProvider::stderr_tail(self)
     }
 }
 
@@ -2129,5 +2699,264 @@ mod tests {
         assert_eq!(safe_token_count(Some(&json!(1.5))), None);
         assert_eq!(safe_token_count(Some(&json!("42"))), None);
         assert_eq!(safe_token_count(None), None);
+    }
+
+    // GAP-2 B2: status wire shape mirrors upstream
+    // `LocalSpeechControls` (`{state, progress?}`).
+    #[test]
+    fn local_speech_status_serializes_upstream_names() {
+        let value =
+            serde_json::to_value(LocalSpeechStatus::new(LocalSpeechState::NotDownloaded)).unwrap();
+        assert_eq!(value, json!({"state": "not_downloaded"}));
+        let value = serde_json::to_value(LocalSpeechStatus::downloading(250)).unwrap();
+        assert_eq!(value, json!({"state": "downloading", "progress": 100}));
+        let value = serde_json::to_value(LocalSpeechStatus::new(LocalSpeechState::Ready)).unwrap();
+        assert_eq!(value, json!({"state": "ready"}));
+        assert!(LocalSpeechStatus::new(LocalSpeechState::Ready).is_ready());
+        assert!(!LocalSpeechStatus::downloading(10).is_ready());
+    }
+
+    #[test]
+    fn local_failure_message_maps_reasons_and_detail() {
+        assert_eq!(
+            local_failure_message(&json!({"reason": "silence"})),
+            "No speech was detected. Check your microphone and record again."
+        );
+        assert_eq!(
+            local_failure_message(&json!({"reason": "tokens"})),
+            "That text is too long for on-device voices."
+        );
+        assert_eq!(
+            local_failure_message(&json!({"reason": "format"})),
+            "The recording cannot be transcribed on this device."
+        );
+        // Busy/stopped detail passes through (Rust-side generated
+        // failures ride the same detail field).
+        assert_eq!(
+            local_failure_message(&json!({
+                "reason": "failed",
+                "detail": "Local speech is busy. Try again shortly.",
+            })),
+            "Local speech is busy. Try again shortly."
+        );
+        assert_eq!(
+            local_failure_message(&json!({"reason": "failed"})),
+            "Local speech failed."
+        );
+    }
+
+    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::env::temp_dir().join(format!(
+            "nod-local-speech-test-{}-{label}-{n}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn cache_probe_reads_ready_markers() {
+        let dir = unique_temp_dir("probe");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            probe_cache_status(&dir, false).state,
+            LocalSpeechState::NotDownloaded
+        );
+        std::fs::write(dir.join("input-ready.json"), b"{}").unwrap();
+        assert_eq!(
+            probe_cache_status(&dir, true).state,
+            LocalSpeechState::Ready
+        );
+        assert_eq!(
+            probe_cache_status(&dir, false).state,
+            LocalSpeechState::NotDownloaded,
+            "input marker must not satisfy the full status"
+        );
+        std::fs::write(dir.join("ready.json"), b"{}").unwrap();
+        assert_eq!(
+            probe_cache_status(&dir, false).state,
+            LocalSpeechState::Ready
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fake sidecar: speaks the JSON-lines protocol for
+    /// prepare (progress + ready), synthesize, transcribe, decode.
+    /// The first synthesize sleeps so queue/busy and cancellation
+    /// behaviour are observable (marker file in the cache dir,
+    /// which is also the child cwd).
+    #[cfg(unix)]
+    fn write_fake_sidecar(cache: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(cache).unwrap();
+        let binary = cache.join("fake-sidecar");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id": *\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *prepare*)
+      printf '{"id":%s,"type":"progress","progress":42}\n' "$id"
+      printf '{"id":%s,"type":"ready"}\n' "$id" ;;
+    *synthesize*)
+      if [ -f .fake-slept ]; then :; else touch .fake-slept; sleep 2; fi
+      printf '{"id":%s,"type":"audio","bytesBase64":"UklGRg=="}\n' "$id" ;;
+    *transcribe*)
+      printf '{"id":%s,"type":"text","text":"hello from fake"}\n' "$id" ;;
+    *decode*)
+      printf '{"id":%s,"type":"wav","bytesBase64":"UklGRg=="}\n' "$id" ;;
+    *)
+      printf '{"id":%s,"type":"failed","reason":"failed","detail":"unknown method"}\n' "$id" ;;
+  esac
+done
+"#;
+        std::fs::write(&binary, script).unwrap();
+        let mut perms = std::fs::metadata(&binary).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&binary, perms).unwrap();
+        binary
+    }
+
+    // GAP-2 B2 Tier-1: persistent sidecar lifecycle against a fake
+    // binary — prepare progress plumbing, cache-ready gating,
+    // decode (C1), busy queue bound, cancel-kills-child.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fake_sidecar_prepare_decode_and_busy_queue() {
+        let cache = unique_temp_dir("fake");
+        let binary = write_fake_sidecar(&cache);
+        let provider = std::sync::Arc::new(LocalSpeechProvider::new(binary, cache.clone()));
+        // Not prepared: voices hidden, synthesize/transcribe fail
+        // with upstream's enable-first message (C2).
+        assert!(!provider.configured());
+        assert!(provider.voices().is_empty());
+        let err = provider
+            .synthesize(
+                "hi",
+                CancellationToken::new(),
+                None,
+                SpeechSynthesisOptions::default(),
+            )
+            .await
+            .expect_err("not-ready must fail closed");
+        assert_eq!(err.message_text(), "Enable local speech first.");
+
+        // Prepare drives progress then ready on both statuses.
+        provider
+            .prepare(CancellationToken::new())
+            .await
+            .expect("fake prepare");
+        assert_eq!(provider.status().state, LocalSpeechState::Ready);
+        assert_eq!(
+            provider.transcription_status().state,
+            LocalSpeechState::Ready,
+            "full prepare flips input ready (upstream coupling)"
+        );
+        assert!(provider.configured());
+        assert!(provider.transcription_configured());
+        assert!(!provider.voices().is_empty());
+
+        // Decode (C1 protocol) returns the fake WAV bytes.
+        let wav = provider
+            .decode_audio(b"webm-bytes", "audio/webm", CancellationToken::new())
+            .await
+            .expect("fake decode");
+        assert_eq!(wav, b"RIFF");
+
+        // Transcribe rides the same persistent child.
+        let text = provider
+            .transcribe(
+                SpeechAudioInput {
+                    bytes: vec![1, 2, 3],
+                    mime_type: "audio/webm".to_string(),
+                    name: "v.webm".to_string(),
+                },
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("fake transcribe");
+        assert_eq!(text, "hello from fake");
+
+        // Busy bound: 5 concurrent synthesizes against a sidecar
+        // whose first job sleeps — at least one caller must fail
+        // busy, and the persistent child must survive the queue.
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let provider = provider.clone();
+            handles.push(tokio::spawn(async move {
+                provider
+                    .synthesize(
+                        "hello",
+                        CancellationToken::new(),
+                        None,
+                        SpeechSynthesisOptions::default(),
+                    )
+                    .await
+                    .map(|audio| audio.bytes)
+            }));
+        }
+        let mut busy = 0usize;
+        let mut ok = 0usize;
+        for handle in handles {
+            match handle.await.expect("task panicked") {
+                Ok(_) => ok += 1,
+                Err(error) => {
+                    assert_eq!(
+                        error.message_text(),
+                        "Local speech is busy. Try again shortly.",
+                        "only busy failures expected, got: {error:?}"
+                    );
+                    busy += 1;
+                }
+            }
+        }
+        assert!(
+            busy >= 1,
+            "queue bound must reject someone: ok={ok} busy={busy}"
+        );
+        assert!(ok >= 1, "first job must complete: ok={ok} busy={busy}");
+
+        provider.close().await;
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fake_sidecar_cancel_kills_child_and_respawns() {
+        let cache = unique_temp_dir("cancel");
+        let binary = write_fake_sidecar(&cache);
+        std::fs::write(cache.join("ready.json"), b"{}").unwrap();
+        std::fs::write(cache.join("input-ready.json"), b"{}").unwrap();
+        let provider = LocalSpeechProvider::new(binary, cache.clone());
+        assert!(provider.configured(), "markers seed ready status");
+
+        let token = CancellationToken::new();
+        let canceller = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            canceller.cancel();
+        });
+        let err = provider
+            .synthesize("hello", token, None, SpeechSynthesisOptions::default())
+            .await
+            .expect_err("cancelled synthesize");
+        assert!(matches!(err, SpeechProviderError::Cancelled));
+
+        // The killed child respawns for the next caller.
+        let text = provider
+            .transcribe(
+                SpeechAudioInput {
+                    bytes: vec![9],
+                    mime_type: "audio/webm".to_string(),
+                    name: "v.webm".to_string(),
+                },
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("respawned sidecar transcribes");
+        assert_eq!(text, "hello from fake");
+        provider.close().await;
+        let _ = std::fs::remove_dir_all(&cache);
     }
 }

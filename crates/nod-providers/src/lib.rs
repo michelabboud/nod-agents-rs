@@ -7,6 +7,7 @@
 
 pub mod agent;
 pub mod browser;
+pub mod claude_relay;
 pub mod composio;
 pub mod composio_activity;
 pub mod composio_files;
@@ -27,8 +28,10 @@ pub mod whatsapp;
 pub mod workspace;
 
 pub use agent::{
-    ChatClientAgent, agent_error_for, build_completion_request, kind_for_http, model_failure_for,
+    ChatClientAgent, ClaudeRelayAgent, agent_error_for, build_completion_request, kind_for_http,
+    model_failure_for,
 };
+pub use claude_relay::{ClaudeRelayOptions, claude_relay_complete};
 pub use format::{telegram_text, whatsapp_text};
 pub use key_stores::EnvironmentKeyStore;
 pub use llm::{ChatClient, ProviderError};
@@ -37,8 +40,9 @@ pub use llm::{ChatClient, ProviderError};
 pub use model_oauth as claude_cli;
 pub use model_oauth as oauth;
 pub use model_oauth::{
-    AuthStatus, ChatGptCredential, ClaudeCliCredential, ModelOAuth, OAuthError, RefreshError,
-    claude_login, claude_precheck, claude_refresh, mint_claude_state, parse_auth_status_value,
+    AuthStatus, ChatGptCredential, ClaudeCliCredential, ClaudePickerModel, ModelOAuth, OAuthError,
+    RefreshError, claude_login, claude_picker_models, claude_precheck, claude_refresh,
+    filter_claude_picker_models, mint_claude_state, parse_auth_status_value,
     parse_chatgpt_credential, parse_claude_cli_credential, parse_version_triple, plan_credential,
     read_auth_status, resolve_claude_cli,
 };

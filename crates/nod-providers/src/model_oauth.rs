@@ -23,7 +23,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64URL};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
 };
 use tokio_util::sync::CancellationToken;
@@ -1142,7 +1142,7 @@ fn invocation_command(path: &Path) -> std::process::Command {
 }
 
 #[cfg(windows)]
-fn tokio_invocation_command(path: &Path) -> Command {
+pub(crate) fn tokio_invocation_command(path: &Path) -> Command {
     let is_cmd = path
         .extension()
         .and_then(|e| e.to_str())
@@ -1157,7 +1157,7 @@ fn tokio_invocation_command(path: &Path) -> Command {
 }
 
 #[cfg(not(windows))]
-fn tokio_invocation_command(path: &Path) -> Command {
+pub(crate) fn tokio_invocation_command(path: &Path) -> Command {
     Command::new(path)
 }
 
@@ -1301,7 +1301,7 @@ pub fn resolve_claude_cli() -> Option<PathBuf> {
 /// Nod secrets and Claude routing vars, sets non-interactive flags,
 /// and sets `CLAUDE_CONFIG_DIR` when a config dir is selected
 /// (`~/` expanded; the default `~/.claude` is never set explicitly).
-fn apply_claude_child_env(cmd: &mut Command, config_dir: Option<&str>) {
+pub(crate) fn apply_claude_child_env(cmd: &mut Command, config_dir: Option<&str>) {
     let removed = [
         "ANTHROPIC_BASE_URL",
         "CLAUDE_CODE_USE_BEDROCK",
@@ -1560,6 +1560,188 @@ pub async fn claude_login(
     }
 }
 
+/// One model offered by the Claude CLI picker (plan G7,
+/// upstream `pickerModelSchema`): `value` 1..200 chars,
+/// `resolvedModel`/`displayName` optional (≤200). Any invalid
+/// entry invalidates the whole list (zod `safeParse` semantics).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudePickerModel {
+    pub value: String,
+    pub resolved_model: Option<String>,
+    pub display_name: Option<String>,
+}
+
+fn picker_field(item: &Value, key: &str, required: bool) -> Option<Option<String>> {
+    match item.get(key) {
+        None | Some(Value::Null) => {
+            if required {
+                None
+            } else {
+                Some(None)
+            }
+        }
+        Some(Value::String(text)) => {
+            let len = text.chars().count();
+            let min_ok = !required || len >= 1;
+            if min_ok && len <= 200 {
+                Some(Some(text.clone()))
+            } else {
+                None
+            }
+        }
+        Some(_) => None,
+    }
+}
+
+/// Strict picker-list parse (plan G7): every entry must satisfy
+/// the schema caps, else the whole list is `None`.
+pub fn parse_claude_picker_models(value: &Value) -> Option<Vec<ClaudePickerModel>> {
+    let items = value.as_array()?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let resolved_model = picker_field(item, "resolvedModel", false)?;
+        if resolved_model.as_deref() == Some("") {
+            return None;
+        }
+        out.push(ClaudePickerModel {
+            value: picker_field(item, "value", true)?.unwrap_or_default(),
+            resolved_model,
+            display_name: picker_field(item, "displayName", false)?,
+        });
+    }
+    Some(out)
+}
+
+/// Extracts picker models from one CLI stdout line
+/// (`control_response` → `response.response.models`). Non-JSON
+/// lines, other message types, and a missing/invalid models
+/// array all yield `None`.
+pub fn picker_response_models(line: &str) -> Option<Vec<ClaudePickerModel>> {
+    if !line.starts_with('{') {
+        return None;
+    }
+    let row: Value = serde_json::from_str(line).ok()?;
+    if row.get("type").and_then(Value::as_str) != Some("control_response") {
+        return None;
+    }
+    parse_claude_picker_models(row.pointer("/response/response/models")?)
+}
+
+/// Filters local model ids to the picker-offered set (plan G7,
+/// upstream `models.ts:956-963`): an absent/empty picker result,
+/// or a picker result matching nothing locally, keeps all local
+/// ids. Matching considers both `value` and `resolvedModel`.
+pub fn filter_claude_picker_models(
+    local_ids: &[String],
+    picked: Option<&[ClaudePickerModel]>,
+) -> Vec<String> {
+    let Some(picked) = picked.filter(|picked| !picked.is_empty()) else {
+        return local_ids.to_vec();
+    };
+    let matched: Vec<String> = local_ids
+        .iter()
+        .filter(|id| {
+            picked.iter().any(|model| {
+                model.value == **id || model.resolved_model.as_deref() == Some(id.as_str())
+            })
+        })
+        .cloned()
+        .collect();
+    if matched.is_empty() {
+        local_ids.to_vec()
+    } else {
+        matched
+    }
+}
+
+/// Claude picker models (plan G7, upstream `claudePickerModels`):
+/// spawn `claude -p --model sonnet` in stream-json mode with no
+/// tools/sessions, send one `control_request` initialize line
+/// (`nod-picker`), and read until its `control_response`. The
+/// picker deliberately unsets the nonessential-traffic and
+/// telemetry env the child-env builder sets for other calls.
+/// 30s timeout, child killed on settle; no binary, timeout,
+/// garbage, or invalid schema all yield `None` (caller falls
+/// back to the unfiltered local list).
+pub async fn claude_picker_models(
+    command: &Path,
+    config_dir: Option<&str>,
+) -> Option<Vec<ClaudePickerModel>> {
+    picker_models_inner(command, config_dir, Duration::from_secs(30)).await
+}
+
+async fn picker_models_inner(
+    command: &Path,
+    config_dir: Option<&str>,
+    timeout: Duration,
+) -> Option<Vec<ClaudePickerModel>> {
+    let mut cmd = tokio_invocation_command(command);
+    for arg in [
+        "-p",
+        "--model",
+        "sonnet",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--tools",
+        "",
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+        "--mcp-config",
+        "{\"mcpServers\":{}}",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+    ] {
+        cmd.arg(arg);
+    }
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    apply_claude_child_env(&mut cmd, config_dir);
+    cmd.env_remove("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+    cmd.env_remove("DISABLE_TELEMETRY");
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let request_line = format!(
+        "{}\n",
+        json!({
+            "type": "control_request",
+            "request_id": "nod-picker",
+            "request": { "subtype": "initialize" },
+        })
+    );
+    let _ = stdin.write_all(request_line.as_bytes()).await;
+    let _ = stdin.shutdown().await;
+    drop(stdin);
+    let read = async {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if !line.starts_with('{') {
+                continue;
+            }
+            let Ok(row) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if row.get("type").and_then(Value::as_str) != Some("control_response") {
+                continue;
+            }
+            return parse_claude_picker_models(
+                row.pointer("/response/response/models")
+                    .unwrap_or(&Value::Null),
+            );
+        }
+        None
+    };
+    let result = tokio::time::timeout(timeout, read).await;
+    kill_child(&mut child).await;
+    result.unwrap_or_default()
+}
+
 /// Claude refresh (`claude-cli.ts:385-404`): missing binary →
 /// `Reconnect(installHint)`; unreadable status → `Unavailable`;
 /// account drift → `Reconnect`. Version floor is NOT rechecked.
@@ -1588,7 +1770,6 @@ mod tests {
     use super::*;
     use base64::engine::general_purpose::STANDARD as B64STD;
     use std::collections::HashMap as StdHashMap;
-    use tokio::io::AsyncWriteExt as _;
 
     fn pairs(url: &str) -> StdHashMap<String, String> {
         Url::parse(url)
@@ -2495,6 +2676,92 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, OAuthError::Message(CLAUDE_LOGIN_HINT.to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picker_parse_and_filter_rules() {
+        let picked = parse_claude_picker_models(&json!([
+            { "value": "sonnet", "resolvedModel": "claude-sonnet-4-5", "displayName": "Sonnet" },
+            { "value": "opus" },
+        ]))
+        .unwrap();
+        assert_eq!(
+            picked[0].resolved_model.as_deref(),
+            Some("claude-sonnet-4-5")
+        );
+        assert_eq!(picked[1].resolved_model, None);
+        // One invalid entry invalidates the whole list.
+        assert!(parse_claude_picker_models(&json!([{ "value": "ok" }, { "value": "" }])).is_none());
+        assert!(
+            parse_claude_picker_models(&json!([{ "value": "ok", "resolvedModel": "" }])).is_none()
+        );
+        assert!(parse_claude_picker_models(&json!("nope")).is_none());
+        // Line extraction.
+        let line = json!({
+            "type": "control_response",
+            "response": { "response": { "models": [{ "value": "haiku" }] } },
+        })
+        .to_string();
+        assert_eq!(picker_response_models(&line).unwrap()[0].value, "haiku");
+        assert!(picker_response_models("not json").is_none());
+        assert!(picker_response_models("{\"type\":\"system\"}").is_none());
+        // Filter: value and resolvedModel both match; empty picker
+        // or no match falls back to all local (upstream rule).
+        let local: Vec<String> = ["claude-sonnet-4-5", "claude-opus-4-1", "other"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            filter_claude_picker_models(&local, Some(&picked)),
+            vec!["claude-sonnet-4-5".to_string()]
+        );
+        assert_eq!(filter_claude_picker_models(&local, None), local);
+        assert_eq!(filter_claude_picker_models(&local, Some(&[])), local);
+        let unmatched = vec![ClaudePickerModel {
+            value: "nope".to_string(),
+            resolved_model: None,
+            display_name: None,
+        }];
+        assert_eq!(filter_claude_picker_models(&local, Some(&unmatched)), local);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn picker_models_over_fake_cli_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "nod-picker-test-{}-{}",
+            std::process::id(),
+            system_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("claude");
+        let capture = dir.join("captured.txt");
+        let body = format!(
+            "#!/bin/sh\nread line\nprintf '%s' \"$line\" > \"{}\"\necho 'garbage line'\necho '{{\"type\":\"control_response\",\"response\":{{\"response\":{{\"models\":[{{\"value\":\"sonnet\",\"resolvedModel\":\"claude-sonnet-4-5\"}}]}}}}}}'\n",
+            capture.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let picked = claude_picker_models(&script, None).await.unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].value, "sonnet");
+        let sent = std::fs::read_to_string(&capture).unwrap();
+        assert!(sent.contains("\"request_id\":\"nod-picker\""), "{sent}");
+        assert!(sent.contains("\"subtype\":\"initialize\""), "{sent}");
+        // No control_response within the (test-shortened) timeout.
+        let silent = dir.join("claude-silent");
+        std::fs::write(&silent, "#!/bin/sh\nread line\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let none = picker_models_inner(&silent, None, std::time::Duration::from_millis(300)).await;
+        assert!(none.is_none());
+        // Missing binary yields None, never an error.
+        assert!(
+            claude_picker_models(&dir.join("absent"), None)
+                .await
+                .is_none()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

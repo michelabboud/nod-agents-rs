@@ -4,14 +4,22 @@
 //! dispatch, and the `/api/speech*` HTTP surface.
 //!
 //! Checkpoint 1.19.0 decisions carried here (plan §12/§13), as
-//! amended by Phase 4 Slice 7 (channels + audio):
+//! amended by Phase 4 Slice 7 (channels + audio) and GAP-2 (B2/B3):
 //! - D-local-1 superseded: the router has an optional local slot
 //!   (`SpeechRouter::with_local`) holding the sidecar provider from
 //!   `nod-providers` (`LocalSpeechProvider`). Absent the slot,
 //!   `local:*` synthesis still fails loud and transcription uses the
 //!   cloud chain; with the slot installed, `local:*` is forced to it
-//!   (fail-closed, never a silent cloud substitute).
-//! - D-inputfmt-1: no `transcriptionFormat` field in payloads.
+//!   (fail-closed, never a silent cloud substitute). The same
+//!   provider is threaded into `SpeechService` as
+//!   `LocalSpeechControls` so the prepare route and the
+//!   `local`/`localInput` status fields reach the persistent
+//!   sidecar (GAP-2 B2; absent-binary divergence D-localvoice-1
+//!   stays documented on the router).
+//! - D-inputfmt-1 reversed by GAP-2 B3: `transcriptionFormat` is
+//!   emitted (`"wav"`) iff the selected model reads native audio,
+//!   the saved voice is `local:`, or no cloud transcription is
+//!   configured — upstream `composition.ts` `speechInputFormat`.
 //! - D-ledger-1: ledger is record-only (no synchronous spending
 //!   check exists in Rust `ledger.rs`); the preparation-block
 //!   clause belongs to Phase 4 thread plumbing.
@@ -21,7 +29,10 @@
 //!   verification-code pre-submit path remains unwired on this
 //!   route (see `submit_audio_message`).
 //! - `automatic_speech_voice` is stubbed to the router default
-//!   (Phase 4 owns language matching, plan §8.2).
+//!   (Phase 4 owns language matching, plan §8.2). GAP-2 C3
+//!   CLASSIFY-DEFER: this is upstream's own fallback when its
+//!   decisions-model review fails; implementing the review is
+//!   gated on the G15 decisions provider landing.
 //! - Char counts use Rust scalar counts, not upstream UTF-16
 //!   lengths (V-truncate-1 conscious choice; differs only for
 //!   astral-plane characters at the caps).
@@ -42,6 +53,7 @@ use sha2::{Digest, Sha256};
 pub use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub use nod_providers::speech::{LocalSpeechControls, LocalSpeechState, LocalSpeechStatus};
 use nod_shared::speech::SpeechVoice;
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
@@ -187,6 +199,15 @@ impl SpeechRouter {
                 .local
                 .as_ref()
                 .is_some_and(|local| local.transcription_configured())
+    }
+
+    /// Cloud-only transcription configured (OpenAI, OpenRouter-STT
+    /// and ElevenLabs), excluding the local slot. Used by the
+    /// GAP-2 B3 `transcriptionFormat` rule's "no cloud speech
+    /// configured" clause (upstream `composition.ts` checks exactly
+    /// these three providers).
+    pub fn cloud_transcription_configured(&self) -> bool {
+        self.openai.configured() || self.openrouter_stt.configured() || self.elevenlabs.configured()
     }
 
     /// Concatenation order: ElevenLabs-direct, OpenRouter, OpenAI —
@@ -418,6 +439,17 @@ impl Drop for PreviewGuard {
 pub struct SpeechService {
     router: Arc<SpeechRouter>,
     ledger: Option<SpeechUsageReporter>,
+    /// GAP-2 B2: on-device prepare/status controls (upstream
+    /// `options.local` in `speech-settings.ts`), the same
+    /// `LocalSpeechProvider` instance installed in the router's
+    /// local slot. `None` keeps the prepare route on its 404
+    /// branch and omits `local`/`localInput` from payloads, byte
+    /// for byte as before.
+    local_controls: Option<Arc<dyn LocalSpeechControls>>,
+    /// In-flight prepare tokens (upstream `preparations` set):
+    /// `pause()` cancels them at shutdown; the prepare handler
+    /// unregisters on completion.
+    prepare_tokens: Arc<Mutex<Vec<Arc<CancellationToken>>>>,
     preview_slot: Arc<Mutex<Option<Arc<CancellationToken>>>>,
     /// Slice 7 audio `pause()` registry (upstream
     /// `audio-messages.ts:55-76`): in-flight audio submissions hold
@@ -433,6 +465,8 @@ impl SpeechService {
         Self {
             router: Arc::new(router),
             ledger: None,
+            local_controls: None,
+            prepare_tokens: Arc::new(Mutex::new(Vec::new())),
             preview_slot: Arc::new(Mutex::new(None)),
             audio_tokens: Arc::new(Mutex::new(Vec::new())),
             audio_suspended: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -444,10 +478,45 @@ impl SpeechService {
         Self {
             router: Arc::new(router),
             ledger: Some(ledger_reporter(pool, owner_id)),
+            local_controls: None,
+            prepare_tokens: Arc::new(Mutex::new(Vec::new())),
             preview_slot: Arc::new(Mutex::new(None)),
             audio_tokens: Arc::new(Mutex::new(Vec::new())),
             audio_suspended: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Install the on-device controls (GAP-2 B2): the same
+    /// provider instance that occupies the router's local slot.
+    /// Without it the prepare route answers upstream's 404 and
+    /// status payloads omit `local`/`localInput`.
+    pub fn with_local_controls(mut self, controls: Arc<dyn LocalSpeechControls>) -> Self {
+        self.local_controls = Some(controls);
+        self
+    }
+
+    pub fn local_controls(&self) -> Option<&Arc<dyn LocalSpeechControls>> {
+        self.local_controls.as_ref()
+    }
+
+    /// Register one in-flight prepare token (shutdown cancels
+    /// every registered token via `pause()`).
+    fn register_prepare_token(&self) -> Arc<CancellationToken> {
+        let token = Arc::new(CancellationToken::new());
+        let mut tokens = match self.prepare_tokens.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        tokens.push(token.clone());
+        token
+    }
+
+    fn unregister_prepare_token(&self, token: &Arc<CancellationToken>) {
+        let mut tokens = match self.prepare_tokens.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        tokens.retain(|current| !Arc::ptr_eq(current, token));
     }
 
     fn merged_reporter(
@@ -473,6 +542,10 @@ impl SpeechService {
 
     pub fn transcription_configured(&self) -> bool {
         self.router.transcription_configured()
+    }
+
+    pub fn cloud_transcription_configured(&self) -> bool {
+        self.router.cloud_transcription_configured()
     }
 
     pub fn voices(&self) -> Vec<SpeechVoice> {
@@ -651,6 +724,18 @@ impl SpeechService {
             Err(poisoned) => poisoned.into_inner(),
         };
         for token in tokens.iter() {
+            token.cancel();
+        }
+        // GAP-2 B2: abort in-flight prepares at shutdown too
+        // (upstream `preparations` set on `preClose`). The local
+        // sidecar child itself is process-lifetime state owned by
+        // the provider; cancelling the prepare token kills its
+        // active job, and process exit reaps the child.
+        let prepare_tokens = match self.prepare_tokens.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for token in prepare_tokens.iter() {
             token.cancel();
         }
     }
@@ -862,6 +947,46 @@ fn body_string<'a>(
     }
 }
 
+/// GAP-2 B3 `transcriptionFormat` rule (upstream
+/// `composition.ts` `speechInputFormat`, reversing D-inputfmt-1):
+/// `"wav"` iff the selected model reads native audio, or the
+/// saved voice is `local:`, or no cloud transcription provider is
+/// configured; otherwise the field is omitted (`None`). The
+/// client records WAV whenever the local STT or a native-audio
+/// model will consume the recording.
+fn transcription_format(
+    model_audio: bool,
+    saved_voice: Option<&str>,
+    cloud_configured: bool,
+) -> Option<&'static str> {
+    let saved_local = saved_voice.is_some_and(|voice| voice.starts_with("local:"));
+    (model_audio || saved_local || !cloud_configured).then_some("wav")
+}
+
+/// Whether the currently selected model reads native audio
+/// (upstream `selected?.audio`; Rust `ModelDefinition::audio()`),
+/// read from the models snapshot — no database access.
+fn selected_model_audio(state: &AppState) -> bool {
+    let Some(models) = state.models.as_ref() else {
+        return false;
+    };
+    let cache = models.snapshot();
+    let Some(selection) = cache.selection.as_ref() else {
+        return false;
+    };
+    cache
+        .rows
+        .iter()
+        .find(|row| row.record.id == selection.connection_id)
+        .and_then(|row| {
+            row.record
+                .models
+                .iter()
+                .find(|model| model.id() == selection.model_id)
+        })
+        .is_some_and(|model| model.audio())
+}
+
 async fn current_speech(state: &AppState, force: bool) -> Result<Response, ApiError> {
     let service = require_service(state)?;
     let mut voices_error: Option<String> = None;
@@ -879,11 +1004,22 @@ async fn current_speech(state: &AppState, force: bool) -> Result<Response, ApiEr
         }
     }
     let prefs = read_prefs(state).await?;
+    let saved_local = prefs
+        .speech_voice
+        .as_deref()
+        .is_some_and(|voice| voice.starts_with("local:"));
+    // GAP-2 B2 (upstream `current()`): a saved `local:` voice keys
+    // transcription readiness off the local INPUT status; every
+    // other saved voice uses the cloud-inclusive router flag.
+    let transcription = if saved_local {
+        service
+            .local_controls()
+            .is_some_and(|controls| controls.transcription_status().is_ready())
+    } else {
+        service.transcription_configured()
+    };
     let mut payload = Map::new();
-    payload.insert(
-        "transcription".to_string(),
-        json!(service.transcription_configured()),
-    );
+    payload.insert("transcription".to_string(), json!(transcription));
     payload.insert("synthesis".to_string(), json!(service.configured()));
     payload.insert(
         "voices".to_string(),
@@ -894,6 +1030,25 @@ async fn current_speech(state: &AppState, force: bool) -> Result<Response, ApiEr
         payload.insert("defaultVoice".to_string(), json!(default_voice));
     }
     payload.insert("speechReply".to_string(), json!(prefs.speech_reply));
+    if let Some(controls) = service.local_controls() {
+        payload.insert(
+            "local".to_string(),
+            serde_json::to_value(controls.status())
+                .unwrap_or_else(|_| json!({"state": "not_downloaded"})),
+        );
+        payload.insert(
+            "localInput".to_string(),
+            serde_json::to_value(controls.transcription_status())
+                .unwrap_or_else(|_| json!({"state": "not_downloaded"})),
+        );
+    }
+    if let Some(format) = transcription_format(
+        selected_model_audio(state),
+        prefs.speech_voice.as_deref(),
+        service.cloud_transcription_configured(),
+    ) {
+        payload.insert("transcriptionFormat".to_string(), json!(format));
+    }
     if let Some(error) = voices_error {
         payload.insert("voicesError".to_string(), json!(error));
     }
@@ -938,13 +1093,91 @@ async fn prepare_handler(State(state): State<AppState>, body: Bytes) -> Result<R
         .speech
         .as_ref()
         .is_some_and(|service| service.transcription_configured());
+    let format = transcription_format(
+        selected_model_audio(&state),
+        prefs.speech_voice.as_deref(),
+        state
+            .speech
+            .as_ref()
+            .is_some_and(|service| service.cloud_transcription_configured()),
+    );
+    // Cloud shortcut (upstream): an input-only prepare with a
+    // non-local saved voice is already satisfied by cloud STT.
     if input_only && !saved_local && cloud_ready {
-        return Ok(Json(json!({ "transcription": true })).into_response());
+        let mut payload = Map::new();
+        payload.insert("transcription".to_string(), json!(true));
+        if let Some(format) = format {
+            payload.insert("transcriptionFormat".to_string(), json!(format));
+        }
+        return Ok(Json(Value::Object(payload)).into_response());
     }
-    Err(ApiError::new(
-        crate::status_code(404),
-        "On-device audio is unavailable.",
-    ))
+    // GAP-2 B2: reach the persistent local sidecar through the
+    // controls port (previously this route never called
+    // `prepare` at all). No controls installed = upstream's 404.
+    let Some(service) = state.speech.clone() else {
+        return Err(ApiError::new(
+            crate::status_code(404),
+            "On-device audio is unavailable.",
+        ));
+    };
+    let Some(controls) = service.local_controls().cloned() else {
+        return Err(ApiError::new(
+            crate::status_code(404),
+            "On-device audio is unavailable.",
+        ));
+    };
+    // Client-disconnect cancellation rides the handler future's
+    // drop upstream (`reply.raw.once('close')`); axum exposes no
+    // equivalent here, so the token is tied to the shutdown
+    // registry (`pause()`) and dropping this future abandons the
+    // await while the provider-side job continues to its status
+    // update. Documented divergence, bounded to abandoned
+    // prepares.
+    let token = service.register_prepare_token();
+    let result = if input_only {
+        controls.prepare_transcription((*token).clone()).await
+    } else {
+        controls.prepare((*token).clone()).await
+    };
+    service.unregister_prepare_token(&token);
+    match result {
+        Ok(()) => {
+            let mut payload = Map::new();
+            payload.insert(
+                "local".to_string(),
+                serde_json::to_value(controls.status())
+                    .unwrap_or_else(|_| json!({"state": "not_downloaded"})),
+            );
+            payload.insert(
+                "localInput".to_string(),
+                serde_json::to_value(controls.transcription_status())
+                    .unwrap_or_else(|_| json!({"state": "not_downloaded"})),
+            );
+            payload.insert("transcription".to_string(), json!(true));
+            if let Some(format) = format {
+                payload.insert("transcriptionFormat".to_string(), json!(format));
+            }
+            Ok(Json(Value::Object(payload)).into_response())
+        }
+        Err(error) => {
+            tracing::error!(
+                event = "speech_prepare_failed",
+                input_only = input_only,
+                error = %error.message_text(),
+                stderr_tail = %controls.stderr_tail(),
+                "local speech preparation failed"
+            );
+            if error.is_cancelled() {
+                Err(ApiError::internal(
+                    "speech_prepare",
+                    "speech preparation was cancelled",
+                ))
+            } else {
+                // Upstream `SpeechProviderError.statusCode = 400`.
+                Err(ApiError::new(crate::status_code(400), error.message_text()))
+            }
+        }
+    }
 }
 
 async fn preview_handler(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
@@ -1737,16 +1970,35 @@ pub fn build_service_with_local(
         ));
 
     let router = SpeechRouter::new(openai, openrouter_tts, openrouter_stt, elevenlabs);
+    // GAP-2 B2: one `LocalSpeechProvider` instance fills both the
+    // router's local slot (synthesize/transcribe) and the
+    // service's controls field (prepare/status) — upstream wires
+    // the same object into both (`composition.ts`).
+    let mut local_provider: Option<Arc<nod_providers::speech::LocalSpeechProvider>> = None;
     let router = match local_bin {
-        Some(binary) => router.with_local(Arc::new(
-            nod_providers::speech::LocalSpeechProvider::new(binary, local_cache_dir),
-        )),
+        Some(binary) => {
+            let provider = Arc::new(nod_providers::speech::LocalSpeechProvider::new(
+                binary,
+                local_cache_dir,
+            ));
+            local_provider = Some(provider.clone());
+            let local_slot: Arc<dyn SpeechProvider> = provider;
+            router.with_local(local_slot)
+        }
         None => router,
     };
-    Arc::new(match pool {
+    let service = match pool {
         Some(pool) => SpeechService::with_ledger(router, pool, owner_id),
         None => SpeechService::new(router),
-    })
+    };
+    let service = match local_provider {
+        Some(provider) => {
+            let controls: Arc<dyn LocalSpeechControls> = provider;
+            service.with_local_controls(controls)
+        }
+        None => service,
+    };
+    Arc::new(service)
 }
 
 #[cfg(test)]
@@ -2334,5 +2586,201 @@ mod tests {
         assert!(!valid_audio_filename(""));
         assert!(!valid_audio_filename("a/b.mp3"));
         assert!(!valid_audio_filename("a b.mp3"));
+    }
+
+    // GAP-2 B3: `transcriptionFormat` rule table (upstream
+    // `speechInputFormat`): wav iff model-audio OR saved `local:`
+    // OR no cloud transcription configured.
+    #[test]
+    fn transcription_format_rule_table() {
+        // (model_audio, saved_voice, cloud_configured) -> format
+        assert_eq!(transcription_format(true, None, true), Some("wav"));
+        assert_eq!(
+            transcription_format(true, Some("openai:coral"), true),
+            Some("wav")
+        );
+        assert_eq!(
+            transcription_format(false, Some("local:af_heart"), true),
+            Some("wav")
+        );
+        assert_eq!(transcription_format(false, None, false), Some("wav"));
+        assert_eq!(
+            transcription_format(false, Some("openai:coral"), false),
+            Some("wav")
+        );
+        assert_eq!(transcription_format(false, None, true), None);
+        assert_eq!(
+            transcription_format(false, Some("openai:coral"), true),
+            None
+        );
+        assert_eq!(
+            transcription_format(false, Some("elevenlabs-direct:x"), true),
+            None
+        );
+    }
+
+    /// Fake local controls for the prepare-handler matrix: records
+    /// which prepare ran and flips statuses like the real manager.
+    struct FakeControls {
+        status: Arc<Mutex<LocalSpeechStatus>>,
+        input_status: Arc<Mutex<LocalSpeechStatus>>,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+        fail_with: Option<SpeechProviderError>,
+    }
+
+    impl FakeControls {
+        fn new(fail_with: Option<SpeechProviderError>) -> Self {
+            Self {
+                status: Arc::new(Mutex::new(LocalSpeechStatus::new(
+                    LocalSpeechState::NotDownloaded,
+                ))),
+                input_status: Arc::new(Mutex::new(LocalSpeechStatus::new(
+                    LocalSpeechState::NotDownloaded,
+                ))),
+                calls: Arc::new(Mutex::new(Vec::new())),
+                fail_with,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LocalSpeechControls for FakeControls {
+        async fn prepare(&self, _token: CancellationToken) -> Result<(), SpeechProviderError> {
+            self.calls.lock().unwrap().push("prepare");
+            if let Some(error) = &self.fail_with {
+                return Err(error.clone());
+            }
+            *self.status.lock().unwrap() = LocalSpeechStatus::new(LocalSpeechState::Ready);
+            *self.input_status.lock().unwrap() = LocalSpeechStatus::new(LocalSpeechState::Ready);
+            Ok(())
+        }
+
+        async fn prepare_transcription(
+            &self,
+            _token: CancellationToken,
+        ) -> Result<(), SpeechProviderError> {
+            self.calls.lock().unwrap().push("prepare_transcription");
+            if let Some(error) = &self.fail_with {
+                return Err(error.clone());
+            }
+            *self.input_status.lock().unwrap() = LocalSpeechStatus::new(LocalSpeechState::Ready);
+            Ok(())
+        }
+
+        fn status(&self) -> LocalSpeechStatus {
+            *self.status.lock().unwrap()
+        }
+
+        fn transcription_status(&self) -> LocalSpeechStatus {
+            *self.input_status.lock().unwrap()
+        }
+
+        async fn close(&self) {}
+    }
+
+    fn state_with_service(service: SpeechService) -> AppState {
+        let mut state = AppState::new(
+            None,
+            nod_shared::Configuration::default(),
+            PathBuf::from("dist/web"),
+        );
+        state.speech = Some(Arc::new(service));
+        state
+    }
+
+    async fn call_prepare(state: AppState, body: &str) -> (axum::http::StatusCode, Option<Value>) {
+        let result = prepare_handler(State(state), Bytes::copy_from_slice(body.as_bytes())).await;
+        let response = result.unwrap_or_else(|error| error.into_response());
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        (status, serde_json::from_slice(&bytes).ok())
+    }
+
+    // GAP-2 B2 handler matrix: full prepare reaches the controls,
+    // input-only with cloud ready short-circuits, no controls 404s,
+    // provider failure is a typed 400 with its message.
+    #[tokio::test]
+    async fn prepare_handler_matrix_with_fake_controls() {
+        // Full prepare (no cloud shortcut on non-inputOnly).
+        let controls = Arc::new(FakeControls::new(None));
+        let calls = controls.calls.clone();
+        let (router, _) = all_fakes();
+        let service = SpeechService::new(router).with_local_controls(controls);
+        let (status, body) = call_prepare(state_with_service(service), "{}").await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let body = body.expect("json body");
+        assert_eq!(body["local"], json!({"state": "ready"}));
+        assert_eq!(body["localInput"], json!({"state": "ready"}));
+        assert_eq!(body["transcription"], json!(true));
+        assert!(
+            body.get("transcriptionFormat").is_none(),
+            "cloud configured + no model-audio + no saved local: {body}"
+        );
+        assert_eq!(calls.lock().unwrap().as_slice(), ["prepare"]);
+
+        // Input-only with cloud STT configured and no saved local
+        // voice: the cloud shortcut answers without controls.
+        let controls = Arc::new(FakeControls::new(None));
+        let calls = controls.calls.clone();
+        let (router, _) = all_fakes();
+        let service = SpeechService::new(router).with_local_controls(controls);
+        let (status, body) =
+            call_prepare(state_with_service(service), r#"{"inputOnly":true}"#).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body.expect("json body"), json!({"transcription": true}));
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "cloud shortcut must not call prepare"
+        );
+
+        // Provider failure surfaces as 400 with the message.
+        let controls = Arc::new(FakeControls::new(Some(SpeechProviderError::provider(
+            "Local speech failed.",
+        ))));
+        let (router, _) = all_fakes();
+        let service = SpeechService::new(router).with_local_controls(controls);
+        let (status, body) = call_prepare(state_with_service(service), "{}").await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body.expect("json body")["error"],
+            json!("Local speech failed.")
+        );
+
+        // No controls installed: upstream's 404.
+        let (router, _) = all_fakes();
+        let service = SpeechService::new(router);
+        let (status, body) = call_prepare(state_with_service(service), "{}").await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            body.expect("json body")["error"],
+            json!("On-device audio is unavailable.")
+        );
+    }
+
+    // GAP-2 B2: `current_speech` carries local/localInput status
+    // objects only when controls are installed, and the saved
+    // `local:` transcription rule keys off input readiness.
+    #[tokio::test]
+    async fn current_speech_includes_local_statuses_with_controls() {
+        let controls = Arc::new(FakeControls::new(None));
+        let (router, _) = all_fakes();
+        let service = SpeechService::new(router).with_local_controls(controls);
+        let state = state_with_service(service);
+        let response = match current_speech(&state, false).await {
+            Ok(response) => response,
+            Err(_) => panic!("current_speech failed"),
+        };
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["local"], json!({"state": "not_downloaded"}));
+        assert_eq!(body["localInput"], json!({"state": "not_downloaded"}));
+        // No saved voice (no pool): cloud-inclusive flag stands.
+        assert_eq!(body["transcription"], json!(true));
+        assert!(body.get("transcriptionFormat").is_none());
     }
 }

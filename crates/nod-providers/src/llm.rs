@@ -10,8 +10,24 @@
 //! snapshot (`https://models.dev/api.json`), the same dataset Pi
 //! builds its bundled catalog from; pricing there is USD per
 //! million tokens.
+//!
+//! GAP-2 provider rows (plan `/tmp/nod-gap2-llm-plan.md`): Bedrock
+//! Converse and Vertex publishers inference arms, Mistral-native
+//! and Azure Responses arms, long-tail provider wire table,
+//! bedrock/vertex/radius catalog helpers, and endpoint (Ollama /
+//! LM Studio / Bifrost) enrichment live here. Wire shapes whose
+//! evidence is not yet pinned (Pi `pi-messages` SSE,
+//! `openai-codex-responses`, `openrouter-images`, qwen-token-plan
+//! endpoint tuples) stay fail-closed seams — see
+//! [`unsupported_wire_api`] — rather than guessed transports.
+//! `nodFetch` attribution headers (plan G23) remain the parity
+//! audit's deliberate omission (SEAM-DESIGN): the exact header
+//! names/values come from Pi's `getIdentityHeaders`, which is
+//! not pinned in this tree, so none are invented here.
 
 use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -163,7 +179,7 @@ pub struct ChatCompletionResponse {
     pub usage: CompletionUsage,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelCost {
     pub input: f64,
     pub output: f64,
@@ -288,7 +304,7 @@ fn arguments_to_string(arguments: &Value) -> String {
     }
 }
 
-fn anthropic_tools_body(request: &ChatCompletionRequest) -> Value {
+pub(crate) fn anthropic_tools_body(request: &ChatCompletionRequest) -> Value {
     let mut messages: Vec<Value> = Vec::new();
     let mut pending_results: Vec<Value> = Vec::new();
     let flush_results = |messages: &mut Vec<Value>, pending: &mut Vec<Value>| {
@@ -368,7 +384,7 @@ fn anthropic_tools_body(request: &ChatCompletionRequest) -> Value {
     body
 }
 
-fn parse_anthropic_tools_response(parsed: &Value) -> ChatCompletionResponse {
+pub(crate) fn parse_anthropic_tools_response(parsed: &Value) -> ChatCompletionResponse {
     let mut text = String::new();
     let mut tool_calls = Vec::new();
     if let Some(blocks) = parsed.get("content").and_then(Value::as_array) {
@@ -798,6 +814,242 @@ fn parse_google_tools_response(parsed: &Value) -> ChatCompletionResponse {
     }
 }
 
+/// Percent-encodes one URL path segment (Bedrock model ids are
+/// ARNs carrying `/` and `:` that must not split the path).
+fn percent_encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+fn bedrock_tools_body(request: &ChatCompletionRequest) -> Value {
+    let mut messages: Vec<Value> = Vec::new();
+    let mut pending_results: Vec<Value> = Vec::new();
+    let flush_results = |messages: &mut Vec<Value>, pending: &mut Vec<Value>| {
+        if !pending.is_empty() {
+            messages.push(serde_json::json!({
+                "role": "user",
+                "content": std::mem::take(pending),
+            }));
+        }
+    };
+    for message in &request.messages {
+        match message {
+            ChatMessage::Tool {
+                tool_call_id,
+                content,
+                ..
+            } => {
+                pending_results.push(serde_json::json!({
+                    "toolResult": {
+                        "toolUseId": tool_call_id,
+                        "content": [{ "text": content }],
+                    }
+                }));
+            }
+            ChatMessage::User(text) => {
+                flush_results(&mut messages, &mut pending_results);
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": [{ "text": text }],
+                }));
+            }
+            ChatMessage::Assistant { text, tool_calls } => {
+                flush_results(&mut messages, &mut pending_results);
+                let mut content: Vec<Value> = Vec::new();
+                if !text.is_empty() {
+                    content.push(serde_json::json!({ "text": text }));
+                }
+                for call in tool_calls {
+                    content.push(serde_json::json!({
+                        "toolUse": {
+                            "toolUseId": call.id,
+                            "name": call.name,
+                            "input": call.arguments,
+                        }
+                    }));
+                }
+                messages.push(serde_json::json!({ "role": "assistant", "content": content }));
+            }
+        }
+    }
+    flush_results(&mut messages, &mut pending_results);
+    let mut body = serde_json::json!({
+        "messages": messages,
+        "inferenceConfig": { "maxTokens": 16384 },
+    });
+    if !request.system.is_empty() {
+        body["system"] = serde_json::json!([{ "text": request.system }]);
+    }
+    if !request.tools.is_empty() {
+        body["toolConfig"] = serde_json::json!({
+            "tools": request
+                .tools
+                .iter()
+                .map(|tool| serde_json::json!({
+                    "toolSpec": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "inputSchema": { "json": tool.parameters },
+                    }
+                }))
+                .collect::<Vec<_>>(),
+            "toolChoice": match &request.tool_choice {
+                ToolChoice::Auto => serde_json::json!({ "auto": {} }),
+                ToolChoice::None => serde_json::json!({ "none": {} }),
+                ToolChoice::Required => serde_json::json!({ "any": {} }),
+                ToolChoice::Named(name) => serde_json::json!({ "tool": { "name": name } }),
+            },
+        });
+    }
+    body
+}
+
+fn parse_bedrock_tools_response(parsed: &Value) -> ChatCompletionResponse {
+    let mut text = String::new();
+    let mut tool_calls = Vec::new();
+    let blocks = parsed
+        .pointer("/output/message/content")
+        .and_then(Value::as_array);
+    if let Some(blocks) = blocks {
+        for block in blocks {
+            if let Some(chunk) = block.get("text").and_then(Value::as_str) {
+                text.push_str(chunk);
+            }
+            if let Some(tool_use) = block.get("toolUse") {
+                tool_calls.push(ToolCallReq {
+                    id: tool_use
+                        .get("toolUseId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    name: tool_use
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    arguments: tool_use
+                        .get("input")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({})),
+                });
+            }
+        }
+    }
+    let finish_reason = match parsed.get("stopReason").and_then(Value::as_str) {
+        Some("tool_use") => FinishReason::ToolCalls,
+        Some("end_turn") | Some("stop_sequence") => FinishReason::Stop,
+        _ if !tool_calls.is_empty() => FinishReason::ToolCalls,
+        _ => FinishReason::Other,
+    };
+    let usage = parsed.get("usage").cloned().unwrap_or(Value::Null);
+    ChatCompletionResponse {
+        text,
+        tool_calls,
+        finish_reason,
+        usage: CompletionUsage {
+            input_tokens: u64_field(&usage, "inputTokens").unwrap_or(0),
+            output_tokens: u64_field(&usage, "outputTokens").unwrap_or(0),
+            cache_read_tokens: u64_field(&usage, "cacheReadInputTokens").unwrap_or(0),
+            cache_write_tokens: u64_field(&usage, "cacheWriteInputTokens").unwrap_or(0),
+        },
+    }
+}
+
+/// Mistral-native tool body: the OpenAI-chat shape with tool-call
+/// `arguments` as a JSON object (Mistral's native conversations
+/// API), not a JSON string. Adaptation note: the exact Pi
+/// `mistral-conversations` mapping is unpinned without the Pi dist
+/// (plan G5); this mirrors Mistral's documented native shape and
+/// the parse side accepts both object and string arguments.
+fn mistral_tools_body(request: &ChatCompletionRequest) -> Value {
+    let mut body = chat_tools_body(request);
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages {
+            if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                for call in calls {
+                    if let Some(function) = call.get_mut("function") {
+                        let parsed_args = function
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        function["arguments"] = parsed_args;
+                    }
+                }
+            }
+        }
+    }
+    body
+}
+
+fn parse_mistral_tools_response(parsed: &Value) -> Result<ChatCompletionResponse, ProviderError> {
+    let choice = parsed
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let message = choice.get("message").cloned().unwrap_or(Value::Null);
+    let text = text_content(&message.get("content").cloned().unwrap_or(Value::Null));
+    let mut tool_calls = Vec::new();
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for call in calls {
+            let function = call.get("function").cloned().unwrap_or(Value::Null);
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let arguments = match function.get("arguments") {
+                Some(Value::String(raw)) => parse_arguments_string(raw, &name)?,
+                Some(Value::Object(_)) | Some(Value::Array(_)) => {
+                    function.get("arguments").cloned().unwrap_or(Value::Null)
+                }
+                _ => serde_json::json!({}),
+            };
+            tool_calls.push(ToolCallReq {
+                id: call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                name,
+                arguments,
+            });
+        }
+    }
+    let finish_reason = match choice.get("finish_reason").and_then(Value::as_str) {
+        Some("tool_calls") => FinishReason::ToolCalls,
+        Some("stop") => FinishReason::Stop,
+        _ if !tool_calls.is_empty() => FinishReason::ToolCalls,
+        _ => FinishReason::Other,
+    };
+    let usage = parsed.get("usage").cloned().unwrap_or(Value::Null);
+    let details = usage
+        .get("prompt_tokens_details")
+        .cloned()
+        .unwrap_or(Value::Null);
+    Ok(ChatCompletionResponse {
+        text,
+        tool_calls,
+        finish_reason,
+        usage: CompletionUsage {
+            input_tokens: u64_field(&usage, "prompt_tokens").unwrap_or(0),
+            output_tokens: u64_field(&usage, "completion_tokens").unwrap_or(0),
+            cache_read_tokens: u64_field(&details, "cached_tokens").unwrap_or(0),
+            cache_write_tokens: 0,
+        },
+    })
+}
+
 /// A chat client bound to one connection's wire API, base URL and
 /// credential. Dispatches on the Pi `api` identifier stored in the
 /// model definition spec.
@@ -845,6 +1097,51 @@ impl ChatClient {
         format!("Bearer {}", self.api_key)
     }
 
+    /// Vertex differences from the AI-Studio Google wire: the
+    /// publishers path under the aiplatform `/v1` root
+    /// (`POST {root}/publishers/google/models/{id}:generateContent`,
+    /// `x-goog-api-key`; plan G3). Triggered by the
+    /// `google-vertex` api stamp or an aiplatform base URL.
+    fn google_generate_url(&self, model: &str) -> String {
+        if self.api == "google-vertex" || self.base_url.contains("aiplatform.googleapis.com") {
+            let root = if self.base_url.ends_with("/v1") {
+                self.base_url.clone()
+            } else {
+                format!("{}/v1", self.base_url)
+            };
+            format!("{root}/publishers/google/models/{model}:generateContent")
+        } else {
+            format!("{}/v1beta/models/{model}:generateContent", self.base_url)
+        }
+    }
+
+    /// Mistral native base may be stamped with or without `/v1`
+    /// (`https://api.mistral.ai` per Pi; `/v1` in the legacy Rust
+    /// generic table). Normalize to the `/v1/chat/completions` path.
+    fn mistral_chat_url(&self) -> String {
+        if self.base_url.ends_with("/v1") {
+            format!("{}/chat/completions", self.base_url)
+        } else {
+            format!("{}/v1/chat/completions", self.base_url)
+        }
+    }
+
+    fn mistral_models_url(&self) -> String {
+        if self.base_url.ends_with("/v1") {
+            format!("{}/models", self.base_url)
+        } else {
+            format!("{}/v1/models", self.base_url)
+        }
+    }
+
+    fn bedrock_converse_url(&self, model: &str) -> String {
+        format!(
+            "{}/model/{}/converse",
+            self.base_url,
+            percent_encode_segment(model)
+        )
+    }
+
     async fn send_json(&self, request: reqwest::RequestBuilder) -> Result<Value, ProviderError> {
         let response = request
             .send()
@@ -872,7 +1169,13 @@ impl ChatClient {
         match self.api.as_str() {
             "anthropic-messages" => self.complete_anthropic(request).await,
             "openai-responses" => self.complete_responses(request).await,
-            "google-generative-ai" => self.complete_google(request).await,
+            "google-generative-ai" | "google-vertex" => self.complete_google(request).await,
+            "bedrock-converse-stream" => self.complete_bedrock(request).await,
+            "azure-openai-responses" => self.complete_azure_responses(request).await,
+            "mistral-conversations" => self.complete_mistral(request).await,
+            "pi-messages" | "openai-codex-responses" | "openrouter-images" => {
+                Err(unsupported_wire_api(&self.api))
+            }
             _ => self.complete_chat(request).await,
         }
     }
@@ -887,7 +1190,13 @@ impl ChatClient {
         match self.api.as_str() {
             "anthropic-messages" => self.complete_tools_anthropic(request).await,
             "openai-responses" => self.complete_tools_responses(request).await,
-            "google-generative-ai" => self.complete_tools_google(request).await,
+            "google-generative-ai" | "google-vertex" => self.complete_tools_google(request).await,
+            "bedrock-converse-stream" => self.complete_tools_bedrock(request).await,
+            "azure-openai-responses" => self.complete_tools_azure_responses(request).await,
+            "mistral-conversations" => self.complete_tools_mistral(request).await,
+            "pi-messages" | "openai-codex-responses" | "openrouter-images" => {
+                Err(unsupported_wire_api(&self.api))
+            }
             _ => self.complete_tools_chat(request).await,
         }
     }
@@ -930,16 +1239,73 @@ impl ChatClient {
         &self,
         request: &ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, ProviderError> {
+        self.complete_tools_responses_at(
+            request,
+            format!("{}/responses", self.base_url),
+            ("Authorization", self.auth_header()),
+        )
+        .await
+    }
+
+    /// Azure OpenAI Responses (plan G5): `POST {url}/responses
+    /// ?api-version=v1` with the `api-key` header and the
+    /// deployment name carried as the body `model` (the request
+    /// model id is the deployment for azure definitions).
+    async fn complete_tools_azure_responses(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, ProviderError> {
+        self.complete_tools_responses_at(
+            request,
+            format!("{}/responses?api-version=v1", self.base_url),
+            ("api-key", self.api_key.clone()),
+        )
+        .await
+    }
+
+    async fn complete_tools_responses_at(
+        &self,
+        request: &ChatCompletionRequest,
+        url: String,
+        header: (&str, String),
+    ) -> Result<ChatCompletionResponse, ProviderError> {
         let body = responses_tools_body(request);
+        let parsed = self
+            .send_json(self.http.post(url).header(header.0, header.1).json(&body))
+            .await?;
+        parse_responses_tools_response(&parsed)
+    }
+
+    async fn complete_tools_bedrock(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, ProviderError> {
+        let body = bedrock_tools_body(request);
         let parsed = self
             .send_json(
                 self.http
-                    .post(format!("{}/responses", self.base_url))
+                    .post(self.bedrock_converse_url(&request.model))
                     .header("Authorization", self.auth_header())
                     .json(&body),
             )
             .await?;
-        parse_responses_tools_response(&parsed)
+        Ok(parse_bedrock_tools_response(&parsed))
+    }
+
+    async fn complete_tools_mistral(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, ProviderError> {
+        let body = mistral_tools_body(request);
+        let parsed = self
+            .send_json(
+                self.http
+                    .post(self.mistral_chat_url())
+                    .header("Authorization", self.auth_header())
+                    .json(&body),
+            )
+            .await?;
+        parse_mistral_tools_response(&parsed)
     }
 
     async fn complete_tools_google(
@@ -947,10 +1313,7 @@ impl ChatClient {
         request: &ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, ProviderError> {
         let body = google_tools_body(request);
-        let url = format!(
-            "{}/v1beta/models/{}:generateContent",
-            self.base_url, request.model
-        );
+        let url = self.google_generate_url(&request.model);
         let parsed = self
             .send_json(
                 self.http
@@ -1016,9 +1379,80 @@ impl ChatClient {
         })
     }
 
+    async fn complete_bedrock(
+        &self,
+        request: &CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        // Adaptation (plan G2): upstream streams
+        // `bedrock-converse-stream` event-stream; Rust is
+        // non-streaming everywhere, so this arm posts the same
+        // Converse JSON shape to `.../model/{id}/converse` and
+        // parses the JSON reply. Structured-output schemas have
+        // no Converse equivalent here and fail closed.
+        if request.schema.is_some() {
+            return Err(ProviderError::Decode {
+                message: "bedrock-converse-stream structured output is not supported".to_string(),
+            });
+        }
+        let mut content: Vec<Value> = vec![serde_json::json!({ "text": request.prompt })];
+        for image in &request.images {
+            let format = match image.media_type.as_str() {
+                "image/png" => "png",
+                "image/jpeg" => "jpeg",
+                "image/gif" => "gif",
+                "image/webp" => "webp",
+                other => {
+                    return Err(ProviderError::Decode {
+                        message: format!("unsupported bedrock image media type {other}"),
+                    });
+                }
+            };
+            content.push(serde_json::json!({
+                "image": { "format": format, "source": { "bytes": image.data } }
+            }));
+        }
+        let mut body = serde_json::json!({
+            "messages": [{ "role": "user", "content": content }],
+            "inferenceConfig": { "maxTokens": 16384 },
+        });
+        if !request.system.is_empty() {
+            body["system"] = serde_json::json!([{ "text": request.system }]);
+        }
+        let parsed = self
+            .send_json(
+                self.http
+                    .post(self.bedrock_converse_url(&request.model))
+                    .header("Authorization", self.auth_header())
+                    .json(&body),
+            )
+            .await?;
+        let response = parse_bedrock_tools_response(&parsed);
+        Ok(CompletionResponse {
+            text: response.text,
+            usage: response.usage,
+        })
+    }
+
+    async fn complete_mistral(
+        &self,
+        request: &CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete_chat_at(request, self.mistral_chat_url())
+            .await
+    }
+
     async fn complete_chat(
         &self,
         request: &CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete_chat_at(request, format!("{}/chat/completions", self.base_url))
+            .await
+    }
+
+    async fn complete_chat_at(
+        &self,
+        request: &CompletionRequest,
+        url: String,
     ) -> Result<CompletionResponse, ProviderError> {
         let mut user_content: Vec<Value> = vec![serde_json::json!({
             "type": "text",
@@ -1051,7 +1485,7 @@ impl ChatClient {
         let parsed = self
             .send_json(
                 self.http
-                    .post(format!("{}/chat/completions", self.base_url))
+                    .post(url)
                     .header("Authorization", self.auth_header())
                     .json(&body),
             )
@@ -1084,6 +1518,32 @@ impl ChatClient {
         &self,
         request: &CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
+        self.complete_responses_at(
+            request,
+            format!("{}/responses", self.base_url),
+            ("Authorization", self.auth_header()),
+        )
+        .await
+    }
+
+    async fn complete_azure_responses(
+        &self,
+        request: &CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete_responses_at(
+            request,
+            format!("{}/responses?api-version=v1", self.base_url),
+            ("api-key", self.api_key.clone()),
+        )
+        .await
+    }
+
+    async fn complete_responses_at(
+        &self,
+        request: &CompletionRequest,
+        url: String,
+        header: (&str, String),
+    ) -> Result<CompletionResponse, ProviderError> {
         let input: Value = if request.images.is_empty() {
             Value::String(request.prompt.clone())
         } else {
@@ -1115,12 +1575,7 @@ impl ChatClient {
             });
         }
         let parsed = self
-            .send_json(
-                self.http
-                    .post(format!("{}/responses", self.base_url))
-                    .header("Authorization", self.auth_header())
-                    .json(&body),
-            )
+            .send_json(self.http.post(url).header(header.0, header.1).json(&body))
             .await?;
         let mut text = parsed
             .get("output_text")
@@ -1182,10 +1637,7 @@ impl ChatClient {
             "contents": [{ "parts": parts }],
             "generationConfig": Value::Object(generation_config),
         });
-        let url = format!(
-            "{}/v1beta/models/{}:generateContent",
-            self.base_url, request.model
-        );
+        let url = self.google_generate_url(&request.model);
         let parsed = self
             .send_json(
                 self.http
@@ -1230,6 +1682,12 @@ impl ChatClient {
         match self.api.as_str() {
             "anthropic-messages" => self.list_anthropic().await,
             "google-generative-ai" => self.list_google().await,
+            "azure-openai-responses" => self.list_azure().await,
+            "mistral-conversations" => self.list_mistral().await,
+            "pi-messages" | "openai-codex-responses" | "openrouter-images" => {
+                Err(unsupported_wire_api(&self.api))
+            }
+            "google-vertex" | "bedrock-converse-stream" => Err(unsupported_wire_api(&self.api)),
             _ => self.list_openai(per_million).await,
         }
     }
@@ -1370,6 +1828,93 @@ impl ChatClient {
         }
         Ok(models)
     }
+
+    /// Azure catalog probe (upstream `azureCatalog`): GET
+    /// `{url}/models` with the `api-key` header. The caller keeps
+    /// the single deployment model; this returns the full list.
+    async fn list_azure(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
+        let parsed = self
+            .send_json(
+                self.http
+                    .get(format!("{}/models", self.base_url))
+                    .header("api-key", &self.api_key),
+            )
+            .await?;
+        let mut models = Vec::new();
+        if let Some(items) = parsed.get("data").and_then(Value::as_array) {
+            for item in items {
+                let Some(id) = item.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                models.push(DiscoveredModel {
+                    id: id.to_string(),
+                    name: item.get("name").and_then(Value::as_str).map(str::to_string),
+                    context_window: u64_field(item, "context_length")
+                        .or_else(|| u64_field(item, "context_window"))
+                        .or_else(|| u64_field(item, "max_model_len")),
+                    max_tokens: None,
+                    cost: None,
+                    input_modalities: Vec::new(),
+                    reasoning: false,
+                });
+            }
+        }
+        Ok(models)
+    }
+
+    /// Mistral catalog (upstream `model-catalog.ts` mistral
+    /// branch): GET `/v1/models` Bearer, keep non-archived chat +
+    /// function-calling models, and patch vision capability into
+    /// input modalities (`capabilities.vision`).
+    async fn list_mistral(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
+        let parsed = self
+            .send_json(
+                self.http
+                    .get(self.mistral_models_url())
+                    .header("Authorization", self.auth_header()),
+            )
+            .await?;
+        let mut models = Vec::new();
+        if let Some(items) = parsed.get("data").and_then(Value::as_array) {
+            for item in items {
+                let Some(id) = item.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if item.get("archived").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                let capabilities = item.get("capabilities").cloned().unwrap_or(Value::Null);
+                if capabilities.get("completion_chat").and_then(Value::as_bool) != Some(true)
+                    || capabilities
+                        .get("function_calling")
+                        .and_then(Value::as_bool)
+                        != Some(true)
+                {
+                    continue;
+                }
+                let modalities = match capabilities.get("vision").and_then(Value::as_bool) {
+                    Some(true) => vec!["text".to_string(), "image".to_string()],
+                    _ => vec!["text".to_string()],
+                };
+                models.push(DiscoveredModel {
+                    id: id.to_string(),
+                    name: item.get("name").and_then(Value::as_str).map(str::to_string),
+                    context_window: u64_field(item, "context_length")
+                        .or_else(|| u64_field(item, "context_window"))
+                        .or_else(|| u64_field(item, "max_model_len")),
+                    max_tokens: u64_field(item, "max_tokens"),
+                    cost: None,
+                    input_modalities: modalities,
+                    reasoning: item
+                        .get("capabilities")
+                        .and_then(|caps| caps.get("reasoning"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                });
+            }
+        }
+        Ok(models)
+    }
 }
 
 fn json_text_block(text: &str) -> Value {
@@ -1433,6 +1978,1159 @@ pub async fn get_json(
     serde_json::from_str(&body).map_err(|error| ProviderError::Decode {
         message: error.to_string(),
     })
+}
+
+/// Fail-closed seam error for wire APIs whose exact shape is not
+/// pinned in this tree (plan G5). These are deliberate non-guesses:
+///
+/// - `pi-messages`: Pi's SSE event protocol (`POST {base}/messages`
+///   Bearer, `{model, context:{messages…}}` body, streamed events)
+///   needs a Pi-dist port plus an SSE reassembler; radius inference
+///   is gated on it. The radius *catalog* fetch below is real, but
+///   no inference is attempted over a wrong-shaped transport.
+/// - `openai-codex-responses`: which Pi model ids carry this api,
+///   and its Codex headers/body, are pin-at-impl from the Pi dist.
+/// - `openrouter-images`: an image-generation api; upstream chat
+///   filters image/specialist models out (`assistantModelId`), so
+///   it is unreachable from chat and gets no transport.
+/// - `google-vertex` / `bedrock-converse-stream` in `list_models`:
+///   those catalogs are probe/list helpers below, not list calls.
+pub fn unsupported_wire_api(api: &str) -> ProviderError {
+    let detail = match api {
+        "pi-messages" => {
+            "pi-messages transport is unimplemented (fail-closed seam; needs the Pi SSE protocol port)"
+        }
+        "openai-codex-responses" => {
+            "openai-codex-responses is unimplemented (fail-closed seam; pin from the Pi dist at impl)"
+        }
+        "openrouter-images" => {
+            "openrouter-images is unimplemented (fail-closed seam; image api unreachable from chat)"
+        }
+        "google-vertex" => {
+            "google-vertex has no model-list endpoint; use the vertex_catalog countTokens probe"
+        }
+        "bedrock-converse-stream" => {
+            "bedrock-converse-stream has no model-list endpoint; use bedrock_catalog"
+        }
+        _ => "unsupported wire api",
+    };
+    ProviderError::Decode {
+        message: format!("{detail} (api: {api})"),
+    }
+}
+
+/// Static wire tuple for one long-tail provider (plan G1):
+/// provider-level wire api, base URL, and the models.dev provider
+/// id its bundled definitions resolve against. Tuples verified
+/// against upstream nod (`model-catalog.ts` ant-ling/radius) and
+/// the live models.dev snapshot (`api` field) on 2026-12-10.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LongTailWire {
+    pub api: &'static str,
+    pub base_url: &'static str,
+    pub models_dev_id: &'static str,
+}
+
+/// Long-tail providers whose definitions must never stamp an empty
+/// base URL. Renamed on current models.dev: `kimi-coding` ->
+/// `kimi-code-plan-cn`, `zai-coding-cn` -> `zai-coding-plan`.
+/// `qwen-token-plan`, `qwen-token-plan-cn`, and
+/// `qwen-token-plan-individual` are deliberately absent: they are
+/// absent from the live snapshot and their endpoint tuples are
+/// unverified without the Pi 1.7.0 dist (plan G1 seam) — returning
+/// `None` keeps their existing fail-closed empty-base behavior
+/// instead of inventing an endpoint. `radius` is present with its
+/// real base but `pi-messages` api (inference seam above).
+pub fn long_tail_wire(provider: &str) -> Option<LongTailWire> {
+    let wire = match provider {
+        "ant-ling" => LongTailWire {
+            api: "openai-completions",
+            base_url: "https://api.ant-ling.com/v1",
+            models_dev_id: "ant-ling",
+        },
+        "kimi-coding" => LongTailWire {
+            api: "openai-completions",
+            base_url: "https://api.kimi.com/coding/v1",
+            models_dev_id: "kimi-code-plan-cn",
+        },
+        "meta" => LongTailWire {
+            api: "openai-completions",
+            base_url: "https://api.meta.ai/v1",
+            models_dev_id: "meta",
+        },
+        "minimax" => LongTailWire {
+            api: "anthropic-messages",
+            base_url: "https://api.minimax.io/anthropic",
+            models_dev_id: "minimax",
+        },
+        "minimax-cn" => LongTailWire {
+            api: "anthropic-messages",
+            base_url: "https://api.minimax.chat/anthropic",
+            models_dev_id: "minimax-cn",
+        },
+        "opencode" => LongTailWire {
+            api: "openai-completions",
+            base_url: "https://opencode.ai/inference/openai/v1",
+            models_dev_id: "opencode",
+        },
+        "opencode-go" => LongTailWire {
+            api: "openai-completions",
+            base_url: "https://opencode.ai/inference/go/openai/v1",
+            models_dev_id: "opencode-go",
+        },
+        "xiaomi" => LongTailWire {
+            api: "openai-completions",
+            base_url: "https://api.xiaomimimo.com/v1",
+            models_dev_id: "xiaomi",
+        },
+        "xiaomi-token-plan-ams" => LongTailWire {
+            api: "openai-completions",
+            base_url: "https://token-plan-ams.xiaomimimo.com/v1",
+            models_dev_id: "xiaomi-token-plan-ams",
+        },
+        "xiaomi-token-plan-cn" => LongTailWire {
+            api: "openai-completions",
+            base_url: "https://token-plan-cn.xiaomimimo.com/v1",
+            models_dev_id: "xiaomi-token-plan-cn",
+        },
+        "xiaomi-token-plan-sgp" => LongTailWire {
+            api: "openai-completions",
+            base_url: "https://token-plan-sgp.xiaomimimo.com/v1",
+            models_dev_id: "xiaomi-token-plan-sgp",
+        },
+        "zai-coding-cn" => LongTailWire {
+            api: "openai-completions",
+            base_url: "https://api.z.ai/api/coding/paas/v4",
+            models_dev_id: "zai-coding-plan",
+        },
+        "radius" => LongTailWire {
+            api: "pi-messages",
+            base_url: "https://radius.pi.dev/v1",
+            models_dev_id: "radius",
+        },
+        _ => return None,
+    };
+    Some(wire)
+}
+
+/// Resolves a nod provider id to its current models.dev snapshot
+/// id where upstream renamed it (plan G1). `None` means "use the
+/// provider id unchanged".
+pub fn models_dev_provider_id(provider: &str) -> Option<&'static str> {
+    match provider {
+        "kimi-coding" => Some("kimi-code-plan-cn"),
+        "zai-coding-cn" => Some("zai-coding-plan"),
+        _ => None,
+    }
+}
+
+/// Bundled-catalog models for a long-tail provider (upstream
+/// `nativeCatalog` bundled semantics: definitions only, no live
+/// validation call). `ant-ling` is absent from models.dev, so its
+/// single upstream-hardcoded model (`model-catalog.ts:113-141`)
+/// is returned directly; the others resolve through the snapshot
+/// under their (possibly renamed) models.dev id.
+pub fn bundled_long_tail_models(provider: &str, snapshot: Option<&Value>) -> Vec<DiscoveredModel> {
+    if provider == "ant-ling" {
+        return vec![DiscoveredModel {
+            id: "Ling-3.1-flash".to_string(),
+            name: Some("Ling 3.1 Flash".to_string()),
+            context_window: Some(262_144),
+            max_tokens: Some(32_768),
+            cost: Some(ModelCost {
+                input: 0.075,
+                output: 0.225,
+                cache_read: 0.015,
+                cache_write: 0.0,
+            }),
+            input_modalities: vec!["text".to_string()],
+            reasoning: true,
+        }];
+    }
+    let dev_id = models_dev_provider_id(provider).unwrap_or(provider);
+    let Some(snapshot) = snapshot else {
+        return Vec::new();
+    };
+    let Some(models) = snapshot
+        .get(dev_id)
+        .and_then(|entry| entry.get("models"))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    models
+        .iter()
+        .map(|(id, entry)| DiscoveredModel {
+            id: id.clone(),
+            name: models_dev_name(entry),
+            context_window: models_dev_context_window(entry),
+            max_tokens: models_dev_max_tokens(entry),
+            cost: models_dev_cost(entry),
+            input_modalities: models_dev_input_modalities(entry),
+            reasoning: models_dev_reasoning(entry),
+        })
+        .collect()
+}
+
+/// Bedrock region shape (upstream `bedrockRegionPattern`:
+/// `^[a-z]{2}(?:-[a-z]+)+-\d{1,2}$`).
+pub fn bedrock_region_ok(region: &str) -> bool {
+    let parts: Vec<&str> = region.split('-').collect();
+    parts.len() >= 3
+        && parts[0].len() == 2
+        && parts[0].bytes().all(|b| b.is_ascii_lowercase())
+        && parts[1..parts.len() - 1]
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase()))
+        && !parts[parts.len() - 1].is_empty()
+        && parts[parts.len() - 1].len() <= 2
+        && parts[parts.len() - 1].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Runtime host for Bearer-token Bedrock inference (plan G2).
+pub fn bedrock_runtime_base_url(region: &str) -> String {
+    format!("https://bedrock-runtime.{region}.amazonaws.com")
+}
+
+fn catalog_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default()
+}
+
+async fn catalog_get_json(
+    http: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+) -> Result<Value, ProviderError> {
+    let response = http
+        .get(url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .send()
+        .await
+        .map_err(|error| ProviderError::Network {
+            message: error_detail(&error.to_string(), api_key),
+        })?;
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    if status >= 400 {
+        return Err(ProviderError::http(status, error_detail(&body, api_key)));
+    }
+    serde_json::from_str(&body).map_err(|error| ProviderError::Decode {
+        message: error.to_string(),
+    })
+}
+
+/// Amazon Bedrock catalog (plan G2, upstream `bedrockCatalog`):
+/// Bearer GET `foundation-models` (on-demand, text output) plus
+/// paginated SYSTEM_DEFINED inference profiles (ACTIVE only),
+/// intersected with the caller's local model ids in local order.
+/// 400/401/403/404 surface as auth `Http` errors with the key
+/// scrubbed. `root_override` is a test seam for loopback stubs;
+/// production passes `None` for `https://bedrock.{region}…`.
+/// An invalid region fails before any request is made.
+pub async fn bedrock_catalog(
+    api_key: &str,
+    region: &str,
+    local_ids: &[String],
+    root_override: Option<&str>,
+) -> Result<Vec<DiscoveredModel>, ProviderError> {
+    if api_key.is_empty() || !bedrock_region_ok(region) {
+        return Err(ProviderError::Decode {
+            message: "amazon-bedrock catalog requires a key and a valid region".to_string(),
+        });
+    }
+    let root = root_override
+        .map(|root| root.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| format!("https://bedrock.{region}.amazonaws.com"));
+    let http = catalog_http_client();
+    let mut available: Vec<String> = Vec::new();
+    let foundations = catalog_get_json(
+        &http,
+        &format!("{root}/foundation-models?byInferenceType=ON_DEMAND&byOutputModality=TEXT"),
+        api_key,
+    )
+    .await?;
+    if let Some(items) = foundations.get("modelSummaries").and_then(Value::as_array) {
+        for item in items {
+            if let Some(id) = item.get("modelId").and_then(Value::as_str) {
+                available.push(id.to_string());
+            }
+        }
+    }
+    let mut page: Option<String> = None;
+    loop {
+        let path = match &page {
+            Some(token) => format!(
+                "{root}/inference-profiles?type=SYSTEM_DEFINED&maxResults=1000&nextToken={}",
+                percent_encode_segment(token)
+            ),
+            None => format!("{root}/inference-profiles?type=SYSTEM_DEFINED&maxResults=1000"),
+        };
+        let profiles = catalog_get_json(&http, &path, api_key).await?;
+        if let Some(items) = profiles
+            .get("inferenceProfileSummaries")
+            .and_then(Value::as_array)
+        {
+            for item in items {
+                if item.get("status").and_then(Value::as_str) != Some("ACTIVE") {
+                    continue;
+                }
+                if let Some(id) = item.get("inferenceProfileId").and_then(Value::as_str) {
+                    available.push(id.to_string());
+                }
+            }
+        }
+        let next = profiles
+            .get("nextToken")
+            .and_then(Value::as_str)
+            .filter(|token| Some(*token) != page.as_deref())
+            .map(str::to_string);
+        match next {
+            Some(token) => page = Some(token),
+            None => break,
+        }
+    }
+    Ok(local_ids
+        .iter()
+        .filter(|id| available.iter().any(|live| live == *id))
+        .map(|id| DiscoveredModel {
+            id: id.clone(),
+            name: None,
+            context_window: None,
+            max_tokens: None,
+            cost: None,
+            input_modalities: Vec::new(),
+            reasoning: false,
+        })
+        .collect())
+}
+
+/// Outcome of the Vertex countTokens probe (plan G3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VertexProbeOutcome {
+    /// Probe answered ok — return all local models.
+    Accepted,
+    /// Probe answered 404 — tolerated upstream; return all local.
+    NotFoundTolerated,
+}
+
+/// Google Vertex catalog probe (plan G3, upstream
+/// `vertexCatalog`): POST `countTokens` for the first local model
+/// with `x-goog-api-key`. 400/401/403 are auth `Http` errors,
+/// 404 is tolerated, any other non-ok is a service `Http` error.
+/// The caller returns its full local list on either ok outcome.
+/// `root_override` is a loopback test seam; production passes
+/// `None` for `https://aiplatform.googleapis.com/v1`.
+pub async fn vertex_catalog(
+    api_key: &str,
+    first_model_id: &str,
+    root_override: Option<&str>,
+) -> Result<VertexProbeOutcome, ProviderError> {
+    if api_key.is_empty() || first_model_id.is_empty() {
+        return Err(ProviderError::Decode {
+            message: "google-vertex catalog requires a key and a local model".to_string(),
+        });
+    }
+    let root = root_override
+        .map(|root| root.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| "https://aiplatform.googleapis.com/v1".to_string());
+    let http = catalog_http_client();
+    let body = serde_json::json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "nod" }] }]
+    });
+    let response = http
+        .post(format!(
+            "{root}/publishers/google/models/{first_model_id}:countTokens"
+        ))
+        .header("x-goog-api-key", api_key)
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| ProviderError::Network {
+            message: error_detail(&error.to_string(), api_key),
+        })?;
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap_or_default();
+    match status {
+        200..=299 => Ok(VertexProbeOutcome::Accepted),
+        404 => Ok(VertexProbeOutcome::NotFoundTolerated),
+        _ => Err(ProviderError::http(status, error_detail(&text, api_key))),
+    }
+}
+
+const SPECIALIST_TOKENS: [&str; 16] = [
+    "image",
+    "audio",
+    "tts",
+    "live",
+    "embed",
+    "embeds",
+    "embedding",
+    "embeddings",
+    "rerank",
+    "moderation",
+    "safeguard",
+    "guard",
+    "search",
+    "research",
+    "computer-use",
+    "voxtral",
+];
+
+/// Specialist-model id test (upstream `specialist` regex:
+/// token delimited by start/end or `[-_/.:]`). Hand-rolled
+/// because this crate carries no regex dependency.
+pub fn specialist_model_id(id: &str) -> bool {
+    let lower = id.to_lowercase();
+    let bytes = lower.as_bytes();
+    let is_sep = |b: u8| matches!(b, b'-' | b'_' | b'/' | b'.' | b':');
+    SPECIALIST_TOKENS.iter().any(|token| {
+        let mut start = 0;
+        while let Some(at) = lower[start..].find(token) {
+            let at = start + at;
+            let end = at + token.len();
+            let before_ok = at == 0 || is_sep(bytes[at - 1]);
+            let after_ok = end == bytes.len() || is_sep(bytes[end]);
+            if before_ok && after_ok {
+                return true;
+            }
+            start = at + 1;
+        }
+        false
+    })
+}
+
+/// Radius catalog (plan G1/G5, upstream `model-catalog.ts` radius
+/// branch): GET `{root}/config` Bearer, pin the literal base URL
+/// (a moved gateway is rejected, never followed), keep text-input
+/// non-specialist models deduped by id. `root_override` is a
+/// loopback test seam where the expected literal base is
+/// `{override}` itself. Production root is
+/// `https://radius.pi.dev/v1`. Inference over these definitions
+/// is the `pi-messages` fail-closed seam above.
+pub async fn radius_catalog(
+    api_key: &str,
+    root_override: Option<&str>,
+) -> Result<Vec<DiscoveredModel>, ProviderError> {
+    if api_key.is_empty() {
+        return Err(ProviderError::Decode {
+            message: "radius catalog requires a key".to_string(),
+        });
+    }
+    let root = root_override
+        .map(|root| root.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| "https://radius.pi.dev/v1".to_string());
+    let headers = [("Authorization", format!("Bearer {api_key}"))];
+    let config = get_json(&format!("{root}/config"), &headers, &[api_key.to_string()]).await?;
+    let declared = config.get("baseUrl").and_then(Value::as_str).unwrap_or("");
+    if declared != root {
+        return Err(ProviderError::Decode {
+            message: format!(
+                "radius config declared a moved gateway base ({declared}); refusing to follow it"
+            ),
+        });
+    }
+    let mut models: Vec<DiscoveredModel> = Vec::new();
+    if let Some(items) = config.get("models").and_then(Value::as_array) {
+        for item in items {
+            let Some(id) = item.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if id.is_empty() || id.len() > 200 || specialist_model_id(id) {
+                continue;
+            }
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if name.is_empty() || name.chars().count() > 200 {
+                continue;
+            }
+            let Some(reasoning) = item.get("reasoning").and_then(Value::as_bool) else {
+                continue;
+            };
+            let input = string_list(item.get("input"));
+            if input.is_empty()
+                || input.len() > 2
+                || !input.iter().all(|m| m == "text" || m == "image")
+                || !input.iter().any(|m| m == "text")
+            {
+                continue;
+            }
+            let context_window =
+                u64_field(item, "contextWindow").filter(|n| *n > 0 && *n <= 100_000_000);
+            let max_tokens = u64_field(item, "maxTokens").filter(|n| *n > 0 && *n <= 100_000_000);
+            let (Some(context_window), Some(max_tokens)) = (context_window, max_tokens) else {
+                continue;
+            };
+            let cost = item.get("cost").and_then(|cost| {
+                let positive =
+                    |key: &str| number_field(cost, key).filter(|n| n.is_finite() && *n >= 0.0);
+                match (positive("input"), positive("output")) {
+                    (Some(input_cost), Some(output_cost)) => Some(ModelCost {
+                        input: input_cost,
+                        output: output_cost,
+                        cache_read: positive("cacheRead").unwrap_or(0.0),
+                        cache_write: positive("cacheWrite").unwrap_or(0.0),
+                    }),
+                    _ => None,
+                }
+            });
+            let model = DiscoveredModel {
+                id: id.to_string(),
+                name: Some(name.to_string()),
+                context_window: Some(context_window),
+                max_tokens: Some(max_tokens),
+                cost,
+                input_modalities: input,
+                reasoning,
+            };
+            match models.iter_mut().find(|existing| existing.id == model.id) {
+                Some(existing) => *existing = model,
+                None => models.push(model),
+            }
+        }
+    }
+    Ok(models)
+}
+
+/// One failed endpoint-catalog path attempt (plan G4; upstream
+/// `ModelCatalogFailure` shape `{path, status, detail}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointListFailure {
+    pub path: String,
+    pub status: u16,
+    pub detail: String,
+}
+
+/// All endpoint list paths failed; carries every per-path failure
+/// instead of one flattened string (plan G4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointCatalogError {
+    pub failures: Vec<EndpointListFailure>,
+}
+
+impl fmt::Display for EndpointCatalogError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "model discovery failed on {} path(s)",
+            self.failures.len()
+        )
+    }
+}
+
+impl std::error::Error for EndpointCatalogError {}
+
+/// Endpoint model listing (plan G4, upstream `endpointCatalog`
+/// list half): try `{url}/models`, then `{url}/v1/models` (only
+/// the first when the credential URL already ends in `/v1`),
+/// collecting `{path,status,detail}` failures. Returns the found
+/// base (the candidate that answered) plus parsed entries
+/// (context priority: `context_length` > `context_window` >
+/// `max_model_len`; reasoning from `reasoning.supported_efforts`
+/// containing a known level). Credentials never appear in
+/// failure details.
+pub async fn list_endpoint_models(
+    credential_url: &str,
+    api_key: &str,
+) -> Result<(String, Vec<DiscoveredModel>), EndpointCatalogError> {
+    let url = credential_url.trim_end_matches('/');
+    let candidates: Vec<(String, &'static str)> = if url.ends_with("/v1") {
+        vec![(url.to_string(), "/models")]
+    } else {
+        vec![
+            (url.to_string(), "/models"),
+            (format!("{url}/v1"), "/v1/models"),
+        ]
+    };
+    let http = catalog_http_client();
+    let mut failures: Vec<EndpointListFailure> = Vec::new();
+    for (candidate, path_label) in &candidates {
+        let mut builder = http.get(format!("{candidate}/models"));
+        if !api_key.is_empty() {
+            builder = builder.header("Authorization", format!("Bearer {api_key}"));
+        }
+        let response = match builder.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                failures.push(EndpointListFailure {
+                    path: path_label.to_string(),
+                    status: 0,
+                    detail: error_detail(&error.to_string(), api_key),
+                });
+                continue;
+            }
+        };
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap_or_default();
+        if status >= 400 {
+            failures.push(EndpointListFailure {
+                path: path_label.to_string(),
+                status,
+                detail: error_detail(&body, api_key),
+            });
+            continue;
+        }
+        let parsed: Value = match serde_json::from_str(&body) {
+            Ok(value) => value,
+            Err(_) => {
+                failures.push(EndpointListFailure {
+                    path: path_label.to_string(),
+                    status,
+                    detail: "The server returned an invalid model list.".to_string(),
+                });
+                continue;
+            }
+        };
+        let Some(items) = parsed.get("data").and_then(Value::as_array) else {
+            failures.push(EndpointListFailure {
+                path: path_label.to_string(),
+                status,
+                detail: "The server returned an invalid model list.".to_string(),
+            });
+            continue;
+        };
+        let mut models = Vec::new();
+        for item in items {
+            let Some(id) = item.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if id.is_empty() || id.chars().count() > 200 {
+                continue;
+            }
+            let context_window = u64_field(item, "context_length")
+                .filter(|n| *n > 0)
+                .or_else(|| u64_field(item, "context_window").filter(|n| *n > 0))
+                .or_else(|| u64_field(item, "max_model_len").filter(|n| *n > 0));
+            let reasoning = item
+                .get("reasoning")
+                .and_then(|r| r.get("supported_efforts"))
+                .and_then(Value::as_array)
+                .is_some_and(|efforts| {
+                    efforts.iter().any(|e| {
+                        e.as_str().is_some_and(|level| {
+                            matches!(
+                                level,
+                                "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                            )
+                        })
+                    })
+                });
+            models.push(DiscoveredModel {
+                id: id.to_string(),
+                name: None,
+                context_window,
+                max_tokens: None,
+                cost: None,
+                input_modalities: Vec::new(),
+                reasoning,
+            });
+        }
+        return Ok((candidate.clone(), models));
+    }
+    Err(EndpointCatalogError { failures })
+}
+
+/// Best-effort JSON probe for endpoint enrichment (upstream
+/// `serverJson`): ok JSON on success, `None` on any failure.
+async fn endpoint_server_json(
+    http: &reqwest::Client,
+    root: &str,
+    path: &str,
+    api_key: &str,
+    post_body: Option<&Value>,
+) -> Option<Value> {
+    let mut builder = match post_body {
+        Some(body) => http
+            .post(format!("{root}{path}"))
+            .header("Content-Type", "application/json")
+            .json(body),
+        None => http.get(format!("{root}{path}")),
+    };
+    if !api_key.is_empty() {
+        builder = builder.header("Authorization", format!("Bearer {api_key}"));
+    }
+    let response = builder.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json().await.ok()
+}
+
+/// Parsed Ollama `/api/show` answer (plan G4, upstream
+/// `ollamaModel`): `usable` is `None` when capabilities are
+/// absent (keep), `Some(false)` when tools are unsupported (drop).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OllamaShow {
+    pub usable: Option<bool>,
+    pub vision: bool,
+    pub context_window: Option<u64>,
+    pub reasoning: bool,
+}
+
+pub fn parse_ollama_show(value: &Value) -> OllamaShow {
+    let capabilities: Option<Vec<String>> = value
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        });
+    let trained = value
+        .get("model_info")
+        .and_then(Value::as_object)
+        .and_then(|info| {
+            info.iter().find_map(|(key, entry)| {
+                if key.ends_with(".context_length") {
+                    entry.as_u64().filter(|n| *n > 0)
+                } else {
+                    None
+                }
+            })
+        });
+    let configured = value
+        .get("parameters")
+        .and_then(Value::as_str)
+        .and_then(|parameters| {
+            parameters.lines().find_map(|line| {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.first() == Some(&"num_ctx") && parts.len() == 2 {
+                    parts[1].parse::<u64>().ok().filter(|n| *n > 0)
+                } else {
+                    None
+                }
+            })
+        });
+    let context_window = match (trained, configured) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let thinking_values: Option<Vec<String>> = value
+        .get("thinking")
+        .and_then(|t| t.get("values"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(text) => Some(text.clone()),
+                    Value::Bool(false) => Some("none".to_string()),
+                    _ => None,
+                })
+                .collect()
+        });
+    let has_thinking_true = value
+        .get("thinking")
+        .and_then(|t| t.get("values"))
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(|item| *item == Value::Bool(true)));
+    let reasoning = match (&capabilities, &thinking_values) {
+        (Some(caps), Some(values)) if !caps.iter().any(|c| c == "thinking") => false,
+        (_, Some(values)) => {
+            values.iter().any(|v| {
+                matches!(
+                    v.as_str(),
+                    "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                )
+            }) || has_thinking_true
+        }
+        _ => false,
+    };
+    OllamaShow {
+        usable: capabilities
+            .as_ref()
+            .map(|caps| caps.iter().any(|c| c == "tools")),
+        vision: capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.iter().any(|c| c == "vision")),
+        context_window,
+        reasoning,
+    }
+}
+
+/// One LM Studio catalog entry after the usable/vision/context
+/// mapping (plan G4, upstream `lmStudioModel`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LmStudioListed {
+    pub key: String,
+    pub usable: bool,
+    pub vision: bool,
+    pub context_window: Option<u64>,
+}
+
+pub fn parse_lmstudio_models(value: &Value) -> Vec<LmStudioListed> {
+    let mut out = Vec::new();
+    if let Some(items) = value.get("models").and_then(Value::as_array) {
+        for item in items {
+            let Some(key) = item.get("key").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(model_type) = item.get("type").and_then(Value::as_str) else {
+                continue;
+            };
+            let capabilities = item.get("capabilities").cloned().unwrap_or(Value::Null);
+            let trained_for_tool_use = capabilities
+                .get("trained_for_tool_use")
+                .and_then(Value::as_bool);
+            let usable = matches!(model_type, "llm" | "vlm") && trained_for_tool_use != Some(false);
+            let vision = capabilities.get("vision").and_then(Value::as_bool) == Some(true)
+                || model_type == "vlm";
+            let loaded = item
+                .get("loaded_instances")
+                .and_then(Value::as_array)
+                .and_then(|instances| instances.first())
+                .and_then(|instance| instance.pointer("/config/context_length"))
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0);
+            let context_window =
+                loaded.or_else(|| u64_field(item, "max_context_length").filter(|n| *n > 0));
+            out.push(LmStudioListed {
+                key: key.to_string(),
+                usable,
+                vision,
+                context_window,
+            });
+        }
+    }
+    out
+}
+
+/// Default Bifrost datasheet URL (upstream `bifrostPrices`).
+pub const BIFROST_DATASHEET_URL: &str = "https://getbifrost.ai/datasheet";
+const BIFROST_PRICE_BYTES: usize = 20_000_000;
+const BIFROST_TIERS: [u64; 4] = [100_000, 128_000, 200_000, 272_000];
+
+/// One Bifrost datasheet price row, rates already converted to
+/// USD per million tokens. Tiers are parsed for completeness;
+/// `DiscoveredModel` cost has no tier surface, so enrichment
+/// applies the base rates only (documented seam, plan G4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BifrostPrice {
+    pub provider: Option<String>,
+    pub mode: Option<String>,
+    pub cost: ModelCost,
+    pub supports_vision: bool,
+    pub tiers: Vec<(u64, ModelCost)>,
+}
+
+fn bifrost_rate(value: Option<&Value>) -> Option<f64> {
+    value
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite() && *n >= 0.0)
+}
+
+fn bifrost_cost_at(price: &Value, suffix: &str, base: Option<&ModelCost>) -> Option<ModelCost> {
+    let rate = |field: &str| -> Option<f64> {
+        bifrost_rate(price.get(format!("{field}{suffix}").as_str()))
+            .map(|per_token| per_token * 1_000_000.0)
+    };
+    let input = match (rate("input_cost_per_token"), base) {
+        (Some(v), _) => v,
+        (None, Some(base)) => base.input,
+        (None, None) => return None,
+    };
+    let output = match (rate("output_cost_per_token"), base) {
+        (Some(v), _) => v,
+        (None, Some(base)) => base.output,
+        (None, None) => return None,
+    };
+    Some(ModelCost {
+        input,
+        output,
+        cache_read: rate("cache_read_input_token_cost")
+            .or_else(|| base.map(|b| b.cache_read))
+            .unwrap_or(0.0),
+        cache_write: rate("cache_creation_input_token_cost")
+            .or_else(|| base.map(|b| b.cache_write))
+            .unwrap_or(0.0),
+    })
+}
+
+fn bifrost_provider_name(name: &str) -> String {
+    if name.contains("together") {
+        return "together_ai".to_string();
+    }
+    if name.contains("vertex_ai") || name == "google-vertex" {
+        return "vertex".to_string();
+    }
+    for (part, normalized) in [
+        ("bedrock", "bedrock"),
+        ("cohere", "cohere"),
+        ("runwayml", "runway"),
+        ("fireworks_ai", "fireworks"),
+        ("github_copilot", "github-copilot"),
+    ] {
+        if name.contains(part) {
+            return normalized.to_string();
+        }
+    }
+    name.to_string()
+}
+
+fn bifrost_rank(mode: Option<&str>, source: u32) -> u32 {
+    let mode = mode.map(str::to_lowercase);
+    let chat = match mode.as_deref() {
+        None | Some("chat") | Some("responses") => 0,
+        _ => 1,
+    };
+    let kind = match mode.as_deref() {
+        Some("chat") => 0,
+        Some("responses") => 1,
+        None => 2,
+        _ => 3,
+    };
+    chat * 16 + source * 4 + kind
+}
+
+/// Builds the Bifrost price index (plan G4, upstream
+/// `bifrostPriceIndex`): full-id keys plus provider-normalized
+/// `provider/name` keys, best rank wins.
+pub fn parse_bifrost_price_index(sheet: &Value) -> HashMap<String, BifrostPrice> {
+    let mut index: HashMap<String, BifrostPrice> = HashMap::new();
+    let mut ranks: HashMap<String, u32> = HashMap::new();
+    let Some(entries) = sheet.as_object() else {
+        return index;
+    };
+    for (raw_key, value) in entries {
+        let Some(cost) = bifrost_cost_at(value, "", None) else {
+            continue;
+        };
+        let provider = value
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::to_lowercase);
+        let mode = value
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let mut tiers = Vec::new();
+        for tokens in BIFROST_TIERS {
+            let suffix = format!("_above_{}k_tokens", tokens / 1000);
+            if let Some(tier_cost) = bifrost_cost_at(value, &suffix, Some(&cost))
+                && bifrost_rate(value.get(format!("input_cost_per_token{suffix}").as_str()))
+                    .is_some()
+            {
+                tiers.push((tokens, tier_cost));
+            }
+        }
+        let price = BifrostPrice {
+            provider: provider.clone(),
+            mode: mode.clone(),
+            cost,
+            supports_vision: value
+                .get("supports_vision")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            tiers,
+        };
+        let key = raw_key.to_lowercase();
+        let rank = bifrost_rank(mode.as_deref(), 0);
+        if ranks.get(&key).is_none_or(|best| rank < *best) {
+            ranks.insert(key.clone(), rank);
+            index.insert(key.clone(), price.clone());
+        }
+        if let Some(provider) = provider {
+            let normalized = bifrost_provider_name(&provider);
+            let name = key
+                .strip_prefix(&format!("{provider}/"))
+                .unwrap_or(&key)
+                .to_string();
+            let provider_key = format!("{normalized}/{name}");
+            let source = if normalized == provider { 1 } else { 2 };
+            let rank = bifrost_rank(mode.as_deref(), source);
+            if ranks.get(&provider_key).is_none_or(|best| rank < *best) {
+                ranks.insert(provider_key.clone(), rank);
+                index.insert(provider_key, price);
+            }
+        }
+    }
+    index
+}
+
+/// Looks up a model id in a Bifrost price index (upstream
+/// `bifrostPrice`): exact (lowercased) id, else provider part
+/// normalized.
+pub fn bifrost_price_for<'a>(
+    index: &'a HashMap<String, BifrostPrice>,
+    model: &str,
+) -> Option<&'a BifrostPrice> {
+    let id = model.to_lowercase();
+    if let Some(price) = index.get(&id) {
+        return Some(price);
+    }
+    let slash = id.find('/')?;
+    let provider = bifrost_provider_name(&id[..slash]);
+    index.get(&format!("{provider}/{}", &id[slash + 1..]))
+}
+
+/// Fetches and indexes the Bifrost datasheet (30s timeout, 20MB
+/// cap; any failure yields an empty index, upstream behavior).
+pub async fn fetch_bifrost_price_index(datasheet_url: &str) -> HashMap<String, BifrostPrice> {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default();
+    let Ok(response) = http.get(datasheet_url).send().await else {
+        return HashMap::new();
+    };
+    if !response.status().is_success() {
+        return HashMap::new();
+    }
+    let text = response.text().await.unwrap_or_default();
+    if text.len() > BIFROST_PRICE_BYTES {
+        return HashMap::new();
+    }
+    let Ok(sheet) = serde_json::from_str::<Value>(&text) else {
+        return HashMap::new();
+    };
+    parse_bifrost_price_index(&sheet)
+}
+
+fn ensure_text_image(modalities: &mut Vec<String>, image: bool) {
+    if modalities.iter().all(|m| m != "text") {
+        modalities.push("text".to_string());
+    }
+    if image && modalities.iter().all(|m| m != "image") {
+        modalities.push("image".to_string());
+    }
+}
+
+/// Endpoint enrichment (plan G4): applies the Ollama / LM Studio
+/// probes (compatible endpoints only) and, for Bifrost, the
+/// datasheet price feed to already-listed models.
+///
+/// Rules ported from upstream `endpointCatalog`: Ollama is
+/// detected via `GET /api/version`, running models via
+/// `GET /api/ps`, per-model data via `POST /api/show`;
+/// LM Studio via `GET /api/v1/models` (a studio match wins over
+/// Ollama show). Unusable models (Ollama without tools, LM Studio
+/// non-llm/untrained) are dropped. Context is the known/reported
+/// context capped by any loaded-instance context, defaulting to
+/// 128k; `max_tokens` becomes `min(32768, context/2)`. Bifrost
+/// rows gain base-rate cost and vision modality from the sheet.
+pub async fn enrich_endpoint_models(
+    found_base_url: &str,
+    api_key: &str,
+    listed: Vec<DiscoveredModel>,
+    bifrost: bool,
+    datasheet_url: Option<&str>,
+) -> Vec<DiscoveredModel> {
+    let base = found_base_url.trim_end_matches('/');
+    let root = base.strip_suffix("/v1").unwrap_or(base).to_string();
+    let http = catalog_http_client();
+    let (ollama, loaded_ps, studio_models) = if bifrost {
+        (false, Vec::new(), Vec::new())
+    } else {
+        let version = endpoint_server_json(&http, &root, "/api/version", api_key, None).await;
+        let ollama = version
+            .as_ref()
+            .is_some_and(|v| v.get("version").and_then(Value::as_str).is_some());
+        let running = if ollama {
+            endpoint_server_json(&http, &root, "/api/ps", api_key, None).await
+        } else {
+            None
+        };
+        let loaded_ps: Vec<(Option<String>, Option<String>, u64)> = running
+            .as_ref()
+            .and_then(|v| v.get("models"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let ctx = u64_field(item, "context_length").filter(|n| *n > 0)?;
+                        Some((
+                            item.get("name").and_then(Value::as_str).map(str::to_string),
+                            item.get("model")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            ctx,
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let studio = endpoint_server_json(&http, &root, "/api/v1/models", api_key, None).await;
+        let studio_models = studio
+            .as_ref()
+            .map(parse_lmstudio_models)
+            .unwrap_or_default();
+        (ollama, loaded_ps, studio_models)
+    };
+    let prices = if bifrost {
+        fetch_bifrost_price_index(datasheet_url.unwrap_or(BIFROST_DATASHEET_URL)).await
+    } else {
+        HashMap::new()
+    };
+    let mut out = Vec::new();
+    for mut model in listed {
+        let studio = studio_models.iter().find(|s| s.key == model.id);
+        let shown = if ollama && studio.is_none() {
+            let body = serde_json::json!({ "model": model.id });
+            endpoint_server_json(&http, &root, "/api/show", api_key, Some(&body))
+                .await
+                .map(|value| parse_ollama_show(&value))
+        } else {
+            None
+        };
+        let (known_usable, known_vision, known_context, known_reasoning) =
+            if let Some(studio) = studio {
+                (
+                    Some(studio.usable),
+                    studio.vision,
+                    studio.context_window,
+                    None,
+                )
+            } else if let Some(shown) = &shown {
+                (
+                    shown.usable,
+                    shown.vision,
+                    shown.context_window,
+                    Some(shown.reasoning),
+                )
+            } else {
+                (None, false, None, None)
+            };
+        if known_usable == Some(false) {
+            continue;
+        }
+        if let Some(reasoning) = known_reasoning {
+            model.reasoning = reasoning;
+        }
+        let reported = known_context.or(model.context_window).unwrap_or(128_000);
+        let mut context_window = reported;
+        if studio.is_none() {
+            for (name, model_name, ctx) in &loaded_ps {
+                if name.as_deref() == Some(model.id.as_str())
+                    || model_name.as_deref() == Some(model.id.as_str())
+                {
+                    context_window = context_window.min(*ctx);
+                }
+            }
+        }
+        model.context_window = Some(context_window);
+        model.max_tokens = Some(32_768.min(context_window / 2));
+        if bifrost {
+            if let Some(price) = bifrost_price_for(&prices, &model.id) {
+                model.cost = Some(price.cost.clone());
+                ensure_text_image(&mut model.input_modalities, price.supports_vision);
+            } else {
+                ensure_text_image(&mut model.input_modalities, false);
+            }
+        } else {
+            ensure_text_image(&mut model.input_modalities, known_vision);
+        }
+        out.push(model);
+    }
+    out
 }
 
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
@@ -1766,5 +3464,683 @@ mod tests {
         assert_eq!(parsed.finish_reason, FinishReason::ToolCalls);
         assert_eq!(parsed.tool_calls[0].id, "get_weather:0");
         assert_eq!(parsed.tool_calls[0].arguments, json!({ "city": "Rome" }));
+    }
+
+    fn http_response_status(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_bytes()
+    }
+
+    /// Stub server that captures each raw request (head + body) so
+    /// tests can assert method/path/headers/body on the wire.
+    async fn serve_captured(
+        responses: Vec<Vec<u8>>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let sink = captured.clone();
+        let handle = tokio::spawn(async move {
+            for response in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                for _ in 0..64 {
+                    match tokio::time::timeout(Duration::from_millis(300), socket.read(&mut chunk))
+                        .await
+                    {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                        Ok(Ok(n)) => {
+                            buffer.extend_from_slice(&chunk[..n]);
+                            let text = String::from_utf8_lossy(&buffer);
+                            if let Some(head_end) = text.find("\r\n\r\n") {
+                                let want = text
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (name, value) = line.split_once(':')?;
+                                        if name.trim().eq_ignore_ascii_case("content-length") {
+                                            value.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                if buffer.len() >= head_end + 4 + want {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                sink.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer).to_string());
+                let _ = socket.write_all(&response).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{address}"), captured, handle)
+    }
+
+    fn captured_text(captured: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+        captured.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn long_tail_wire_never_empty_base_except_qwen_seam() {
+        for provider in [
+            "ant-ling",
+            "kimi-coding",
+            "meta",
+            "minimax",
+            "minimax-cn",
+            "opencode",
+            "opencode-go",
+            "radius",
+            "xiaomi",
+            "xiaomi-token-plan-ams",
+            "xiaomi-token-plan-cn",
+            "xiaomi-token-plan-sgp",
+            "zai-coding-cn",
+        ] {
+            let wire =
+                long_tail_wire(provider).unwrap_or_else(|| panic!("{provider} miscategorized"));
+            assert!(!wire.base_url.is_empty(), "{provider} empty base");
+            assert!(wire.base_url.starts_with("https://"), "{provider} base");
+        }
+        // Unverified tuples stay fail-closed (plan G1 seam).
+        for provider in [
+            "qwen-token-plan",
+            "qwen-token-plan-cn",
+            "qwen-token-plan-individual",
+        ] {
+            assert!(long_tail_wire(provider).is_none(), "{provider}");
+        }
+        assert_eq!(
+            models_dev_provider_id("kimi-coding"),
+            Some("kimi-code-plan-cn")
+        );
+        assert_eq!(
+            models_dev_provider_id("zai-coding-cn"),
+            Some("zai-coding-plan")
+        );
+        assert_eq!(
+            long_tail_wire("ant-ling").unwrap().base_url,
+            "https://api.ant-ling.com/v1"
+        );
+        let ant = bundled_long_tail_models("ant-ling", None);
+        assert_eq!(ant.len(), 1);
+        assert_eq!(ant[0].id, "Ling-3.1-flash");
+        assert_eq!(ant[0].context_window, Some(262_144));
+        let snapshot = json!({
+            "kimi-code-plan-cn": { "models": {
+                "k-test": { "name": "K Test", "limit": { "context": 128000, "output": 8192 } },
+            }},
+        });
+        let kimi = bundled_long_tail_models("kimi-coding", Some(&snapshot));
+        assert_eq!(kimi.len(), 1);
+        assert_eq!(kimi[0].id, "k-test");
+        assert_eq!(kimi[0].context_window, Some(128_000));
+    }
+
+    #[test]
+    fn bedrock_tools_body_and_parse_round_trip() {
+        let body = bedrock_tools_body(&sample_tools_request());
+        assert_eq!(
+            body["toolConfig"]["tools"][0]["toolSpec"]["name"],
+            "get_weather"
+        );
+        assert_eq!(
+            body["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]["type"],
+            "object"
+        );
+        assert_eq!(
+            body["messages"][2]["content"][0]["toolResult"]["toolUseId"],
+            "call_1"
+        );
+        let parsed = parse_bedrock_tools_response(&json!({
+            "stopReason": "tool_use",
+            "output": { "message": { "role": "assistant", "content": [
+                { "text": "checking" },
+                { "toolUse": { "toolUseId": "tu_9", "name": "get_weather", "input": { "city": "Rome" } } },
+            ] } },
+            "usage": { "inputTokens": 11, "outputTokens": 5 },
+        }));
+        assert_eq!(parsed.text, "checking");
+        assert_eq!(parsed.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(parsed.tool_calls[0].id, "tu_9");
+        assert_eq!(parsed.tool_calls[0].arguments, json!({ "city": "Rome" }));
+        assert_eq!(parsed.usage.input_tokens, 11);
+    }
+
+    #[tokio::test]
+    async fn bedrock_catalog_intersects_and_paginates() {
+        let foundations = json!({ "modelSummaries": [
+            { "modelId": "m1" }, { "modelId": "m2" },
+        ] })
+        .to_string();
+        let page1 = json!({
+            "inferenceProfileSummaries": [
+                { "inferenceProfileId": "m3", "status": "ACTIVE" },
+                { "inferenceProfileId": "m5", "status": "ACTIVE" },
+            ],
+            "nextToken": "tok2",
+        })
+        .to_string();
+        let page2 = json!({ "inferenceProfileSummaries": [
+            { "inferenceProfileId": "m4", "status": "ACTIVE" },
+            { "inferenceProfileId": "m5", "status": "INACTIVE" },
+        ] })
+        .to_string();
+        let (base, captured, handle) = serve_captured(vec![
+            http_response(&foundations),
+            http_response(&page1),
+            http_response(&page2),
+        ])
+        .await;
+        let locals: Vec<String> = ["m1", "m3", "m4", "m5", "missing"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let models = bedrock_catalog("test-key", "us-east-1", &locals, Some(&base))
+            .await
+            .unwrap();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["m1", "m3", "m4", "m5"]);
+        let requests = captured_text(&captured);
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[0].contains("/foundation-models?byInferenceType=ON_DEMAND"));
+        assert!(
+            requests[0]
+                .to_lowercase()
+                .contains("authorization: bearer test-key")
+        );
+        assert!(requests[2].contains("nextToken=tok2"), "{}", requests[2]);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bedrock_catalog_bad_region_makes_no_requests() {
+        let (base, captured, handle) = serve_captured(vec![]).await;
+        let err = bedrock_catalog("test-key", "not a region", &["m1".to_string()], Some(&base))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::Decode { .. }), "{err:?}");
+        assert!(captured_text(&captured).is_empty());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn bedrock_catalog_403_redacts_key() {
+        let (base, _captured, handle) = serve_captured(vec![http_response_status(
+            "403 Forbidden",
+            "{\"message\":\"denied for SECRETKEY123\"}",
+        )])
+        .await;
+        let err = bedrock_catalog("SECRETKEY123", "us-east-1", &[], Some(&base))
+            .await
+            .unwrap_err();
+        match &err {
+            ProviderError::Http { status, detail } => {
+                assert_eq!(*status, 403);
+                assert!(!detail.contains("SECRETKEY123"), "{detail}");
+            }
+            other => panic!("expected Http error, got {other:?}"),
+        }
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn vertex_catalog_status_matrix() {
+        for (status_line, ok_outcome) in [
+            ("200 OK", Some(VertexProbeOutcome::Accepted)),
+            ("404 Not Found", Some(VertexProbeOutcome::NotFoundTolerated)),
+            ("403 Forbidden", None),
+            ("429 Too Many Requests", None),
+        ] {
+            let (base, captured, handle) = serve_captured(vec![http_response_status(
+                status_line,
+                "{\"error\":\"probe SECRETKEY123\"}",
+            )])
+            .await;
+            let result =
+                vertex_catalog("SECRETKEY123", "gemini-x", Some(&format!("{base}/v1"))).await;
+            match ok_outcome {
+                Some(expected) => assert_eq!(result.unwrap(), expected, "{status_line}"),
+                None => {
+                    let err = result.unwrap_err();
+                    assert!(!format!("{err:?}").contains("SECRETKEY123"), "{err:?}");
+                }
+            }
+            let requests = captured_text(&captured);
+            assert_eq!(requests.len(), 1, "{status_line}");
+            assert!(
+                requests[0].contains("/v1/publishers/google/models/gemini-x:countTokens"),
+                "{}",
+                requests[0]
+            );
+            assert!(
+                requests[0]
+                    .to_lowercase()
+                    .contains("x-goog-api-key: secretkey123"),
+                "{}",
+                requests[0]
+            );
+            assert!(requests[0].contains("\"nod\""), "{}", requests[0]);
+            handle.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn google_generate_urls_split_publishers_and_v1beta() {
+        let vertex = ChatClient::new(
+            "google-vertex",
+            "https://aiplatform.googleapis.com/v1",
+            "k",
+            None,
+        );
+        assert_eq!(
+            vertex.google_generate_url("gemini-x"),
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-x:generateContent"
+        );
+        let vertex_bare = ChatClient::new(
+            "google-generative-ai",
+            "https://aiplatform.googleapis.com",
+            "k",
+            None,
+        );
+        assert!(
+            vertex_bare
+                .google_generate_url("gemini-x")
+                .contains("/v1/publishers/google/models/gemini-x:generateContent")
+        );
+        let studio = ChatClient::new(
+            "google-generative-ai",
+            "https://generativelanguage.googleapis.com",
+            "k",
+            None,
+        );
+        assert_eq!(
+            studio.google_generate_url("gemini-x"),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-x:generateContent"
+        );
+        let bedrock = ChatClient::new(
+            "bedrock-converse-stream",
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            "k",
+            None,
+        );
+        assert_eq!(
+            bedrock.bedrock_converse_url("arn:aws:bedrock:us/model/x"),
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/arn%3Aaws%3Abedrock%3Aus%2Fmodel%2Fx/converse"
+        );
+    }
+
+    #[tokio::test]
+    async fn azure_tools_call_uses_api_key_and_deployment_model() {
+        let reply = json!({
+            "output": [{
+                "type": "function_call", "call_id": "fc_1",
+                "name": "get_weather", "arguments": "{\"city\":\"Rome\"}",
+            }],
+            "usage": { "input_tokens": 9, "output_tokens": 3 },
+        })
+        .to_string();
+        let (base, captured, handle) = serve_captured(vec![http_response(&reply)]).await;
+        let client = ChatClient::new("azure-openai-responses", &base, "test-key", None);
+        let mut req = sample_tools_request();
+        req.model = "my-deployment".to_string();
+        let parsed = client.complete_with_tools(&req).await.unwrap();
+        assert_eq!(parsed.tool_calls[0].name, "get_weather");
+        let requests = captured_text(&captured);
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("POST /responses?api-version=v1"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0].to_lowercase().contains("api-key: test-key"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0].contains("\"model\":\"my-deployment\""),
+            "{}",
+            requests[0]
+        );
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mistral_tools_and_list_over_stub() {
+        let reply = json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": { "content": null, "tool_calls": [{
+                    "id": "call_9", "type": "function",
+                    "function": { "name": "get_weather", "arguments": { "city": "Rome" } },
+                }] },
+            }],
+            "usage": { "prompt_tokens": 7, "completion_tokens": 2 },
+        })
+        .to_string();
+        let (base, captured, handle) = serve_captured(vec![http_response(&reply)]).await;
+        let client = ChatClient::new("mistral-conversations", &base, "test-key", None);
+        let parsed = client
+            .complete_with_tools(&sample_tools_request())
+            .await
+            .unwrap();
+        assert_eq!(parsed.tool_calls[0].arguments, json!({ "city": "Rome" }));
+        let requests = captured_text(&captured);
+        assert!(
+            requests[0].starts_with("POST /v1/chat/completions"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0].contains("\"arguments\":{\"city\":\"Paris\"}"),
+            "{}",
+            requests[0]
+        );
+        handle.await.unwrap();
+
+        let listing = json!({ "data": [
+            { "id": "m-vision", "capabilities": { "completion_chat": true, "function_calling": true, "vision": true } },
+            { "id": "m-text", "capabilities": { "completion_chat": true, "function_calling": true, "vision": false } },
+            { "id": "m-archived", "archived": true, "capabilities": { "completion_chat": true, "function_calling": true } },
+            { "id": "m-nofc", "capabilities": { "completion_chat": true, "function_calling": false } },
+        ] })
+        .to_string();
+        let (base, captured, handle) = serve_captured(vec![http_response(&listing)]).await;
+        let client = ChatClient::new(
+            "mistral-conversations",
+            &format!("{base}/v1"),
+            "test-key",
+            None,
+        );
+        let models = client.list_models(1.0).await.unwrap();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["m-vision", "m-text"]);
+        assert!(models[0].input_modalities.iter().any(|m| m == "image"));
+        assert!(!models[1].input_modalities.iter().any(|m| m == "image"));
+        let requests = captured_text(&captured);
+        assert!(requests[0].starts_with("GET /v1/models"), "{}", requests[0]);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bedrock_tools_call_over_stub() {
+        let reply = json!({
+            "stopReason": "tool_use",
+            "output": { "message": { "content": [
+                { "toolUse": { "toolUseId": "tu_1", "name": "get_weather", "input": { "city": "Rome" } } },
+            ] } },
+            "usage": { "inputTokens": 5, "outputTokens": 2 },
+        })
+        .to_string();
+        let (base, captured, handle) = serve_captured(vec![http_response(&reply)]).await;
+        let client = ChatClient::new("bedrock-converse-stream", &base, "test-key", None);
+        let parsed = client
+            .complete_with_tools(&sample_tools_request())
+            .await
+            .unwrap();
+        assert_eq!(parsed.tool_calls[0].id, "tu_1");
+        let requests = captured_text(&captured);
+        assert!(
+            requests[0].starts_with("POST /model/m1/converse"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0]
+                .to_lowercase()
+                .contains("authorization: bearer test-key"),
+            "{}",
+            requests[0]
+        );
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsupported_wire_apis_fail_closed_without_http() {
+        let (base, captured, handle) = serve_captured(vec![]).await;
+        for api in ["pi-messages", "openai-codex-responses", "openrouter-images"] {
+            let client = ChatClient::new(api, &base, "test-key", None);
+            let err = client
+                .complete(&CompletionRequest {
+                    system: "s".into(),
+                    prompt: "p".into(),
+                    model: "m".into(),
+                    schema: None,
+                    images: vec![],
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ProviderError::Decode { .. }),
+                "{api}: {err:?}"
+            );
+            let err = client.list_models(1.0).await.unwrap_err();
+            assert!(
+                matches!(err, ProviderError::Decode { .. }),
+                "{api}: {err:?}"
+            );
+        }
+        assert!(captured_text(&captured).is_empty());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn radius_catalog_pins_literal_base_and_filters() {
+        // The declared literal base must equal the override root;
+        // the stub builds its config from its own bound address.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let root = format!("http://{address}/v1");
+        let config = json!({
+            "baseUrl": root.clone(),
+            "models": [
+                { "id": "r-model", "name": "R Model", "reasoning": true,
+                  "input": ["text", "image"],
+                  "cost": { "input": 1.0, "output": 2.0, "cacheRead": 0.1, "cacheWrite": 0.2 },
+                  "contextWindow": 200000, "maxTokens": 8192 },
+                { "id": "r-image-model", "name": "Img", "reasoning": false,
+                  "input": ["text"], "contextWindow": 1000, "maxTokens": 100 },
+                { "id": "r-model", "name": "R Model v2", "reasoning": false,
+                  "input": ["text"], "contextWindow": 210000, "maxTokens": 9000 },
+            ],
+        });
+        let body = config.to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 8192];
+            let _ = socket.read(&mut buffer).await;
+            let _ = socket.write_all(&http_response(&body)).await;
+            let _ = socket.shutdown().await;
+        });
+        let models = radius_catalog("test-key", Some(&root)).await.unwrap();
+        assert_eq!(models.len(), 1, "{models:?}");
+        assert_eq!(models[0].name.as_deref(), Some("R Model v2"));
+        assert_eq!(models[0].context_window, Some(210_000));
+        server.await.unwrap();
+
+        // Moved gateway: declared base differs from the pinned root.
+        let moved = json!({ "baseUrl": "https://elsewhere.example/v1", "models": [] });
+        let (base4, _c4, handle4) = serve_captured(vec![http_response(&moved.to_string())]).await;
+        let err = radius_catalog("test-key", Some(&format!("{base4}/v1")))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::Decode { .. }), "{err:?}");
+        handle4.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn endpoint_list_failure_aggregation() {
+        let (base, _captured, handle) = serve_captured(vec![
+            http_response_status("500 Internal Server Error", "boom SECRETKEY123"),
+            http_response_status("404 Not Found", "missing"),
+        ])
+        .await;
+        let err = list_endpoint_models(&base, "SECRETKEY123")
+            .await
+            .unwrap_err();
+        assert_eq!(err.failures.len(), 2);
+        assert_eq!(err.failures[0].path, "/models");
+        assert_eq!(err.failures[0].status, 500);
+        assert!(!err.failures[0].detail.contains("SECRETKEY123"));
+        assert_eq!(err.failures[1].path, "/v1/models");
+        assert_eq!(err.failures[1].status, 404);
+        handle.await.unwrap();
+    }
+
+    fn discovered(id: &str, ctx: Option<u64>) -> DiscoveredModel {
+        DiscoveredModel {
+            id: id.to_string(),
+            name: None,
+            context_window: ctx,
+            max_tokens: None,
+            cost: None,
+            input_modalities: Vec::new(),
+            reasoning: false,
+        }
+    }
+
+    #[test]
+    fn ollama_show_parse_rules() {
+        let shown = parse_ollama_show(&json!({
+            "capabilities": ["completion", "tools", "vision", "thinking"],
+            "model_info": { "llama.context_length": 131072 },
+            "parameters": "num_ctx 32768\ntemperature 0.5",
+            "thinking": { "values": ["high"] },
+        }));
+        assert_eq!(shown.usable, Some(true));
+        assert!(shown.vision);
+        assert_eq!(shown.context_window, Some(32_768));
+        assert!(shown.reasoning);
+        let no_tools = parse_ollama_show(&json!({
+            "capabilities": ["completion"],
+            "model_info": {},
+            "parameters": "",
+        }));
+        assert_eq!(no_tools.usable, Some(false));
+        assert_eq!(no_tools.context_window, None);
+        let unknown = parse_ollama_show(&json!({ "model_info": {}, "parameters": "" }));
+        assert_eq!(unknown.usable, None);
+    }
+
+    #[tokio::test]
+    async fn endpoint_enrichment_ollama_and_lmstudio() {
+        let version = json!({ "version": "0.9.0" }).to_string();
+        let ps = json!({ "models": [
+            { "name": "ollama-model", "context_length": 16384 },
+        ] })
+        .to_string();
+        let studio = json!({ "models": [
+            { "key": "studio-model", "type": "vlm", "max_context_length": 32000,
+              "loaded_instances": [{ "config": { "context_length": 8192 } }],
+              "capabilities": { "vision": true, "trained_for_tool_use": true } },
+            { "key": "dropme", "type": "llm", "max_context_length": 32000,
+              "capabilities": { "vision": false, "trained_for_tool_use": false } },
+        ] })
+        .to_string();
+        let show = json!({
+            "capabilities": ["completion", "tools", "vision", "thinking"],
+            "model_info": { "llama.context_length": 131072 },
+            "parameters": "num_ctx 32768",
+            "thinking": { "values": ["high"] },
+        })
+        .to_string();
+        let (base, captured, handle) = serve_captured(vec![
+            http_response(&version),
+            http_response(&ps),
+            http_response(&studio),
+            http_response(&show),
+        ])
+        .await;
+        let listed = vec![
+            discovered("ollama-model", Some(999_999)),
+            discovered("studio-model", None),
+            discovered("dropme", None),
+        ];
+        let enriched = enrich_endpoint_models(&base, "", listed, false, None).await;
+        let ids: Vec<&str> = enriched.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["ollama-model", "studio-model"]);
+        let ollama = &enriched[0];
+        // min(show 32768, loaded ps 16384) wins over listed 999999.
+        assert_eq!(ollama.context_window, Some(16_384));
+        assert_eq!(ollama.max_tokens, Some(8_192));
+        assert!(ollama.input_modalities.iter().any(|m| m == "image"));
+        assert!(ollama.reasoning);
+        let studio_model = &enriched[1];
+        // Loaded LM Studio context wins over max_context_length.
+        assert_eq!(studio_model.context_window, Some(8_192));
+        assert_eq!(studio_model.max_tokens, Some(4_096));
+        assert!(studio_model.input_modalities.iter().any(|m| m == "image"));
+        let requests = captured_text(&captured);
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        assert!(requests[0].contains("/api/version"), "{}", requests[0]);
+        assert!(requests[1].contains("/api/ps"), "{}", requests[1]);
+        assert!(requests[2].contains("/api/v1/models"), "{}", requests[2]);
+        assert!(requests[3].contains("/api/show"), "{}", requests[3]);
+        assert!(
+            requests[3].contains("\"model\":\"ollama-model\""),
+            "{}",
+            requests[3]
+        );
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bifrost_index_tiers_and_enrichment() {
+        let sheet = json!({
+            "openai/gpt-x": {
+                "provider": "openai", "mode": "chat",
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015,
+                "input_cost_per_token_above_100k_tokens": 0.000006,
+                "supports_vision": true,
+            },
+        });
+        let index = parse_bifrost_price_index(&sheet);
+        let price = bifrost_price_for(&index, "openai/gpt-x").unwrap();
+        assert!(
+            (price.cost.input - 3.0).abs() < 1e-9,
+            "{}",
+            price.cost.input
+        );
+        assert_eq!(price.tiers.len(), 1);
+        assert_eq!(price.tiers[0].0, 100_000);
+        assert!(
+            (price.tiers[0].1.input - 6.0).abs() < 1e-9,
+            "{}",
+            price.tiers[0].1.input
+        );
+
+        let (datasheet_base, _c, handle) =
+            serve_captured(vec![http_response(&sheet.to_string())]).await;
+        let enriched = enrich_endpoint_models(
+            "http://127.0.0.1:1",
+            "",
+            vec![discovered("openai/gpt-x", Some(200_000))],
+            true,
+            Some(&datasheet_base),
+        )
+        .await;
+        assert_eq!(enriched.len(), 1);
+        assert!((enriched[0].cost.as_ref().unwrap().input - 3.0).abs() < 1e-9);
+        assert!(enriched[0].input_modalities.iter().any(|m| m == "image"));
+        assert_eq!(enriched[0].max_tokens, Some(32_768));
+        handle.await.unwrap();
     }
 }

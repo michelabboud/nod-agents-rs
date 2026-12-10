@@ -526,9 +526,13 @@ impl WhatsAppConfig {
             _ => WhatsAppMode::Cloud,
         };
         if mode == WhatsAppMode::Linked {
-            // Linked-device (Baileys) is a retained Node sidecar;
-            // this build has no sidecar process. Fail closed:
-            // no transport, settings surface pairing_unavailable.
+            // GAP-2 A1 (G10): linked-device lands via
+            // `whatsapp-rust` 0.8.0 in staged W1–W3 behind the
+            // storage spike gate (see the classification block on
+            // `LinkedWhatsAppTransport`). Until W1 lands this
+            // build has no linked transport: fail closed with no
+            // config, settings surface pairing_unavailable, and
+            // Cloud is never shadowed.
             return Ok(None);
         }
         let policy = env.get("WHATSAPP_POLICY_CONFIRMED").map(String::as_str) == Some("true");
@@ -1505,19 +1509,34 @@ impl MessagingTransport for WhatsAppCloudTransport {
     }
 }
 
-// ---- Linked-WhatsApp sidecar boundary -------------------------------------------------
+// ---- Linked-WhatsApp (GAP-2 A1, G10) classification -------------------------------
 //
-// SIDECAR BOUNDARY: upstream linked-device transport is a Node
-// Baileys (Signal protocol) process (`chat-sdk/whatsapp.ts`) with
-// vault-sealed session slots (`channel_sessions`), QR pairing,
-// and 1000-deep queues. There is no Rust Signal client in this
-// workspace and Part A does not invent one. The Rust seam is the
-// `MessagingTransport` trait above: a future sidecar adapter
-// spawns the Baileys worker behind it (poll/onInput intake, no
-// webhook). Until then this stub fails closed on every operation
-// and `rebuild_transports` never includes it, so Cloud WhatsApp
-// is never shadowed by a dead transport (upstream `findLast`
-// supersession applies only once a live sidecar exists).
+// Upstream linked-device transport is in-process Baileys
+// (`makeWASocket` in `chat-sdk/whatsapp.ts`) with vault-sealed
+// session slots (`channel_sessions`), QR pairing, and 1000-deep
+// queues. GAP-2 verdict (crates.io verified 2026-12-10):
+// IMPLEMENT in-process via `whatsapp-rust` 0.8.0 (MIT, QR +
+// pairing-code, E2E send/receive, media up/download, LID APIs)
+// behind a nod-providers `whatsapp_linked` module, in staged
+// slices W1 (storage-over-vault-slots spike gate + QR/status +
+// `ChannelLinkHooks` impl), W2 (text path), W3 (media); the
+// Node-sidecar shape is the named fallback if the W1 spike
+// fails. REJECTED: hand-rolled Noise+Signal (10⁴–10⁵ lines of
+// multi-device parity), `wa-rs` 0.2.0 (single-version fork, no
+// release cadence).
+//
+// This slice does NOT land W1: adding the dependency (with its
+// MSRV ≥1.95 bump), running the storage-trait-vs-vault-slot
+// spike, and wiring `ChannelLinkHooks` in composition are
+// outside this change's file/tooling boundary (no-cargo slice),
+// so the transport stays fail-closed by design rather than
+// faked. Invariants preserved until W1 lands: every operation
+// fails `PairingUnavailable`, `rebuild_transports` never
+// includes it (Cloud WhatsApp is never shadowed by a dead
+// transport), and `WhatsAppConfig::from_environment` returns
+// no linked config. Audit classification: G10 remains GAP with
+// a verified implementation path (see `docs/parity-audit.md`
+// Baileys note); W1 is the trigger slice.
 
 pub struct LinkedWhatsAppTransport;
 
@@ -1528,7 +1547,7 @@ impl LinkedWhatsAppTransport {
 
     fn unavailable() -> TransportError {
         TransportError::PairingUnavailable(
-            "the linked WhatsApp sidecar is not running in this build",
+            "linked WhatsApp is unavailable in this build (whatsapp-rust W1 storage spike pending)",
         )
     }
 }

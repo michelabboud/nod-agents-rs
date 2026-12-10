@@ -9,8 +9,13 @@ services could serve pinned to upstream source. A second, gap-closure
 batch 1 (server + tools, at VERSION 1.35.1) then landed the remaining
 server GAP routes and the implementable tool dispatches; its integration
 pass is recorded below and the server/tools classifications are
-re-verdicted. Providers and desktop sections are unchanged except the
-counts table. This document synthesizes the four audits, records the
+re-verdicted. Gap-closure batch 2 (providers, uncommitted at VERSION
+1.35.2) then landed the provider-layer transports for the LLM rows and
+the speech prepare/status wiring; its integration pass is recorded
+below and the providers classifications are re-verdicted (one row
+closed, the LLM rows narrowed to their server-wiring remainders).
+Desktop sections are unchanged except the counts table. This document
+synthesizes the four audits, records the
 fixes, and gives the final classification of every audited upstream
 surface.
 
@@ -33,7 +38,7 @@ surface.
   (inferred from the upstream test oracle).
 - **GAP** — no production route, dispatch, or provider path. Every GAP is
   listed exactly in the final table. The GAP count is not zero, so the
-  version stays at 1.35.1 (see "VERSION decision").
+  version stays at 1.35.2 (see "VERSION decision").
 
 ## Counts after the fix pass
 
@@ -45,9 +50,9 @@ each area with a cross-reference, so row totals exceed distinct surfaces.
 |---|---|---|---|---|---|---|
 | Server HTTP API | 165 | 1 | 0 | 0 | 0 | 166 |
 | Agent tools + runtime | 17 | 1 | 4 | 5 | 3 | 30 |
-| Providers / channels / speech | 40 | 4 | 1 | 2 | 19 | 66 |
+| Providers / channels / speech | 41 | 4 | 1 | 2 | 18 | 66 |
 | Desktop / web / packaging / evals | 7 | 5 | 3 | 0 | 22 | 37 |
-| **Total rows** | **229** | **11** | **8** | **7** | **44** | **299** |
+| **Total rows** | **230** | **11** | **8** | **7** | **43** | **299** |
 
 Batch 1 moved server GAP 13 → 0 and tools GAP 10 → 3 (unit basis
 unchanged from the fix-pass counts): `share_file`, `create_audio`, and
@@ -57,6 +62,11 @@ DONE, `computer` was reclassified SEAM-EXTERNAL, and
 SEAM-UNPINNED (see the batch-1 notes below). The remaining tools GAP
 units are `flights` (provider), `read_source` (reader + proactivity
 binding), and `proactive_issue` (proactivity binding).
+
+Batch 2 moved providers GAP 19 → 18: the local-speech prepare/status
+wiring closed to DONE, and the LLM provider transports landed at the
+provider layer (their server catalog/wiring remainders stay GAP, see
+the batch-2 notes below).
 
 Original audit counts before fixes: server DONE 131 / SEAM 1 / GAP 34;
 tools DONE 12 / SEAM 7 / GAP 11; providers DONE 40 / SEAM 3 / GAP 23;
@@ -220,6 +230,122 @@ Batch-1 integration gates (pinned toolchain, bare `cargo`):
 - `cargo build --release -p nod-server` — built (41,598,416-byte
   binary).
 
+## Batch-2 gap closure (providers, at 1.35.2, uncommitted)
+
+Provider-layer work landed in `crates/nod-providers/src/**` (zero new
+dependencies) plus the speech server wiring in
+`crates/nod-server/src/speech.rs` and the sidecar scaffold under
+`crates/nod-server/sidecars/local-speech/`. The LLM server wiring
+(`nod-server/src/models.rs` catalog arms, `thread.rs`
+`resolve_chat_access` / agent factory) was intentionally untouched in
+the dev slices, so those rows narrow to a named wiring remainder
+instead of closing — the same basis on which batch 1 left `flights`
+a GAP after its dispatch landed.
+
+- G1 long-tail — provider table landed: `long_tail_wire`
+  (`llm.rs:2044`) covers 13 of the 16 providers with verified
+  non-empty bases (ant-ling `https://api.ant-ling.com/v1` per upstream
+  `model-catalog.ts:118`; kimi-coding and zai-coding-cn resolved to
+  their renamed models.dev ids/tuples; radius carries its real base).
+  The three `qwen-token-plan*` tuples stay deliberately absent
+  (unverified without the Pi 1.7.0 dist; fail-closed empty base
+  preserved) — SEAM-UNPINNED remainder. Server `provider_wire`
+  (`models.rs:1973`) still stamps `""` for the long tail and never
+  calls the table: still GAP (wiring remainder).
+- G2 Bedrock — `bedrock_catalog` (Bearer foundation-models +
+  paginated inference-profiles, local-id intersection) and the
+  Converse inference arms landed in `llm.rs` with stub tests
+  (pagination, 403 redaction, bad-region makes no requests). Server
+  `acquire_catalog` still answers 503 (`models.rs:2380`): still GAP
+  (wiring remainder).
+- G3 Vertex — `vertex_catalog` countTokens probe (full status
+  matrix) and the publishers-path inference arm landed. Server arm
+  still 503: still GAP (wiring remainder).
+- G4 endpoint enrichment — `enrich_endpoint_models` plus the
+  Ollama (`/api/ps` + batched `/api/show` tools-drop/num_ctx),
+  LM Studio (loaded-instance context), and Bifrost datasheet-price
+  parsers landed in `llm.rs`. Server `endpoint_catalog`
+  (`models.rs:2758`) does not call them: still GAP (wiring
+  remainder).
+- G5 Pi-only wires — mistral-conversations (native body/list with
+  vision) and azure-openai-responses (`/responses?api-version=v1`,
+  `api-key` header, deployment-as-model) arms landed in
+  `ChatClient`; server still stamps openai-completions for both
+  (`models.rs:2041`, `models.rs:2466`): GAP (wiring remainder).
+  `openai-codex-responses` and `pi-messages` (incl. radius
+  inference; radius *catalog* fetch landed) stay fail-closed seams
+  in `unsupported_wire_api` (`llm.rs:1998`) pending the Pi-dist pin:
+  SEAM-UNPINNED sub-remainders. `openrouter-images` is unreachable
+  from chat (image/specialist models filtered upstream) and needs
+  no transport.
+- G6 Claude relay — `claude_relay.rs` (stabilize/rewrite ports,
+  loopback relay, turn slot) plus `ClaudeRelayAgent`
+  (`agent.rs:433`) landed; the fake-Claude round-trip test passes.
+  Server `resolve_chat_access` (`thread.rs:3162`) has no `claude_cli`
+  branch and the factory builds only `ChatClientAgent`
+  (`thread.rs:126`): still GAP (wiring remainder).
+- G7 Claude picker — `claude_picker_models` +
+  `filter_claude_picker_models` landed in `model_oauth.rs` with
+  fake-CLI tests. Server `oauth_update_catalog` (`models.rs:4242`)
+  still uses unfiltered `models_dev_only`: still GAP (wiring
+  remainder).
+- G11 local-speech prepare/status — CLOSED to DONE. The persistent
+  sidecar manager, `LocalSpeechControls` trait, and the
+  `prepare_handler` rewrite (`speech.rs:1074`) are wired through
+  `SpeechService` (`build_service_with_local`, `speech.rs:1895`;
+  composition in `main.rs:849` unchanged), including the B3
+  `transcriptionFormat` rule (D-inputfmt-1 reversed) and the saved
+  `local:`-voice local forcing. Two documented divergences: the
+  controls trait lives in `nod-providers` (re-exported at
+  `speech.rs:56`), not `nod-ports` as the plan pinned; the
+  absent-binary cloud-chain divergence (D-localvoice-1) stays.
+- B1 sidecar — protocol-complete scaffold shipped
+  (`sidecars/local-speech/nod-local-speech.mjs`): JSON-lines framing,
+  bounded single-job queue, cache-marker probing; every job fails
+  closed because the ONNX inference worker is not vendored yet
+  (vendoring steps pinned in the sidecar `README.md`). Kokoro/
+  Whisper stay SEAM-EXTERNAL with the vendoring remainder named.
+- G10 WhatsApp Linked-device — classification landed only
+  (`whatsapp.rs` header, `channel_transports.rs` G10 block):
+  IMPLEMENT via `whatsapp-rust` 0.8.0 in staged W1–W3 behind the
+  vault-slot storage spike; hand-rolled Noise+Signal and `wa-rs`
+  rejected on evidence. No W1 code: stays SEAM-EXTERNAL on the
+  existing Baileys basis with the W-plan as the trigger slice.
+- G12 native-audio input — not landed beyond the sidecar `decode`
+  protocol stub: no `input_audio` part in `llm.rs`, no ports audio
+  type, no retention projection. Still GAP.
+- G15 decisions provider — untouched (`decisions: None`,
+  `main.rs:149`); still GAP. It also gates the
+  `automatic_speech_voice` review (C3 CLASSIFY-DEFER stands).
+- G23 nodFetch attribution — deliberate omission stands
+  (SEAM-DESIGN; exact Pi identity headers unpinned in this tree,
+  none invented).
+
+Integration gates (this pass, pinned toolchain, bare `cargo`):
+
+- `cargo fmt --all` — applied; changed files are format-clean.
+- `cargo check --workspace` — clean after fixing 5 compile errors
+  in the new provider code (async closure in `speech.rs`, moved
+  `Response` in `claude_relay.rs`, `&mut` text fold, `ModelCost`
+  `PartialEq`).
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+  after mechanical fixes in the touched files (collapsible
+  if/match, redundant closure, `to_string` in format args, type
+  alias for the shared native-error capture, needless borrows,
+  `manual_unwrap_or_default`, unused test imports, one doc-lazy
+  continuation, one test `expect` on a non-`Debug` error). The
+  pre-existing manifest `missing [lints] inheritance` notices
+  remain.
+- `cargo test --workspace` — 773 passed, 0 failed, 106 ignored.
+  One dev-test defect fixed en route: the mistral stub test
+  asserted the reply's city (`Rome`) in the request history
+  instead of the history's (`Paris`, `llm.rs:3851`).
+- `TEST_DATABASE_URL=postgresql://nod:nod-local@127.0.0.1:54329/nod
+  cargo test -p nod-server --test phase4_runtime -- --ignored` —
+  69 passed, 0 failed, first run (no solo rerun was needed).
+- `cargo build --release -p nod-server` — built (41,786,472-byte
+  binary).
+
 ## Area findings (summary)
 
 ### Server HTTP API (166 endpoints, DONE 165 / SEAM-EXTERNAL 1 / GAP 0)
@@ -272,7 +398,7 @@ are GAP sub-items); token streaming is SEAM-DESIGN (non-streaming
 provider by design); the compaction budget formulas are DONE and its
 trigger predicate is SEAM-UNPINNED (inferred, pinned by test).
 
-### Providers, channels, integrations, speech (66 surfaces, DONE 40 / SEAM-EXTERNAL 4 / SEAM-DESIGN 1 / SEAM-UNPINNED 2 / GAP 19)
+### Providers, channels, integrations, speech (66 surfaces, DONE 41 / SEAM-EXTERNAL 4 / SEAM-DESIGN 1 / SEAM-UNPINNED 2 / GAP 18)
 
 DONE includes the core LLM catalog and four wire APIs, OpenAI/OpenRouter
 OAuth and Anthropic CLI auth, MCP streamable-HTTP and legacy-SSE
@@ -354,7 +480,7 @@ session/checkpoint semantics (semantics, not Pi file format).
 
 ### Providers, channels, integrations, speech
 
-DONE (40): core LLM catalog/connect/inference; endpoint core catalog;
+DONE (41): core LLM catalog/connect/inference; endpoint core catalog;
 OpenAI ChatGPT and OpenRouter OAuth; Anthropic subscription auth via
 Claude CLI; openai-completions/responses, anthropic-messages, and
 google-generative-ai wire APIs; MCP streamable-HTTP and legacy-SSE
@@ -367,28 +493,28 @@ settings routes; environment, macOS Keychain, and filesystem key
 stores; vault crypto and sealed store; container-browser bridge
 client; Docker workspace execution; n8n feedback, traces, and
 onboarding-email delivery; PostHog analytics; link preview; raster
-image validation; model/speech error text.
+image validation; model/speech error text; local-speech prepare/status
+wiring (batch 2, incl. `transcriptionFormat`).
 
 | Surface | Class |
 |---|---|
 | agent-browser binary + daemon (upstream spawns native binary) | SEAM-EXTERNAL |
-| Kokoro local TTS (upstream forked ONNX worker; Rust sidecar contract, no shipped binary) | SEAM-EXTERNAL |
-| Whisper local STT (same worker/sidecar) | SEAM-EXTERNAL |
+| Kokoro local TTS (upstream forked ONNX worker; batch-2 ships a protocol-complete fail-closed sidecar scaffold, ONNX worker not vendored yet) | SEAM-EXTERNAL |
+| Whisper local STT (same worker/sidecar scaffold; vendoring pending) | SEAM-EXTERNAL |
 | WhatsApp Linked-device / Baileys (see note below) | SEAM-EXTERNAL |
 | nodFetch attribution headers (deliberate omission) | SEAM-DESIGN |
 | web search, pi-web-access (pin 2; same surface as tools row) | SEAM-UNPINNED |
 | browser_run snippet bridge (trust pin; same surface as tools row) | SEAM-UNPINNED |
-| LLM long-tail providers x16 (models.dev definitions, empty baseUrl) | GAP |
-| Amazon Bedrock catalog/inference (503) | GAP |
-| Google Vertex catalog/inference (503) | GAP |
-| Endpoint enrichment: Ollama/LM Studio probes, Bifrost price feed | GAP |
-| Pi-only wire APIs (mistral-conversations native, codex-responses, pi-messages, openrouter-images) | GAP |
-| Claude CLI inference relay | GAP |
-| Claude picker models | GAP |
+| LLM long-tail providers x16 (batch 2: provider table for 13/16 in `llm.rs:2044`; server `provider_wire` still stamps empty base, qwen-token-planx3 SEAM-UNPINNED) | GAP |
+| Amazon Bedrock catalog/inference (batch 2: catalog + Converse arms in `llm.rs`; server arm still 503) | GAP |
+| Google Vertex catalog/inference (batch 2: probe + publishers arm in `llm.rs`; server arm still 503) | GAP |
+| Endpoint enrichment: Ollama/LM Studio probes, Bifrost price feed (batch 2: `enrich_endpoint_models` in `llm.rs`; server `endpoint_catalog` unwired) | GAP |
+| Pi-only wire APIs (batch 2: mistral/azure arms in `ChatClient`, server still stamps openai-completions; codex-responses/pi-messages fail-closed SEAM-UNPINNED sub-remainders; openrouter-images unreachable from chat) | GAP |
+| Claude CLI inference relay (batch 2: `claude_relay.rs` + `ClaudeRelayAgent`; server has no `claude_cli` resolve branch) | GAP |
+| Claude picker models (batch 2: picker + filter in `model_oauth.rs`; server catalog still unfiltered) | GAP |
 | Discovered SEARCH_TOOLS catalog half (`discovered: []`) | GAP |
 | Bundled app catalog loader + bundled MCP apps | GAP |
-| Local speech prepare/status route wiring (prepare never reaches sidecar) | GAP |
-| Native-audio normalization + model audio input | GAP |
+| Native-audio normalization + model audio input (batch 2: sidecar `decode` protocol stub only; no `input_audio` part, no retention projection) | GAP |
 | Browser/workspace container images + compose services | GAP |
 | Google Flights provider (same surface as flights tool row) | GAP |
 | Decisions provider client (OpenAI/OpenRouter/Typesafe; wired None) | GAP |
@@ -403,7 +529,10 @@ imports Baileys in-process (`makeWASocket` in the server process) while
 Rust ships a fail-closed placeholder. This document follows the brief's
 classification scheme, which names the Baileys linked sidecar under
 SEAM-EXTERNAL; the underlying Rust state (no working linked transport)
-is unchanged either way and still needs a real implementation.
+is unchanged either way and still needs a real implementation. Batch 2
+pinned the implementation path (see the batch-2 notes): in-process via
+`whatsapp-rust` 0.8.0 in staged W1–W3 behind the vault-slot storage
+spike, Node sidecar as fallback; no W1 code landed.
 
 ### Desktop, web, packaging, evals
 
@@ -447,11 +576,36 @@ JSON 404 + traversal containment (W4); app+Postgres self-host stack
 
 ## VERSION decision
 
-GAP count after batch 1 is **44 rows** (0 server + 3 tool + 19
+GAP count after batch 2 is **43 rows** (0 server + 3 tool + 18
 provider + 22 desktop/packaging/evals, with a few surfaces counted in
 two areas), so it is not zero. **No version bump**: `VERSION` stays at
-**1.35.1** and the README Status paragraph is unchanged. Batch 1 did
-not close every row it touched. The exact batch-1 remainders are:
+**1.35.2** and the README Status paragraph is unchanged. Batch 2 did
+not close every row it touched. The exact batch-2 remainders are:
+
+- G1 long-tail — server `provider_wire` wiring (`models.rs:1973`
+  still stamps empty base; `long_tail_wire` uncalled server-side);
+  `qwen-token-plan*`x3 SEAM-UNPINNED (Pi-dist tuples unverified).
+- G2 Bedrock / G3 Vertex — server catalog arms still 503
+  (`models.rs:2380`); provider helpers ready in `llm.rs`.
+- G4 endpoint enrichment — server `endpoint_catalog`
+  (`models.rs:2758`) unwired to `enrich_endpoint_models`.
+- G5 mistral/azure — server still stamps openai-completions
+  (`models.rs:2041`, `models.rs:2466`); codex-responses and
+  pi-messages SEAM-UNPINNED sub-remainders (`llm.rs:1998`).
+- G6 Claude relay — server `claude_cli` branch missing
+  (`thread.rs:3162`, factory `thread.rs:126`).
+- G7 Claude picker — server catalog filter missing
+  (`models.rs:4242` still unfiltered).
+- G12 native-audio input — no `input_audio` part, ports type, or
+  retention projection (sidecar `decode` stub only).
+- G15 decisions provider — untouched (`decisions: None`,
+  `main.rs:149`); also gates `automatic_speech_voice` (C3 defer).
+- SEAM-EXTERNAL remainders (already classified, no bump credit):
+  G10 WhatsApp W1 storage spike + `whatsapp-rust` wiring pending;
+  Kokoro/Whisper ONNX worker vendoring pending behind the shipped
+  fail-closed scaffold.
+
+The batch-1 remainders are:
 
 - `flights` — dispatch and offer store landed
   (`thread.rs:11412`), but the Google Flights provider does not exist

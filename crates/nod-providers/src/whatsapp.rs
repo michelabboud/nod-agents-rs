@@ -7,9 +7,17 @@
 //! payloads. Inbound handling is text-and-reactions only, as
 //! upstream: other message types parse-fail and are dropped.
 //! The linked-device (Baileys) transport in
-//! `providers/chat-sdk/whatsapp.ts` is a retained sidecar and is
-//! not ported here. Thread ids are internal to the port
-//! (`whatsapp:{from}`).
+//! `providers/chat-sdk/whatsapp.ts` is not ported here.
+//! GAP-2 A1 (G10) verdict: implement it in-process via
+//! `whatsapp-rust` 0.8.0 behind a future
+//! `nod_providers::whatsapp_linked` module (staged W1 storage
+//! spike over the vault-sealed channel-session slots, W2 text,
+//! W3 media; Node sidecar is the named fallback). Until W1
+//! lands, the server's `LinkedWhatsAppTransport` stays
+//! fail-closed (`PairingUnavailable`) and linked mode yields
+//! no transport config — this module remains Cloud-only by
+//! design, never a stub that pretends to link. Thread ids are
+//! internal to the port (`whatsapp:{from}`).
 
 use std::time::Duration;
 

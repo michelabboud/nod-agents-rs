@@ -422,6 +422,75 @@ impl Agent for ChatClientAgent {
     }
 }
 
+/// `Agent` bound to the Claude CLI relay (plan G6): for
+/// `claude_cli` (subscription) selections there is no HTTP wire
+/// API — the anthropic-messages body is driven through a spawned
+/// `claude -p` by `claude_relay_complete`, and the reassembled
+/// anthropic message maps back through the same parsers as the
+/// direct anthropic-messages path. Binding seam: the server's
+/// chat-access resolution constructs this agent for `claude_cli`
+/// definitions instead of returning no agent.
+pub struct ClaudeRelayAgent {
+    model: String,
+    options: crate::claude_relay::ClaudeRelayOptions,
+}
+
+impl ClaudeRelayAgent {
+    pub fn new(model: String, options: crate::claude_relay::ClaudeRelayOptions) -> Self {
+        Self { model, options }
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+}
+
+#[async_trait]
+impl Agent for ClaudeRelayAgent {
+    async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+        if request.cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        let tools_step = step_needs_tools(&request);
+        let body = if tools_step {
+            let completion = build_chat_completion_request(&request, &self.model);
+            crate::llm::anthropic_tools_body(&completion)
+        } else {
+            let completion = build_completion_request(&request, &self.model);
+            json!({
+                "model": completion.model,
+                "max_tokens": 16384,
+                "system": completion.system,
+                "messages": [{ "role": "user", "content": completion.prompt }],
+            })
+        };
+        let result =
+            crate::claude_relay::claude_relay_complete(&body, &request.cancel, &self.options).await;
+        match result {
+            Ok(message) => {
+                let response = crate::llm::parse_anthropic_tools_response(&message);
+                if tools_step {
+                    Ok(outcome_from_chat_response(response))
+                } else {
+                    Ok(AgentOutcome::succeeded(
+                        response.text,
+                        Some(usage_of(&response.usage)),
+                    ))
+                }
+            }
+            Err(error) => {
+                if request.cancel.is_cancelled() {
+                    Err(AgentError::Cancelled)
+                } else if tools_step {
+                    Err(agent_error_for_tools(error))
+                } else {
+                    Err(agent_error_for(error))
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
