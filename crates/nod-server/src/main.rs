@@ -207,6 +207,39 @@ async fn run() -> anyhow::Result<()> {
                 nod_providers::PublicLinkPreview::new(None, None),
             )),
         ));
+        // Feedback service (Phase 3e): n8n delivery provider over
+        // the submission lifecycle. The technical context comes
+        // from the environment (its git probe runs in the process
+        // cwd, as upstream's feedbackContext does); the report's
+        // provider/model snapshot is captured at startup — live
+        // getters land with the Phase 4 runtime wiring.
+        let feedback_delivery = nod_server::feedback::create_feedback_delivery(&env_get)
+            .map_err(anyhow::Error::msg)
+            .context("create feedback delivery")?;
+        let feedback_cwd = std::env::current_dir().unwrap_or_else(|_| config.data_root.clone());
+        let feedback_context =
+            nod_server::feedback::feedback_context_from_env(&env_get, &feedback_cwd).await;
+        let feedback_model = state
+            .models
+            .as_ref()
+            .and_then(|models| models.light_selection_now())
+            .map(|selection| selection.model_id);
+        let feedback_service = std::sync::Arc::new(
+            nod_server::feedback::FeedbackService::new(
+                pool.clone(),
+                config.owner_id.clone(),
+                feedback_delivery,
+                feedback_context,
+            )
+            .with_analytics(analytics_service.clone())
+            .with_runtime(None, feedback_model, Some("selected".to_string()))
+            .with_data_root(config.data_root.clone()),
+        );
+        feedback_service
+            .initialize()
+            .await
+            .context("initialize feedback")?;
+        state.feedback = Some(feedback_service);
         nod_server::analytics::sync_from_settings(
             &analytics_service,
             state.traces.as_deref(),

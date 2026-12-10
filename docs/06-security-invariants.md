@@ -117,6 +117,20 @@ it. A phase that cannot hold an invariant does not ship.
   serving. The head scanner is a small tokenizer rather than a
   full HTML5 parser; well-formed heads behave identically.
 
+- Feedback (Phase 3e): submissions are content-hashed, so a
+  resubmitted id carrying different content conflicts (409) instead
+  of overwriting the original; delivery envelopes carry the payload
+  hash the n8n intake verifies. Attachments are magic-byte
+  validated against their declared MIME type and size-capped
+  (2 MB each, 4 MB total, 7 MB per request). Diagnostic reports are
+  built from bounded, redacted collectors (24 h window, per-section
+  row caps, 512 KiB report cap, aliased ids). Redaction composes the
+  payload secret redactor with the personal-data detectors in place
+  of the upstream field-aware span redactor — a documented
+  divergence. The report's provider/model snapshot is captured at
+  startup (live getters land with the Phase 4 runtime), and the
+  in-memory diagnostic log has no file persistence yet.
+
 ## Known limits (unchanged by migration)
 
 The server and browser provider can read secret values (no hardware

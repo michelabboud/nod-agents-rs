@@ -17,6 +17,7 @@ pub mod cron;
 pub mod curator;
 pub mod db;
 pub mod events;
+pub mod feedback;
 pub mod history;
 pub mod jobs;
 pub mod learned_skills;
@@ -99,6 +100,7 @@ pub struct AppState {
     pub analytics: Option<Arc<analytics::AnalyticsService>>,
     pub traces: Option<Arc<traces::ModelTraces>>,
     pub link_previews: Option<Arc<link_previews::CachedIcons>>,
+    pub feedback: Option<Arc<feedback::FeedbackService>>,
 }
 
 impl AppState {
@@ -129,6 +131,7 @@ impl AppState {
             analytics: None,
             traces: None,
             link_previews: None,
+            feedback: None,
         }
     }
 
@@ -804,6 +807,7 @@ pub fn router(state: AppState) -> Router {
         .merge(payments::routes())
         .merge(memory::routes())
         .merge(learned_skills::routes())
+        .merge(feedback::routes())
         .merge(
             Router::new()
                 .route(
