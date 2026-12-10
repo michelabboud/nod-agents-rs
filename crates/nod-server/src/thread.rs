@@ -18,8 +18,9 @@
 //! with `AGENT_UNAVAILABLE_TEXT` — visible to the owner, never a
 //! silent fake success.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nod_ports::{Agent, HistoryMessage, ModelFailureKind};
 use nod_runtime::executor::{
@@ -27,7 +28,8 @@ use nod_runtime::executor::{
 };
 use nod_runtime::registry::TurnRegistry;
 use serde::Serialize;
-use sqlx::{PgPool, Postgres, Transaction};
+use serde_json::Value;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use thiserror::Error;
 use time::OffsetDateTime;
 use tokio::sync::Notify;
@@ -35,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::events::EventBus;
+use crate::tasks::{CancelScope, CancelledTask, CancelledTurns, EnqueueOptions, TurnRef};
 
 pub use nod_runtime::TurnFence;
 
@@ -136,6 +139,50 @@ pub enum IntakeError {
     Db(#[from] sqlx::Error),
 }
 
+impl From<IntakeError> for crate::schedules::ServiceError {
+    fn from(error: IntakeError) -> Self {
+        match error {
+            IntakeError::Conflict(message) => crate::schedules::ServiceError::conflict(&message),
+            IntakeError::BadRequest(message) => {
+                crate::schedules::ServiceError::bad_request(&message)
+            }
+            IntakeError::Db(error) => crate::schedules::ServiceError::db(error),
+        }
+    }
+}
+
+/// Upstream `validateSource` (thread.ts:732-737): a source id must be
+/// non-blank and at most 500 characters; a channel must match
+/// `^[a-z][a-z0-9:_-]{0,79}$`.
+pub fn validate_source(source_id: Option<&str>, channel: Option<&str>) -> Result<(), IntakeError> {
+    if let Some(source) = source_id
+        && (source.trim().is_empty() || source.chars().count() > 500)
+    {
+        return Err(IntakeError::BadRequest(
+            "Invalid turn source identity.".to_string(),
+        ));
+    }
+    if let Some(channel) = channel
+        && !valid_channel(channel)
+    {
+        return Err(IntakeError::BadRequest(
+            "Invalid conversation channel.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn valid_channel(channel: &str) -> bool {
+    let mut chars = channel.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() => {}
+        _ => return false,
+    }
+    channel.len() <= 80
+        && chars
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, ':' | '_' | '-'))
+}
+
 /// Row shape for `load_turn_context`'s turn re-read:
 /// `(thread_id, session_id, message_id, prompt, retry_count, status, fence_token)`.
 type TurnContextRow = (Uuid, Uuid, Option<Uuid>, String, i32, String, i32);
@@ -153,6 +200,11 @@ pub struct SubmitOutcome {
     pub message_id: Uuid,
     pub turn_id: Uuid,
     pub thread_id: Uuid,
+    /// True only when this call inserted the turn/message in its
+    /// transaction; idempotent replays return the prior ids with
+    /// `inserted == false` (upstream `onAccepted` gating,
+    /// thread.ts:1146).
+    pub inserted: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -167,30 +219,36 @@ pub struct MessageView {
     pub created_at: String,
 }
 
-pub(crate) async fn lock_thread(
-    tx: &mut Transaction<'_, Postgres>,
-    owner_id: &str,
-) -> Result<(), sqlx::Error> {
+async fn lock_thread_on_conn(conn: &mut PgConnection, owner_id: &str) -> Result<(), sqlx::Error> {
     let key = format!("thread:{owner_id}");
     sqlx::query("INSERT INTO nod_locks(key) VALUES($1) ON CONFLICT DO NOTHING")
         .bind(&key)
-        .execute(tx.as_mut())
+        .execute(&mut *conn)
         .await?;
     sqlx::query("SELECT key FROM nod_locks WHERE key = $1 FOR UPDATE")
         .bind(&key)
-        .execute(tx.as_mut())
+        .execute(&mut *conn)
         .await?;
     Ok(())
 }
 
-pub(crate) async fn active_thread_tx(
+pub(crate) async fn lock_thread(
     tx: &mut Transaction<'_, Postgres>,
+    owner_id: &str,
+) -> Result<(), sqlx::Error> {
+    lock_thread_on_conn(tx.as_mut(), owner_id).await
+}
+
+/// Resolve (creating when absent) the owner's active thread on a
+/// caller-owned connection/transaction (upstream `activeThread`).
+pub(crate) async fn active_thread_on_conn(
+    conn: &mut PgConnection,
     owner_id: &str,
 ) -> Result<Uuid, sqlx::Error> {
     let existing: Option<(Uuid,)> =
         sqlx::query_as("SELECT id FROM threads WHERE owner_id = $1 AND archived_at IS NULL")
             .bind(owner_id)
-            .fetch_optional(tx.as_mut())
+            .fetch_optional(&mut *conn)
             .await?;
     if let Some((id,)) = existing {
         return Ok(id);
@@ -202,14 +260,34 @@ pub(crate) async fn active_thread_tx(
     )
     .bind(id)
     .bind(owner_id)
-    .execute(tx.as_mut())
+    .execute(&mut *conn)
     .await?;
     let row: (Uuid,) =
         sqlx::query_as("SELECT id FROM threads WHERE owner_id = $1 AND archived_at IS NULL")
             .bind(owner_id)
-            .fetch_one(tx.as_mut())
+            .fetch_one(&mut *conn)
             .await?;
     Ok(row.0)
+}
+
+/// Upstream `lockThread` on a caller-owned connection: take the
+/// `thread:{owner}` advisory row lock, then resolve the active
+/// thread. Re-locking inside a transaction that already holds the
+/// row lock is a no-op re-entry in Postgres, so callers that locked
+/// earlier in their transaction may call this again safely.
+pub(crate) async fn lock_active_thread_on_conn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+) -> Result<Uuid, sqlx::Error> {
+    lock_thread_on_conn(conn, owner_id).await?;
+    active_thread_on_conn(conn, owner_id).await
+}
+
+pub(crate) async fn active_thread_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_id: &str,
+) -> Result<Uuid, sqlx::Error> {
+    active_thread_on_conn(tx.as_mut(), owner_id).await
 }
 
 pub async fn active_thread(pool: &PgPool, owner_id: &str) -> Result<Uuid, sqlx::Error> {
@@ -219,13 +297,394 @@ pub async fn active_thread(pool: &PgPool, owner_id: &str) -> Result<Uuid, sqlx::
     Ok(id)
 }
 
-/// Transactional user intake (upstream `submitUserMessage`, chat path).
-pub async fn submit_user_message(
-    pool: &PgPool,
+/// `approvalAnswer` option (upstream thread.ts:248): a clicked
+/// approval verdict. The approvals layer consumes it before submit
+/// in the current Rust split (see `submit_user_message_on_conn`); the
+/// thread layer uses it for the replay fingerprint, the approval
+/// shape validation, and the burst-coalescing exclusion only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApprovalAnswerInput {
+    pub approval_id: Uuid,
+    pub approved: bool,
+}
+
+/// In-transaction attachment preparation (upstream
+/// `prepareAttachments`, thread.ts:252): runs inside the submission
+/// transaction after the turn insert and before the message insert;
+/// returned artifact JSON values are appended to the caller's
+/// attachments. A throw rolls back the whole submission (Slice 7
+/// audio stores its artifact through this hook).
+#[async_trait::async_trait]
+pub trait PrepareAttachments: Send + Sync {
+    async fn prepare(
+        &self,
+        conn: &mut PgConnection,
+        thread_id: Uuid,
+    ) -> Result<Vec<Value>, IntakeError>;
+}
+
+/// In-transaction submission persistence (upstream
+/// `persistSubmission`, thread.ts:253): runs inside the same
+/// transaction after the turn, message, and drain steps; a throw
+/// rolls back everything including the drain wake.
+#[async_trait::async_trait]
+pub trait PersistSubmission: Send + Sync {
+    async fn persist(
+        &self,
+        conn: &mut PgConnection,
+        result: &SubmitOutcome,
+    ) -> Result<(), IntakeError>;
+}
+
+/// Post-commit `onAccepted` hook (upstream thread.ts:254): fired
+/// with the inserted message id on the pool-owned path only.
+pub type OnAcceptedHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Options for one user-message submission (upstream
+/// `SubmitUserMessageOptions`, thread.ts:235-256), restricted to the
+/// fields the thread layer itself enforces. The collaborator fields
+/// upstream carries positionally (`confirmAction`, `taskReply`,
+/// `onAccepted`) stay with their Rust owners: approvals acceptance
+/// runs before submit in `lib.rs`, task-reply routing is Slice 7,
+/// and `on_accepted` below covers the post-commit hook for the
+/// pool-owned path. `seen_message_id` is pass-through only (the
+/// thread layer never persists it, exactly as upstream).
+#[derive(Default)]
+pub struct SubmitUserMessageOptions {
+    /// Expected `threads.chat_cleared_at`: outer `None` skips the
+    /// check; `Some(None)` requires the pre-clear NULL; `Some(Some(t))`
+    /// requires equality. Mismatch is the upstream `chat_cleared` 409.
+    pub chat_cleared_at: Option<Option<OffsetDateTime>>,
+    pub thread_id: Option<Uuid>,
+    pub source_id: Option<String>,
+    pub channel: Option<String>,
+    pub display_text: Option<String>,
+    pub reply_to_message_id: Option<Uuid>,
+    pub reply_quote: Option<String>,
+    /// Forwarded to confirmation matching upstream; never stored here.
+    pub seen_message_id: Option<Uuid>,
+    pub client_message_id: Option<Uuid>,
+    /// `questionAnswer` JSON (`{choiceIds, custom?}` or `{custom:true}`).
+    pub question_answer: Option<Value>,
+    pub card_choice: bool,
+    pub approval_answer: Option<ApprovalAnswerInput>,
+    pub audio_caption: Option<String>,
+    /// Model-prompt override; the message row always stores `text`.
+    pub prompt: Option<String>,
+    /// Caller-provided artifact JSON values stored on the message.
+    pub attachments: Vec<Value>,
+    pub prepare_attachments: Option<Arc<dyn PrepareAttachments>>,
+    pub persist_submission: Option<Arc<dyn PersistSubmission>>,
+    /// Fired once after the message insert inside the transaction
+    /// (upstream `markInserted` on the thread-insert path; the
+    /// confirm-accept firing belongs to the approvals layer).
+    pub on_inserted: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Post-commit hook for the pool-owned path only; errors are
+    /// swallowed exactly as upstream swallows `onAccepted` throws.
+    pub on_accepted: Option<OnAcceptedHook>,
+    /// Upstream `stopSignal` arrival token: when already cancelled at
+    /// intake snapshot time the turn is inserted cancelled/withdrawn,
+    /// the message is still stored, and no drain wake is armed.
+    pub stop: Option<CancellationToken>,
+}
+
+/// Burst-debounce gate (upstream thread.ts:1065-1072): all conditions
+/// must hold for the submit path to delay `start_after` by the burst
+/// window. Pure so the truth table is unit-testable without a DB.
+#[allow(clippy::too_many_arguments)]
+pub fn burst_coalesce_applies(
+    live: bool,
+    burst_ms: u64,
+    has_question: bool,
+    has_question_answer: bool,
+    has_approval_answer: bool,
+    session_is_main: bool,
+    source_id: Option<&str>,
+) -> bool {
+    live && burst_ms > 0
+        && !has_question
+        && !has_question_answer
+        && !has_approval_answer
+        && session_is_main
+        && !source_id.unwrap_or("").starts_with("reaction-reply:")
+}
+
+/// Parsed `questionAnswer` (upstream `questionAnswerSchema`,
+/// shared/answer-choices.ts:23-28).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionAnswer {
+    ChoiceIds { choice_ids: Vec<Uuid>, custom: bool },
+    Custom,
+}
+
+pub fn parse_question_answer(value: &Value) -> Result<QuestionAnswer, IntakeError> {
+    let invalid =
+        || IntakeError::BadRequest("Choose an available answer or write your own.".to_string());
+    let object = value.as_object().ok_or_else(invalid)?;
+    // Strict shapes only (upstream `questionAnswerSchema`): any key
+    // other than `choiceIds`/`custom` rejects the whole answer.
+    if object
+        .keys()
+        .any(|key| key != "choiceIds" && key != "custom")
+    {
+        return Err(invalid());
+    }
+    let custom = object.get("custom");
+    let bad_custom = custom.is_some_and(|c| c.as_bool() != Some(true));
+    if bad_custom {
+        return Err(invalid());
+    }
+    match object.get("choiceIds") {
+        None => {
+            if custom == Some(&Value::Bool(true)) && object.len() == 1 {
+                Ok(QuestionAnswer::Custom)
+            } else {
+                Err(invalid())
+            }
+        }
+        Some(ids) => {
+            let ids = ids.as_array().ok_or_else(invalid)?;
+            if !(1..=6).contains(&ids.len()) || object.len() > 2 {
+                return Err(invalid());
+            }
+            let mut parsed = Vec::with_capacity(ids.len());
+            for id in ids {
+                let text = id.as_str().ok_or_else(invalid)?;
+                parsed.push(Uuid::parse_str(text).map_err(|_| invalid())?);
+            }
+            Ok(QuestionAnswer::ChoiceIds {
+                choice_ids: parsed,
+                custom: custom.is_some(),
+            })
+        }
+    }
+}
+
+/// One stored answer choice (upstream `answerChoicesSchema` options).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerChoiceOption {
+    pub id: Uuid,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+fn choice_option_text(option: &AnswerChoiceOption) -> String {
+    match option.description.as_deref().map(str::trim) {
+        Some(detail)
+            if !detail.is_empty()
+                && detail.to_lowercase() != option.label.trim().to_lowercase() =>
+        {
+            format!("{}: {}", option.label.trim(), detail)
+        }
+        _ => option.label.trim().to_string(),
+    }
+}
+
+/// Upstream `choiceAnswerText`: option texts joined with newlines.
+pub fn choice_answer_text(options: &[AnswerChoiceOption]) -> String {
+    options
+        .iter()
+        .map(choice_option_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Upstream `writtenAnswer`: the caller's own text after the chosen
+/// options' text prefix; empty when the text is not so prefixed.
+pub fn written_answer(options: &[AnswerChoiceOption], text: &str) -> String {
+    let prefix = format!("{}\n", choice_answer_text(options));
+    text.strip_prefix(&prefix)
+        .map(|rest| rest.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Validate a parsed question answer against the stored choices
+/// (upstream thread.ts:1000-1009). `multiple` is the stored
+/// single/multi-choice flag.
+pub fn validate_question_answer(
+    answer: &QuestionAnswer,
+    options: &[AnswerChoiceOption],
+    multiple: bool,
+    text: &str,
+) -> Result<(), IntakeError> {
+    let invalid =
+        || IntakeError::BadRequest("Choose an available answer or write your own.".to_string());
+    match answer {
+        // Upstream validates selections only inside the `choiceIds`
+        // branch; a bare `{custom:true}` answer skips that block.
+        QuestionAnswer::Custom => Ok(()),
+        QuestionAnswer::ChoiceIds { choice_ids, custom } => {
+            let unique: std::collections::HashSet<Uuid> = choice_ids.iter().copied().collect();
+            if unique.len() != choice_ids.len() {
+                return Err(invalid());
+            }
+            let selected: Vec<AnswerChoiceOption> = options
+                .iter()
+                .filter(|option| unique.contains(&option.id))
+                .cloned()
+                .collect();
+            if selected.len() != unique.len() || (!multiple && (selected.len() != 1 || *custom)) {
+                return Err(invalid());
+            }
+            let ok = if *custom {
+                !written_answer(&selected, text).is_empty()
+            } else {
+                text == choice_answer_text(&selected)
+            };
+            if ok { Ok(()) } else { Err(invalid()) }
+        }
+    }
+}
+
+fn parse_answer_choices(value: &Value) -> Result<(Vec<AnswerChoiceOption>, bool), IntakeError> {
+    let invalid =
+        || IntakeError::BadRequest("Choose an available answer or write your own.".to_string());
+    let object = value.as_object().ok_or_else(invalid)?;
+    let multiple = object
+        .get("multiple")
+        .and_then(Value::as_bool)
+        .ok_or_else(invalid)?;
+    let raw_options = object
+        .get("options")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    if raw_options.is_empty() || raw_options.len() > 6 {
+        return Err(invalid());
+    }
+    let mut options = Vec::with_capacity(raw_options.len());
+    for raw in raw_options {
+        let item = raw.as_object().ok_or_else(invalid)?;
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|text| Uuid::parse_str(text).ok())
+            .ok_or_else(invalid)?;
+        let label = item
+            .get("label")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?
+            .to_string();
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        options.push(AnswerChoiceOption {
+            id,
+            label,
+            description,
+        });
+    }
+    if options
+        .iter()
+        .map(|option| option.id)
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+        != options.len()
+    {
+        return Err(invalid());
+    }
+    Ok((options, multiple))
+}
+
+/// Later-superseding-turn fragment (upstream turn-chain.ts:19-22),
+/// alias `u` bound by the enclosing query.
+const LATER_SUPERSEDING_TURN_SQL: &str = "EXISTS(SELECT 1 FROM turns n WHERE n.owner_id=u.owner_id \
+     AND n.session_id=u.session_id AND (n.created_at,n.id)>(u.created_at,u.id) \
+     AND NOT (n.status='succeeded' AND n.started_at IS NULL AND n.message_id IS NOT NULL \
+       AND n.source IN ('user','task')))";
+
+/// Pending answer-choices fragment (upstream answer-choices.ts:3-9),
+/// aliases `m` (message) and the inner `u` (question turn).
+const PENDING_ANSWER_CHOICES_SQL: &str = "m.role='assistant' AND m.answer_choices IS NOT NULL AND EXISTS (\
+     SELECT 1 FROM turns u JOIN threads th ON th.id=u.thread_id AND th.owner_id=u.owner_id \
+     WHERE u.id=m.turn_id AND u.owner_id=m.owner_id AND u.thread_id=m.thread_id AND th.archived_at IS NULL \
+       AND u.status='waiting' AND u.waiting_reason='question' AND u.handoff_browser_id IS NULL \
+       AND m.id=(SELECT q.id FROM messages q WHERE q.turn_id=u.id AND q.owner_id=u.owner_id AND q.role='assistant' \
+         ORDER BY q.created_at DESC,q.id DESC LIMIT 1) \
+       AND NOT EXISTS(SELECT 1 FROM turns n WHERE n.owner_id=u.owner_id AND n.session_id=u.session_id \
+         AND (n.created_at,n.id)>(u.created_at,u.id) \
+         AND NOT (n.status='succeeded' AND n.started_at IS NULL AND n.message_id IS NOT NULL \
+           AND n.source IN ('user','task'))))";
+
+async fn assert_reply_target_on_conn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    thread_id: Uuid,
+    reply_to: Option<Uuid>,
+    lock: bool,
+) -> Result<(), IntakeError> {
+    let Some(target) = reply_to else {
+        return Ok(());
+    };
+    let sql = if lock {
+        "SELECT 1 FROM messages WHERE id=$1 AND owner_id=$2 AND thread_id=$3 \
+           AND hidden_at IS NULL FOR SHARE"
+    } else {
+        "SELECT 1 FROM messages WHERE id=$1 AND owner_id=$2 AND thread_id=$3 \
+           AND hidden_at IS NULL"
+    };
+    let found: Option<(i32,)> = sqlx::query_as(sql)
+        .bind(target)
+        .bind(owner_id)
+        .bind(thread_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if found.is_none() {
+        return Err(IntakeError::Conflict(
+            "The reply is unavailable in this conversation.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn message_id_in_use() -> IntakeError {
+    IntakeError::Conflict(
+        "This message ID is already in use. Send this as a new message.".to_string(),
+    )
+}
+
+fn is_messages_pkey_unique(error: &sqlx::Error) -> bool {
+    error.as_database_error().is_some_and(|db| {
+        db.code().as_deref() == Some("23505") && db.constraint() == Some("messages_pkey")
+    })
+}
+
+/// Transactional user intake on a caller-owned connection
+/// (upstream `submitUserMessage` thread half, thread.ts:893-1154):
+/// thread lock + expected-thread guard, `clientMessageId` full
+/// fingerprint replay, `(owner_id, source_id)` replay, the
+/// `chatClearedAt` guard, reply-target assertions, `questionAnswer`
+/// validation against the pending question, the waiting-question /
+/// choice-question session routing, burst coalescing, turn+message
+/// inserts, card-interaction close/supersede, and the
+/// `prepareAttachments` / `onInserted` / `persistSubmission` hooks —
+/// all inside the caller's transaction. The caller owns the
+/// transaction: this core never commits, refreshes, or fires
+/// `onAccepted`; after an error the caller's transaction is aborted
+/// and must be rolled back. Confirm-action acceptance and task-reply
+/// routing stay with their Rust owners (approvals before submit,
+/// tasks), exactly as the current `lib.rs` split has them; the
+/// drain wake is the worker's 500 ms poll plus post-commit notify
+/// by the pool wrapper's caller (see `run_worker`).
+pub async fn submit_user_message_on_conn(
+    conn: &mut PgConnection,
     owner_id: &str,
     text: &str,
-    client_message_id: Option<Uuid>,
-    source_id: Option<&str>,
+    options: &SubmitUserMessageOptions,
+    burst_coalesce_ms: u64,
+) -> Result<SubmitOutcome, IntakeError> {
+    let outcome = submit_core_on_conn(conn, owner_id, text, options, burst_coalesce_ms).await?;
+    if let Some(hook) = &options.persist_submission {
+        hook.persist(conn, &outcome).await?;
+    }
+    Ok(outcome)
+}
+
+async fn submit_core_on_conn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    text: &str,
+    options: &SubmitUserMessageOptions,
     burst_coalesce_ms: u64,
 ) -> Result<SubmitOutcome, IntakeError> {
     if text.trim().is_empty() {
@@ -238,101 +697,958 @@ pub async fn submit_user_message(
             "Message text must not contain a null character.".to_string(),
         ));
     }
-    if let Some(source) = source_id
-        && (source.trim().is_empty() || source.chars().count() > 500)
+    validate_source(options.source_id.as_deref(), options.channel.as_deref())?;
+    let channel = options.channel.as_deref().unwrap_or("web");
+    let has_attachments = !options.attachments.is_empty() || options.prepare_attachments.is_some();
+    if options.approval_answer.is_some()
+        && (options.question_answer.is_some()
+            || options.reply_to_message_id.is_none()
+            || text.trim().is_empty()
+            || has_attachments)
     {
         return Err(IntakeError::BadRequest(
-            "Invalid source identifier.".to_string(),
+            "Answer the approval with the button you chose.".to_string(),
         ));
     }
 
-    let mut tx = pool.begin().await?;
-    lock_thread(&mut tx, owner_id).await?;
-    let thread_id = active_thread_tx(&mut tx, owner_id).await?;
-    let message_id = client_message_id.unwrap_or_else(Uuid::new_v4);
-
-    let existing: Option<(String,)> =
-        sqlx::query_as("SELECT text FROM messages WHERE id = $1 AND owner_id = $2")
-            .bind(message_id)
-            .bind(owner_id)
-            .fetch_optional(tx.as_mut())
-            .await?;
-    if let Some((existing_text,)) = existing {
-        if existing_text != text {
-            return Err(IntakeError::Conflict(
-                "This message ID is already in use.".to_string(),
-            ));
-        }
-        let turn: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT id FROM turns WHERE message_id = $1 ORDER BY created_at DESC LIMIT 1",
-        )
-        .bind(message_id)
-        .fetch_optional(tx.as_mut())
-        .await?;
-        return match turn {
-            Some((turn_id,)) => Ok(SubmitOutcome {
-                message_id,
-                turn_id,
-                thread_id,
-            }),
-            None => Err(IntakeError::Conflict(
-                "This message ID is already in use.".to_string(),
-            )),
-        };
+    let thread_id = lock_active_thread_on_conn(conn, owner_id).await?;
+    if let Some(expected) = options.thread_id
+        && expected != thread_id
+    {
+        return Err(IntakeError::Conflict(
+            "This conversation has been reset. Reload it before continuing.".to_string(),
+        ));
     }
 
-    sqlx::query(
-        "INSERT INTO messages(id, owner_id, role, text, thread_id) VALUES($1, $2, 'user', $3, $4)",
+    if let Some(client_id) = options.client_message_id {
+        #[allow(clippy::type_complexity)]
+        let previous: Option<(
+            Uuid,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<Uuid>,
+            Option<Uuid>,
+            Value,
+            Option<Uuid>,
+            Option<String>,
+            Option<Value>,
+            bool,
+            Option<bool>,
+            Option<Uuid>,
+        )> = sqlx::query_as(
+            "SELECT id,owner_id,role,text,display_text,audio_caption,thread_id,turn_id,\
+             attachments,reply_to_message_id,reply_quote,question_answer,card_choice,\
+             approval_answer,\
+             (SELECT a.id FROM approvals a WHERE a.execution_turn_id=messages.turn_id \
+               AND a.owner_id=messages.owner_id LIMIT 1) AS approval_id \
+             FROM messages WHERE id=$1",
+        )
+        .bind(client_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((
+            _id,
+            prev_owner,
+            prev_role,
+            prev_text,
+            prev_display,
+            prev_audio,
+            prev_thread,
+            prev_turn,
+            prev_attachments,
+            prev_reply_to,
+            prev_quote,
+            prev_question,
+            prev_card,
+            prev_approval,
+            prev_approval_id,
+        )) = previous
+        {
+            let ids_of = |items: &[Value]| {
+                items
+                    .iter()
+                    .map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
+                    .collect::<Vec<_>>()
+            };
+            let stored_ids = ids_of(
+                prev_attachments
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+            );
+            let fingerprint_ok = prev_owner == owner_id
+                && prev_role == "user"
+                && prev_thread == Some(thread_id)
+                && prev_text == text
+                && prev_display == options.display_text
+                && prev_audio == options.audio_caption
+                && prev_reply_to == options.reply_to_message_id
+                && prev_quote == options.reply_quote
+                && prev_question == options.question_answer
+                && prev_card == options.card_choice
+                && prev_approval == options.approval_answer.map(|answer| answer.approved)
+                && options
+                    .approval_answer
+                    .is_none_or(|answer| prev_approval_id == Some(answer.approval_id))
+                && stored_ids == ids_of(&options.attachments);
+            if !fingerprint_ok {
+                return Err(message_id_in_use());
+            }
+            return match prev_turn {
+                Some(turn_id) => Ok(SubmitOutcome {
+                    message_id: client_id,
+                    turn_id,
+                    thread_id,
+                    inserted: false,
+                }),
+                None => Err(message_id_in_use()),
+            };
+        }
+    }
+
+    if let Some(source_id) = options.source_id.as_deref() {
+        let prior: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id, message_id FROM turns WHERE owner_id = $1 AND source_id = $2",
+        )
+        .bind(owner_id)
+        .bind(source_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((prior_turn, prior_message)) = prior {
+            let message_id = match prior_message {
+                Some(id) => id,
+                None => {
+                    let found: Option<(Uuid,)> = sqlx::query_as(
+                        "SELECT id FROM messages WHERE owner_id = $1 AND turn_id = $2 \
+                           AND role = 'user' ORDER BY created_at DESC, id DESC LIMIT 1",
+                    )
+                    .bind(owner_id)
+                    .bind(prior_turn)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+                    found.map(|(id,)| id).unwrap_or_else(Uuid::new_v4)
+                }
+            };
+            return Ok(SubmitOutcome {
+                message_id,
+                turn_id: prior_turn,
+                thread_id,
+                inserted: false,
+            });
+        }
+    }
+
+    if let Some(expected_cleared) = options.chat_cleared_at {
+        let current: (bool,) = sqlx::query_as(
+            "SELECT chat_cleared_at IS NOT DISTINCT FROM $2::timestamptz \
+             FROM threads WHERE id = $1 AND owner_id = $3",
+        )
+        .bind(thread_id)
+        .bind(expected_cleared)
+        .bind(owner_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !current.0 {
+            return Err(IntakeError::Conflict(
+                "This message was cancelled when the chat was cleared.".to_string(),
+            ));
+        }
+    }
+
+    assert_reply_target_on_conn(
+        conn,
+        owner_id,
+        thread_id,
+        options.reply_to_message_id,
+        false,
     )
-    .bind(message_id)
-    .bind(owner_id)
-    .bind(text)
-    .bind(thread_id)
-    .execute(tx.as_mut())
     .await?;
 
-    let start_after: Option<OffsetDateTime> = (burst_coalesce_ms > 0).then(|| {
+    let mut choice_question: Option<(Uuid, Uuid, bool)> = None;
+    let mut choice_ids: Option<Vec<Uuid>> = None;
+    if let Some(raw_answer) = &options.question_answer {
+        let submitted = parse_question_answer(raw_answer)?;
+        if options.reply_to_message_id.is_none()
+            || text.trim().is_empty()
+            || options
+                .prompt
+                .as_deref()
+                .is_some_and(|prompt| prompt != text)
+        {
+            return Err(IntakeError::BadRequest(
+                "Answer the question with the text you want to send.".to_string(),
+            ));
+        }
+        let reply_to = options.reply_to_message_id.expect("checked above");
+        let sql = format!(
+            "SELECT u.id,u.session_id,u.background,m.answer_choices FROM messages m \
+             JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id \
+             WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND {PENDING_ANSWER_CHOICES_SQL}"
+        );
+        let question: Option<(Uuid, Uuid, bool, Value)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(reply_to)
+                .bind(owner_id)
+                .bind(thread_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let Some((question_turn, question_session, question_background, stored_choices)) = question
+        else {
+            return Err(IntakeError::Conflict(
+                "This question is no longer waiting for an answer.".to_string(),
+            ));
+        };
+        let (choices, multiple) = parse_answer_choices(&stored_choices)?;
+        validate_question_answer(&submitted, &choices, multiple, text)?;
+        if let QuestionAnswer::ChoiceIds {
+            choice_ids: ids, ..
+        } = &submitted
+        {
+            choice_ids = Some(ids.clone());
+        }
+        choice_question = Some((question_turn, question_session, question_background));
+    }
+
+    if let Some(quote) = &options.reply_quote
+        && (options.reply_to_message_id.is_none()
+            || quote.trim().is_empty()
+            || quote.chars().count() > 4000)
+    {
+        return Err(IntakeError::Conflict(
+            "Select a passage of 4,000 characters or fewer.".to_string(),
+        ));
+    }
+
+    let live = !options
+        .stop
+        .as_ref()
+        .is_some_and(|stop| stop.is_cancelled());
+    assert_reply_target_on_conn(conn, owner_id, thread_id, options.reply_to_message_id, true)
+        .await?;
+
+    let mut question = choice_question;
+    if live && question.is_none() {
+        let sql = format!(
+            "SELECT u.id,u.session_id,u.background FROM turns u \
+             JOIN messages m ON m.turn_id=u.id AND m.owner_id=u.owner_id \
+             WHERE u.owner_id=$1 AND u.thread_id=$2 AND (u.channel=$3 OR $4::uuid IS NOT NULL) \
+               AND u.status='waiting' AND u.waiting_reason='question' AND m.role='assistant' \
+               AND (($4::uuid IS NOT NULL AND m.id=$4) OR ($4::uuid IS NULL AND u.session_id=$2)) \
+               AND m.id=(SELECT q.id FROM messages q WHERE q.turn_id=u.id AND q.owner_id=u.owner_id \
+                 AND q.role='assistant' ORDER BY q.created_at DESC,q.id DESC LIMIT 1) \
+               AND NOT {LATER_SUPERSEDING_TURN_SQL} \
+             ORDER BY m.created_at DESC,m.id DESC LIMIT 1"
+        );
+        question = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(owner_id)
+            .bind(thread_id)
+            .bind(channel)
+            .bind(options.reply_to_message_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    }
+    let has_question = question.is_some();
+    let (session_id, background, parent_turn_id) = match question {
+        Some((turn, session, bg)) => (session, bg, Some(turn)),
+        None => (thread_id, false, None),
+    };
+    let coalesce = burst_coalesce_applies(
+        live,
+        burst_coalesce_ms,
+        has_question,
+        options.question_answer.is_some(),
+        options.approval_answer.is_some(),
+        session_id == thread_id,
+        options.source_id.as_deref(),
+    );
+    let start_after: Option<OffsetDateTime> = coalesce.then(|| {
         OffsetDateTime::now_utc() + time::Duration::milliseconds(burst_coalesce_ms as i64)
     });
+
+    let message_id = options.client_message_id.unwrap_or_else(Uuid::new_v4);
     let turn_id = Uuid::new_v4();
-    let inserted: Option<(Uuid,)> = sqlx::query_as(
-        "INSERT INTO turns(id, owner_id, thread_id, session_id, source, source_id, message_id, prompt, channel, start_after) \
-         VALUES($1, $2, $3, $3, 'user', $4, $5, $6, 'web', $7) \
-         ON CONFLICT (owner_id, source_id) WHERE source_id IS NOT NULL DO NOTHING \
-         RETURNING id",
+    let status = if live { "queued" } else { "cancelled" };
+    let inserted_turn: Option<(Uuid,)> = sqlx::query_as(
+        "INSERT INTO turns(id,owner_id,thread_id,source,source_id,message_id,prompt,channel,\
+         session_id,background,parent_turn_id,status,finished_at,withdrawn,start_after) \
+         VALUES($1,$2,$3,'user',$4,$5,$6,$7,$8,$9,$10,$11,\
+         CASE WHEN $11='cancelled' THEN now() END,$11='cancelled',$12) \
+         ON CONFLICT (owner_id,source_id) WHERE source_id IS NOT NULL DO NOTHING RETURNING id",
     )
     .bind(turn_id)
     .bind(owner_id)
     .bind(thread_id)
-    .bind(source_id)
+    .bind(options.source_id.as_deref())
     .bind(message_id)
-    .bind(text)
+    .bind(options.prompt.as_deref().unwrap_or(text))
+    .bind(channel)
+    .bind(session_id)
+    .bind(background)
+    .bind(parent_turn_id)
+    .bind(status)
     .bind(start_after)
-    .fetch_optional(tx.as_mut())
+    .fetch_optional(&mut *conn)
     .await?;
-    let turn_id = match inserted {
+    let turn_id = match inserted_turn {
         Some((id,)) => id,
         None => {
-            let row: (Uuid,) =
-                sqlx::query_as("SELECT id FROM turns WHERE owner_id = $1 AND source_id = $2")
-                    .bind(owner_id)
-                    .bind(source_id)
-                    .fetch_one(tx.as_mut())
-                    .await?;
-            row.0
+            let prior: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+                "SELECT id, message_id FROM turns WHERE owner_id = $1 AND source_id = $2",
+            )
+            .bind(owner_id)
+            .bind(options.source_id.as_deref())
+            .fetch_optional(&mut *conn)
+            .await?;
+            return match prior {
+                Some((prior_turn, prior_message)) => Ok(SubmitOutcome {
+                    message_id: prior_message.unwrap_or(message_id),
+                    turn_id: prior_turn,
+                    thread_id,
+                    inserted: false,
+                }),
+                None => Err(message_id_in_use()),
+            };
         }
     };
-    sqlx::query("UPDATE messages SET turn_id = $1 WHERE id = $2 AND owner_id = $3")
-        .bind(turn_id)
-        .bind(message_id)
-        .bind(owner_id)
-        .execute(tx.as_mut())
-        .await?;
-    tx.commit().await?;
+
+    if live {
+        if let (Some(ids), Some(reply_to)) = (&choice_ids, options.reply_to_message_id) {
+            let selected =
+                Value::Array(ids.iter().map(|id| Value::String(id.to_string())).collect());
+            sqlx::query(
+                "UPDATE card_interactions SET status='selected',selected_option_ids=$3::jsonb,\
+                 updated_at=now() WHERE owner_id=$1 AND message_id=$2 AND status='open'",
+            )
+            .bind(owner_id)
+            .bind(reply_to)
+            .bind(selected)
+            .execute(&mut *conn)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE card_interactions SET status='superseded',updated_at=now() \
+                 WHERE owner_id=$1 AND session_id=$2 AND status='open' \
+                   AND turn_id IS DISTINCT FROM $3",
+            )
+            .bind(owner_id)
+            .bind(session_id)
+            .bind(turn_id)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+
+    let mut all_attachments = options.attachments.clone();
+    if let Some(hook) = &options.prepare_attachments {
+        all_attachments.extend(hook.prepare(conn, thread_id).await?);
+    }
+
+    sqlx::query(
+        "INSERT INTO messages(id,owner_id,role,text,display_text,thread_id,turn_id,attachments,\
+         reply_to_message_id,reply_quote,audio_caption,question_answer,card_choice) \
+         VALUES($1,$2,'user',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+    )
+    .bind(message_id)
+    .bind(owner_id)
+    .bind(text)
+    .bind(options.display_text.as_deref())
+    .bind(thread_id)
+    .bind(turn_id)
+    .bind(Value::Array(all_attachments))
+    .bind(options.reply_to_message_id)
+    .bind(options.reply_quote.as_deref())
+    .bind(options.audio_caption.as_deref())
+    .bind(options.question_answer.as_ref())
+    .bind(options.card_choice)
+    .execute(&mut *conn)
+    .await
+    .map_err(|error| {
+        if is_messages_pkey_unique(&error) {
+            message_id_in_use()
+        } else {
+            IntakeError::Db(error)
+        }
+    })?;
+    if let Some(hook) = &options.on_inserted {
+        hook();
+    }
     Ok(SubmitOutcome {
         message_id,
         turn_id,
         thread_id,
+        inserted: true,
+    })
+}
+
+/// Pool-owned submit (upstream own-transaction path): run the core
+/// in one transaction, commit, then fire `on_accepted(channel)`
+/// post-commit only when a row was inserted, swallowing hook panics
+/// as upstream swallows `onAccepted` throws. No `refresh()` here —
+/// the caller owns SSE refresh and the worker wake, as today.
+pub async fn submit_user_message_with_options(
+    pool: &PgPool,
+    owner_id: &str,
+    text: &str,
+    options: &SubmitUserMessageOptions,
+    burst_coalesce_ms: u64,
+) -> Result<SubmitOutcome, IntakeError> {
+    let mut tx = pool.begin().await?;
+    let outcome =
+        submit_user_message_on_conn(tx.as_mut(), owner_id, text, options, burst_coalesce_ms)
+            .await?;
+    tx.commit().await?;
+    if outcome.inserted
+        && let Some(hook) = &options.on_accepted
+    {
+        let channel = options.channel.as_deref().unwrap_or("web");
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(channel)));
+    }
+    Ok(outcome)
+}
+
+/// Transactional user intake (upstream `submitUserMessage`, chat path).
+/// Legacy positional shape kept for existing callers; delegates to
+/// [`submit_user_message_with_options`] with default options.
+pub async fn submit_user_message(
+    pool: &PgPool,
+    owner_id: &str,
+    text: &str,
+    client_message_id: Option<Uuid>,
+    source_id: Option<&str>,
+    burst_coalesce_ms: u64,
+) -> Result<SubmitOutcome, IntakeError> {
+    let options = SubmitUserMessageOptions {
+        client_message_id,
+        source_id: source_id.map(str::to_owned),
+        ..SubmitUserMessageOptions::default()
+    };
+    submit_user_message_with_options(pool, owner_id, text, &options, burst_coalesce_ms).await
+}
+
+/// Enqueue a non-user turn on a caller-owned connection (upstream
+/// `enqueueTurn`, thread.ts:739-785): thread lock, proactive
+/// observer-session resolution, parent-proactive inheritance,
+/// DB-level `(owner_id, source_id)` dedupe via
+/// `ON CONFLICT DO NOTHING` + re-select (a replay adds no second
+/// turn and no second drain wake), `start_after` persisted for the
+/// claim gate. The row commits atomically with the caller's
+/// transaction; the drain wake is the worker poll (500 ms) plus the
+/// caller's post-commit notify, matching the existing chat path.
+/// `background` is taken verbatim from `EnqueueOptions` (the Rust
+/// port carries a plain bool, so upstream's `source !== 'resume'`
+/// default cannot be expressed at this layer — callers set it, and
+/// `resume_turn_on_conn` copies it from the source turn).
+pub async fn enqueue_turn_on_conn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    prompt: &str,
+    options: &EnqueueOptions,
+) -> Result<Uuid, IntakeError> {
+    validate_source(options.source_id.as_deref(), options.channel.as_deref())?;
+    let thread_id = lock_active_thread_on_conn(conn, owner_id).await?;
+    let session_id = if options.proactive {
+        let row: (Uuid,) = sqlx::query_as(
+            "SELECT observer_session_id FROM threads WHERE id = $1 AND owner_id = $2",
+        )
+        .bind(thread_id)
+        .bind(owner_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        Some(row.0)
+    } else {
+        options.session_id
+    };
+    let proactive = if options.proactive {
+        true
+    } else if let Some(parent) = options.parent_turn_id {
+        let row: Option<(bool,)> =
+            sqlx::query_as("SELECT proactive FROM turns WHERE id = $1 AND owner_id = $2")
+                .bind(parent)
+                .bind(owner_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        row.map(|(value,)| value).unwrap_or(false)
+    } else {
+        false
+    };
+    let channel = options.channel.as_deref().unwrap_or("web");
+    let id = Uuid::new_v4();
+    let inserted: Option<(Uuid,)> = sqlx::query_as(
+        "INSERT INTO turns(id,owner_id,thread_id,source,source_id,prompt,channel,background,\
+         channel_source_id,session_id,parent_turn_id,proactive,start_after) \
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) \
+         ON CONFLICT (owner_id,source_id) WHERE source_id IS NOT NULL DO NOTHING RETURNING id",
+    )
+    .bind(id)
+    .bind(owner_id)
+    .bind(thread_id)
+    .bind(&options.source)
+    .bind(options.source_id.as_deref())
+    .bind(prompt)
+    .bind(channel)
+    .bind(options.background)
+    .bind(options.channel_source_id.as_deref())
+    .bind(session_id)
+    .bind(options.parent_turn_id)
+    .bind(proactive)
+    .bind(options.start_after)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match inserted {
+        Some((new_id,)) => Ok(new_id),
+        None => {
+            let row: (Uuid,) =
+                sqlx::query_as("SELECT id FROM turns WHERE owner_id = $1 AND source_id = $2")
+                    .bind(owner_id)
+                    .bind(options.source_id.as_deref())
+                    .fetch_one(&mut *conn)
+                    .await?;
+            Ok(row.0)
+        }
+    }
+}
+
+/// Resume a turn as a new follow-up turn on a caller-owned
+/// connection (upstream `resumeTurn` without the `pendingOnly`
+/// gate — Rust callers pre-clear due state, so the gate is not in
+/// the trait). Copies channel/background/session from the source
+/// turn, prefixes the original request for live background turns
+/// (upstream thread.ts:1509-1520), and dedupes on
+/// `(owner_id, source_id)`. Always returns `true` when the enqueue
+/// runs, including source-id replays, exactly as upstream.
+pub async fn resume_turn_on_conn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    turn_id: Uuid,
+    source_id: &str,
+    prompt: &str,
+    proactive: bool,
+) -> Result<bool, IntakeError> {
+    validate_source(Some(source_id), None)?;
+    lock_active_thread_on_conn(conn, owner_id).await?;
+    let source: Option<(String, String, bool, String, Uuid, bool, bool)> = sqlx::query_as(
+        "WITH RECURSIVE copied AS ( \
+           SELECT id,parent_turn_id,session_id,source,withdrawn FROM turns \
+           WHERE id=$1 AND owner_id=$2 \
+           UNION \
+           SELECT p.id,p.parent_turn_id,p.session_id,p.source,p.withdrawn FROM turns p \
+           JOIN copied c ON c.source='resume' AND p.id=c.parent_turn_id \
+             AND p.session_id=c.session_id WHERE p.owner_id=$2) \
+         SELECT u.channel,u.status,u.background,u.prompt,u.session_id, \
+           EXISTS(SELECT 1 FROM copied WHERE withdrawn) AS withdrawn, \
+           th.archived_at IS NULL AS active \
+         FROM turns u JOIN threads th ON th.id=u.thread_id \
+         WHERE u.id=$1 AND u.owner_id=$2",
+    )
+    .bind(turn_id)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (channel, background, session_id, effective_prompt) = match source {
+        Some((
+            src_channel,
+            _status,
+            src_background,
+            src_prompt,
+            src_session,
+            withdrawn,
+            _active,
+        )) => {
+            let effective = if src_background && !withdrawn {
+                format!("{prompt}\nThe request was: {src_prompt}")
+            } else {
+                prompt.to_string()
+            };
+            (
+                Some(src_channel),
+                src_background,
+                Some(src_session),
+                effective,
+            )
+        }
+        None => (None, false, None, prompt.to_string()),
+    };
+    let options = EnqueueOptions {
+        source: "resume".to_string(),
+        source_id: Some(source_id.to_string()),
+        channel,
+        channel_source_id: None,
+        background,
+        session_id,
+        parent_turn_id: Some(turn_id),
+        proactive,
+        start_after: None,
+    };
+    enqueue_turn_on_conn(conn, owner_id, &effective_prompt, &options).await?;
+    Ok(true)
+}
+
+/// Owner-words withdraw marking (upstream `withdraw`, thread.ts:1159):
+/// within the caller's transaction, mark the cancelled turns and
+/// their same-session ancestor chains withdrawn, but only chains
+/// whose start turn carries owner words (a stored message or any
+/// user message on the chain).
+async fn withdraw_on_conn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    turn_ids: &[Uuid],
+) -> Result<(), IntakeError> {
+    if turn_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "WITH RECURSIVE line(id,parent,session_id,start) AS ( \
+           SELECT id,parent_turn_id,session_id,id FROM turns WHERE owner_id=$2 AND id=ANY($1::uuid[]) \
+           UNION \
+           SELECT p.id,p.parent_turn_id,p.session_id,l.start FROM line l \
+           JOIN turns p ON $3 AND p.id=l.parent AND p.owner_id=$2 AND p.session_id=l.session_id) \
+         UPDATE turns t SET withdrawn=true FROM line l \
+         WHERE t.id=l.id AND EXISTS(SELECT 1 FROM line said JOIN turns c ON c.id=said.id \
+           WHERE said.start=l.start \
+             AND (c.message_id IS NOT NULL OR EXISTS(SELECT 1 FROM messages m \
+               WHERE m.owner_id=c.owner_id AND m.turn_id=c.id AND m.role='user')))",
+    )
+    .bind(turn_ids)
+    .bind(owner_id)
+    .bind(true)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+async fn cancel_turns_core(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    thread_id: Uuid,
+    scope: &CancelScope,
+    withdraw: bool,
+    registry: Option<&TurnRegistry>,
+) -> Result<CancelledTurns, IntakeError> {
+    let candidates: Vec<(Uuid, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT u.id, u.status<>'waiting' OR NOT {LATER_SUPERSEDING_TURN_SQL} AS live \
+         FROM turns u WHERE u.thread_id=$1 AND u.owner_id=$2 \
+           AND ($3::uuid IS NULL OR u.session_id=$3) AND (NOT $4 OR u.session_id<>$1) \
+           AND u.status IN ('queued','running','waiting')"
+    )))
+    .bind(thread_id)
+    .bind(owner_id)
+    .bind(scope.session_id)
+    .bind(scope.background)
+    .fetch_all(&mut *conn)
+    .await?;
+    if let Some(registry) = registry {
+        for (id, _live) in &candidates {
+            registry.cancel(*id);
+        }
+    }
+    let cancelled: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "UPDATE turns SET status='cancelled',finished_at=now(),lease_expires_at=NULL,\
+         fence_token=fence_token+1 \
+         WHERE thread_id=$1 AND owner_id=$2 AND ($3::uuid IS NULL OR session_id=$3) \
+           AND (NOT $4 OR session_id<>$1) AND status IN ('queued','running','waiting') \
+         RETURNING id,session_id",
+    )
+    .bind(thread_id)
+    .bind(owner_id)
+    .bind(scope.session_id)
+    .bind(scope.background)
+    .fetch_all(&mut *conn)
+    .await?;
+    if withdraw {
+        let stopped: std::collections::HashSet<Uuid> =
+            cancelled.iter().map(|(id, _)| *id).collect();
+        let live_stopped: Vec<Uuid> = candidates
+            .iter()
+            .filter(|(id, live)| *live && stopped.contains(id))
+            .map(|(id, _)| *id)
+            .collect();
+        withdraw_on_conn(conn, owner_id, &live_stopped).await?;
+    }
+    let task_rows: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT DISTINCT task_id FROM turns WHERE thread_id=$1 AND owner_id=$2 \
+           AND ($3::uuid IS NULL OR session_id=$3) AND (NOT $4 OR session_id<>$1) \
+           AND task_id IS NOT NULL",
+    )
+    .bind(thread_id)
+    .bind(owner_id)
+    .bind(scope.session_id)
+    .bind(scope.background)
+    .fetch_all(&mut *conn)
+    .await?;
+    let task_ids: Vec<Uuid> = task_rows.into_iter().map(|(id,)| id).collect();
+    let closed_tasks: Vec<(String, Uuid)> = if task_ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            "UPDATE tasks SET state='cancelled',closed_at=now(),updated_at=now() \
+             WHERE id=ANY($1::uuid[]) AND owner_id=$2 AND state='open' \
+             RETURNING title,session_id",
+        )
+        .bind(&task_ids)
+        .bind(owner_id)
+        .fetch_all(&mut *conn)
+        .await?
+    };
+    let mut browsers: Vec<Uuid> = Vec::new();
+    for session in cancelled
+        .iter()
+        .map(|(_, session)| *session)
+        .chain(closed_tasks.iter().map(|(_, session)| *session))
+    {
+        if session != thread_id && !browsers.contains(&session) {
+            browsers.push(session);
+        }
+    }
+    Ok(CancelledTurns {
+        tasks: closed_tasks
+            .into_iter()
+            .map(|(title, session_id)| CancelledTask { title, session_id })
+            .collect(),
+        ids: cancelled.into_iter().map(|(id, _)| id).collect(),
+        browsers,
+    })
+}
+
+/// Cancel turns in scope on a caller-owned connection (upstream
+/// `cancelTurns`, thread.ts:1182-1254): registry abort now (callers
+/// re-abort post-commit via `abort_turns`; idempotent), DB cancel
+/// with fence bump + lease clear, owner-words withdraw for
+/// `actor == "owner"`, and closing of linked open tasks. Scope:
+/// `session_id` restricts to one session; `background == true`
+/// restricts to sessions other than the main thread session; both
+/// unset cancels the whole thread.
+pub async fn cancel_turns_on_conn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    thread_id: Uuid,
+    scope: &CancelScope,
+    actor: &str,
+    registry: Option<&TurnRegistry>,
+) -> Result<CancelledTurns, IntakeError> {
+    cancel_turns_core(conn, owner_id, thread_id, scope, actor == "owner", registry).await
+}
+
+/// Insert an assistant message for a task action on a caller-owned
+/// connection (upstream `insertAssistantMessage` thread half).
+/// Fenced: the turn must still be `running`, and when a registry is
+/// supplied its live fence must match the DB fence (a cancelled or
+/// superseded executor is refused). `reply_to` defaults to the
+/// turn's task message, as upstream defaults it.
+pub async fn insert_assistant_message_on_conn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    turn: &TurnRef,
+    text: &str,
+    reply_to: Option<Uuid>,
+    registry: Option<&TurnRegistry>,
+) -> Result<Uuid, IntakeError> {
+    if text.trim().is_empty() {
+        return Err(IntakeError::BadRequest(
+            "A message needs text, an attachment or a presentation.".to_string(),
+        ));
+    }
+    let row: Option<(String, i32)> = sqlx::query_as(
+        "SELECT status,fence_token FROM turns WHERE id=$1 AND owner_id=$2 AND thread_id=$3",
+    )
+    .bind(turn.turn_id)
+    .bind(owner_id)
+    .bind(turn.thread_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let fenced = match (&row, registry) {
+        (Some((status, _fence)), None) => status == "running",
+        (Some((status, fence)), Some(registry)) => {
+            status == "running" && registry.live_fences().get(&turn.turn_id) == Some(fence)
+        }
+        _ => false,
+    };
+    if !fenced {
+        return Err(IntakeError::Conflict(
+            "This turn is no longer active.".to_string(),
+        ));
+    }
+    let effective_reply = reply_to.or(turn.task_message_id);
+    assert_reply_target_on_conn(conn, owner_id, turn.thread_id, effective_reply, false).await?;
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,reply_to_message_id) \
+         VALUES($1,$2,'assistant',$3,$4,$5,$6)",
+    )
+    .bind(id)
+    .bind(owner_id)
+    .bind(text)
+    .bind(turn.thread_id)
+    .bind(turn.turn_id)
+    .bind(effective_reply)
+    .execute(&mut *conn)
+    .await?;
+    Ok(id)
+}
+
+/// Arm a delayed thread wake on a caller-owned connection
+/// (upstream `wakeThreadAt`, thread.ts:475-477): lock/resolve the
+/// active thread, then schedule the per-thread delayed wake. No
+/// turn row is created; wakes beyond the 10 s timer cap ride the
+/// reconcile sweep, exactly as the existing retry wake does.
+pub async fn wake_thread_at_on_conn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    at: OffsetDateTime,
+    wake: &Arc<Notify>,
+    shutdown: &Arc<AtomicBool>,
+) -> Result<(), IntakeError> {
+    let thread_id = lock_active_thread_on_conn(conn, owner_id).await?;
+    schedule_delayed_wake_for_thread(thread_id, at, wake.clone(), shutdown.clone());
+    Ok(())
+}
+
+/// Trait-shaped chat clear on a caller-owned connection: cancel the
+/// main-session turns (no withdraw) and set both context markers.
+/// The trait carries no message id/channel/acknowledge, so no
+/// `/clear` turn or message rows are written here; callers that can
+/// supply them should use
+/// [`clear_chat_context_with_message_on_conn`] for full upstream
+/// replay parity.
+pub async fn clear_chat_context_on_conn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    thread_id: Uuid,
+    registry: Option<&TurnRegistry>,
+) -> Result<(), IntakeError> {
+    let active = lock_active_thread_on_conn(conn, owner_id).await?;
+    if active != thread_id {
+        return Err(IntakeError::Conflict(
+            "This conversation changed. Reload it before starting a fresh chat.".to_string(),
+        ));
+    }
+    let scope = CancelScope {
+        session_id: Some(thread_id),
+        background: false,
+    };
+    cancel_turns_core(conn, owner_id, thread_id, &scope, false, registry).await?;
+    sqlx::query(
+        "UPDATE threads SET chat_restarted_at=clock_timestamp(),\
+         chat_cleared_at=clock_timestamp(),updated_at=now() WHERE id=$1 AND owner_id=$2",
+    )
+    .bind(thread_id)
+    .bind(owner_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Upstream `chatClearedMessage` (thread.ts:1329-1330).
+pub const CHAT_CLEARED_MESSAGE: &str = "Started a fresh chat. Your tasks, files, accounts and memory are still here. Previous messages are available in search.";
+
+/// Full upstream `clearChatContext` on a caller-owned connection
+/// (thread.ts:1332-1387): replay fingerprint on
+/// `clear:{messageId}` + channel, main-session cancel without
+/// withdraw, succeeded `/clear` turn, both context markers, the
+/// `/clear` user message, and the optional acknowledgement message.
+pub async fn clear_chat_context_with_message_on_conn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    message_id: Uuid,
+    channel: &str,
+    acknowledge: bool,
+    registry: Option<&TurnRegistry>,
+) -> Result<SubmitOutcome, IntakeError> {
+    validate_source(None, Some(channel))?;
+    let thread_id = lock_active_thread_on_conn(conn, owner_id).await?;
+    #[allow(clippy::type_complexity)]
+    let previous: Option<(
+        String,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT m.owner_id,m.thread_id,m.turn_id,u.source_id,u.channel \
+             FROM messages m LEFT JOIN turns u ON u.id=m.turn_id WHERE m.id=$1",
+    )
+    .bind(message_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((prev_owner, prev_thread, prev_turn, prev_source, prev_channel)) = previous {
+        let expected_source = format!("clear:{message_id}");
+        if prev_owner != owner_id
+            || prev_thread != Some(thread_id)
+            || prev_source.as_deref() != Some(expected_source.as_str())
+            || prev_channel.as_deref() != Some(channel)
+        {
+            return Err(IntakeError::Conflict(
+                "This message ID was already used for another request.".to_string(),
+            ));
+        }
+        return match prev_turn {
+            Some(turn_id) => Ok(SubmitOutcome {
+                message_id,
+                turn_id,
+                thread_id,
+                inserted: false,
+            }),
+            None => Err(IntakeError::Conflict(
+                "This message ID was already used for another request.".to_string(),
+            )),
+        };
+    }
+    let scope = CancelScope {
+        session_id: Some(thread_id),
+        background: false,
+    };
+    cancel_turns_core(conn, owner_id, thread_id, &scope, false, registry).await?;
+    let turn_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,message_id,prompt,channel,status,finished_at) \
+         VALUES($1,$2,$3,$3,'user',$4,$5,'/clear',$6,'succeeded',now())",
+    )
+    .bind(turn_id)
+    .bind(owner_id)
+    .bind(thread_id)
+    .bind(format!("clear:{message_id}"))
+    .bind(message_id)
+    .bind(channel)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE threads SET chat_restarted_at=clock_timestamp(),\
+         chat_cleared_at=clock_timestamp(),updated_at=now() WHERE id=$1 AND owner_id=$2",
+    )
+    .bind(thread_id)
+    .bind(owner_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,created_at) \
+         VALUES($1,$2,$3,$4,'user','/clear',clock_timestamp())",
+    )
+    .bind(message_id)
+    .bind(owner_id)
+    .bind(thread_id)
+    .bind(turn_id)
+    .execute(&mut *conn)
+    .await?;
+    if acknowledge {
+        sqlx::query(
+            "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,created_at) \
+             VALUES($1,$2,$3,$4,'assistant',$5,clock_timestamp())",
+        )
+        .bind(Uuid::new_v4())
+        .bind(owner_id)
+        .bind(thread_id)
+        .bind(turn_id)
+        .bind(CHAT_CLEARED_MESSAGE)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(SubmitOutcome {
+        message_id,
+        turn_id,
+        thread_id,
+        inserted: true,
     })
 }
 
@@ -853,7 +2169,12 @@ async fn execute_claimed_registered(
             }
             match requeued_at {
                 Some(at) => {
-                    schedule_delayed_wake(at, wake.clone(), shutdown.clone());
+                    schedule_delayed_wake_for_thread(
+                        ctx.thread_id,
+                        at,
+                        wake.clone(),
+                        shutdown.clone(),
+                    );
                     outcome.requeued = true;
                 }
                 None => {
@@ -1214,10 +2535,76 @@ pub async fn requeue_read_only_retry(
     Ok(Some(retry_at))
 }
 
-/// Delayed wake (upstream `scheduleDelayedWake`): wakes beyond 10 s get
-/// no timer (the 5-minute reconcile is their safety net). The
-/// per-thread timer-replacement map is deferred work (Slice 2);
-/// wakes here are idempotent claim nudges.
+/// Per-thread delayed-wake timers (upstream `delayedDrains`,
+/// thread.ts:200): scheduling a new wake for a thread replaces its
+/// previous timer. Entries carry a generation so a fired timer only
+/// removes its own entry.
+struct DelayedWakeEntry {
+    generation: u64,
+    handle: tokio::task::AbortHandle,
+}
+
+fn delayed_wakes() -> &'static Mutex<HashMap<Uuid, DelayedWakeEntry>> {
+    static MAP: OnceLock<Mutex<HashMap<Uuid, DelayedWakeEntry>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn delayed_wake_generation() -> &'static AtomicU64 {
+    static COUNTER: OnceLock<AtomicU64> = OnceLock::new();
+    COUNTER.get_or_init(|| AtomicU64::new(1))
+}
+
+/// Delayed wake for one thread with timer replacement (upstream
+/// `scheduleDelayedWake`, thread.ts:202-213): wakes beyond 10 s get
+/// no timer (the pg-boss `startAfter` upstream, the 5-minute
+/// reconcile here, is their safety net); a new wake for the same
+/// thread aborts the previous timer.
+pub fn schedule_delayed_wake_for_thread(
+    thread_id: Uuid,
+    at: OffsetDateTime,
+    wake: Arc<Notify>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let delay = at - OffsetDateTime::now_utc();
+    if delay > time::Duration::seconds(10) {
+        return; // beyond the cap: reconcile will pick it up
+    }
+    let delay = if delay < time::Duration::ZERO {
+        time::Duration::ZERO
+    } else {
+        delay
+    } + time::Duration::milliseconds(15);
+    let generation = delayed_wake_generation().fetch_add(1, Ordering::SeqCst);
+    let task = tokio::spawn(async move {
+        let millis = u64::try_from(delay.whole_milliseconds()).unwrap_or(0);
+        tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+        {
+            let mut map = delayed_wakes()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if map
+                .get(&thread_id)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                map.remove(&thread_id);
+            }
+        }
+        if !shutdown.load(Ordering::SeqCst) {
+            wake.notify_waiters();
+        }
+    });
+    let handle = task.abort_handle();
+    let previous = delayed_wakes()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(thread_id, DelayedWakeEntry { generation, handle });
+    if let Some(previous) = previous {
+        previous.handle.abort();
+    }
+}
+
+/// Delayed wake without a thread key (legacy retry path): spawns an
+/// untracked timer, as before Slice 2.
 pub fn schedule_delayed_wake(at: OffsetDateTime, wake: Arc<Notify>, shutdown: Arc<AtomicBool>) {
     let delay = at - OffsetDateTime::now_utc();
     if delay > time::Duration::seconds(10) {
@@ -1486,5 +2873,95 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn validate_source_matches_upstream_bounds() {
+        assert!(validate_source(Some("task-delivery:s:1"), Some("web")).is_ok());
+        assert!(validate_source(None, Some("telegram:42")).is_ok());
+        assert!(validate_source(Some("  "), None).is_err());
+        assert!(validate_source(Some(&"x".repeat(501)), None).is_err());
+        assert!(validate_source(Some(&"x".repeat(500)), None).is_ok());
+        assert!(validate_source(None, Some("Web")).is_err());
+        assert!(validate_source(None, Some("1web")).is_err());
+        assert!(validate_source(None, Some("")).is_err());
+        assert!(validate_source(None, Some(&format!("a{}", "b".repeat(79)))).is_ok());
+        assert!(validate_source(None, Some(&format!("a{}", "b".repeat(80)))).is_err());
+    }
+
+    #[test]
+    fn burst_gate_matches_upstream_truth_table() {
+        let applies = |live, burst, question, qa, approval, main, source| {
+            burst_coalesce_applies(live, burst, question, qa, approval, main, source)
+        };
+        assert!(applies(true, 900, false, false, false, true, None));
+        assert!(!applies(false, 900, false, false, false, true, None));
+        assert!(!applies(true, 0, false, false, false, true, None));
+        assert!(!applies(true, 900, true, false, false, true, None));
+        assert!(!applies(true, 900, false, true, false, true, None));
+        assert!(!applies(true, 900, false, false, true, true, None));
+        assert!(!applies(true, 900, false, false, false, false, None));
+        assert!(!applies(
+            true,
+            900,
+            false,
+            false,
+            false,
+            true,
+            Some("reaction-reply:abc")
+        ));
+    }
+
+    #[test]
+    fn question_answer_parsing_and_validation_match_upstream() {
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let options = vec![
+            AnswerChoiceOption {
+                id: first,
+                label: "Yes".to_string(),
+                description: None,
+            },
+            AnswerChoiceOption {
+                id: second,
+                label: "No".to_string(),
+                description: Some("not now".to_string()),
+            },
+        ];
+        assert_eq!(choice_answer_text(&options), "Yes\nNo: not now");
+        assert_eq!(
+            written_answer(&options[..1], "Yes\nbecause I said so"),
+            "because I said so"
+        );
+        assert_eq!(written_answer(&options[..1], "Yes"), "");
+
+        let single = parse_question_answer(&serde_json::json!({ "choiceIds": [first] }))
+            .expect("single choice parses");
+        assert!(validate_question_answer(&single, &options, false, "Yes").is_ok());
+        assert!(validate_question_answer(&single, &options, false, "No: not now").is_err());
+        // Single-choice rejects two ids and custom text.
+        let both = parse_question_answer(&serde_json::json!({ "choiceIds": [first, second] }))
+            .expect("two ids parse");
+        assert!(validate_question_answer(&both, &options, false, "Yes\nNo: not now").is_err());
+        assert!(validate_question_answer(&both, &options, true, "Yes\nNo: not now").is_ok());
+        // Custom suffix requires a non-empty written remainder.
+        let custom =
+            parse_question_answer(&serde_json::json!({ "choiceIds": [first], "custom": true }))
+                .expect("custom choice parses");
+        assert!(validate_question_answer(&custom, &options, true, "Yes\nmy own words").is_ok());
+        assert!(validate_question_answer(&custom, &options, true, "Yes\n").is_err());
+        // Bare custom skips selection validation upstream.
+        let bare = parse_question_answer(&serde_json::json!({ "custom": true }))
+            .expect("bare custom parses");
+        assert!(validate_question_answer(&bare, &options, false, "anything").is_ok());
+        // Malformed shapes are rejected.
+        assert!(parse_question_answer(&serde_json::json!({})).is_err());
+        assert!(parse_question_answer(&serde_json::json!({ "choiceIds": [] })).is_err());
+        assert!(parse_question_answer(&serde_json::json!({ "choiceIds": ["nope"] })).is_err());
+        assert!(parse_question_answer(&serde_json::json!({ "custom": false })).is_err());
+        assert!(
+            parse_question_answer(&serde_json::json!({ "choiceIds": [first], "extra": 1 }))
+                .is_err()
+        );
     }
 }

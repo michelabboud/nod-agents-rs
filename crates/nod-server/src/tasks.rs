@@ -7,16 +7,22 @@
 //! Everything that touches the live turn runtime — enqueueing turns,
 //! cancelling them, inserting assistant messages, resuming turns,
 //! thread wakes, chat clearing — is the injected [`TaskRuntime`]
-//! port. Production wires the Phase 4 runtime there; until then
-//! [`UnavailableTaskRuntime`] fails closed with an honest message.
+//! port. Production wires [`ThreadTaskRuntime`] (Phase 4 Slice 2):
+//! transactional enqueue with `(owner_id, source_id)` dedupe on the
+//! caller's connection, registry-backed cancellation, fenced
+//! assistant inserts. [`UnavailableTaskRuntime`] remains only so
+//! fail-closed tests can assert the unavailable contract.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use async_trait::async_trait;
+use nod_runtime::registry::TurnRegistry;
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use time::{Duration, OffsetDateTime};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::cron;
@@ -170,8 +176,547 @@ impl TaskRuntime for UnavailableTaskRuntime {
     }
 }
 
-/// Upstream `withTurnLock` core check: the turn must still be
-/// running. Fence/lease mechanics land with the Phase 4 runtime.
+/// Channel validation (upstream `validateSource`, thread.ts:735):
+/// `^[a-z][a-z0-9:_-]{0,79}$`.
+fn channel_is_valid(channel: &str) -> bool {
+    let mut chars = channel.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && channel.len() <= 80
+        && chars
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, ':' | '_' | '-'))
+}
+
+/// `source_id` validation (upstream `validateSource`, thread.ts:733):
+/// when present, non-blank and at most 500 characters.
+fn validate_source_id(source_id: Option<&str>) -> ServiceResult<()> {
+    if let Some(source_id) = source_id
+        && (source_id.trim().is_empty() || source_id.chars().count() > 500)
+    {
+        return Err(ServiceError::bad_request("Invalid turn source identity."));
+    }
+    Ok(())
+}
+
+/// Channel with the upstream default (thread.ts:763): absent ⇒ `web`.
+fn validated_channel(channel: Option<&str>) -> ServiceResult<String> {
+    match channel {
+        None => Ok("web".to_string()),
+        Some(channel) if channel_is_valid(channel) => Ok(channel.to_string()),
+        Some(_) => Err(ServiceError::bad_request("Invalid conversation channel.")),
+    }
+}
+
+/// Session resolution (upstream thread.ts:743-750): a proactive turn
+/// always lands on the thread's single observer session, overriding
+/// any explicit session; otherwise the explicit session stands and
+/// `None` lets the `turns_session()` trigger derive it.
+fn resolve_session_id(
+    proactive: bool,
+    explicit: Option<Uuid>,
+    observer: Option<Uuid>,
+) -> Option<Uuid> {
+    if proactive { observer } else { explicit }
+}
+
+/// Browser sessions to clear after a cancel (upstream thread.ts:
+/// 1245-1252): distinct cancelled-turn and closed-task sessions,
+/// minus the main chat session (`thread_id` itself).
+fn browsers_of(thread_id: Uuid, cancelled: &[Uuid], task_sessions: &[Uuid]) -> Vec<Uuid> {
+    let mut seen = HashSet::new();
+    let mut browsers = Vec::new();
+    for session in cancelled.iter().chain(task_sessions) {
+        if *session != thread_id && seen.insert(*session) {
+            browsers.push(*session);
+        }
+    }
+    browsers
+}
+
+/// Whether the DB fence still matches the live in-process executor
+/// registration for this turn (the fence source available to the
+/// insert path: `TurnRef` carries no fence token).
+fn live_fence_matches(registry: &TurnRegistry, turn_id: Uuid, db_fence: i32) -> bool {
+    registry.live_fences().get(&turn_id) == Some(&db_fence)
+}
+
+/// Arm a delayed worker wake (upstream `scheduleDelayedWake` via
+/// `thread::schedule_delayed_wake`): timers beyond 10 s get no timer
+/// and rely on the 5-minute reconcile sweep plus the worker's 500 ms
+/// poll, which claim due turns directly.
+fn arm_delayed_wake(at: OffsetDateTime, wake: &Arc<Notify>, shutdown: &Arc<AtomicBool>) {
+    crate::thread::schedule_delayed_wake(at, wake.clone(), shutdown.clone());
+}
+
+/// Thread lock + active-thread resolution on a caller-owned
+/// connection (upstream `lockThread`, thread.ts:425-428; mirrors
+/// `Tasks::lock_thread`). Re-locking inside a transaction that
+/// already holds the thread lock is a no-op row lock.
+async fn lock_active_thread(conn: &mut PgConnection, owner_id: &str) -> ServiceResult<Uuid> {
+    let key = format!("thread:{owner_id}");
+    loop {
+        let found: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM nod_locks WHERE key=$1 FOR UPDATE")
+                .bind(&key)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if found.is_some() {
+            break;
+        }
+        sqlx::query("INSERT INTO nod_locks(key) VALUES($1) ON CONFLICT DO NOTHING")
+            .bind(&key)
+            .execute(&mut *conn)
+            .await?;
+    }
+    let row: Option<(Uuid,)> =
+        sqlx::query_as("SELECT id FROM threads WHERE owner_id=$1 AND archived_at IS NULL")
+            .bind(owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some((id,)) = row {
+        return Ok(id);
+    }
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO threads(id,owner_id) VALUES($1,$2) \
+         ON CONFLICT (owner_id) WHERE archived_at IS NULL DO NOTHING",
+    )
+    .bind(id)
+    .bind(owner_id)
+    .execute(&mut *conn)
+    .await?;
+    let row: Option<(Uuid,)> =
+        sqlx::query_as("SELECT id FROM threads WHERE owner_id=$1 AND archived_at IS NULL")
+            .bind(owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    row.map(|(id,)| id)
+        .ok_or_else(|| ServiceError::internal("active thread unavailable"))
+}
+
+/// Production [`TaskRuntime`] (Phase 4 Slice 2): the thread-layer
+/// halves of upstream `enqueueTurn` / `cancelTurns` / `resumeTurn` /
+/// `wakeThreadAt` / `clearChatContext`, run on the caller's
+/// connection so turn row + caller writes commit atomically.
+///
+/// Drain decision (pinned here, per plan §5.11): no `nod_jobs`
+/// `thread-drain` row — there is no drain-job consumer; `run_worker`
+/// polls `turns` every 500 ms and wakes on `Notify`. A successful
+/// (non-replay) enqueue notifies immediately (pre-commit is safe:
+/// the worker's claim blocks on the thread lock until the caller
+/// commits, and the 500 ms poll covers a missed notify); a
+/// `start_after` enqueue arms `schedule_delayed_wake` instead.
+pub struct ThreadTaskRuntime {
+    owner_id: String,
+    registry: Arc<TurnRegistry>,
+    wake: Arc<Notify>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl ThreadTaskRuntime {
+    pub fn new(
+        owner_id: impl Into<String>,
+        registry: Arc<TurnRegistry>,
+        wake: Arc<Notify>,
+        shutdown: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            owner_id: owner_id.into(),
+            registry,
+            wake,
+            shutdown,
+        }
+    }
+}
+
+#[async_trait]
+impl TaskRuntime for ThreadTaskRuntime {
+    async fn enqueue_turn(
+        &self,
+        conn: &mut PgConnection,
+        prompt: &str,
+        options: &EnqueueOptions,
+    ) -> ServiceResult<Uuid> {
+        if options.source.trim().is_empty() {
+            return Err(ServiceError::bad_request("Invalid turn source."));
+        }
+        validate_source_id(options.source_id.as_deref())?;
+        let channel = validated_channel(options.channel.as_deref())?;
+        let thread_id = lock_active_thread(conn, &self.owner_id).await?;
+        let observer = if options.proactive {
+            let row: Option<(Uuid,)> = sqlx::query_as(
+                "SELECT observer_session_id FROM threads WHERE id=$1 AND owner_id=$2",
+            )
+            .bind(thread_id)
+            .bind(&self.owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            Some(
+                row.map(|(id,)| id)
+                    .ok_or_else(|| ServiceError::internal("active thread unavailable"))?,
+            )
+        } else {
+            None
+        };
+        let session_id = resolve_session_id(options.proactive, options.session_id, observer);
+        // `background` is taken verbatim: the Rust field is already
+        // resolved by callers (schedules/tasks set it explicitly;
+        // resume copies the source turn), where upstream's
+        // `Option<bool>` default (`source !== 'resume'`) has no
+        // unset state to detect here. `proactive: false` maps to
+        // SQL NULL so the COALESCE below inherits the parent turn's
+        // flag, matching upstream's undefined case.
+        let proactive: Option<bool> = options.proactive.then_some(true);
+        let id = Uuid::new_v4();
+        let inserted: Option<(Uuid,)> = sqlx::query_as(
+            "INSERT INTO turns(id,owner_id,thread_id,source,source_id,prompt,channel,background,channel_source_id,session_id,parent_turn_id,proactive,start_after) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,COALESCE($12,(SELECT proactive FROM turns WHERE id=$11 AND owner_id=$2),false),$13) \
+             ON CONFLICT (owner_id,source_id) WHERE source_id IS NOT NULL DO NOTHING RETURNING id",
+        )
+        .bind(id)
+        .bind(&self.owner_id)
+        .bind(thread_id)
+        .bind(&options.source)
+        .bind(options.source_id.as_deref())
+        .bind(prompt)
+        .bind(&channel)
+        .bind(options.background)
+        .bind(options.channel_source_id.as_deref())
+        .bind(session_id)
+        .bind(options.parent_turn_id)
+        .bind(proactive)
+        .bind(options.start_after)
+        .fetch_optional(&mut *conn)
+        .await?;
+        match inserted {
+            Some((id,)) => {
+                match options.start_after {
+                    Some(at) => arm_delayed_wake(at, &self.wake, &self.shutdown),
+                    None => self.wake.notify_waiters(),
+                }
+                Ok(id)
+            }
+            // Replay on `(owner_id, source_id)`: return the existing
+            // turn with no new drain wake (upstream thread.ts:772-778).
+            None => {
+                let row: Option<(Uuid,)> =
+                    sqlx::query_as("SELECT id FROM turns WHERE owner_id=$1 AND source_id=$2")
+                        .bind(&self.owner_id)
+                        .bind(options.source_id.as_deref())
+                        .fetch_optional(&mut *conn)
+                        .await?;
+                row.map(|(id,)| id)
+                    .ok_or_else(|| ServiceError::internal("turn source conflict without row"))
+            }
+        }
+    }
+
+    async fn cancel_turns(
+        &self,
+        conn: &mut PgConnection,
+        thread_id: Uuid,
+        scope: &CancelScope,
+        actor: &str,
+    ) -> ServiceResult<CancelledTurns> {
+        // `live` mirrors upstream thread.ts:1201: a waiting turn is
+        // only live when no later same-session turn supersedes it
+        // (same NOT EXISTS shape as `waiting_turn_sql`).
+        let candidates: Vec<(Uuid, bool)> = sqlx::query_as(
+            "SELECT u.id,(u.status<>'waiting' OR NOT EXISTS(SELECT 1 FROM turns newer \
+               WHERE newer.owner_id=u.owner_id AND newer.session_id=u.session_id \
+                 AND newer.id<>u.id AND (newer.started_at>=u.started_at))) AS live \
+             FROM turns u \
+             WHERE u.thread_id=$1 AND u.owner_id=$2 AND ($3::uuid IS NULL OR u.session_id=$3) \
+               AND (NOT $4 OR u.session_id<>$1) AND u.status IN ('queued','running','waiting')",
+        )
+        .bind(thread_id)
+        .bind(&self.owner_id)
+        .bind(scope.session_id)
+        .bind(scope.background)
+        .fetch_all(&mut *conn)
+        .await?;
+        // Registry abort now (pre-commit) and again post-commit via
+        // `abort_turns` by callers — both idempotent; the DB fence
+        // bump below protects writes either way.
+        for (id, _) in &candidates {
+            self.registry.cancel(*id);
+        }
+        let cancelled_rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "UPDATE turns SET status='cancelled',finished_at=now(),lease_expires_at=NULL, \
+                    fence_token=fence_token+1 \
+             WHERE thread_id=$1 AND owner_id=$2 AND ($3::uuid IS NULL OR session_id=$3) \
+               AND (NOT $4 OR session_id<>$1) AND status IN ('queued','running','waiting') \
+             RETURNING id,session_id",
+        )
+        .bind(thread_id)
+        .bind(&self.owner_id)
+        .bind(scope.session_id)
+        .bind(scope.background)
+        .fetch_all(&mut *conn)
+        .await?;
+        let ids: Vec<Uuid> = cancelled_rows.iter().map(|(id, _)| *id).collect();
+        let cancelled_sessions: Vec<Uuid> =
+            cancelled_rows.iter().map(|(_, session)| *session).collect();
+        // Owner-initiated cancels withdraw the whole request by
+        // default (upstream thread.ts:1212-1220 with the default
+        // scope): live cancelled turns plus their same-session
+        // parent chains, only where the chain's start turn carries
+        // owner words. The Rust `CancelScope` has no withdraw flags,
+        // so this is the one upstream-default behavior.
+        if actor == "owner" {
+            let stopped: HashSet<Uuid> = ids.iter().copied().collect();
+            let live_ids: Vec<Uuid> = candidates
+                .iter()
+                .filter(|(id, live)| *live && stopped.contains(id))
+                .map(|(id, _)| *id)
+                .collect();
+            if !live_ids.is_empty() {
+                sqlx::query(
+                    "WITH RECURSIVE line(id,parent,session_id,start) AS ( \
+                       SELECT id,parent_turn_id,session_id,id FROM turns WHERE owner_id=$2 AND id=ANY($1::uuid[]) \
+                       UNION \
+                       SELECT p.id,p.parent_turn_id,p.session_id,l.start FROM line l \
+                         JOIN turns p ON p.id=l.parent AND p.owner_id=$2 AND p.session_id=l.session_id) \
+                     UPDATE turns t SET withdrawn=true FROM line l \
+                     WHERE t.id=l.id AND EXISTS(SELECT 1 FROM line said JOIN turns c ON c.id=said.id \
+                       WHERE said.start=l.start \
+                         AND (c.message_id IS NOT NULL OR EXISTS(SELECT 1 FROM messages m \
+                           WHERE m.owner_id=c.owner_id AND m.turn_id=c.id AND m.role='user')))",
+                )
+                .bind(&live_ids)
+                .bind(&self.owner_id)
+                .execute(&mut *conn)
+                .await?;
+            }
+        }
+        let task_id_rows: Vec<(Option<Uuid>,)> = sqlx::query_as(
+            "SELECT DISTINCT task_id FROM turns \
+             WHERE thread_id=$1 AND owner_id=$2 AND ($3::uuid IS NULL OR session_id=$3) \
+               AND (NOT $4 OR session_id<>$1) AND task_id IS NOT NULL",
+        )
+        .bind(thread_id)
+        .bind(&self.owner_id)
+        .bind(scope.session_id)
+        .bind(scope.background)
+        .fetch_all(&mut *conn)
+        .await?;
+        let task_ids: Vec<Uuid> = task_id_rows.into_iter().filter_map(|(id,)| id).collect();
+        let task_rows: Vec<(String, Uuid)> = if task_ids.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as(
+                "UPDATE tasks SET state='cancelled',closed_at=now(),updated_at=now() \
+                 WHERE id=ANY($1::uuid[]) AND owner_id=$2 AND state='open' \
+                 RETURNING title,session_id",
+            )
+            .bind(&task_ids)
+            .bind(&self.owner_id)
+            .fetch_all(&mut *conn)
+            .await?
+        };
+        let task_sessions: Vec<Uuid> = task_rows.iter().map(|(_, session)| *session).collect();
+        Ok(CancelledTurns {
+            tasks: task_rows
+                .into_iter()
+                .map(|(title, session_id)| CancelledTask { title, session_id })
+                .collect(),
+            ids,
+            browsers: browsers_of(thread_id, &cancelled_sessions, &task_sessions),
+        })
+    }
+
+    async fn insert_assistant_message(
+        &self,
+        conn: &mut PgConnection,
+        turn: &TurnRef,
+        text: &str,
+        reply_to: Option<Uuid>,
+    ) -> ServiceResult<Uuid> {
+        if text.trim().is_empty() {
+            return Err(ServiceError::bad_request(
+                "A message needs text, an attachment or a presentation.",
+            ));
+        }
+        // Fence gate (upstream `withTurnLock`, thread.ts:438-471):
+        // the turn row is locked, must be `running`, and its DB
+        // fence must equal the live registry fence. An expired
+        // lease under a matching registry fence is this process's
+        // own executor — renew it like upstream does; anything else
+        // is `turnStopped`.
+        let row: Option<(String, i32, bool)> = sqlx::query_as(
+            "SELECT u.status,u.fence_token,(u.lease_expires_at IS NOT NULL AND u.lease_expires_at<=now()) AS expired \
+             FROM turns u JOIN threads th ON th.id=u.thread_id \
+             WHERE u.id=$1 AND u.owner_id=$2 AND th.archived_at IS NULL FOR NO KEY UPDATE OF u",
+        )
+        .bind(turn.turn_id)
+        .bind(&self.owner_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((status, fence_token, expired)) = row else {
+            return Err(ServiceError::conflict("This turn is no longer active."));
+        };
+        if status != "running" || !live_fence_matches(&self.registry, turn.turn_id, fence_token) {
+            return Err(ServiceError::conflict("This turn is no longer active."));
+        }
+        if expired {
+            let renewed = sqlx::query(
+                "UPDATE turns SET lease_expires_at=now()+interval '60 seconds' \
+                 WHERE id=$1 AND owner_id=$2 AND status='running' AND fence_token=$3",
+            )
+            .bind(turn.turn_id)
+            .bind(&self.owner_id)
+            .bind(fence_token)
+            .execute(&mut *conn)
+            .await?;
+            if renewed.rows_affected() == 0 {
+                return Err(ServiceError::conflict("This turn is no longer active."));
+            }
+        }
+        if let Some(reply_to) = reply_to {
+            let target: Option<(i32,)> = sqlx::query_as(
+                "SELECT 1 FROM messages WHERE id=$1 AND owner_id=$2 AND thread_id=$3 AND hidden_at IS NULL",
+            )
+            .bind(reply_to)
+            .bind(&self.owner_id)
+            .bind(turn.thread_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if target.is_none() {
+                return Err(ServiceError::not_found(
+                    "The reply is unavailable in this conversation.",
+                ));
+            }
+        }
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,reply_to_message_id) \
+             VALUES($1,$2,'assistant',$3,$4,$5,$6)",
+        )
+        .bind(id)
+        .bind(&self.owner_id)
+        .bind(text)
+        .bind(turn.thread_id)
+        .bind(turn.turn_id)
+        .bind(reply_to)
+        .execute(&mut *conn)
+        .await?;
+        Ok(id)
+    }
+
+    async fn resume_turn(
+        &self,
+        conn: &mut PgConnection,
+        turn_id: Uuid,
+        source_id: &str,
+        prompt: &str,
+        proactive: bool,
+    ) -> ServiceResult<()> {
+        lock_active_thread(conn, &self.owner_id).await?;
+        // Source-turn copy (upstream resumeTurn, thread.ts:1493-1506):
+        // channel/background/session come from the original turn; a
+        // background turn gets the original request appended unless
+        // its resume chain was withdrawn. `proactive` here is the
+        // trait's explicit flag: `false` inherits via enqueue's
+        // COALESCE. Missing source turns fall back to upstream's
+        // defaults (web/foreground/derived session).
+        let row: Option<(String, bool, String, Option<Uuid>, bool)> = sqlx::query_as(
+            "WITH RECURSIVE copied AS ( \
+               SELECT id,parent_turn_id,session_id,source,withdrawn FROM turns WHERE id=$1 AND owner_id=$2 \
+               UNION \
+               SELECT p.id,p.parent_turn_id,p.session_id,p.source,p.withdrawn FROM turns p \
+                 JOIN copied c ON c.source='resume' AND p.id=c.parent_turn_id AND p.session_id=c.session_id \
+                 WHERE p.owner_id=$2) \
+             SELECT u.channel,u.background,u.prompt,u.session_id, \
+                    EXISTS(SELECT 1 FROM copied WHERE withdrawn) AS withdrawn \
+             FROM turns u WHERE u.id=$1 AND u.owner_id=$2",
+        )
+        .bind(turn_id)
+        .bind(&self.owner_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let (channel, background, session_id, final_prompt) = match row {
+            Some((channel, background, original_prompt, session_id, withdrawn)) => {
+                let final_prompt = if background && !withdrawn {
+                    format!("{prompt}\nThe request was: {original_prompt}")
+                } else {
+                    prompt.to_string()
+                };
+                (channel, background, session_id, final_prompt)
+            }
+            None => ("web".to_string(), false, None, prompt.to_string()),
+        };
+        self.enqueue_turn(
+            conn,
+            &final_prompt,
+            &EnqueueOptions {
+                source: "resume".to_string(),
+                source_id: Some(source_id.to_string()),
+                channel: Some(channel),
+                background,
+                session_id,
+                parent_turn_id: Some(turn_id),
+                proactive,
+                ..EnqueueOptions::default()
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn wake_thread_at(
+        &self,
+        conn: &mut PgConnection,
+        at: OffsetDateTime,
+    ) -> ServiceResult<()> {
+        lock_active_thread(conn, &self.owner_id).await?;
+        arm_delayed_wake(at, &self.wake, &self.shutdown);
+        Ok(())
+    }
+
+    async fn clear_chat_context(
+        &self,
+        conn: &mut PgConnection,
+        thread_id: Uuid,
+    ) -> ServiceResult<()> {
+        // Slice 2 scope: the restart/clear marker only (plan Slice 2
+        // IN). Upstream `clearChatContext` additionally cancels
+        // main-session turns and inserts `/clear` rows under a
+        // caller-supplied message id — the trait carries neither,
+        // so that fuller behavior stays with its future caller.
+        let updated = sqlx::query(
+            "UPDATE threads SET chat_restarted_at=clock_timestamp(), \
+                    chat_cleared_at=clock_timestamp(),updated_at=now() \
+             WHERE id=$1 AND owner_id=$2",
+        )
+        .bind(thread_id)
+        .bind(&self.owner_id)
+        .execute(&mut *conn)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Err(ServiceError::not_found("Thread not found."));
+        }
+        Ok(())
+    }
+
+    fn abort_turns(&self, ids: &[Uuid]) {
+        for id in ids {
+            self.registry.cancel(*id);
+        }
+    }
+}
+
+/// Upstream `withTurnLock` core check (thread.ts:438-471): the turn
+/// must still be `running` under an unexpired lease, else the
+/// `turnStopped` conflict. Fence-equality is only partially covered
+/// here: `TurnRef` carries no fence token, so this helper cannot
+/// compare against the caller's claimed fence — the assistant-insert
+/// write path additionally verifies DB fence == registry fence in
+/// `ThreadTaskRuntime::insert_assistant_message`. Lease expiry here
+/// refuses outright (upstream renews only for its own registered
+/// executor, which is exactly the registry-matched case the insert
+/// path handles).
 pub async fn with_turn_lock<F, T>(
     conn: &mut PgConnection,
     owner_id: &str,
@@ -181,15 +726,16 @@ pub async fn with_turn_lock<F, T>(
 where
     F: std::ops::AsyncFnOnce(&mut PgConnection) -> ServiceResult<T>,
 {
-    let status: Option<(String,)> = sqlx::query_as(
-        "SELECT u.status FROM turns u JOIN threads th ON th.id=u.thread_id \
+    let row: Option<(String, bool)> = sqlx::query_as(
+        "SELECT u.status,(u.lease_expires_at IS NOT NULL AND u.lease_expires_at<=now()) AS expired \
+         FROM turns u JOIN threads th ON th.id=u.thread_id \
          WHERE u.id=$1 AND u.owner_id=$2 AND th.archived_at IS NULL FOR NO KEY UPDATE OF u",
     )
     .bind(turn_id)
     .bind(owner_id)
     .fetch_optional(&mut *conn)
     .await?;
-    if status.map(|(status,)| status) != Some("running".to_string()) {
+    if row != Some(("running".to_string(), false)) {
         return Err(ServiceError::conflict("This turn is no longer active."));
     }
     operation(conn).await
@@ -2165,7 +2711,15 @@ impl Tasks {
         .bind(session_id)
         .execute(&mut *conn)
         .await?;
-        if updated.rows_affected() > 0 {
+        // `cancel_turns` already closes linked open tasks, so this
+        // task's own UPDATE often affects 0 rows; analytics fire on
+        // either path (exactly once: the UPDATE only fires when the
+        // cancel-scope close missed this task).
+        let closed_by_cancel = cancelled
+            .tasks
+            .iter()
+            .any(|task| task.session_id == session_id);
+        if updated.rows_affected() > 0 || closed_by_cancel {
             self.capture(
                 "task_finished",
                 json!({ "status": "cancelled", "actor": actor }),
@@ -3641,4 +4195,150 @@ pub fn routes() -> Router<crate::AppState> {
             "/api/tasks/{id}/schedule-draft",
             get(schedule_draft_handler),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_validation_matches_upstream_regex() {
+        // Upstream: ^[a-z][a-z0-9:_-]{0,79}$ (thread.ts:735).
+        assert!(channel_is_valid("web"));
+        assert!(channel_is_valid("telegram"));
+        assert!(channel_is_valid("a"));
+        assert!(channel_is_valid("channel-1_x:y"));
+        assert!(channel_is_valid(&"a".repeat(80)));
+        assert!(!channel_is_valid(""));
+        assert!(!channel_is_valid("Web"));
+        assert!(!channel_is_valid("1web"));
+        assert!(!channel_is_valid("-web"));
+        assert!(!channel_is_valid("web/chat"));
+        assert!(!channel_is_valid("web chat"));
+        assert!(!channel_is_valid(&"a".repeat(81)));
+    }
+
+    #[test]
+    fn validated_channel_defaults_to_web_and_rejects_invalid() {
+        assert_eq!(validated_channel(None).expect("default"), "web");
+        assert_eq!(
+            validated_channel(Some("telegram")).expect("valid"),
+            "telegram"
+        );
+        let error = validated_channel(Some("Web")).expect_err("invalid channel");
+        assert_eq!(error.to_string(), "Invalid conversation channel.");
+    }
+
+    #[test]
+    fn source_id_validation_bounds() {
+        // Upstream: non-blank, at most 500 chars (thread.ts:733).
+        assert!(validate_source_id(None).is_ok());
+        assert!(validate_source_id(Some("task-delivery:s:m")).is_ok());
+        assert!(validate_source_id(Some(&"x".repeat(500))).is_ok());
+        assert!(validate_source_id(Some("")).is_err());
+        assert!(validate_source_id(Some("  ")).is_err());
+        assert!(validate_source_id(Some(&"x".repeat(501))).is_err());
+    }
+
+    #[test]
+    fn proactive_session_overrides_explicit_session() {
+        let explicit = Uuid::new_v4();
+        let observer = Uuid::new_v4();
+        assert_eq!(
+            resolve_session_id(true, Some(explicit), Some(observer)),
+            Some(observer)
+        );
+        assert_eq!(
+            resolve_session_id(false, Some(explicit), Some(observer)),
+            Some(explicit)
+        );
+        assert_eq!(resolve_session_id(false, None, Some(observer)), None);
+    }
+
+    #[test]
+    fn browsers_exclude_main_session_and_dedupe() {
+        let thread = Uuid::new_v4();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        assert_eq!(
+            browsers_of(thread, &[thread, a, a], &[b, a, thread]),
+            vec![a, b]
+        );
+        assert!(browsers_of(thread, &[thread], &[]).is_empty());
+    }
+
+    #[test]
+    fn live_fence_matches_only_current_registration() {
+        let registry = TurnRegistry::new();
+        let turn = Uuid::new_v4();
+        let thread = Uuid::new_v4();
+        assert!(!live_fence_matches(&registry, turn, 1));
+        registry.register(turn, thread, 3);
+        assert!(live_fence_matches(&registry, turn, 3));
+        assert!(!live_fence_matches(&registry, turn, 2));
+        // Superseded registration: the stale fence no longer matches.
+        registry.register(turn, thread, 4);
+        assert!(!live_fence_matches(&registry, turn, 3));
+        assert!(live_fence_matches(&registry, turn, 4));
+        registry.unregister(turn, 4);
+        assert!(!live_fence_matches(&registry, turn, 4));
+    }
+
+    #[test]
+    fn abort_turns_cancels_registry_tokens() {
+        let registry = Arc::new(TurnRegistry::new());
+        let runtime = ThreadTaskRuntime::new(
+            "owner-test",
+            registry.clone(),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let turn = Uuid::new_v4();
+        let token = registry.register(turn, Uuid::new_v4(), 1);
+        runtime.abort_turns(&[turn]);
+        assert!(token.is_cancelled());
+        // Unknown ids are a no-op, so post-commit re-abort is safe.
+        runtime.abort_turns(&[Uuid::new_v4()]);
+    }
+
+    #[tokio::test]
+    async fn delayed_wake_notifies_after_the_delay() {
+        let wake = Arc::new(Notify::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        arm_delayed_wake(
+            OffsetDateTime::now_utc() + time::Duration::milliseconds(30),
+            &wake,
+            &shutdown,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), wake.notified())
+            .await
+            .expect("delayed wake fires");
+    }
+
+    #[tokio::test]
+    async fn delayed_wake_is_suppressed_on_shutdown() {
+        let wake = Arc::new(Notify::new());
+        let shutdown = Arc::new(AtomicBool::new(true));
+        arm_delayed_wake(
+            OffsetDateTime::now_utc() + time::Duration::milliseconds(30),
+            &wake,
+            &shutdown,
+        );
+        let fired =
+            tokio::time::timeout(std::time::Duration::from_millis(300), wake.notified()).await;
+        assert!(fired.is_err(), "shutdown suppresses the wake");
+    }
+
+    #[tokio::test]
+    async fn clear_browser_default_is_a_noop() {
+        // Browser clearing stays with the Slice 8 browser port; the
+        // trait default is Ok and production inherits it.
+        let runtime = ThreadTaskRuntime::new(
+            "owner-test",
+            Arc::new(TurnRegistry::new()),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(runtime.clear_browser(Uuid::new_v4()).await.is_ok());
+    }
 }

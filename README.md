@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.20.0): core PostgreSQL schema, local access (file
+(checkpoint/1.21.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -85,8 +85,13 @@ Claimed web-chat turns now execute through the native runtime
 (text-only `Agent` port, fenced settle, lease heartbeat, one
 read-only retry) and settle with the model's reply; with no model
 configured they fail closed with an explicit unavailable message —
-never a fake success. Scheduler dispatch still defers until the
-task runtime lands (next Phase 4 slice). Configuration is read only in the composition root,
+never a fake success. The production task runtime is now real
+(transactional enqueue with `(owner_id, source_id)` dedupe on the
+caller's connection, registry-backed cancellation, fenced
+assistant inserts, resume, delayed wakes, and chat-context
+clearing), so schedule dispatch and `run_now` create real turns
+the worker executes instead of deferring; the fail-closed
+unavailable runtime remains only in tests. Configuration is read only in the composition root,
 exactly as the original reads environment only in
 `src/server/composition.ts`. Remaining work: Phase 3e-3g provider
 edges (discovered/direct apps service, the

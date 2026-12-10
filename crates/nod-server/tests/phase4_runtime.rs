@@ -13,7 +13,11 @@ use nod_ports::{
 };
 use nod_runtime::registry::TurnRegistry;
 use nod_server::events::EventBus;
-use nod_server::thread::{self, ClaimedTurn};
+use nod_server::jobs;
+use nod_server::schedules::{SCHEDULE_QUEUE, Schedules};
+use nod_server::tasks::{CancelScope, EnqueueOptions, Tasks, ThreadTaskRuntime, TurnRef};
+use nod_server::thread::{self, ClaimedTurn, SubmitUserMessageOptions};
+use serde_json::json;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tokio::sync::Notify;
@@ -488,4 +492,1322 @@ async fn worker_loop_settles_submitted_turn_without_direct_execute() {
         assistant_texts(&pool, &owner, submitted.turn_id).await,
         vec!["worker reply".to_string()]
     );
+}
+
+// ---- Slice 2 intake parity (thread cores) -------------------------------
+
+async fn enqueue_committed(
+    pool: &PgPool,
+    owner: &str,
+    prompt: &str,
+    options: &EnqueueOptions,
+) -> Uuid {
+    let mut tx = pool.begin().await.expect("begin enqueue tx");
+    let id = thread::enqueue_turn_on_conn(&mut tx, owner, prompt, options)
+        .await
+        .expect("enqueue on conn");
+    tx.commit().await.expect("commit enqueue tx");
+    id
+}
+
+async fn turn_row(
+    pool: &PgPool,
+    turn_id: Uuid,
+) -> (String, Uuid, bool, Option<Uuid>, bool, Option<String>) {
+    sqlx::query_as(
+        "SELECT status, session_id, background, parent_turn_id, proactive, prompt \
+         FROM turns WHERE id = $1",
+    )
+    .bind(turn_id)
+    .fetch_one(pool)
+    .await
+    .expect("read turn row")
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn submit_replay_fingerprint_and_source_id() {
+    let (pool, owner) = setup("phase4-submit-replay").await;
+    let client_id = Uuid::new_v4();
+    let options = SubmitUserMessageOptions {
+        client_message_id: Some(client_id),
+        display_text: Some("shown text".to_string()),
+        audio_caption: Some("caption".to_string()),
+        card_choice: true,
+        ..SubmitUserMessageOptions::default()
+    };
+    let first =
+        thread::submit_user_message_with_options(&pool, &owner, "hello intake", &options, 0)
+            .await
+            .expect("first submit");
+    assert!(first.inserted);
+
+    // Exact fingerprint replay returns the same turn, no insert.
+    let replay =
+        thread::submit_user_message_with_options(&pool, &owner, "hello intake", &options, 0)
+            .await
+            .expect("fingerprint replay");
+    assert!(!replay.inserted);
+    assert_eq!(replay.turn_id, first.turn_id);
+    assert_eq!(replay.message_id, first.message_id);
+
+    // Any fingerprint drift is a conflict.
+    let mut drifted = SubmitUserMessageOptions {
+        client_message_id: Some(client_id),
+        display_text: Some("other shown".to_string()),
+        audio_caption: Some("caption".to_string()),
+        card_choice: true,
+        ..SubmitUserMessageOptions::default()
+    };
+    let conflict =
+        thread::submit_user_message_with_options(&pool, &owner, "hello intake", &drifted, 0)
+            .await
+            .expect_err("drifted fingerprint conflicts");
+    assert!(matches!(conflict, thread::IntakeError::Conflict(_)));
+    drifted.display_text = Some("shown text".to_string());
+    drifted.card_choice = false;
+    assert!(matches!(
+        thread::submit_user_message_with_options(&pool, &owner, "hello intake", &drifted, 0).await,
+        Err(thread::IntakeError::Conflict(_))
+    ));
+
+    // source_id replay: same source, different text still returns
+    // the prior turn and inserts no second message.
+    let sourced =
+        thread::submit_user_message(&pool, &owner, "sourced text", None, Some("client-src-1"), 0)
+            .await
+            .expect("sourced submit");
+    let sourced_replay = thread::submit_user_message(
+        &pool,
+        &owner,
+        "completely different text",
+        None,
+        Some("client-src-1"),
+        0,
+    )
+    .await
+    .expect("source replay");
+    assert!(!sourced_replay.inserted);
+    assert_eq!(sourced_replay.turn_id, sourced.turn_id);
+    assert_eq!(sourced_replay.message_id, sourced.message_id);
+    let (message_count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM messages WHERE owner_id = $1 AND text = 'completely different text'",
+    )
+    .bind(&owner)
+    .fetch_one(&pool)
+    .await
+    .expect("count replay messages");
+    assert_eq!(message_count, 0);
+
+    // Stored display/caption/card fields round-trip on the row.
+    let stored: (Option<String>, Option<String>, bool) = sqlx::query_as(
+        "SELECT display_text, audio_caption, card_choice FROM messages WHERE id = $1",
+    )
+    .bind(first.message_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read stored message fields");
+    assert_eq!(stored.0.as_deref(), Some("shown text"));
+    assert_eq!(stored.1.as_deref(), Some("caption"));
+    assert!(stored.2);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn submit_burst_chat_cleared_and_stop_snapshot() {
+    let (pool, owner) = setup("phase4-submit-burst").await;
+
+    // Burst window delays the plain main-session submit.
+    let bursted = thread::submit_user_message(&pool, &owner, "burst me", None, None, 900)
+        .await
+        .expect("bursted submit");
+    let (start_after,): (Option<time::OffsetDateTime>,) =
+        sqlx::query_as("SELECT start_after FROM turns WHERE id = $1")
+            .bind(bursted.turn_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read start_after");
+    let start_after = start_after.expect("burst sets start_after");
+    assert!(start_after > time::OffsetDateTime::now_utc());
+
+    // Reaction replies are burst-exempt.
+    let reaction = thread::submit_user_message(
+        &pool,
+        &owner,
+        "reaction reply",
+        None,
+        Some("reaction-reply:turn-1"),
+        900,
+    )
+    .await
+    .expect("reaction submit");
+    let (start_after,): (Option<time::OffsetDateTime>,) =
+        sqlx::query_as("SELECT start_after FROM turns WHERE id = $1")
+            .bind(reaction.turn_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read reaction start_after");
+    assert_eq!(start_after, None);
+
+    // Stopped arrival: cancelled/withdrawn turn, message still stored.
+    let token = tokio_util::sync::CancellationToken::new();
+    token.cancel();
+    let stopped_options = SubmitUserMessageOptions {
+        stop: Some(token),
+        ..SubmitUserMessageOptions::default()
+    };
+    let stopped = thread::submit_user_message_with_options(
+        &pool,
+        &owner,
+        "arrived too late",
+        &stopped_options,
+        900,
+    )
+    .await
+    .expect("stopped submit");
+    let (status, withdrawn): (String, bool) =
+        sqlx::query_as("SELECT status, withdrawn FROM turns WHERE id = $1")
+            .bind(stopped.turn_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read stopped turn");
+    assert_eq!(status, "cancelled");
+    assert!(withdrawn);
+    let (stored_text,): (String,) = sqlx::query_as("SELECT text FROM messages WHERE id = $1")
+        .bind(stopped.message_id)
+        .fetch_one(&pool)
+        .await
+        .expect("stopped message stored");
+    assert_eq!(stored_text, "arrived too late");
+
+    // chatClearedAt: Some(None) passes pre-clear and conflicts after.
+    let guarded = SubmitUserMessageOptions {
+        chat_cleared_at: Some(None),
+        ..SubmitUserMessageOptions::default()
+    };
+    assert!(
+        thread::submit_user_message_with_options(&pool, &owner, "guarded", &guarded, 0)
+            .await
+            .is_ok()
+    );
+    let mut clear_conn = pool.acquire().await.expect("conn for clear");
+    thread::clear_chat_context_on_conn(&mut clear_conn, &owner, bursted.thread_id, None)
+        .await
+        .expect("clear markers");
+    let conflict =
+        thread::submit_user_message_with_options(&pool, &owner, "guarded again", &guarded, 0)
+            .await
+            .expect_err("cleared guard conflicts");
+    assert!(matches!(conflict, thread::IntakeError::Conflict(_)));
+}
+
+struct FailingPersist;
+
+#[async_trait::async_trait]
+impl thread::PersistSubmission for FailingPersist {
+    async fn persist(
+        &self,
+        _conn: &mut sqlx::PgConnection,
+        _result: &thread::SubmitOutcome,
+    ) -> Result<(), thread::IntakeError> {
+        Err(thread::IntakeError::BadRequest(
+            "persist failed".to_string(),
+        ))
+    }
+}
+
+struct ExtraAttachment;
+
+#[async_trait::async_trait]
+impl thread::PrepareAttachments for ExtraAttachment {
+    async fn prepare(
+        &self,
+        _conn: &mut sqlx::PgConnection,
+        _thread_id: Uuid,
+    ) -> Result<Vec<serde_json::Value>, thread::IntakeError> {
+        Ok(vec![serde_json::json!({ "id": "prepared-1" })])
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn submit_hooks_run_inside_caller_transaction() {
+    let (pool, owner) = setup("phase4-submit-hooks").await;
+
+    // persistSubmission failure rolls back turn+message with the tx.
+    let failing = SubmitUserMessageOptions {
+        persist_submission: Some(Arc::new(FailingPersist)),
+        ..SubmitUserMessageOptions::default()
+    };
+    let mut tx = pool.begin().await.expect("begin failing submit");
+    assert!(
+        thread::submit_user_message_on_conn(&mut tx, &owner, "doomed", &failing, 0)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.expect("rollback doomed submit");
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM messages WHERE owner_id = $1 AND text = 'doomed'")
+            .bind(&owner)
+            .fetch_one(&pool)
+            .await
+            .expect("count doomed messages");
+    assert_eq!(count, 0);
+
+    // prepareAttachments artifacts append in-tx; onInserted fires.
+    let inserted_seen = Arc::new(Mutex::new(false));
+    let seen = inserted_seen.clone();
+    let prepared = SubmitUserMessageOptions {
+        attachments: vec![serde_json::json!({ "id": "caller-1" })],
+        prepare_attachments: Some(Arc::new(ExtraAttachment)),
+        on_inserted: Some(Arc::new(move || {
+            *seen.lock().expect("inserted flag lock") = true;
+        })),
+        ..SubmitUserMessageOptions::default()
+    };
+    let outcome =
+        thread::submit_user_message_with_options(&pool, &owner, "with attachments", &prepared, 0)
+            .await
+            .expect("prepared submit");
+    assert!(*inserted_seen.lock().expect("inserted flag lock"));
+    let (attachments,): (serde_json::Value,) =
+        sqlx::query_as("SELECT attachments FROM messages WHERE id = $1")
+            .bind(outcome.message_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read attachments");
+    assert_eq!(
+        attachments,
+        serde_json::json!([{ "id": "caller-1" }, { "id": "prepared-1" }])
+    );
+}
+
+/// Fixture: a waiting question turn whose latest assistant message
+/// carries the given choices (pending-answer-choices shape).
+async fn waiting_question_fixture(
+    pool: &PgPool,
+    owner: &str,
+    thread_id: Uuid,
+    choice_id: Uuid,
+) -> (Uuid, Uuid, Uuid) {
+    let question_turn = Uuid::new_v4();
+    let session_id = Uuid::new_v4();
+    let question_message = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,channel,status,waiting_reason) \
+         VALUES($1,$2,$3,$4,'user','Pick one','web','waiting','question')",
+    )
+    .bind(question_turn)
+    .bind(owner)
+    .bind(thread_id)
+    .bind(session_id)
+    .execute(pool)
+    .await
+    .expect("insert waiting question turn");
+    sqlx::query(
+        "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,answer_choices) \
+         VALUES($1,$2,'assistant','Which one?',$3,$4,$5)",
+    )
+    .bind(question_message)
+    .bind(owner)
+    .bind(thread_id)
+    .bind(question_turn)
+    .bind(serde_json::json!({
+        "options": [{ "id": choice_id, "label": "Alpha" }],
+        "multiple": false,
+    }))
+    .execute(pool)
+    .await
+    .expect("insert question message");
+    (question_turn, question_message, session_id)
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn question_answer_routes_session_and_validates() {
+    let (pool, owner) = setup("phase4-question-answer").await;
+    let seed = thread::submit_user_message(&pool, &owner, "seed", None, None, 0)
+        .await
+        .expect("seed submit");
+    let choice_id = Uuid::new_v4();
+    let (question_turn, question_message, session_id) =
+        waiting_question_fixture(&pool, &owner, seed.thread_id, choice_id).await;
+
+    // Wrong choice text is rejected against the stored choices.
+    let wrong = SubmitUserMessageOptions {
+        reply_to_message_id: Some(question_message),
+        question_answer: Some(serde_json::json!({ "choiceIds": [choice_id] })),
+        ..SubmitUserMessageOptions::default()
+    };
+    assert!(matches!(
+        thread::submit_user_message_with_options(&pool, &owner, "Beta", &wrong, 0).await,
+        Err(thread::IntakeError::BadRequest(_))
+    ));
+
+    // Correct answer inherits the question session and parent.
+    let answer = SubmitUserMessageOptions {
+        reply_to_message_id: Some(question_message),
+        question_answer: Some(serde_json::json!({ "choiceIds": [choice_id] })),
+        ..SubmitUserMessageOptions::default()
+    };
+    let outcome = thread::submit_user_message_with_options(&pool, &owner, "Alpha", &answer, 900)
+        .await
+        .expect("question answer submit");
+    let (_status, turn_session, _bg, parent, _proactive, _prompt) =
+        turn_row(&pool, outcome.turn_id).await;
+    assert_eq!(turn_session, session_id);
+    assert_eq!(parent, Some(question_turn));
+    // Burst never delays a question answer.
+    let (start_after,): (Option<time::OffsetDateTime>,) =
+        sqlx::query_as("SELECT start_after FROM turns WHERE id = $1")
+            .bind(outcome.turn_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read answer start_after");
+    assert_eq!(start_after, None);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn plain_reply_inherits_waiting_question_session() {
+    let (pool, owner) = setup("phase4-question-plain").await;
+    let seed = thread::submit_user_message(&pool, &owner, "seed", None, None, 0)
+        .await
+        .expect("seed submit");
+    let choice_id = Uuid::new_v4();
+    let (question_turn, question_message, session_id) =
+        waiting_question_fixture(&pool, &owner, seed.thread_id, choice_id).await;
+
+    let reply = SubmitUserMessageOptions {
+        reply_to_message_id: Some(question_message),
+        ..SubmitUserMessageOptions::default()
+    };
+    let outcome = thread::submit_user_message_with_options(&pool, &owner, "my reply", &reply, 900)
+        .await
+        .expect("plain reply submit");
+    let (_status, turn_session, _bg, parent, _proactive, _prompt) =
+        turn_row(&pool, outcome.turn_id).await;
+    assert_eq!(turn_session, session_id);
+    assert_eq!(parent, Some(question_turn));
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn enqueue_dedupe_start_after_and_proactive() {
+    let (pool, owner) = setup("phase4-enqueue").await;
+    let seed = thread::submit_user_message(&pool, &owner, "seed", None, None, 0)
+        .await
+        .expect("seed submit");
+    let thread_id = seed.thread_id;
+    let due = time::OffsetDateTime::now_utc() + time::Duration::minutes(5);
+    let options = EnqueueOptions {
+        source: "schedule".to_string(),
+        source_id: Some("schedule:s1:j1".to_string()),
+        background: true,
+        start_after: Some(due),
+        ..EnqueueOptions::default()
+    };
+    let first = enqueue_committed(&pool, &owner, "scheduled work", &options).await;
+    let replay = enqueue_committed(&pool, &owner, "scheduled work again", &options).await;
+    assert_eq!(replay, first, "source_id replay returns the existing turn");
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM turns WHERE owner_id = $1 AND source_id = 'schedule:s1:j1'",
+    )
+    .bind(&owner)
+    .fetch_one(&pool)
+    .await
+    .expect("count deduped turns");
+    assert_eq!(count, 1);
+    let (stored_due, channel): (Option<time::OffsetDateTime>, String) =
+        sqlx::query_as("SELECT start_after, channel FROM turns WHERE id = $1")
+            .bind(first)
+            .fetch_one(&pool)
+            .await
+            .expect("read enqueued turn");
+    // Postgres `timestamptz` stores microsecond resolution.
+    let expected_due = due - time::Duration::nanoseconds(i64::from(due.nanosecond() % 1000));
+    assert_eq!(stored_due, Some(expected_due));
+    assert_eq!(channel, "web");
+
+    // Claim gate: the future-queued session is skipped entirely.
+    let claimed = thread::claim_turns(&pool, &owner, thread_id)
+        .await
+        .expect("claim with future turn");
+    assert!(claimed.iter().all(|turn| turn.id != first));
+    sqlx::query("UPDATE turns SET start_after = now() WHERE id = $1")
+        .bind(first)
+        .execute(&pool)
+        .await
+        .expect("make turn due");
+    let claimed = thread::claim_turns(&pool, &owner, thread_id)
+        .await
+        .expect("claim due turn");
+    assert!(claimed.iter().any(|turn| turn.id == first));
+
+    // Proactive enqueue lands on the observer session and a child
+    // with proactive=false inherits the parent flag.
+    let proactive_turn = enqueue_committed(
+        &pool,
+        &owner,
+        "proactive work",
+        &EnqueueOptions {
+            source: "event".to_string(),
+            proactive: true,
+            background: true,
+            ..EnqueueOptions::default()
+        },
+    )
+    .await;
+    let (observer,): (Uuid,) =
+        sqlx::query_as("SELECT observer_session_id FROM threads WHERE id = $1")
+            .bind(thread_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read observer session");
+    let (_s, session, _b, _p, proactive_flag, _prompt) = turn_row(&pool, proactive_turn).await;
+    assert_eq!(session, observer);
+    assert!(proactive_flag);
+    let child = enqueue_committed(
+        &pool,
+        &owner,
+        "proactive child",
+        &EnqueueOptions {
+            source: "task".to_string(),
+            parent_turn_id: Some(proactive_turn),
+            background: true,
+            ..EnqueueOptions::default()
+        },
+    )
+    .await;
+    let (_s, _session, _b, parent, child_proactive, _prompt) = turn_row(&pool, child).await;
+    assert_eq!(parent, Some(proactive_turn));
+    assert!(child_proactive, "false inherits the proactive parent flag");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn cancel_turns_scopes_withdraw_and_task_close() {
+    let (pool, owner) = setup("phase4-cancel").await;
+    let main = thread::submit_user_message(&pool, &owner, "main work", None, None, 0)
+        .await
+        .expect("main submit");
+    let thread_id = main.thread_id;
+    let bg_session = Uuid::new_v4();
+    let bg_turn = enqueue_committed(
+        &pool,
+        &owner,
+        "background work",
+        &EnqueueOptions {
+            source: "task".to_string(),
+            session_id: Some(bg_session),
+            background: true,
+            ..EnqueueOptions::default()
+        },
+    )
+    .await;
+    let registry = TurnRegistry::new();
+    registry.register(bg_turn, thread_id, 0);
+
+    // Background scope cancels only background turns (agent: no withdraw).
+    let mut conn = pool.acquire().await.expect("cancel conn");
+    let cancelled = thread::cancel_turns_on_conn(
+        &mut conn,
+        &owner,
+        thread_id,
+        &CancelScope {
+            session_id: None,
+            background: true,
+        },
+        "agent",
+        Some(&registry),
+    )
+    .await
+    .expect("background cancel");
+    assert_eq!(cancelled.ids, vec![bg_turn]);
+    assert_eq!(cancelled.browsers, vec![bg_session]);
+    assert!(
+        registry
+            .token(bg_turn)
+            .expect("registered token")
+            .is_cancelled(),
+        "registry abort fires with the DB cancel"
+    );
+    assert_eq!(status_of(&pool, bg_turn).await, "cancelled");
+    assert_eq!(status_of(&pool, main.turn_id).await, "queued");
+    let (_s, _sess, _b, _p, _pro, _prompt) = turn_row(&pool, bg_turn).await;
+    let (withdrawn,): (bool,) = sqlx::query_as("SELECT withdrawn FROM turns WHERE id = $1")
+        .bind(bg_turn)
+        .fetch_one(&pool)
+        .await
+        .expect("read withdrawn");
+    assert!(!withdrawn, "agent cancel never withdraws");
+
+    // Owner cancel of the main session withdraws (owner words present)
+    // and a second cancel is an idempotent no-op.
+    let scope = CancelScope {
+        session_id: Some(thread_id),
+        background: false,
+    };
+    let cancelled = thread::cancel_turns_on_conn(
+        &mut conn,
+        &owner,
+        thread_id,
+        &scope,
+        "owner",
+        Some(&registry),
+    )
+    .await
+    .expect("owner cancel");
+    assert_eq!(cancelled.ids, vec![main.turn_id]);
+    assert!(cancelled.browsers.is_empty(), "main session is no browser");
+    let (withdrawn,): (bool,) = sqlx::query_as("SELECT withdrawn FROM turns WHERE id = $1")
+        .bind(main.turn_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read main withdrawn");
+    assert!(withdrawn);
+    let again = thread::cancel_turns_on_conn(
+        &mut conn,
+        &owner,
+        thread_id,
+        &scope,
+        "owner",
+        Some(&registry),
+    )
+    .await
+    .expect("idempotent re-cancel");
+    assert!(again.ids.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn cancel_closes_linked_open_task() {
+    let (pool, owner) = setup("phase4-cancel-task").await;
+    let seed = thread::submit_user_message(&pool, &owner, "seed", None, None, 0)
+        .await
+        .expect("seed submit");
+    let bg_session = Uuid::new_v4();
+    let bg_turn = enqueue_committed(
+        &pool,
+        &owner,
+        "task work",
+        &EnqueueOptions {
+            source: "task".to_string(),
+            session_id: Some(bg_session),
+            background: true,
+            ..EnqueueOptions::default()
+        },
+    )
+    .await;
+    let task_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO tasks(id,owner_id,turn_id,title,done_when,now_text,session_id) \
+         VALUES($1,$2,$3,'Task title','done when','now',$4)",
+    )
+    .bind(task_id)
+    .bind(&owner)
+    .bind(bg_turn)
+    .bind(bg_session)
+    .execute(&pool)
+    .await
+    .expect("insert task fixture");
+    sqlx::query("UPDATE turns SET task_id = $1 WHERE id = $2")
+        .bind(task_id)
+        .bind(bg_turn)
+        .execute(&pool)
+        .await
+        .expect("link turn to task");
+
+    let mut conn = pool.acquire().await.expect("cancel conn");
+    let cancelled = thread::cancel_turns_on_conn(
+        &mut conn,
+        &owner,
+        seed.thread_id,
+        &CancelScope {
+            session_id: Some(bg_session),
+            background: false,
+        },
+        "owner",
+        None,
+    )
+    .await
+    .expect("session cancel");
+    assert_eq!(cancelled.tasks.len(), 1);
+    assert_eq!(cancelled.tasks[0].title, "Task title");
+    assert_eq!(cancelled.tasks[0].session_id, bg_session);
+    assert_eq!(cancelled.browsers, vec![bg_session]);
+    let (state,): (String,) = sqlx::query_as("SELECT state FROM tasks WHERE id = $1")
+        .bind(task_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read task state");
+    assert_eq!(state, "cancelled");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn resume_turn_copies_suffixes_and_dedupes() {
+    let (pool, owner) = setup("phase4-resume").await;
+    let _seed = thread::submit_user_message(&pool, &owner, "seed", None, None, 0)
+        .await
+        .expect("seed submit");
+    let session = Uuid::new_v4();
+    let source_turn = enqueue_committed(
+        &pool,
+        &owner,
+        "the original request",
+        &EnqueueOptions {
+            source: "task".to_string(),
+            session_id: Some(session),
+            background: true,
+            ..EnqueueOptions::default()
+        },
+    )
+    .await;
+
+    let mut conn = pool.acquire().await.expect("resume conn");
+    let resumed = thread::resume_turn_on_conn(
+        &mut conn,
+        &owner,
+        source_turn,
+        "task-check:t1:123",
+        "This task's planned check is due.",
+        false,
+    )
+    .await
+    .expect("resume turn");
+    assert!(resumed);
+    // Replay dedupes on (owner_id, source_id).
+    let resumed_again = thread::resume_turn_on_conn(
+        &mut conn,
+        &owner,
+        source_turn,
+        "task-check:t1:123",
+        "This task's planned check is due.",
+        false,
+    )
+    .await
+    .expect("resume replay");
+    assert!(resumed_again);
+    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT id, source, prompt FROM turns WHERE owner_id = $1 AND source_id = 'task-check:t1:123'",
+    )
+    .bind(&owner)
+    .fetch_all(&pool)
+    .await
+    .expect("read resume turns");
+    assert_eq!(rows.len(), 1, "replay creates no second resume turn");
+    let (resume_id, source, prompt) = rows[0].clone();
+    assert_eq!(source, "resume");
+    assert_eq!(
+        prompt,
+        "This task's planned check is due.\nThe request was: the original request"
+    );
+    let (_s, turn_session, background, parent, _p, _prompt) = turn_row(&pool, resume_id).await;
+    assert_eq!(turn_session, session);
+    assert!(background);
+    assert_eq!(parent, Some(source_turn));
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn insert_assistant_message_requires_live_fence() {
+    let (pool, owner) = setup("phase4-insert-fence").await;
+    let (thread_id, claimed) = submit_and_claim(&pool, &owner, "fence me").await;
+    let registry = TurnRegistry::new();
+    registry.register(claimed.id, thread_id, claimed.fence_token);
+    let turn_ref = nod_server::tasks::TurnRef {
+        thread_id,
+        turn_id: claimed.id,
+        task_message_id: None,
+    };
+
+    let mut conn = pool.acquire().await.expect("insert conn");
+    // Unregistered turn (fresh registry) is refused.
+    let empty_registry = TurnRegistry::new();
+    assert!(matches!(
+        thread::insert_assistant_message_on_conn(
+            &mut conn,
+            &owner,
+            &turn_ref,
+            "too early",
+            None,
+            Some(&empty_registry),
+        )
+        .await,
+        Err(thread::IntakeError::Conflict(_))
+    ));
+    // Live fence inserts.
+    let message_id = thread::insert_assistant_message_on_conn(
+        &mut conn,
+        &owner,
+        &turn_ref,
+        "task ack",
+        None,
+        Some(&registry),
+    )
+    .await
+    .expect("fenced insert");
+    let (role, text): (String, String) =
+        sqlx::query_as("SELECT role, text FROM messages WHERE id = $1")
+            .bind(message_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read inserted message");
+    assert_eq!(role, "assistant");
+    assert_eq!(text, "task ack");
+
+    // After cancel (status + fence bump), the same insert is refused.
+    registry.cancel(claimed.id);
+    sqlx::query(
+        "UPDATE turns SET status='cancelled',finished_at=now(),fence_token=fence_token+1 \
+         WHERE id = $1",
+    )
+    .bind(claimed.id)
+    .execute(&pool)
+    .await
+    .expect("cancel turn fixture");
+    assert!(matches!(
+        thread::insert_assistant_message_on_conn(
+            &mut conn,
+            &owner,
+            &turn_ref,
+            "too late",
+            None,
+            Some(&registry),
+        )
+        .await,
+        Err(thread::IntakeError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn clear_chat_context_full_replay_and_markers() {
+    let (pool, owner) = setup("phase4-clear").await;
+    let submitted = thread::submit_user_message(&pool, &owner, "before clear", None, None, 0)
+        .await
+        .expect("seed submit");
+
+    let mut conn = pool.acquire().await.expect("clear conn");
+    let message_id = Uuid::new_v4();
+    let cleared = thread::clear_chat_context_with_message_on_conn(
+        &mut conn, &owner, message_id, "web", true, None,
+    )
+    .await
+    .expect("full clear");
+    assert!(cleared.inserted);
+    let (restarted, cleared_at): (Option<time::OffsetDateTime>, Option<time::OffsetDateTime>) =
+        sqlx::query_as("SELECT chat_restarted_at, chat_cleared_at FROM threads WHERE id = $1")
+            .bind(cleared.thread_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read markers");
+    assert!(restarted.is_some(), "restart marker set");
+    assert!(cleared_at.is_some(), "cleared marker set");
+    // Main-session turn was cancelled by the clear.
+    assert_eq!(status_of(&pool, submitted.turn_id).await, "cancelled");
+    // /clear turn + ack message exist.
+    let (prompt, status): (String, String) =
+        sqlx::query_as("SELECT prompt, status FROM turns WHERE id = $1")
+            .bind(cleared.turn_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read clear turn");
+    assert_eq!(prompt, "/clear");
+    assert_eq!(status, "succeeded");
+    let (ack_text,): (String,) =
+        sqlx::query_as("SELECT text FROM messages WHERE turn_id = $1 AND role = 'assistant'")
+            .bind(cleared.turn_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read ack message");
+    assert_eq!(ack_text, thread::CHAT_CLEARED_MESSAGE);
+
+    // Replay with the same message id returns the prior result;
+    // a different channel conflicts.
+    let replay = thread::clear_chat_context_with_message_on_conn(
+        &mut conn, &owner, message_id, "web", true, None,
+    )
+    .await
+    .expect("clear replay");
+    assert!(!replay.inserted);
+    assert_eq!(replay.turn_id, cleared.turn_id);
+    assert!(matches!(
+        thread::clear_chat_context_with_message_on_conn(
+            &mut conn, &owner, message_id, "telegram", true, None,
+        )
+        .await,
+        Err(thread::IntakeError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn wake_thread_at_arms_replacing_timer() {
+    let (pool, owner) = setup("phase4-wake").await;
+    let _seed = thread::submit_user_message(&pool, &owner, "seed", None, None, 0)
+        .await
+        .expect("seed submit");
+    let (_registry, _events, wake, shutdown) = harness();
+    let mut conn = pool.acquire().await.expect("wake conn");
+
+    // Beyond the 10 s cap no timer fires (reconcile is the net).
+    let mut notified = Box::pin(wake.notified());
+    let _ = notified.as_mut().enable();
+    thread::wake_thread_at_on_conn(
+        &mut conn,
+        &owner,
+        time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
+        &wake,
+        &shutdown,
+    )
+    .await
+    .expect("far wake arms nothing");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), &mut notified)
+            .await
+            .is_err(),
+        "far-future wake does not fire a timer"
+    );
+
+    // Near wake replaces and fires.
+    let mut notified = Box::pin(wake.notified());
+    let _ = notified.as_mut().enable();
+    thread::wake_thread_at_on_conn(
+        &mut conn,
+        &owner,
+        time::OffsetDateTime::now_utc() + time::Duration::milliseconds(50),
+        &wake,
+        &shutdown,
+    )
+    .await
+    .expect("near wake arms timer");
+    tokio::time::timeout(std::time::Duration::from_secs(5), &mut notified)
+        .await
+        .expect("near wake fires");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn enqueued_turn_executes_through_worker() {
+    let (pool, owner) = setup("phase4-enqueue-worker").await;
+    let (registry, events, wake, shutdown) = harness();
+    let factory: thread::AgentFactory = {
+        let text = "enqueued reply".to_string();
+        Arc::new(move || Some(Arc::new(FixedAgent(text.clone())) as Arc<dyn Agent>))
+    };
+    let worker_pool = pool.clone();
+    let worker_owner = owner.clone();
+    let worker_events = events.clone();
+    let worker_wake = wake.clone();
+    let worker_shutdown = shutdown.clone();
+    let worker_registry = registry.clone();
+    let handle = tokio::spawn(async move {
+        thread::run_worker(
+            worker_pool,
+            worker_owner,
+            worker_events,
+            worker_wake,
+            worker_shutdown,
+            worker_registry,
+            factory,
+        )
+        .await
+    });
+
+    let turn_id = enqueue_committed(
+        &pool,
+        &owner,
+        "work for worker",
+        &EnqueueOptions {
+            source: "schedule".to_string(),
+            source_id: Some("schedule:s9:j9".to_string()),
+            background: true,
+            ..EnqueueOptions::default()
+        },
+    )
+    .await;
+    wake.notify_waiters();
+
+    let mut status = String::new();
+    for _ in 0..100 {
+        status = status_of(&pool, turn_id).await;
+        if status == "succeeded" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+    wake.notify_waiters();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+
+    assert_eq!(status, "succeeded");
+    assert_eq!(
+        assistant_texts(&pool, &owner, turn_id).await,
+        vec!["enqueued reply".to_string()]
+    );
+}
+
+// ---- Slice 2 real-runtime services flow (spec Tests) -------------------
+//
+// The `phase1.rs` schedules/tasks flow drives a recording fake
+// runtime; this flow swaps in the real `ThreadTaskRuntime` (the
+// production wiring) behind a fake-`Agent` worker, so schedule
+// dispatch, `run_now`, and the task settle/inherit/resume-due paths
+// execute end-to-end against production code.
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_fake_worker(
+    pool: PgPool,
+    owner: String,
+    events: EventBus,
+    wake: Arc<Notify>,
+    shutdown: Arc<AtomicBool>,
+    registry: Arc<TurnRegistry>,
+) -> tokio::task::JoinHandle<()> {
+    let factory: thread::AgentFactory = {
+        let text = "real runtime reply".to_string();
+        Arc::new(move || Some(Arc::new(FixedAgent(text.clone())) as Arc<dyn Agent>))
+    };
+    tokio::spawn(thread::run_worker(
+        pool, owner, events, wake, shutdown, registry, factory,
+    ))
+}
+
+async fn stop_fake_worker(
+    handle: tokio::task::JoinHandle<()>,
+    shutdown: &Arc<AtomicBool>,
+    wake: &Arc<Notify>,
+) {
+    shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+    wake.notify_waiters();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+}
+
+async fn wait_for_status(pool: &PgPool, turn_id: Uuid, want: &str) {
+    let mut status = String::new();
+    for _ in 0..150 {
+        status = status_of(pool, turn_id).await;
+        if status == want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, want, "turn {turn_id} never reached {want}");
+}
+
+/// Claim the queued turn for `session_id` and register its fence,
+/// mirroring what the worker does before executing a turn.
+async fn claim_and_register(
+    pool: &PgPool,
+    owner: &str,
+    thread_id: Uuid,
+    registry: &TurnRegistry,
+    session_id: Uuid,
+) -> ClaimedTurn {
+    let claimed = thread::claim_turns(pool, owner, thread_id)
+        .await
+        .expect("claim turns");
+    let turn = claimed
+        .into_iter()
+        .find(|turn| turn.session_id == session_id)
+        .unwrap_or_else(|| panic!("no claimed turn for session {session_id}"));
+    registry.register(turn.id, thread_id, turn.fence_token);
+    turn
+}
+
+async fn latest_turn_in_session(pool: &PgPool, owner: &str, session_id: Uuid) -> Uuid {
+    let (id,): (Uuid,) = sqlx::query_as(
+        "SELECT id FROM turns WHERE owner_id = $1 AND session_id = $2 \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(owner)
+    .bind(session_id)
+    .fetch_one(pool)
+    .await
+    .expect("latest turn in session");
+    id
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn schedules_tasks_execute_on_real_runtime() {
+    let (pool, owner) = setup("phase4-real-runtime").await;
+    let (registry, events, wake, shutdown) = harness();
+    let runtime = Arc::new(ThreadTaskRuntime::new(
+        owner.clone(),
+        registry.clone(),
+        wake.clone(),
+        shutdown.clone(),
+    ));
+    let schedules = Arc::new(Schedules::new(
+        pool.clone(),
+        owner.clone(),
+        runtime.clone(),
+        events.clone(),
+    ));
+    let tasks = Arc::new(Tasks::new(
+        pool.clone(),
+        owner.clone(),
+        runtime.clone(),
+        events.clone(),
+    ));
+    schedules.initialize().await.expect("initialize schedules");
+    // The job store is global to the disposable database; clear
+    // stale due rows so dispatch below claims only this run's job.
+    sqlx::query("DELETE FROM nod_jobs WHERE queue = $1")
+        .bind(SCHEDULE_QUEUE)
+        .execute(&pool)
+        .await
+        .expect("clear stale schedule jobs");
+
+    // Schedule dispatch on the real runtime completes its job (it
+    // never takes the 60 s `runtime_unavailable` defer) and the
+    // worker executes the enqueued turn to a fenced settle.
+    let handle = spawn_fake_worker(
+        pool.clone(),
+        owner.clone(),
+        events.clone(),
+        wake.clone(),
+        shutdown.clone(),
+        registry.clone(),
+    );
+    let created = schedules
+        .create(
+            &json!({"title":"Real check","prompt":"Check the inbox","cron":"0 9 * * *","timeZone":"UTC"}),
+            None,
+        )
+        .await
+        .expect("create schedule");
+    let schedule_id =
+        Uuid::parse_str(created["id"].as_str().expect("schedule id")).expect("schedule id parses");
+    let (job_id,): (Uuid,) =
+        sqlx::query_as("SELECT job_id FROM schedules WHERE id = $1 AND owner_id = $2")
+            .bind(schedule_id)
+            .bind(&owner)
+            .fetch_one(&pool)
+            .await
+            .expect("read schedule job");
+    sqlx::query("UPDATE nod_jobs SET start_after = now() - interval '1 second' WHERE id = $1")
+        .bind(job_id)
+        .execute(&pool)
+        .await
+        .expect("force job due");
+    let ran = jobs::process_one(&pool, SCHEDULE_QUEUE, None, schedules.as_ref())
+        .await
+        .expect("dispatch job");
+    assert!(ran, "dispatch claimed the due schedule job");
+    let (job_state, retries): (String, i32) =
+        sqlx::query_as("SELECT state, retry_count FROM nod_jobs WHERE id = $1")
+            .bind(job_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read dispatched job");
+    assert_eq!(job_state, "completed", "dispatch completed, never deferred");
+    assert_eq!(retries, 0);
+    let (run_count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM schedule_runs WHERE schedule_id = $1 AND owner_id = $2",
+    )
+    .bind(schedule_id)
+    .bind(&owner)
+    .fetch_one(&pool)
+    .await
+    .expect("count schedule runs");
+    assert_eq!(run_count, 1);
+    let (dispatch_turn, dispatch_prompt): (Uuid, String) = sqlx::query_as(
+        "SELECT id, prompt FROM turns WHERE owner_id = $1 AND source = 'schedule' \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(&owner)
+    .fetch_one(&pool)
+    .await
+    .expect("read dispatch turn");
+    assert!(
+        dispatch_prompt.starts_with("Scheduled task: Real check"),
+        "dispatch prompt: {dispatch_prompt}"
+    );
+    wait_for_status(&pool, dispatch_turn, "succeeded").await;
+    assert_eq!(
+        assistant_texts(&pool, &owner, dispatch_turn).await,
+        vec!["real runtime reply".to_string()]
+    );
+
+    // `run_now` returns a turn id that the worker settles.
+    let revision = schedules.get(schedule_id).await.expect("get schedule")["revision"]
+        .as_i64()
+        .expect("revision");
+    let run_now = schedules
+        .run_now(
+            schedule_id,
+            &json!({"requestId": Uuid::new_v4().to_string(), "expectedRevision": revision}),
+        )
+        .await
+        .expect("run now");
+    let run_now_turn = Uuid::parse_str(run_now["turnId"].as_str().expect("run-now turn id"))
+        .expect("run-now turn id parses");
+    wait_for_status(&pool, run_now_turn, "succeeded").await;
+    assert_eq!(
+        assistant_texts(&pool, &owner, run_now_turn).await,
+        vec!["real runtime reply".to_string()]
+    );
+    stop_fake_worker(handle, &shutdown, &wake).await;
+
+    // Task start -> inherit -> settle on the real runtime. The
+    // worker is stopped here, so turns are claimed and registered
+    // by hand exactly as the worker registers them (fenced inserts
+    // in `execute` require the live registration).
+    let submit_main = |text: &'static str| {
+        let pool = pool.clone();
+        let owner = owner.clone();
+        async move {
+            thread::submit_user_message(&pool, &owner, text, None, None, 0)
+                .await
+                .expect("submit main turn")
+        }
+    };
+    let first_submit = submit_main("please watch flights").await;
+    let thread_id = first_submit.thread_id;
+    let main_claimed = claim_and_register(&pool, &owner, thread_id, &registry, thread_id).await;
+    let main_turn = TurnRef {
+        thread_id,
+        turn_id: main_claimed.id,
+        task_message_id: None,
+    };
+    let started = tasks
+        .execute(
+            &main_turn,
+            &json!({"action":"start","title":"Watch flights","doneWhen":"Booked","message":"On it"}),
+            Some(first_submit.message_id),
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect("start task on real runtime");
+    let task_a = Uuid::parse_str(started["id"].as_str().expect("task id")).expect("task id parses");
+    let child_a_id = latest_turn_in_session(&pool, &owner, task_a).await;
+    let child_a_claimed = claim_and_register(&pool, &owner, thread_id, &registry, task_a).await;
+    assert_eq!(child_a_claimed.id, child_a_id);
+    let child_a = TurnRef {
+        thread_id,
+        turn_id: child_a_id,
+        task_message_id: None,
+    };
+    tasks.inherit(&child_a).await.expect("inherit task child");
+    tasks
+        .settle(&child_a, "Booked aisle seat", None)
+        .await
+        .expect("settle task on real runtime");
+    let (task_a_state,): (String,) = sqlx::query_as("SELECT state FROM tasks WHERE id = $1")
+        .bind(task_a)
+        .fetch_one(&pool)
+        .await
+        .expect("read settled task");
+    assert_eq!(task_a_state, "done");
+    sqlx::query(
+        "UPDATE turns SET status='succeeded',finished_at=now() \
+         WHERE id = ANY($1::uuid[])",
+    )
+    .bind([main_claimed.id, child_a_id])
+    .execute(&pool)
+    .await
+    .expect("settle main and child turns");
+    registry.unregister(main_claimed.id, main_claimed.fence_token);
+    registry.unregister(child_a_id, child_a_claimed.fence_token);
+
+    // Resume-due: an open task whose check is past gets exactly one
+    // resumed turn from `wake_due`, which the worker then executes.
+    let second_submit = submit_main("watch prices").await;
+    let main_b_claimed = claim_and_register(&pool, &owner, thread_id, &registry, thread_id).await;
+    let main_b = TurnRef {
+        thread_id,
+        turn_id: main_b_claimed.id,
+        task_message_id: None,
+    };
+    let started_b = tasks
+        .execute(
+            &main_b,
+            &json!({"action":"start","title":"Watch prices","doneWhen":"Dropped","message":"On it"}),
+            Some(second_submit.message_id),
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect("start second task on real runtime");
+    let task_b =
+        Uuid::parse_str(started_b["id"].as_str().expect("task id")).expect("task id parses");
+    let child_b_id = latest_turn_in_session(&pool, &owner, task_b).await;
+    let child_b_claimed = claim_and_register(&pool, &owner, thread_id, &registry, task_b).await;
+    assert_eq!(child_b_claimed.id, child_b_id);
+    let child_b = TurnRef {
+        thread_id,
+        turn_id: child_b_id,
+        task_message_id: None,
+    };
+    tasks.inherit(&child_b).await.expect("inherit second child");
+    sqlx::query("UPDATE turns SET status='succeeded',finished_at=now() WHERE id = $1")
+        .bind(child_b_id)
+        .execute(&pool)
+        .await
+        .expect("settle second child");
+    registry.unregister(child_b_id, child_b_claimed.fence_token);
+    sqlx::query("UPDATE tasks SET next_check = now() - interval '1 minute' WHERE id = $1")
+        .bind(task_b)
+        .execute(&pool)
+        .await
+        .expect("force task due");
+    let count_turns_b = |pool: PgPool, owner: String| async move {
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM turns WHERE owner_id = $1 AND session_id = $2")
+                .bind(owner)
+                .bind(task_b)
+                .fetch_one(&pool)
+                .await
+                .expect("count task turns");
+        count
+    };
+    let before_due = count_turns_b(pool.clone(), owner.clone()).await;
+    tasks.wake_due().await.expect("wake due tasks");
+    assert_eq!(
+        count_turns_b(pool.clone(), owner.clone()).await,
+        before_due + 1,
+        "wake_due resumed the due task exactly once"
+    );
+    let resumed_id = latest_turn_in_session(&pool, &owner, task_b).await;
+    let (resumed_source,): (Option<String>,) =
+        sqlx::query_as("SELECT source_id FROM turns WHERE id = $1")
+            .bind(resumed_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read resumed turn");
+    assert!(
+        resumed_source
+            .as_deref()
+            .is_some_and(|source| source.starts_with("task-check:")),
+        "resumed source_id: {resumed_source:?}"
+    );
+    tasks.wake_due().await.expect("wake due again");
+    assert_eq!(
+        count_turns_b(pool.clone(), owner.clone()).await,
+        before_due + 1,
+        "second wake_due does not resume again"
+    );
+
+    shutdown.store(false, std::sync::atomic::Ordering::SeqCst);
+    let handle = spawn_fake_worker(
+        pool.clone(),
+        owner.clone(),
+        events.clone(),
+        wake.clone(),
+        shutdown.clone(),
+        registry.clone(),
+    );
+    wait_for_status(&pool, resumed_id, "succeeded").await;
+    assert_eq!(
+        assistant_texts(&pool, &owner, resumed_id).await,
+        vec!["real runtime reply".to_string()]
+    );
+    stop_fake_worker(handle, &shutdown, &wake).await;
 }

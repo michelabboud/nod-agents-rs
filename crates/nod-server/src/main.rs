@@ -460,12 +460,19 @@ async fn run() -> anyhow::Result<()> {
             sweep_shutdown,
             registry,
         ));
-        // Phase 2 slice G: tasks/schedules over the in-schema job
-        // store. The turn runtime port is Phase 4 — until then every
-        // runtime action fails closed (dispatch defers instead of
-        // burning retries).
+        // Phase 4 Slice 2: tasks/schedules over the in-schema job
+        // store, backed by the real thread-layer runtime on the
+        // caller's connection (transactional enqueue with
+        // `(owner_id, source_id)` dedupe, registry-backed cancel).
+        // One shared `Arc` serves both services, as before.
+        let runtime_registry = turn_registry.clone().expect("turn registry created above");
         let runtime: std::sync::Arc<dyn nod_server::tasks::TaskRuntime> =
-            std::sync::Arc::new(nod_server::tasks::UnavailableTaskRuntime);
+            std::sync::Arc::new(nod_server::tasks::ThreadTaskRuntime::new(
+                config.owner_id.clone(),
+                runtime_registry,
+                state.wake.clone(),
+                shutdown.clone(),
+            ));
         let mut task_ports = nod_server::tasks::TaskPorts::default();
         if let Some(models_service) = &state.models {
             let models_for_tasks = models_service.clone();
