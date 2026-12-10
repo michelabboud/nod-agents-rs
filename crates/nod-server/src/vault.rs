@@ -123,20 +123,10 @@ pub fn open_text(key: &[u8; 32], binding: &[String], stored: &str) -> Result<Str
     String::from_utf8(bytes).map_err(|_| "Invalid encrypted value.".to_string())
 }
 
-/// Parse the canonical base64 credential key (upstream key-store.ts).
+/// Parse the canonical base64 credential key. The implementation lives
+/// in `nod-ports::key_store` so every key store validates identically.
 pub fn parse_credential_key(text: &str) -> Result<[u8; 32], String> {
-    let trimmed = text.trim();
-    let decoded = B64.decode(trimmed).map_err(|_| {
-        "The credential key must contain exactly 32 bytes encoded as base64.".to_string()
-    })?;
-    if decoded.len() != 32 || B64.encode(&decoded) != trimmed {
-        return Err(
-            "The credential key must contain exactly 32 bytes encoded as base64.".to_string(),
-        );
-    }
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&decoded);
-    Ok(key)
+    nod_ports::parse_credential_key(text)
 }
 
 /// Environment-backed key store (`NOD_VAULT_KEY`).
@@ -170,10 +160,26 @@ impl CredentialKeyStore for EnvKeyStore {
 /// Filesystem key store: `<data_root>/vault/master-key`, base64 of 32
 /// random bytes, created 0600 via tmp+hardlink when missing and
 /// creation is allowed (no sealed data exists yet).
+///
+/// Hardened port of upstream `createFilesystemKeyStore`
+/// (`src/providers/filesystem/key-store.ts`): directories are created
+/// 0700 and checked with lstat semantics (root mask 0o022, vault dir
+/// mask 0o077, owned by the current uid); the key file is opened
+/// O_NOFOLLOW|O_NONBLOCK and compared against its lstat (dev/ino,
+/// uid, mode, size); ancestor directories are fsynced up to the
+/// filesystem root (stopping when an ancestor above the data root is
+/// not writable); creation goes through a unique tmp file plus a
+/// hard link, then re-reads through the hardened path.
 #[derive(Debug, Clone)]
 pub struct FileKeyStore {
     pub path: PathBuf,
     pub can_create: bool,
+}
+
+enum KeyRead {
+    Found(Vec<u8>),
+    Missing,
+    Failed(KeyStoreError),
 }
 
 impl FileKeyStore {
@@ -184,29 +190,224 @@ impl FileKeyStore {
         }
     }
 
-    fn ensure_dirs(&self) -> Result<(), KeyStoreError> {
-        use std::os::unix::fs::PermissionsExt;
-        let invalid = |reason: &str| KeyStoreError::InvalidKey {
+    fn invalid(&self, reason: String) -> KeyStoreError {
+        KeyStoreError::InvalidKey {
             id: self.id().to_string(),
-            reason: reason.to_string(),
-        };
-        let root = self
+            reason,
+        }
+    }
+
+    fn unsafe_dir(&self) -> KeyStoreError {
+        self.invalid("The Vault key directory permissions are unsafe.".to_string())
+    }
+
+    fn unsafe_file(&self) -> KeyStoreError {
+        self.invalid("The Vault key file permissions are unsafe.".to_string())
+    }
+
+    /// Create `dir` (and missing ancestors) with mode 0700, like
+    /// upstream `mkdir(path, {recursive: true, mode: 0o700})`. Existing
+    /// directories are left untouched; `check_dir` judges them.
+    fn ensure_dir_0700(&self, dir: &Path) -> Result<(), KeyStoreError> {
+        match std::fs::symlink_metadata(dir) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(self.invalid(e.to_string())),
+        }
+        if let Some(parent) = dir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            self.ensure_dir_0700(parent)?;
+        }
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(self.invalid(e.to_string())),
+        }
+    }
+
+    fn check_dir(&self, dir: &Path, mask: u32) -> Result<(), KeyStoreError> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(dir).map_err(|e| self.invalid(e.to_string()))?;
+        let uid = unsafe { libc::getuid() };
+        if !meta.is_dir() || meta.uid() != uid || meta.mode() & mask != 0 {
+            return Err(self.unsafe_dir());
+        }
+        Ok(())
+    }
+
+    /// `access(dir, W_OK)`: Ok(true) writable, Ok(false) for
+    /// EACCES/EPERM/EROFS (stop ascending), Err otherwise.
+    fn access_writable(&self, dir: &Path) -> Result<bool, KeyStoreError> {
+        let c_path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())
+            .map_err(|e| self.invalid(e.to_string()))?;
+        let rc = unsafe { libc::access(c_path.as_ptr(), libc::W_OK) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(code) if code == libc::EACCES || code == libc::EPERM || code == libc::EROFS => {
+                Ok(false)
+            }
+            _ => Err(self.invalid(error.to_string())),
+        }
+    }
+
+    /// Ensure the data root (0700, then realpath) and vault dir
+    /// (0700), then apply the directory permission checks. Returns
+    /// (root, vault_dir, key_path) with canonical root.
+    fn ensure_dirs(&self) -> Result<(PathBuf, PathBuf, PathBuf), KeyStoreError> {
+        let vault_dir_src = self
             .path
             .parent()
-            .and_then(|p| p.parent())
-            .unwrap_or(Path::new("."));
-        let vault_dir = self.path.parent().expect("vault dir");
-        for dir in [root, vault_dir] {
-            if !dir.exists() {
-                std::fs::create_dir_all(dir).map_err(|e| invalid(&e.to_string()))?;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
-                    .map_err(|e| invalid(&e.to_string()))?;
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let root_src = vault_dir_src
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.ensure_dir_0700(&root_src)?;
+        let root = std::fs::canonicalize(&root_src).map_err(|e| self.invalid(e.to_string()))?;
+        let vault_dir = match vault_dir_src.file_name() {
+            Some(name) => root.join(name),
+            None => std::fs::canonicalize(&vault_dir_src).unwrap_or_else(|_| root.clone()),
+        };
+        self.ensure_dir_0700(&vault_dir)?;
+        self.check_dir(&root, 0o022)?;
+        self.check_dir(&vault_dir, 0o077)?;
+        let key_path = vault_dir.join(
+            self.path
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("master-key")),
+        );
+        Ok((root, vault_dir, key_path))
+    }
+
+    /// Hardened read of the key file (upstream inner `read()`).
+    fn read_key_file(&self, root: &Path, vault_dir: &Path, key_path: &Path) -> KeyRead {
+        use std::io::Read as _;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let mut file = match options.open(key_path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return KeyRead::Missing,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return KeyRead::Failed(self.unsafe_file());
+            }
+            Err(e) => return KeyRead::Failed(self.invalid(e.to_string())),
+        };
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(e) => return KeyRead::Failed(self.invalid(e.to_string())),
+        };
+        let current = match std::fs::symlink_metadata(key_path) {
+            Ok(meta) => meta,
+            Err(e) => return KeyRead::Failed(self.invalid(e.to_string())),
+        };
+        let uid = unsafe { libc::getuid() };
+        if !meta.is_file()
+            || !current.is_file()
+            || meta.dev() != current.dev()
+            || meta.ino() != current.ino()
+            || meta.uid() != uid
+            || meta.mode() & 0o077 != 0
+            || meta.len() > 128
+        {
+            return KeyRead::Failed(self.unsafe_file());
+        }
+        // Fsync ancestor directories from the vault dir up to the
+        // filesystem root; above the data root, a non-writable
+        // ancestor (EACCES/EPERM/EROFS on access) stops the walk.
+        for ancestor in vault_dir.ancestors() {
+            if ancestor != vault_dir && ancestor != root {
+                match self.access_writable(ancestor) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => return KeyRead::Failed(e),
+                }
+            }
+            let mut dir_options = std::fs::OpenOptions::new();
+            dir_options
+                .read(true)
+                .custom_flags(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW);
+            let dir_file = match dir_options.open(ancestor) {
+                Ok(file) => file,
+                Err(e) => return KeyRead::Failed(self.invalid(e.to_string())),
+            };
+            if let Err(e) = dir_file.sync_all() {
+                return KeyRead::Failed(self.invalid(e.to_string()));
             }
         }
-        // Vault directory itself must be owner-only (0700).
-        std::fs::set_permissions(vault_dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| invalid(&e.to_string()))?;
-        Ok(())
+        let mut text = String::new();
+        if let Err(e) = file.read_to_string(&mut text) {
+            return KeyRead::Failed(self.invalid(e.to_string()));
+        }
+        match parse_credential_key(&text) {
+            Ok(key) => KeyRead::Found(key.to_vec()),
+            Err(reason) => KeyRead::Failed(KeyStoreError::InvalidKey {
+                id: self.id().to_string(),
+                reason,
+            }),
+        }
+    }
+
+    /// Create the key file through a unique tmp file (0600, fsynced),
+    /// hard-linked into place, then re-read via the hardened path.
+    /// Concurrent creators converge: the loser gets AlreadyExists on
+    /// the link and re-reads the winner's key.
+    fn create_key_file(
+        &self,
+        root: &Path,
+        vault_dir: &Path,
+        key_path: &Path,
+    ) -> Result<Vec<u8>, KeyStoreError> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut raw = [0u8; 32];
+        getrandom::fill(&mut raw).expect("OS randomness for vault key");
+        let key_text = B64.encode(raw);
+        let tmp_name = format!(
+            "{}.{}.tmp",
+            key_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "master-key".to_string()),
+            Uuid::new_v4()
+        );
+        let tmp_path = vault_dir.join(tmp_name);
+        let create_result = {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true).mode(0o600);
+            match options.open(&tmp_path) {
+                Ok(mut file) => file
+                    .write_all(key_text.as_bytes())
+                    .and_then(|()| file.sync_all()),
+                Err(e) => Err(e),
+            }
+        };
+        if let Err(e) = create_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(self.invalid(e.to_string()));
+        }
+        let link_result = std::fs::hard_link(&tmp_path, key_path);
+        let _ = std::fs::remove_file(&tmp_path);
+        match link_result {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(self.invalid(e.to_string())),
+        }
+        match self.read_key_file(root, vault_dir, key_path) {
+            KeyRead::Found(key) => Ok(key),
+            KeyRead::Missing => Err(self.invalid("The Vault key file is missing.".to_string())),
+            KeyRead::Failed(e) => Err(e),
+        }
     }
 }
 
@@ -218,62 +419,20 @@ impl CredentialKeyStore for FileKeyStore {
         true
     }
     fn get_key(&self) -> Result<Vec<u8>, KeyStoreError> {
-        use std::os::unix::fs::PermissionsExt;
-        let invalid = |reason: String| KeyStoreError::InvalidKey {
-            id: self.id().to_string(),
-            reason,
-        };
-        if self.path.exists() {
-            let meta = std::fs::metadata(&self.path).map_err(|e| invalid(e.to_string()))?;
-            if meta.len() > 128 {
-                return Err(invalid(
-                    "The Vault key file permissions are unsafe.".to_string(),
-                ));
-            }
-            if meta.permissions().mode() & 0o077 != 0 {
-                return Err(invalid(
-                    "The Vault key file permissions are unsafe.".to_string(),
-                ));
-            }
-            let text = std::fs::read_to_string(&self.path).map_err(|e| invalid(e.to_string()))?;
-            return parse_credential_key(&text)
-                .map(|k| k.to_vec())
-                .map_err(|reason| KeyStoreError::InvalidKey {
-                    id: self.id().to_string(),
-                    reason,
-                });
-        }
-        if !self.can_create {
-            return Err(invalid("The Vault key file is missing.".to_string()));
-        }
-        self.ensure_dirs()?;
-        let key_text = {
-            let mut raw = [0u8; 32];
-            getrandom::fill(&mut raw).expect("OS randomness for vault key");
-            B64.encode(raw)
-        };
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, &key_text).map_err(|e| invalid(e.to_string()))?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| invalid(e.to_string()))?;
-        match std::fs::hard_link(&tmp, &self.path) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            Err(_) => {
-                // Lost a creation race: read the winner's key.
-                let _ = std::fs::remove_file(&tmp);
-                let text = std::fs::read_to_string(&self.path)
-                    .map_err(|_| invalid("The Vault key file is missing.".to_string()))?;
-                return parse_credential_key(&text)
-                    .map(|k| k.to_vec())
-                    .map_err(|reason| KeyStoreError::InvalidKey {
-                        id: self.id().to_string(),
-                        reason,
-                    });
+        // No in-process dedupe lock: concurrent creators converge via
+        // the unique tmp file + hard-link AlreadyExists path and the
+        // hardened re-read in `create_key_file`.
+        let (root, vault_dir, key_path) = self.ensure_dirs()?;
+        match self.read_key_file(&root, &vault_dir, &key_path) {
+            KeyRead::Found(key) => Ok(key),
+            KeyRead::Failed(error) => Err(error),
+            KeyRead::Missing => {
+                if !self.can_create {
+                    return Err(self.invalid("The Vault key file is missing.".to_string()));
+                }
+                self.create_key_file(&root, &vault_dir, &key_path)
             }
         }
-        Ok(B64.decode(&key_text).expect("fresh base64"))
     }
 }
 
@@ -1905,16 +2064,55 @@ pub async fn grant_put_on(
     id: &str,
     value: &str,
 ) -> VaultResult<()> {
+    // Upstream `put` defaults expiresAt to null, so a plain put also
+    // clears any existing expiry on conflict.
+    grant_put_expiring_on(conn, keys, owner_id, id, value, None).await
+}
+
+pub async fn grant_put_expiring(
+    pool: &PgPool,
+    keys: &CheckedKeyStore,
+    owner_id: &str,
+    id: &str,
+    value: &str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> VaultResult<()> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|e| VaultError::new(500, &e.to_string()))?;
+    grant_put_expiring_on(&mut conn, keys, owner_id, id, value, expires_at).await
+}
+
+pub async fn grant_put_expiring_on(
+    conn: &mut sqlx::PgConnection,
+    keys: &CheckedKeyStore,
+    owner_id: &str,
+    id: &str,
+    value: &str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> VaultResult<()> {
     let key = vault_key(keys).await?;
     let sealed = seal_text(&key, &grant_binding(owner_id, id), value);
+    // sqlx is built without its chrono feature in this workspace, so
+    // convert to the `time` type it encodes for timestamptz.
+    let expires_at: Option<OffsetDateTime> = expires_at.map(|dt| match dt.timestamp_nanos_opt() {
+        Some(nanos) => OffsetDateTime::UNIX_EPOCH + time::Duration::nanoseconds(nanos),
+        None => {
+            OffsetDateTime::UNIX_EPOCH
+                + time::Duration::seconds(dt.timestamp())
+                + time::Duration::nanoseconds(dt.timestamp_subsec_nanos() as i64)
+        }
+    });
     let affected = sqlx::query(
-        "INSERT INTO vault_app_grants(id,owner_id,ciphertext) VALUES($1::uuid,$2,$3) \
-         ON CONFLICT(id) DO UPDATE SET ciphertext=excluded.ciphertext,version=vault_app_grants.version+1,updated_at=now() \
-         WHERE vault_app_grants.owner_id=$4 RETURNING id",
+        "INSERT INTO vault_app_grants(id,owner_id,ciphertext,expires_at) VALUES($1::uuid,$2,$3,$4) \
+         ON CONFLICT(id) DO UPDATE SET ciphertext=excluded.ciphertext,version=vault_app_grants.version+1,updated_at=now(),expires_at=excluded.expires_at \
+         WHERE vault_app_grants.owner_id=$5 RETURNING id",
     )
     .bind(id)
     .bind(owner_id)
     .bind(&sealed)
+    .bind(expires_at)
     .bind(owner_id)
     .fetch_optional(&mut *conn)
     .await
@@ -1945,9 +2143,35 @@ pub async fn grant_read_on(
     owner_id: &str,
     id: &str,
 ) -> VaultResult<Option<String>> {
+    Ok(grant_read_versioned_on(conn, keys, owner_id, id)
+        .await?
+        .map(|(value, _version)| value))
+}
+
+pub async fn grant_read_versioned(
+    pool: &PgPool,
+    keys: &CheckedKeyStore,
+    owner_id: &str,
+    id: &str,
+) -> VaultResult<Option<(String, i32)>> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|e| VaultError::new(500, &e.to_string()))?;
+    grant_read_versioned_on(&mut conn, keys, owner_id, id).await
+}
+
+/// Read a grant with its version (upstream `read`), purging it first
+/// when expired. An open failure is a 500 "Invalid encrypted value.".
+pub async fn grant_read_versioned_on(
+    conn: &mut sqlx::PgConnection,
+    keys: &CheckedKeyStore,
+    owner_id: &str,
+    id: &str,
+) -> VaultResult<Option<(String, i32)>> {
     let key = vault_key(keys).await?;
     let row = sqlx::query(
-        "SELECT ciphertext FROM vault_app_grants WHERE id=$1::uuid AND owner_id=$2 AND (expires_at IS NULL OR expires_at>now())",
+        "SELECT ciphertext,version FROM vault_app_grants WHERE id=$1::uuid AND owner_id=$2 AND (expires_at IS NULL OR expires_at>now())",
     )
     .bind(id)
     .bind(owner_id)
@@ -1965,9 +2189,52 @@ pub async fn grant_read_on(
         return Ok(None);
     };
     let ciphertext: String = row.get("ciphertext");
-    open_text(&key, &grant_binding(owner_id, id), &ciphertext)
-        .map(Some)
-        .map_err(|_| VaultError::new(500, "Invalid encrypted value."))
+    let version: i32 = row.get("version");
+    let value = open_text(&key, &grant_binding(owner_id, id), &ciphertext)
+        .map_err(|_| VaultError::new(500, "Invalid encrypted value."))?;
+    Ok(Some((value, version)))
+}
+
+pub async fn grant_replace(
+    pool: &PgPool,
+    keys: &CheckedKeyStore,
+    owner_id: &str,
+    id: &str,
+    version: i32,
+    value: &str,
+) -> VaultResult<bool> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|e| VaultError::new(500, &e.to_string()))?;
+    grant_replace_on(&mut conn, keys, owner_id, id, version, value).await
+}
+
+/// Compare-and-swap a grant at `version` (upstream `replace`): bumps
+/// the version and leaves `expires_at` untouched. Returns false when
+/// the row, owner, or version does not match.
+pub async fn grant_replace_on(
+    conn: &mut sqlx::PgConnection,
+    keys: &CheckedKeyStore,
+    owner_id: &str,
+    id: &str,
+    version: i32,
+    value: &str,
+) -> VaultResult<bool> {
+    let key = vault_key(keys).await?;
+    let sealed = seal_text(&key, &grant_binding(owner_id, id), value);
+    let result = sqlx::query(
+        "UPDATE vault_app_grants SET ciphertext=$4,version=version+1,updated_at=now() \
+         WHERE id=$1::uuid AND owner_id=$2 AND version=$3",
+    )
+    .bind(id)
+    .bind(owner_id)
+    .bind(version)
+    .bind(&sealed)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| VaultError::new(500, &e.to_string()))?;
+    Ok(result.rows_affected() > 0)
 }
 
 pub async fn grant_remove(pool: &PgPool, owner_id: &str, id: &str) -> VaultResult<()> {
@@ -2405,6 +2672,150 @@ mod tests {
                 Some("otpauth://totp/?secret=X&algorithm=SHA1&digits=6&period=30")
             ),
             "{\"username\":\"u\",\"password\":\"p\",\"authenticator\":\"otpauth://totp/?secret=X&algorithm=SHA1&digits=6&period=30\"}"
+        );
+    }
+
+    // Ignored DB tests for the app-grant expiry/version APIs, gated
+    // like the integration tests in tests/:
+    // `TEST_DATABASE_URL=... cargo test -p nod-server grant_ -- --ignored`
+
+    fn grant_expiry(offset_seconds: i64) -> chrono::DateTime<chrono::Utc> {
+        let base = chrono::Utc::now().timestamp() + offset_seconds;
+        chrono::DateTime::from_timestamp(base, 0).expect("valid expiry timestamp")
+    }
+
+    async fn grant_test_setup() -> (PgPool, Arc<CheckedKeyStore>, String) {
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect to disposable Postgres");
+        let owner = format!("grant-test-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner)
+            .await
+            .expect("initialize full schema");
+        // Fixed env test key, as in tests/phase1.rs and
+        // tests/channel_settings.rs: the disposable database may
+        // already hold rows sealed under it.
+        let inner: Arc<dyn nod_ports::CredentialKeyStore> = Arc::new(EnvKeyStore {
+            value: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_string()),
+        });
+        let keys = Arc::new(CheckedKeyStore::new(inner, pool.clone(), owner.clone()));
+        (pool, keys, owner)
+    }
+
+    async fn grant_expires_at(pool: &PgPool, id: &str) -> Option<OffsetDateTime> {
+        sqlx::query_scalar("SELECT expires_at FROM vault_app_grants WHERE id=$1::uuid")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("grant row")
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn grant_put_expiring_past_reads_none_and_purges() {
+        let (pool, keys, owner) = grant_test_setup().await;
+        let id = Uuid::new_v4().to_string();
+        grant_put_expiring(
+            &pool,
+            &keys,
+            &owner,
+            &id,
+            "stale",
+            Some(grant_expiry(-3600)),
+        )
+        .await
+        .expect("put expiring in the past");
+        assert_eq!(
+            grant_read_versioned(&pool, &keys, &owner, &id)
+                .await
+                .expect("read versioned"),
+            None
+        );
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM vault_app_grants WHERE id=$1::uuid")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .expect("count grant rows");
+        assert_eq!(remaining, 0, "expired grant row must be purged on read");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn grant_put_expiring_future_reads_value_and_version() {
+        let (pool, keys, owner) = grant_test_setup().await;
+        let id = Uuid::new_v4().to_string();
+        grant_put_expiring(&pool, &keys, &owner, &id, "fresh", Some(grant_expiry(3600)))
+            .await
+            .expect("put expiring in the future");
+        assert_eq!(
+            grant_read_versioned(&pool, &keys, &owner, &id)
+                .await
+                .expect("read versioned"),
+            Some(("fresh".to_string(), 0))
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn grant_replace_checks_version_and_keeps_expiry() {
+        let (pool, keys, owner) = grant_test_setup().await;
+        let id = Uuid::new_v4().to_string();
+        grant_put_expiring(&pool, &keys, &owner, &id, "one", Some(grant_expiry(3600)))
+            .await
+            .expect("put expiring in the future");
+        assert!(
+            !grant_replace(&pool, &keys, &owner, &id, 99, "two")
+                .await
+                .expect("replace with wrong version"),
+            "wrong version must not replace"
+        );
+        assert_eq!(
+            grant_read_versioned(&pool, &keys, &owner, &id)
+                .await
+                .expect("read versioned"),
+            Some(("one".to_string(), 0))
+        );
+        assert!(
+            grant_replace(&pool, &keys, &owner, &id, 0, "two")
+                .await
+                .expect("replace with right version")
+        );
+        assert_eq!(
+            grant_read_versioned(&pool, &keys, &owner, &id)
+                .await
+                .expect("read versioned"),
+            Some(("two".to_string(), 1))
+        );
+        assert!(
+            grant_expires_at(&pool, &id).await.is_some(),
+            "replace must not touch expires_at"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn grant_plain_put_clears_expiry() {
+        let (pool, keys, owner) = grant_test_setup().await;
+        let id = Uuid::new_v4().to_string();
+        grant_put_expiring(&pool, &keys, &owner, &id, "old", Some(grant_expiry(-3600)))
+            .await
+            .expect("put expiring in the past");
+        grant_put(&pool, &keys, &owner, &id, "new")
+            .await
+            .expect("plain put");
+        assert_eq!(
+            grant_read_versioned(&pool, &keys, &owner, &id)
+                .await
+                .expect("read versioned"),
+            Some(("new".to_string(), 1))
+        );
+        assert_eq!(
+            grant_expires_at(&pool, &id).await,
+            None,
+            "plain put must clear expires_at"
         );
     }
 }

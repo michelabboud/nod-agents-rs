@@ -22,9 +22,14 @@ pulldown-cmark = "0.13.6"
 getrandom.workspace = true
 aes-gcm.workspace = true
 ed25519-dalek = "3.0.0"
+rmcp = { version = "3.13.0", features = ["client", "transport-streamable-http-client-reqwest"] }
+futures = "0.3.34"
 time.workspace = true
 uuid.workspace = true
 sha2.workspace = true
+tokio-util.workspace = true
+base64.workspace = true
+http = "1.6.0"
 
 [dev-dependencies]
 tokio.workspace = true

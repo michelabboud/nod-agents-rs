@@ -2746,7 +2746,8 @@ mod tests {
         std::fs::create_dir_all(&root).expect("temp root");
         let key_store: Arc<dyn nod_ports::CredentialKeyStore> = Arc::new(EnvironmentKeyStore::new(
             "test",
-            Some("0123456789abcdef0123456789abcdef"),
+            // Canonical base64 of 32 bytes ([7u8; 32]).
+            Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="),
         ));
         let checkpoint: Arc<dyn nod_ports::IntegrationIdentityCheckpoint> =
             Arc::new(FakeCheckpoint::default());

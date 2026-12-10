@@ -9,6 +9,7 @@ pub mod composio;
 pub mod composio_activity;
 pub mod composio_files;
 pub mod composio_provider;
+pub mod discovered;
 pub mod format;
 pub mod key_stores;
 pub mod llm;

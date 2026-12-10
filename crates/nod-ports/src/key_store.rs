@@ -16,6 +16,25 @@ pub trait CredentialKeyStore: Send + Sync {
     fn get_key(&self) -> Result<Vec<u8>, KeyStoreError>;
 }
 
+/// Parse the canonical base64 credential key (upstream
+/// `parseCredentialKey`): trimmed text must be exactly the standard
+/// base64 encoding of 32 bytes.
+pub fn parse_credential_key(text: &str) -> Result<[u8; 32], String> {
+    use base64::{Engine, engine::general_purpose::STANDARD as B64};
+    let trimmed = text.trim();
+    let decoded = B64.decode(trimmed).map_err(|_| {
+        "The credential key must contain exactly 32 bytes encoded as base64.".to_string()
+    })?;
+    if decoded.len() != 32 || B64.encode(&decoded) != trimmed {
+        return Err(
+            "The credential key must contain exactly 32 bytes encoded as base64.".to_string(),
+        );
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&decoded);
+    Ok(key)
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum KeyStoreError {
     #[error("credential key store '{id}' has no key configured")]

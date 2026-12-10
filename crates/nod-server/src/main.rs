@@ -46,14 +46,16 @@ async fn run() -> anyhow::Result<()> {
     // Select the credential key store in the composition root only,
     // mirroring upstream composition.ts: env NOD_VAULT_KEY wins, then
     // desktop (empty env store; the desktop shell injects the key),
-    // then the platform store (Linux filesystem here; macOS Keychain
-    // arrives with the desktop port in Phase 5).
+    // then the platform store (macOS Keychain on darwin, Linux
+    // filesystem, environment elsewhere).
     let has_env_key = config
         .vault_key_env
         .as_deref()
         .is_some_and(|v| !v.trim().is_empty());
     let key_store_id = if has_env_key || config.desktop {
         "environment"
+    } else if cfg!(target_os = "macos") {
+        "keychain"
     } else if cfg!(target_os = "linux") {
         "filesystem"
     } else {
@@ -117,7 +119,7 @@ async fn run() -> anyhow::Result<()> {
     state.data_root.clone_from(&config.data_root);
     if let Some(pool) = &pool {
         let inner: std::sync::Arc<dyn nod_ports::CredentialKeyStore> =
-            if has_env_key || config.desktop || !cfg!(target_os = "linux") {
+            if has_env_key || config.desktop {
                 std::sync::Arc::new(nod_server::vault::EnvKeyStore {
                     value: if has_env_key {
                         config.vault_key_env.clone()
@@ -125,7 +127,12 @@ async fn run() -> anyhow::Result<()> {
                         None
                     },
                 })
-            } else {
+            } else if cfg!(target_os = "macos") {
+                let can_create = !nod_server::vault::sealed_data_exists(pool)
+                    .await
+                    .unwrap_or(false);
+                std::sync::Arc::new(nod_providers::key_stores::KeychainKeyStore::new(can_create))
+            } else if cfg!(target_os = "linux") {
                 let can_create = !nod_server::vault::sealed_data_exists(pool)
                     .await
                     .unwrap_or(false);
@@ -133,6 +140,14 @@ async fn run() -> anyhow::Result<()> {
                     &config.data_root,
                     can_create,
                 ))
+            } else {
+                std::sync::Arc::new(nod_server::vault::EnvKeyStore {
+                    value: if has_env_key {
+                        config.vault_key_env.clone()
+                    } else {
+                        None
+                    },
+                })
             };
         let inner_for_proxy = inner.clone();
         state.vault_keys = Some(std::sync::Arc::new(

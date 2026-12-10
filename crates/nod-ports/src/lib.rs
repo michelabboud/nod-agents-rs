@@ -8,6 +8,7 @@
 
 pub mod channel_settings;
 pub mod decisions;
+pub mod discovered;
 pub mod integration_identity;
 pub mod integrations;
 pub mod key_store;
@@ -22,9 +23,15 @@ pub use decisions::{
     DecisionChoice, DecisionModel, DecisionQuestion, DecisionRequest, DecisionSelection, ForModel,
     ReviewModel,
 };
+pub use discovered::{
+    DiscoveredCatalog, DiscoveredHttpResponse, DiscoveredOAuth, DiscoveredOAuthBegin,
+    DiscoveredOAuthDiscovery, DiscoveredOAuthError, DiscoveredOAuthServerMetadata,
+    DiscoveredOAuthState, DiscoveredOAuthTokens, DiscoveredResult, DiscoveredSignInRequired,
+    DiscoveredTool, DiscoveredTransport, DiscoveredTransportError,
+};
 pub use integration_identity::IntegrationIdentityCheckpoint;
 pub use integrations::*;
-pub use key_store::{CredentialKeyStore, KeyStoreError};
+pub use key_store::{CredentialKeyStore, KeyStoreError, parse_credential_key};
 pub use proactivity::{
     ObservationBatch, ObservationCursorExpired, ObservationQuery, ObservationRecord,
     ObservationSource,

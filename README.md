@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.10.0): core PostgreSQL schema, local access (file
+(checkpoint/1.17.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -72,13 +72,17 @@ Gmail/Calendar proactivity activity readers), and the server
 integrations service (connection lifecycle with OAuth callback
 claiming, catalog and setup-status routes, reconnect and
 disconnect, webhook intake, and the DB-backed identity
-checkpoint). Claimed turns currently settle
+checkpoint), the discovered remote-MCP transport over rmcp
+(StreamableHTTP with legacy-SSE fallback, pooled clients, pinned
+SSRF-safe fetch, schema-pattern normalization, and the sealed
+discovered-OAuth state machine), the macOS Keychain credential
+store, and hardened vault file-store/CAS grant semantics. Claimed turns currently settle
 with an explicit "agent runtime not yet ported (Phase 4)" message —
 never a fake success. Scheduler dispatch likewise defers until the
 runtime lands. Configuration is read only in the composition root,
 exactly as the original reads environment only in
 `src/server/composition.ts`. Remaining work: Phase 3e-3g provider
-edges (MCP/keychain, speech cloud, discovered/direct apps),
+edges (model OAuth sign-in, speech cloud, discovered/direct apps service),
 the live channel
 transports and inbound routing with Phase 4, Phase 4 native runtime,
 browser and workspace commands, Phase 5 web serving and desktop,
