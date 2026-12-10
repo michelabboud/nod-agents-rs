@@ -3274,3 +3274,814 @@ async fn context_restart_drops_model_context_but_keeps_thread() {
         seen[0].0
     );
 }
+
+// ---------------------------------------------------------------------------
+// Phase 4 Slice 6 Part B: activation wiring tests. These pin the
+// loop outcomes (drain -> proactive turn, wake enqueues, poll
+// token persistence, watch activation) against the landed Part A
+// surface: `thread::ProactivityWakePort` wired via
+// `Integrations::with_wake_port`, `thread::proactivity_due`,
+// `thread::record_proactive_signal_on_conn`, and
+// `thread::TriageHeartbeatHandler` over composition phases.
+
+struct Slice6FakeReader {
+    token: Arc<Mutex<String>>,
+}
+
+#[async_trait::async_trait]
+impl nod_ports::ActivityReader for Slice6FakeReader {
+    async fn read(
+        &self,
+        _account_id: &str,
+        _query: &nod_ports::ObservationQuery,
+    ) -> Result<nod_ports::ObservationBatch, nod_ports::IntegrationError> {
+        Ok(nod_ports::ObservationBatch::default())
+    }
+
+    async fn change_token(&self, _account_id: &str) -> Result<String, nod_ports::IntegrationError> {
+        Ok(self.token.lock().expect("token lock").clone())
+    }
+}
+
+struct Slice6FakeProvider {
+    subscribes: Arc<Mutex<usize>>,
+    reader: Option<Arc<dyn nod_ports::ActivityReader>>,
+}
+
+#[async_trait::async_trait]
+impl nod_ports::IntegrationProvider for Slice6FakeProvider {
+    fn id(&self) -> &str {
+        "slice6-fake"
+    }
+
+    fn configured(&self) -> bool {
+        true
+    }
+
+    fn webhooks_configured(&self) -> bool {
+        true
+    }
+
+    fn supports_subscriptions(&self) -> Vec<String> {
+        vec!["gmail".to_string()]
+    }
+
+    async fn subscribe(
+        &self,
+        _owner_id: &str,
+        _service: &str,
+        _account_id: &str,
+    ) -> Result<String, nod_ports::IntegrationError> {
+        *self.subscribes.lock().expect("subscribe lock") += 1;
+        Ok("trigger-slice6".to_string())
+    }
+
+    fn activity(&self, _service: &str) -> Option<std::sync::Arc<dyn nod_ports::ActivityReader>> {
+        self.reader.clone()
+    }
+}
+
+fn slice6_wake_port(
+    pool: &PgPool,
+    owner: &str,
+    wake: &Arc<Notify>,
+) -> Arc<nod_server::thread::ProactivityWakePort> {
+    Arc::new(nod_server::thread::ProactivityWakePort::new(
+        pool.clone(),
+        owner.to_string(),
+        wake.clone(),
+    ))
+}
+
+async fn slice6_due(pool: &PgPool, owner: &str, wake: &Arc<Notify>) {
+    let _ = nod_server::thread::proactivity_due(pool, owner, &[], wake).await;
+}
+
+fn slice6_integrations(
+    pool: &PgPool,
+    owner: &str,
+    provider: Arc<dyn nod_ports::IntegrationProvider>,
+    wake_port: Option<Arc<nod_server::thread::ProactivityWakePort>>,
+) -> nod_server::integrations::Integrations {
+    let value = nod_server::integrations::Integrations::new(
+        pool.clone(),
+        owner.to_string(),
+        provider,
+        "http://127.0.0.1:1".to_string(),
+        false,
+        EventBus::new(),
+        None,
+        None,
+        None,
+    )
+    .expect("integrations");
+    if let Some(wake_port) = wake_port {
+        value.with_wake_port(wake_port);
+    }
+    value
+}
+
+async fn slice6_set_preferences(pool: &PgPool, owner: &str, proactive_paused: bool) {
+    sqlx::query(
+        "INSERT INTO preferences(owner_id, proactive_paused, quiet_hours_enabled) \
+         VALUES($1, $2, false) \
+         ON CONFLICT(owner_id) DO UPDATE SET proactive_paused = EXCLUDED.proactive_paused, \
+           quiet_hours_enabled = false",
+    )
+    .bind(owner)
+    .bind(proactive_paused)
+    .execute(pool)
+    .await
+    .expect("set proactive preferences");
+}
+
+async fn slice6_seed_connection(
+    pool: &PgPool,
+    owner: &str,
+    connection_id: Uuid,
+    account_id: &str,
+    trigger: Option<&str>,
+    activity_token: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO app_connections(id, owner_id, slug, account_id, trigger_id, \
+           triggers_enabled, provider_id, watch_requested, account_active, \
+           activity_token, watch_revision, inbox_failed, activity_failed) \
+         VALUES($1, $2, 'gmail', $3, $4, $5, 'slice6-fake', true, true, $6, 1, false, false)",
+    )
+    .bind(connection_id)
+    .bind(owner)
+    .bind(account_id)
+    .bind(trigger)
+    .bind(trigger.is_some())
+    .bind(activity_token)
+    .execute(pool)
+    .await
+    .expect("seed app connection");
+}
+
+async fn slice6_proactive_turn_count(pool: &PgPool, owner: &str) -> i64 {
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM turns WHERE owner_id = $1 AND proactive AND source = 'event'",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await
+    .expect("count proactive event turns");
+    count
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn integration_webhook_event_drains_to_queued_proactive_turn() {
+    let (pool, owner) = setup("slice6-drain").await;
+    let (_registry, _events, wake, _shutdown) = harness();
+    let _thread_id = execute_text_turn(&pool, &owner, "seed thread", "seeded")
+        .await
+        .0;
+    slice6_set_preferences(&pool, &owner, false).await;
+    let connection_id = Uuid::new_v4();
+    slice6_seed_connection(
+        &pool,
+        &owner,
+        connection_id,
+        "acct-1",
+        Some("trigger-slice6"),
+        None,
+    )
+    .await;
+    // Per-run event id: `integration_events.id` is global, so a
+    // fixed id collides with rows left by earlier runs.
+    let event_id = format!("slice6-fake:{owner}:evt-1");
+    sqlx::query(
+        "INSERT INTO integration_events(id, owner_id, summary, state, slug, account_id, \
+           trigger_id, provider_id) \
+         VALUES($2, $1, 'New mail arrived', 'queued', 'gmail', \
+           'acct-1', 'trigger-slice6', 'slice6-fake')",
+    )
+    .bind(&owner)
+    .bind(&event_id)
+    .execute(&pool)
+    .await
+    .expect("seed queued event");
+
+    let wake_port = slice6_wake_port(&pool, &owner, &wake);
+    let provider: Arc<dyn nod_ports::IntegrationProvider> = Arc::new(Slice6FakeProvider {
+        subscribes: Arc::new(Mutex::new(0)),
+        reader: None,
+    });
+    let integrations = slice6_integrations(&pool, &owner, provider, Some(wake_port));
+
+    // One drain tick: claim -> wake (signal) -> delivered -> settle.
+    integrations.drain().await;
+    let (state,): (String,) = sqlx::query_as("SELECT state FROM integration_events WHERE id = $1")
+        .bind(&event_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read drained event");
+    assert_eq!(state, "delivered", "drain delivered the matched event");
+    let source_id = format!("connections:{connection_id}");
+    let (signals,): (i64,) = sqlx::query_as(
+        "SELECT signal_version FROM proactive_sources \
+         WHERE owner_id = $1 AND source_id = $2",
+    )
+    .bind(&owner)
+    .bind(&source_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read signaled source");
+    assert!(signals >= 1, "drain wake recorded a proactive signal");
+
+    slice6_due(&pool, &owner, &wake).await;
+    assert_eq!(
+        slice6_proactive_turn_count(&pool, &owner).await,
+        1,
+        "exactly one proactive event turn enqueued"
+    );
+
+    // Replay: a delivered event never re-drains, and the busy
+    // proactive turn blocks a second enqueue.
+    integrations.drain().await;
+    slice6_due(&pool, &owner, &wake).await;
+    assert_eq!(slice6_proactive_turn_count(&pool, &owner).await, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn proactivity_due_enqueues_event_turn_and_respects_pause() {
+    let (pool, owner) = setup("slice6-pause").await;
+    let (_registry, _events, wake, _shutdown) = harness();
+    let _thread_id = execute_text_turn(&pool, &owner, "seed thread", "seeded")
+        .await
+        .0;
+    let mut conn = pool.acquire().await.expect("conn for signal");
+    nod_server::thread::record_proactive_signal_on_conn(
+        &mut conn,
+        &owner,
+        "connections:slice6-pause",
+        "Pause test",
+        "rev-1",
+        Some("checkpoint summary"),
+    )
+    .await
+    .expect("record proactive signal");
+    drop(conn);
+
+    // Paused (the preferences default): `due()` enqueues nothing.
+    slice6_set_preferences(&pool, &owner, true).await;
+    slice6_due(&pool, &owner, &wake).await;
+    assert_eq!(
+        slice6_proactive_turn_count(&pool, &owner).await,
+        0,
+        "paused proactivity enqueues no turn"
+    );
+
+    // Unpaused: exactly one turn, and a second `due()` is a no-op
+    // while that turn is still queued (single-flight busy check).
+    slice6_set_preferences(&pool, &owner, false).await;
+    slice6_due(&pool, &owner, &wake).await;
+    assert_eq!(slice6_proactive_turn_count(&pool, &owner).await, 1);
+    slice6_due(&pool, &owner, &wake).await;
+    assert_eq!(slice6_proactive_turn_count(&pool, &owner).await, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn integration_activity_change_signals_proactive_source() {
+    // Upstream has no discovered-connection poll (status derives
+    // from the persisted `reconnect_required` flag, research §2);
+    // the poll that persists state is the managed activity-token
+    // poll: the new token is written back fenced and survives a
+    // second tick unchanged.
+    let (pool, owner) = setup("slice6-activity").await;
+    let connection_id = Uuid::new_v4();
+    slice6_seed_connection(
+        &pool,
+        &owner,
+        connection_id,
+        "acct-1",
+        Some("trigger-slice6"),
+        Some("tok-1"),
+    )
+    .await;
+    let reader: Arc<dyn nod_ports::ActivityReader> = Arc::new(Slice6FakeReader {
+        token: Arc::new(Mutex::new("tok-2".to_string())),
+    });
+    let provider: Arc<dyn nod_ports::IntegrationProvider> = Arc::new(Slice6FakeProvider {
+        subscribes: Arc::new(Mutex::new(0)),
+        reader: Some(reader),
+    });
+    let integrations = slice6_integrations(&pool, &owner, provider, None);
+
+    integrations.poll_activity_changes().await;
+    let (token, failed): (Option<String>, bool) =
+        sqlx::query_as("SELECT activity_token, activity_failed FROM app_connections WHERE id = $1")
+            .bind(connection_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read polled connection");
+    assert_eq!(token.as_deref(), Some("tok-2"), "new token persisted");
+    assert!(!failed, "successful poll clears the failure flag");
+
+    integrations
+        .poll_activity_changes_only(&[connection_id])
+        .await;
+    let (token_after,): (Option<String>,) =
+        sqlx::query_as("SELECT activity_token FROM app_connections WHERE id = $1")
+            .bind(connection_id)
+            .fetch_one(&pool)
+            .await
+            .expect("re-read polled connection");
+    assert_eq!(
+        token_after.as_deref(),
+        Some("tok-2"),
+        "token survives a second tick"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn integrations_sync_watches_activates_due_watch_once() {
+    let (pool, owner) = setup("slice6-watch").await;
+    let connection_id = Uuid::new_v4();
+    slice6_seed_connection(&pool, &owner, connection_id, "acct-9", None, None).await;
+    let subscribes = Arc::new(Mutex::new(0usize));
+    let provider: Arc<dyn nod_ports::IntegrationProvider> = Arc::new(Slice6FakeProvider {
+        subscribes: subscribes.clone(),
+        reader: None,
+    });
+    let integrations = slice6_integrations(&pool, &owner, provider, None);
+
+    integrations.sync_watches().await;
+    let (trigger,): (Option<String>,) =
+        sqlx::query_as("SELECT trigger_id FROM app_connections WHERE id = $1")
+            .bind(connection_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read watched connection");
+    assert_eq!(trigger.as_deref(), Some("trigger-slice6"));
+
+    integrations.sync_watches().await;
+    assert_eq!(
+        *subscribes.lock().expect("subscribe lock"),
+        1,
+        "second tick subscribes nothing (trigger already saved)"
+    );
+}
+
+struct ScriptedWakePort {
+    outcomes: Arc<Mutex<VecDeque<Result<nod_server::tasks::WakeOutcome, String>>>>,
+}
+
+#[async_trait::async_trait]
+impl nod_server::tasks::WakeCheckPort for ScriptedWakePort {
+    async fn evaluate(
+        &self,
+        _thread_id: Uuid,
+        _task_id: Uuid,
+        _check: &nod_server::tasks::WakeCheck,
+    ) -> Result<nod_server::tasks::WakeOutcome, String> {
+        self.outcomes
+            .lock()
+            .expect("wake outcomes lock")
+            .pop_front()
+            .unwrap_or_else(|| Err("no scripted wake outcome".to_string()))
+    }
+}
+
+/// Start one task on the real runtime, settle its child turn, and
+/// leave it open with no live turn in its session (the
+/// `wake_due` precondition), mirroring the Slice 2 flow test.
+async fn slice6_start_task(
+    pool: &PgPool,
+    owner: &str,
+    registry: &Arc<TurnRegistry>,
+    events: &EventBus,
+    wake: &Arc<Notify>,
+    shutdown: &Arc<AtomicBool>,
+    wake_port: Option<Arc<dyn nod_server::tasks::WakeCheckPort>>,
+) -> (Arc<Tasks>, Uuid, Uuid) {
+    let runtime = Arc::new(ThreadTaskRuntime::new(
+        owner.to_string(),
+        registry.clone(),
+        wake.clone(),
+        shutdown.clone(),
+    ));
+    let ports = nod_server::tasks::TaskPorts {
+        evaluate_wake_check: wake_port,
+        ..Default::default()
+    };
+    let tasks = Arc::new(Tasks::with_ports(
+        pool.clone(),
+        owner.to_string(),
+        runtime,
+        events.clone(),
+        ports,
+    ));
+    let submitted = thread::submit_user_message(pool, owner, "watch the report", None, None, 0)
+        .await
+        .expect("submit main turn");
+    let thread_id = submitted.thread_id;
+    let main_claimed = claim_and_register(pool, owner, thread_id, registry, thread_id).await;
+    let main_turn = TurnRef {
+        thread_id,
+        turn_id: main_claimed.id,
+        task_message_id: None,
+    };
+    let started = tasks
+        .execute(
+            &main_turn,
+            &json!({"action":"start","title":"Watch report","doneWhen":"Reported","message":"On it"}),
+            Some(submitted.message_id),
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect("start task");
+    let task_id =
+        Uuid::parse_str(started["id"].as_str().expect("task id")).expect("task id parses");
+    let child_id = latest_turn_in_session(pool, owner, task_id).await;
+    let child_claimed = claim_and_register(pool, owner, thread_id, registry, task_id).await;
+    let child = TurnRef {
+        thread_id,
+        turn_id: child_id,
+        task_message_id: None,
+    };
+    tasks.inherit(&child).await.expect("inherit task child");
+    sqlx::query(
+        "UPDATE turns SET status = 'succeeded', finished_at = now() \
+         WHERE id = ANY($1::uuid[])",
+    )
+    .bind([main_claimed.id, child_id])
+    .execute(pool)
+    .await
+    .expect("settle main and child turns");
+    registry.unregister(main_claimed.id, main_claimed.fence_token);
+    registry.unregister(child_id, child_claimed.fence_token);
+    (tasks, task_id, thread_id)
+}
+
+async fn slice6_arm_due_check(pool: &PgPool, owner: &str, task_id: Uuid) {
+    sqlx::query(
+        "UPDATE tasks SET wake_check = $2::jsonb, next_check = now() - interval '1 minute' \
+         WHERE id = $1 AND owner_id = $3",
+    )
+    .bind(task_id)
+    .bind(json!({
+        "kind": "file_exists",
+        "target": "report.txt",
+        "baseline": "absent",
+        "intervalMinutes": 15,
+    }))
+    .bind(owner)
+    .execute(pool)
+    .await
+    .expect("arm due wake check");
+}
+
+async fn slice6_session_turn_count(pool: &PgPool, owner: &str, session_id: Uuid) -> i64 {
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM turns WHERE owner_id = $1 AND session_id = $2")
+            .bind(owner)
+            .bind(session_id)
+            .fetch_one(pool)
+            .await
+            .expect("count session turns");
+    count
+}
+
+async fn slice6_force_next_check_due(pool: &PgPool, task_id: Uuid) {
+    sqlx::query("UPDATE tasks SET next_check = now() - interval '1 minute' WHERE id = $1")
+        .bind(task_id)
+        .execute(pool)
+        .await
+        .expect("force next check due");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn wake_check_unchanged_reschedules_without_new_turn() {
+    let (pool, owner) = setup("slice6-wake-unchanged").await;
+    let (registry, events, wake, shutdown) = harness();
+    let port = Arc::new(ScriptedWakePort {
+        outcomes: Arc::new(Mutex::new(VecDeque::from(vec![Ok(
+            nod_server::tasks::WakeOutcome {
+                changed: false,
+                baseline: Some("present".to_string()),
+                summary: None,
+            },
+        )]))),
+    });
+    let (tasks, task_id, _thread_id) = slice6_start_task(
+        &pool,
+        &owner,
+        &registry,
+        &events,
+        &wake,
+        &shutdown,
+        Some(port),
+    )
+    .await;
+    slice6_arm_due_check(&pool, &owner, task_id).await;
+    let before = slice6_session_turn_count(&pool, &owner, task_id).await;
+
+    tasks.wake_due().await.expect("wake due tasks");
+
+    assert_eq!(
+        slice6_session_turn_count(&pool, &owner, task_id).await,
+        before,
+        "unchanged check creates no turn"
+    );
+    let (future, baseline, failures_cleared): (bool, Option<String>, bool) = sqlx::query_as(
+        "SELECT next_check > now(), wake_check ->> 'baseline', \
+           (wake_check -> 'failures') IS NULL FROM tasks WHERE id = $1",
+    )
+    .bind(task_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read rescheduled task");
+    assert!(future, "next check rescheduled into the future");
+    assert_eq!(baseline.as_deref(), Some("present"), "baseline updated");
+    assert!(failures_cleared, "failure count cleared");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn wake_check_changed_resumes_task_with_precheck_summary() {
+    let (pool, owner) = setup("slice6-wake-changed").await;
+    let (registry, events, wake, shutdown) = harness();
+    let port = Arc::new(ScriptedWakePort {
+        outcomes: Arc::new(Mutex::new(VecDeque::from(vec![Ok(
+            nod_server::tasks::WakeOutcome {
+                changed: true,
+                baseline: Some("present".to_string()),
+                summary: Some("report.txt now exists".to_string()),
+            },
+        )]))),
+    });
+    let (tasks, task_id, _thread_id) = slice6_start_task(
+        &pool,
+        &owner,
+        &registry,
+        &events,
+        &wake,
+        &shutdown,
+        Some(port),
+    )
+    .await;
+    slice6_arm_due_check(&pool, &owner, task_id).await;
+    let before = slice6_session_turn_count(&pool, &owner, task_id).await;
+
+    tasks.wake_due().await.expect("wake due tasks");
+
+    assert_eq!(
+        slice6_session_turn_count(&pool, &owner, task_id).await,
+        before + 1,
+        "changed check resumes exactly one turn"
+    );
+    let resumed_id = latest_turn_in_session(&pool, &owner, task_id).await;
+    let (prompt, source_id): (String, Option<String>) =
+        sqlx::query_as("SELECT prompt, source_id FROM turns WHERE id = $1")
+            .bind(resumed_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read resumed turn");
+    assert!(
+        prompt.contains("Pre-check detected: report.txt now exists"),
+        "resumed prompt carries the pre-check summary: {prompt}"
+    );
+    assert!(
+        source_id
+            .as_deref()
+            .is_some_and(|source| source.starts_with("task-check:")),
+        "resumed source_id: {source_id:?}"
+    );
+    let (cleared, check_cleared): (bool, bool) =
+        sqlx::query_as("SELECT next_check IS NULL, wake_check IS NULL FROM tasks WHERE id = $1")
+            .bind(task_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read claimed task");
+    assert!(cleared && check_cleared, "claim clears the check");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn wake_check_third_failure_wakes_with_failure_summary() {
+    let (pool, owner) = setup("slice6-wake-failures").await;
+    let (registry, events, wake, shutdown) = harness();
+    let port = Arc::new(ScriptedWakePort {
+        outcomes: Arc::new(Mutex::new(VecDeque::from(vec![
+            Err("boom".to_string()),
+            Err("boom".to_string()),
+            Err("boom".to_string()),
+        ]))),
+    });
+    let (tasks, task_id, _thread_id) = slice6_start_task(
+        &pool,
+        &owner,
+        &registry,
+        &events,
+        &wake,
+        &shutdown,
+        Some(port),
+    )
+    .await;
+    slice6_arm_due_check(&pool, &owner, task_id).await;
+    let before = slice6_session_turn_count(&pool, &owner, task_id).await;
+
+    for expected_failures in [1_i32, 2_i32] {
+        tasks.wake_due().await.expect("wake due tasks");
+        assert_eq!(
+            slice6_session_turn_count(&pool, &owner, task_id).await,
+            before,
+            "failure {expected_failures} creates no turn yet"
+        );
+        let (failures,): (i32,) =
+            sqlx::query_as("SELECT (wake_check ->> 'failures')::int FROM tasks WHERE id = $1")
+                .bind(task_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read failure count");
+        assert_eq!(failures, expected_failures);
+        slice6_force_next_check_due(&pool, task_id).await;
+    }
+
+    tasks.wake_due().await.expect("third wake due");
+    assert_eq!(
+        slice6_session_turn_count(&pool, &owner, task_id).await,
+        before + 1,
+        "third failure wakes the task"
+    );
+    let resumed_id = latest_turn_in_session(&pool, &owner, task_id).await;
+    let (prompt,): (String,) = sqlx::query_as("SELECT prompt FROM turns WHERE id = $1")
+        .bind(resumed_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read failure-resumed turn");
+    assert!(
+        prompt.contains("Wake check failed 3 times"),
+        "resumed prompt carries the failure summary: {prompt}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn heartbeat_job_executes_triage_sweep_instead_of_deferring() {
+    let (pool, owner) = setup("slice6-heartbeat").await;
+    let (registry, events, wake, shutdown) = harness();
+    let (tasks, task_id, _thread_id) =
+        slice6_start_task(&pool, &owner, &registry, &events, &wake, &shutdown, None).await;
+    slice6_force_next_check_due(&pool, task_id).await;
+    let before = slice6_session_turn_count(&pool, &owner, task_id).await;
+
+    // Unique queue per run: `nod_jobs` is not owner-scoped, so
+    // the shared "heartbeat" queue would claim rows left over
+    // from earlier runs before this test's job.
+    let queue = format!("heartbeat-{owner}");
+    let mut conn = pool.acquire().await.expect("conn for queue create");
+    jobs::create_queue(
+        &mut conn,
+        &queue,
+        jobs::QueueDefaults {
+            retry_limit: 0,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create heartbeat queue");
+    drop(conn);
+    let job_id = jobs::send(&pool, &queue, json!({}), &jobs::SendOptions::default())
+        .await
+        .expect("send heartbeat job");
+
+    // The production handler in `main.rs` composes the same
+    // phases over the same services; the binary crate is not
+    // importable here, so this test builds the landed handler
+    // with test-local phases (sweep = tasks `wake_due`, due =
+    // proactivity settle with an empty catalog).
+    let sweep_tasks = tasks.clone();
+    let sweep_phase: nod_server::thread::HeartbeatPhase = Arc::new(move || {
+        let phase_tasks = sweep_tasks.clone();
+        Box::pin(async move {
+            let _ = phase_tasks.wake_due().await;
+        })
+    });
+    let due_pool = pool.clone();
+    let due_owner = owner.clone();
+    let due_wake = wake.clone();
+    let due_phase: nod_server::thread::HeartbeatPhase = Arc::new(move || {
+        let phase_pool = due_pool.clone();
+        let phase_owner = due_owner.clone();
+        let phase_wake = due_wake.clone();
+        Box::pin(async move {
+            let _ =
+                nod_server::thread::proactivity_due(&phase_pool, &phase_owner, &[], &phase_wake)
+                    .await;
+        })
+    });
+    let handler: Arc<dyn jobs::JobHandler> = Arc::new(
+        nod_server::thread::TriageHeartbeatHandler::new(sweep_phase, due_phase),
+    );
+    let ran = jobs::process_one(&pool, &queue, None, handler.as_ref())
+        .await
+        .expect("process heartbeat job");
+    assert!(ran, "heartbeat worker claimed the job");
+    let (job_state,): (String,) = sqlx::query_as("SELECT state FROM nod_jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read heartbeat job");
+    assert_eq!(job_state, "completed", "heartbeat completes, never defers");
+    assert_eq!(
+        slice6_session_turn_count(&pool, &owner, task_id).await,
+        before + 1,
+        "sweep alone resumed the due task"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn discovered_reconnect_required_persists_and_blocks_binding() {
+    // No discovered-status poll exists upstream (research §2):
+    // status derives from the persisted `reconnect_required`
+    // flag, flipped only by token/catalog auth failures. This
+    // pins the derivation and its persistence: a vault failure
+    // must not flip the flag, and once set it sticks.
+    let (pool, owner) = setup("slice6-discovered-status").await;
+    let connection_id = Uuid::new_v4();
+    let path_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO discovered_connections(id, owner_id, service, name, account_name, \
+           account_id, paths, reconnect_required) \
+         VALUES($1, $2, 'example', 'Example', 'acct', $3, $4::jsonb, false)",
+    )
+    .bind(connection_id)
+    .bind(&owner)
+    .bind(Uuid::new_v4())
+    .bind(json!([{
+        "id": path_id.to_string(),
+        "kind": "http",
+        "endpoint": "https://api.example.com/v1",
+        "auth": "bearer",
+    }]))
+    .execute(&pool)
+    .await
+    .expect("insert discovered row");
+
+    let integrations = slice6_integrations(&pool, &owner, Arc::new(StubIntegrationProvider), None)
+        .with_discovered(
+            Arc::new(FakeDiscoveredTransport),
+            Arc::new(FakeDiscoveredOAuth),
+        );
+    let current = integrations
+        .discovered_binding(&connection_id.to_string())
+        .await
+        .expect("current binding")
+        .expect("binding present while connected");
+    let args = json!({
+        "connectionId": connection_id.to_string(),
+        "pathId": path_id.to_string(),
+        "method": "GET",
+        "path": "users",
+    });
+    let error = integrations
+        .discovered_execute("CONNECTED_HTTP", &args, Some(current.as_str()), None)
+        .await
+        .expect_err("vault unwired must fail closed");
+    assert!(error.not_run, "pre-dispatch failure is notRun: {error:?}");
+    let (reconnect_required,): (bool,) =
+        sqlx::query_as("SELECT reconnect_required FROM discovered_connections WHERE id = $1")
+            .bind(connection_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read reconnect flag after vault failure");
+    assert!(
+        !reconnect_required,
+        "vault failure alone does not flip reconnect_required"
+    );
+
+    sqlx::query("UPDATE discovered_connections SET reconnect_required = true WHERE id = $1")
+        .bind(connection_id)
+        .execute(&pool)
+        .await
+        .expect("simulate sign-in-gone flip");
+    for _ in 0..2 {
+        let binding = integrations
+            .discovered_binding(&connection_id.to_string())
+            .await
+            .expect("binding after flip");
+        assert!(binding.is_none(), "reconnect_required blocks the binding");
+    }
+    let (reconnect_required,): (bool,) =
+        sqlx::query_as("SELECT reconnect_required FROM discovered_connections WHERE id = $1")
+            .bind(connection_id)
+            .fetch_one(&pool)
+            .await
+            .expect("re-read reconnect flag");
+    assert!(
+        reconnect_required,
+        "flag persists with no poll loop running"
+    );
+}

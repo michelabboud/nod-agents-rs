@@ -2,6 +2,7 @@
 
 use anyhow::Context;
 use nod_server::{AppState, Config};
+use sha2::Digest as _;
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 
@@ -176,6 +177,7 @@ async fn run() -> anyhow::Result<()> {
     let mut discovered_transport_for_tools: Option<
         std::sync::Arc<dyn nod_ports::DiscoveredTransport>,
     > = None;
+
     if let Some(pool) = &pool {
         let inner: std::sync::Arc<dyn nod_ports::CredentialKeyStore> =
             if has_env_key || config.desktop {
@@ -290,19 +292,30 @@ async fn run() -> anyhow::Result<()> {
         // the submission lifecycle. The technical context comes
         // from the environment (its git probe runs in the process
         // cwd, as upstream's feedbackContext does); the report's
-        // provider/model snapshot is captured at startup — live
-        // getters land with the Phase 4 runtime wiring.
+        // provider/model/trust values are live getters over the
+        // current model selection (Slice 6), consulted per report
+        // so a selection change is reflected without a restart.
+        // `with_runtime_getters` takes one
+        // `Arc<dyn Fn() -> Option<String>>` per field.
         let feedback_delivery = nod_server::feedback::create_feedback_delivery(&env_get)
             .map_err(anyhow::Error::msg)
             .context("create feedback delivery")?;
         let feedback_cwd = std::env::current_dir().unwrap_or_else(|_| config.data_root.clone());
         let feedback_context =
             nod_server::feedback::feedback_context_from_env(&env_get, &feedback_cwd).await;
-        let feedback_model = state
-            .models
-            .as_ref()
-            .and_then(|models| models.light_selection_now())
-            .map(|selection| selection.model_id);
+        let feedback_models = state.models.clone().expect("models service");
+        let feedback_provider_models = feedback_models.clone();
+        let feedback_model_models = feedback_models.clone();
+        let feedback_trust_models = feedback_models.clone();
+        fn current_selection(
+            models: &nod_server::models::Models,
+        ) -> Option<nod_server::models::Selection> {
+            let cache = models.snapshot();
+            cache
+                .selection
+                .clone()
+                .or_else(|| models.light_selection_now())
+        }
         let feedback_service = std::sync::Arc::new(
             nod_server::feedback::FeedbackService::new(
                 pool.clone(),
@@ -311,7 +324,26 @@ async fn run() -> anyhow::Result<()> {
                 feedback_context,
             )
             .with_analytics(analytics_service.clone())
-            .with_runtime(None, feedback_model, Some("selected".to_string()))
+            .with_runtime_getters(
+                std::sync::Arc::new(move || {
+                    let cache = feedback_provider_models.snapshot();
+                    let selection = cache
+                        .selection
+                        .clone()
+                        .or_else(|| feedback_provider_models.light_selection_now())?;
+                    cache
+                        .rows
+                        .iter()
+                        .find(|row| row.record.id == selection.connection_id)
+                        .map(|row| row.record.provider.clone())
+                }) as std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>,
+                std::sync::Arc::new(move || {
+                    current_selection(&feedback_model_models).map(|selection| selection.model_id)
+                }) as std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>,
+                std::sync::Arc::new(move || {
+                    current_selection(&feedback_trust_models).map(|_| "selected".to_string())
+                }) as std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>,
+            )
             .with_data_root(config.data_root.clone()),
         );
         feedback_service
@@ -322,8 +354,9 @@ async fn run() -> anyhow::Result<()> {
         // Channel settings (Phase 3e): vault-sealed channel
         // configuration with pairing codes and webhook
         // registration recovery. The apply hook rebuilds the
-        // live transport; that port lands with the Phase 4
-        // runtime, so composition wires a no-op for now.
+        // live transport set from the applied environment
+        // (Slice 6 rebuild against the port trait; concrete
+        // transports land with Slice 7).
         let channel_managed = nod_server::channel_settings::managed_channel_environment(&env_get)
             .map_err(anyhow::Error::msg)
             .context("managed channel environment")?;
@@ -336,7 +369,7 @@ async fn run() -> anyhow::Result<()> {
                 state.vault_keys.clone(),
                 channel_verifier,
                 channel_managed,
-                std::sync::Arc::new(nod_server::channel_settings::NoopApplyHook),
+                std::sync::Arc::new(nod_server::channel_settings::RebuildingApplyHook::new()),
                 None,
             )
             .map_err(|error| anyhow::anyhow!("{error:?}"))
@@ -420,6 +453,17 @@ async fn run() -> anyhow::Result<()> {
         .with_discovered(discovered_transport.clone(), discovered_oauth);
         discovered_transport_for_tools = Some(discovered_transport);
         let integrations_service = std::sync::Arc::new(integrations_value);
+        // Slice 6 wake wiring (research G6): the drain delivers
+        // each claimed event through the triage wake port
+        // (proactivity signal + `due()` settle) and the webhook
+        // handler kicks one drain pass per event.
+        integrations_service.with_wake_port(std::sync::Arc::new(
+            nod_server::thread::ProactivityWakePort::new(
+                pool.clone(),
+                config.owner_id.clone(),
+                state.wake.clone(),
+            ),
+        ));
         integrations_service
             .ready()
             .await
@@ -463,9 +507,8 @@ async fn run() -> anyhow::Result<()> {
         // Shared memory curator over the configured model (Phase
         // 3b): reflection/skill preparation run against the real
         // provider once a connection is selected, and fail closed
-        // until then. The
-        // built-in skill catalog lands with the Phase 4 skill
-        // library, so overlay validation sees an empty catalog.
+        // until then. Overlay validation sees the built-in skill
+        // catalog (`learned_skills::BUILT_IN_CATALOG`).
         let memory_service = std::sync::Arc::new(nod_server::memory::MemoryService::new(
             pool.clone(),
             config.owner_id.clone(),
@@ -487,7 +530,10 @@ async fn run() -> anyhow::Result<()> {
             nod_server::learned_skills::LearnedSkills::new(
                 memory_service,
                 memory_curator.clone(),
-                Vec::new(),
+                nod_server::learned_skills::BUILT_IN_CATALOG
+                    .iter()
+                    .map(|name| name.to_string())
+                    .collect(),
                 env_redactor.clone(),
             ),
         ));
@@ -600,7 +646,21 @@ async fn run() -> anyhow::Result<()> {
                 state.wake.clone(),
                 shutdown.clone(),
             ));
-        let mut task_ports = nod_server::tasks::TaskPorts::default();
+        // Slice 6 wake-check host port (research G3): the
+        // `file_exists` / `url_change` evaluators below. Without
+        // it every checked task degrades to an unconditional
+        // resume. `on_task_done` stays unset: the evidence base
+        // pins no upstream callback semantics for it, and an
+        // invented callback would enqueue wrong follow-up work.
+        let mut task_ports = nod_server::tasks::TaskPorts {
+            evaluate_wake_check: Some(std::sync::Arc::new(HostWakeCheckPort {
+                data_root: config.data_root.clone(),
+                fetch: std::sync::Arc::new(nod_providers::discovered::SafeRemoteFetch::public(
+                    std::sync::Arc::new(nod_providers::public_web::SystemResolver),
+                )),
+            })),
+            ..Default::default()
+        };
         if let Some(models_service) = &state.models {
             let models_for_tasks = models_service.clone();
             task_ports.validate_model = Some(std::sync::Arc::new(move |value| {
@@ -614,7 +674,7 @@ async fn run() -> anyhow::Result<()> {
             state.events.clone(),
             task_ports,
         ));
-        state.tasks = Some(tasks_service);
+        state.tasks = Some(tasks_service.clone());
         let mut schedule_ports = nod_server::schedules::SchedulePorts {
             analytics: Some(std::sync::Arc::new(nod_server::analytics::AnalyticsSink {
                 analytics: state.analytics.clone().expect("analytics service"),
@@ -639,6 +699,15 @@ async fn run() -> anyhow::Result<()> {
             schedule_ports.session_costs = Some(ledger_ports.clone());
             schedule_ports.session_usage = Some(ledger_ports.clone());
             schedule_ports.recent_usage = Some(ledger_ports);
+        }
+        // Slice 6 schedule watch port (research G8): the
+        // integrations service itself implements `WatchPort`
+        // (`watchable` / `watch_state` with forced inline polls
+        // and the SHA-256 unchanged marker).
+        if let Some(integrations_service) = &state.integrations {
+            let watch_port: std::sync::Arc<dyn nod_server::schedules::WatchPort> =
+                integrations_service.clone();
+            schedule_ports.watch = Some(watch_port);
         }
         let schedules_service = std::sync::Arc::new(nod_server::schedules::Schedules::with_ports(
             pool.clone(),
@@ -674,7 +743,12 @@ async fn run() -> anyhow::Result<()> {
                             pool.clone(),
                             config.owner_id.clone(),
                         )),
-                        apps: std::sync::Arc::new(NoApps),
+                        apps: std::sync::Arc::new(IntegrationsAppsPort(
+                            state
+                                .integrations
+                                .clone()
+                                .expect("integrations service built above"),
+                        )),
                     },
                 ),
             ));
@@ -702,8 +776,8 @@ async fn run() -> anyhow::Result<()> {
             ),
         ));
         // Job queues: schedules dispatch, hourly memory maintenance,
-        // and the triage heartbeat (handler lands with Phase 4
-        // triage; jobs defer untouched until then).
+        // and the triage heartbeat (Slice 6 handler below runs the
+        // sweep phases; jobs complete instead of deferring).
         {
             let mut conn = pool.acquire().await.context("acquire job connection")?;
             nod_server::jobs::create_queue(
@@ -769,13 +843,59 @@ async fn run() -> anyhow::Result<()> {
                 shutdown.clone(),
             ));
         }
-        let deferred: std::sync::Arc<dyn nod_server::jobs::JobHandler> =
-            std::sync::Arc::new(DeferredJobHandler);
+        // Slice 6 triage heartbeat (research G1/G2): the handler
+        // owns phase order and the never-defer contract; this
+        // composition root supplies the phases. Sweep resumes due
+        // tasks (the turn lease sweep already runs on its own
+        // 300 s loop above, so it is not duplicated here); due
+        // settles proactivity with an empty catalog (signal-dirty
+        // stored sources still come due). Both phases check
+        // shutdown before claiming work.
+        let sweep_tasks = tasks_service.clone();
+        let sweep_shutdown = shutdown.clone();
+        let sweep_phase: nod_server::thread::HeartbeatPhase = std::sync::Arc::new(move || {
+            let tasks = sweep_tasks.clone();
+            let phase_shutdown = sweep_shutdown.clone();
+            Box::pin(async move {
+                if phase_shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                if let Err(error) = tasks.wake_due().await {
+                    tracing::error!(event = "task_wake_failed", error = %error.message, "heartbeat task wake failed");
+                }
+            })
+        });
+        let due_pool = pool.clone();
+        let due_owner = config.owner_id.clone();
+        let due_wake = state.wake.clone();
+        let due_shutdown = shutdown.clone();
+        let due_phase: nod_server::thread::HeartbeatPhase = std::sync::Arc::new(move || {
+            let phase_pool = due_pool.clone();
+            let phase_owner = due_owner.clone();
+            let phase_wake = due_wake.clone();
+            let phase_shutdown = due_shutdown.clone();
+            Box::pin(async move {
+                if phase_shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                if let Err(error) =
+                    nod_server::thread::proactivity_due(&phase_pool, &phase_owner, &[], &phase_wake)
+                        .await
+                {
+                    tracing::error!(event = "proactive_due", error = %error, "heartbeat proactivity due failed");
+                }
+            })
+        });
+        let heartbeat_handler: std::sync::Arc<dyn nod_server::jobs::JobHandler> =
+            std::sync::Arc::new(nod_server::thread::TriageHeartbeatHandler::new(
+                sweep_phase,
+                due_phase,
+            ));
         tokio::spawn(nod_server::jobs::run_worker(
             pool.clone(),
             "heartbeat".to_string(),
             None,
-            deferred,
+            heartbeat_handler,
             shutdown.clone(),
         ));
         let schedule_handler: std::sync::Arc<dyn nod_server::jobs::JobHandler> =
@@ -791,6 +911,18 @@ async fn run() -> anyhow::Result<()> {
             pool.clone(),
             shutdown.clone(),
         ));
+        // Slice 6 integrations loops (research G10): one 5 s
+        // task beside the job workers (drain -> prune -> sync
+        // watches -> inbox poll -> activity poll inside
+        // `run_loop`, each phase admission-gated on the shared
+        // shutdown flag). The handle is dropped like the other
+        // worker spawns; the shutdown flag ends the task.
+        if let Some(integrations_service) = &state.integrations {
+            drop(
+                integrations_service
+                    .spawn_loop(nod_server::integrations::LoopGate::new(shutdown.clone())),
+            );
+        }
     }
     let app = nod_server::router(state);
 
@@ -862,20 +994,117 @@ impl nod_server::jobs::JobHandler for MemoryLearningJobHandler {
     }
 }
 
-/// Placeholder handler for queues whose service lands in Phase 4:
-/// jobs defer untouched instead of failing.
-struct DeferredJobHandler;
+/// Slice 6 `WakeCheckPort` host adapter (research G3; upstream
+/// composition evaluators): `file_exists` confined under
+/// `workspaces/<thread>/tasks/<task>` below the data root with
+/// symlink rejection, and `url_change` as an SSRF-safe GET whose
+/// SHA-256 fingerprint (64 KiB cap) is the baseline; a non-2xx
+/// status fingerprints as `http:<status>`. A missing stored
+/// baseline only establishes it (no wake); the task engine owns
+/// unchanged / changed / failure-count / 3-failure semantics.
+struct HostWakeCheckPort {
+    data_root: std::path::PathBuf,
+    fetch: std::sync::Arc<nod_providers::discovered::SafeRemoteFetch>,
+}
+
+const WAKE_URL_MAX_BYTES: usize = 64 * 1024;
+const WAKE_URL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn wake_baseline_outcome(
+    check: &nod_server::tasks::WakeCheck,
+    current: String,
+    changed_summary: String,
+) -> nod_server::tasks::WakeOutcome {
+    match &check.baseline {
+        None => nod_server::tasks::WakeOutcome {
+            changed: false,
+            baseline: Some(current),
+            summary: None,
+        },
+        Some(previous) => nod_server::tasks::WakeOutcome {
+            changed: previous != &current,
+            baseline: Some(current),
+            summary: Some(changed_summary),
+        },
+    }
+}
 
 #[async_trait::async_trait]
-impl nod_server::jobs::JobHandler for DeferredJobHandler {
-    async fn handle(
+impl nod_server::tasks::WakeCheckPort for HostWakeCheckPort {
+    async fn evaluate(
         &self,
-        _job: &nod_server::jobs::Job,
-    ) -> Result<(), nod_server::jobs::JobFailure> {
-        Err(nod_server::jobs::JobFailure::Defer {
-            until: nod_server::jobs::now_plus(300),
-            message: "handler not yet ported (Rust migration, Phase 4)".to_string(),
-        })
+        thread_id: uuid::Uuid,
+        task_id: uuid::Uuid,
+        check: &nod_server::tasks::WakeCheck,
+    ) -> Result<nod_server::tasks::WakeOutcome, String> {
+        match check.kind.as_str() {
+            "file_exists" => {
+                let target = std::path::Path::new(&check.target);
+                if target.is_absolute()
+                    || target
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
+                {
+                    return Err("wake check target escapes the task workspace".to_string());
+                }
+                let base = self
+                    .data_root
+                    .join("workspaces")
+                    .join(thread_id.to_string())
+                    .join("tasks")
+                    .join(task_id.to_string());
+                let path = base.join(target);
+                let current = match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err("wake check target is a symlink".to_string());
+                    }
+                    Ok(metadata) => {
+                        if metadata.is_file() {
+                            "present"
+                        } else {
+                            "absent"
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => "absent",
+                    Err(error) => return Err(format!("wake check target unreadable: {error}")),
+                };
+                let summary = if current == "present" {
+                    format!("{} now exists", check.target)
+                } else {
+                    format!("{} no longer exists", check.target)
+                };
+                Ok(wake_baseline_outcome(check, current.to_string(), summary))
+            }
+            "url_change" => {
+                let fetched = tokio::time::timeout(
+                    WAKE_URL_TIMEOUT,
+                    self.fetch
+                        .fetch(&check.target, "GET", &[], None, None, false),
+                )
+                .await
+                .map_err(|_| "wake check fetch timed out".to_string())??;
+                let status = fetched.status;
+                if !(200..300).contains(&status) {
+                    let current = format!("http:{status}");
+                    return Ok(wake_baseline_outcome(
+                        check,
+                        current,
+                        format!("{} returned HTTP {status}", check.target),
+                    ));
+                }
+                if fetched.body.len() > WAKE_URL_MAX_BYTES {
+                    return Err("wake check response exceeds 64 KiB".to_string());
+                }
+                let digest = sha2::Sha256::digest(&fetched.body);
+                let current: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+                Ok(wake_baseline_outcome(
+                    check,
+                    current,
+                    format!("{} changed", check.target),
+                ))
+            }
+            other => Err(format!("unsupported wake check kind: {other}")),
+        }
     }
 }
 
@@ -909,13 +1138,22 @@ impl nod_server::schedule_ideas::LimitReachedPort for PreparationLimitImpl {
     }
 }
 
-struct NoApps;
+/// Schedule-ideas apps over the integrations service (Slice 6):
+/// slugs of active, non-revoked managed connections. Failures
+/// degrade to no apps (ideas then carry no app slug) instead of
+/// failing the curation call.
+struct IntegrationsAppsPort(std::sync::Arc<nod_server::integrations::Integrations>);
 
 #[async_trait::async_trait]
-impl nod_server::schedule_ideas::AppsPort for NoApps {
+impl nod_server::schedule_ideas::AppsPort for IntegrationsAppsPort {
     async fn apps(&self) -> Vec<String> {
-        // Connected-app slugs land with the Phase 4 connection port.
-        Vec::new()
+        match self.0.analytics_connections().await {
+            Ok(slugs) => slugs,
+            Err(error) => {
+                tracing::error!(event = "schedule_ideas_apps_failed", error = %error.message, "connected-app slugs unavailable");
+                Vec::new()
+            }
+        }
     }
 }
 

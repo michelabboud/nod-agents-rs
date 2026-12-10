@@ -25,6 +25,16 @@ const STALE_FAILURE_THRESHOLD: i64 = 2;
 const DAY_MS: i64 = 86_400_000;
 const SENSITIVE_TOPICS: &str = "health, religion, politics, sexuality, gender identity, ethnicity, immigration status or criminal history";
 
+/// Built-in guide names (upstream `coreSkills`, `prompt.ts:17`).
+/// A learned skill may not reuse one of these names, and an
+/// overlay must name one of them.
+pub const BUILT_IN_CATALOG: &[&str] = &[
+    "connected-apps",
+    "schedules-and-watches",
+    "artifacts",
+    "video-links",
+];
+
 fn plain(message: &str) -> MemoryError {
     MemoryError::plain(message)
 }

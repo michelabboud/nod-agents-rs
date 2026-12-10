@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.24.0): core PostgreSQL schema, local access (file
+(checkpoint/1.25.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -126,7 +126,21 @@ older tool-result pruning, a summarizer instructed to preserve
 exact paths, identifiers, and decisions, and a saved-context
 fallback into `private_objects` artifacts; cross-model fallback
 moves on only per the upstream predicate (a primary overflow never
-moves, and backups must fit). Configuration is read only in the composition root,
+moves, and backups must fit). The deferred background loops are
+now live: the heartbeat job runs the real triage sweep and
+proactivity due pass instead of deferring, checked tasks evaluate
+their wake condition through a host file/URL port before resuming
+(unchanged conditions reschedule quietly and repeated check
+failures wake with a failure summary), integration events drain
+into proactive signals that enqueue event turns, and the
+integrations 5-second loop (drain, prune, sync watches, inbox
+poll, activity poll) runs beside the job workers behind the
+shared shutdown gate. Channel settings apply through a rebuilding
+hook that swaps the applied environment (concrete transports land
+with the channel slice), feedback reports read the current model
+selection live, schedule ideas see connected-app slugs, and
+learned-skill overlay validation knows the built-in guide
+catalog. Configuration is read only in the composition root,
 exactly as the original reads environment only in
 `src/server/composition.ts`. Remaining work: Phase 3e-3g provider
 edges (discovered/direct apps service, the

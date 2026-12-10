@@ -1049,9 +1049,9 @@ pub struct FeedbackService {
     log: Arc<FeedbackLog>,
     secrets: Vec<String>,
     profile: Arc<dyn Fn() -> PersonalProfile + Send + Sync>,
-    provider: Option<String>,
-    model: Option<String>,
-    trust_model: Option<String>,
+    provider: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    model: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    trust_model: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     data_root: Option<std::path::PathBuf>,
     reports: Mutex<ReportStore>,
     repairs: Mutex<HashMap<String, Repair>>,
@@ -1076,9 +1076,9 @@ impl FeedbackService {
             log: Arc::new(FeedbackLog::new(secrets.clone())),
             secrets,
             profile: Arc::new(PersonalProfile::default),
-            provider: None,
-            model: None,
-            trust_model: None,
+            provider: Arc::new(|| None),
+            model: Arc::new(|| None),
+            trust_model: Arc::new(|| None),
             data_root: None,
             reports: Mutex::new(ReportStore {
                 order: VecDeque::new(),
@@ -1099,6 +1099,21 @@ impl FeedbackService {
         provider: Option<String>,
         model: Option<String>,
         trust_model: Option<String>,
+    ) -> Self {
+        self.provider = Arc::new(move || provider.clone());
+        self.model = Arc::new(move || model.clone());
+        self.trust_model = Arc::new(move || trust_model.clone());
+        self
+    }
+
+    /// Live runtime getters (Phase 4 Slice 6): each report asks
+    /// the current model selection, so a selection change is
+    /// reflected without a restart.
+    pub fn with_runtime_getters(
+        mut self,
+        provider: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+        model: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+        trust_model: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     ) -> Self {
         self.provider = provider;
         self.model = model;
@@ -3085,10 +3100,10 @@ impl FeedbackService {
                 "utcOffsetMinutes": offset_minutes,
             },
             "runtime": {
-                "provider": choice_or(self.provider.as_deref(), REPORT_PROVIDERS, "other"),
-                "modelFamily": model_family(self.model.as_deref()),
-                "model": self.model_id(&redact, self.model.as_deref()),
-                "trustModel": choice(self.trust_model.as_deref(), &["selected", "llm", "decision"]),
+                "provider": choice_or((self.provider)().as_deref(), REPORT_PROVIDERS, "other"),
+                "modelFamily": model_family((self.model)().as_deref()),
+                "model": self.model_id(&redact, (self.model)().as_deref()),
+                "trustModel": choice((self.trust_model)().as_deref(), &["selected", "llm", "decision"]),
             },
             "coverage": {
                 "hours": 24,

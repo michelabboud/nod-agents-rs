@@ -22,16 +22,22 @@
 //!   explicitly: no local-files service exists in Rust yet.
 //! - Agent-runtime execution surface (`execute`, `prepare`,
 //!   `assertOffered`, `executeApproved`) landed with Phase
-//!   4 Slice 3 over the Composio provider sessions; activity
-//!   reads/watches, inbox polling loops, and event draining
-//!   remain Phase 4/6 work behind their existing seams.
+//!   4 Slice 3 over the Composio provider sessions.
+//! - Activity reads/watches, inbox polling, and event
+//!   draining landed with Phase 4 Slice 6: the 5-second
+//!   loop (`run_loop` / `spawn_loop`) drives `drain`,
+//!   `prune_events`, `sync_watches`, `poll_inboxes`, and
+//!   `poll_activity_changes` behind an admission/shutdown
+//!   gate (`LoopGate`), with per-event fail-closed delivery
+//!   through the injected `IntegrationWakePort`.
 //! - The hosted connection browser is constructed by the
 //!   composition root when available; until it ports, the
 //!   provider runs with no browser (upstream's no-browser
 //!   error path).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
@@ -41,7 +47,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use nod_ports::{
     BUILTIN_SERVICES, DiscoveredOAuth, DiscoveredOAuthError, DiscoveredOAuthState,
-    DiscoveredTransport, IntegrationProvider, IntegrationServiceInfo, builtin_service,
+    DiscoveredTransport, InboxPollMessage, IntegrationProvider, IntegrationServiceInfo,
+    builtin_service,
 };
 use serde::Serialize;
 use serde_json::{Map as JsonMap, Value, json};
@@ -101,7 +108,7 @@ fn service_error(status: u16, message: &str) -> IntegrationError {
 // ---- Connection rows -----------------------------------------------------------
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // inbox/activity/watch fields land with Phase 4 loops
+#[allow(dead_code)] // inbox/activity/watch fields are read by the Slice 6 loops
 pub struct ConnectionRow {
     id: Uuid,
     slug: String,
@@ -125,6 +132,8 @@ pub struct ConnectionRow {
     watch_revision: i32,
     activity_token: Option<String>,
     activity_failed: bool,
+    activity_poll_at: Option<time::OffsetDateTime>,
+    activity_claim_id: Option<String>,
     inbox_cursor: Option<String>,
     inbox_poll_at: Option<time::OffsetDateTime>,
     inbox_claim_id: Option<String>,
@@ -172,6 +181,8 @@ impl ConnectionRow {
             watch_revision: row.get("watch_revision"),
             activity_token: row.get("activity_token"),
             activity_failed: row.get("activity_failed"),
+            activity_poll_at: row.get("activity_poll_at"),
+            activity_claim_id: row.get("activity_claim_id"),
             inbox_cursor: row.get("inbox_cursor"),
             inbox_poll_at: row.get("inbox_poll_at"),
             inbox_claim_id: row.get("inbox_claim_id"),
@@ -313,6 +324,25 @@ struct IntegrationsState {
     /// `[connection_id, account_id, paths]` (upstream
     /// `refreshes` map in `tokenFor`).
     discovered_refreshes: TokioMutex<HashMap<String, Arc<OnceCell<ServiceResult<String>>>>>,
+    /// Slice 6 loop single-flight flags (upstream `draining`,
+    /// `polling`, `activityPolling` promise slots).
+    draining: AtomicBool,
+    polling_inboxes: AtomicBool,
+    polling_activity: AtomicBool,
+    /// Last successful prune, unix ms (upstream `lastPruneAt`).
+    last_prune_at_ms: TokioMutex<Option<i64>>,
+    /// Injected wake port (upstream `options.wake` =
+    /// triage `recordEvent`, `options.settle` = proactivity
+    /// `due`). `None` until the composition root wires it;
+    /// `drain` then leaves events queued untouched.
+    wake_port: RwLock<Option<Arc<dyn IntegrationWakePort>>>,
+    /// Preparation-pause probe for `pollInboxes` (upstream
+    /// `options.paused`); `None` means never paused.
+    paused_gate: RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// Shared shutdown flag the polls consult for the
+    /// stop-release path (upstream `stop` signal). Set by
+    /// `run_loop` / `spawn_loop` from their `LoopGate`.
+    shutdown_flag: RwLock<Option<Arc<AtomicBool>>>,
 }
 
 pub struct Integrations {
@@ -380,6 +410,13 @@ impl Integrations {
                 refreshing: TokioMutex::new(false),
                 offered_actions: TokioMutex::new(HashSet::new()),
                 discovered_refreshes: TokioMutex::new(HashMap::new()),
+                draining: AtomicBool::new(false),
+                polling_inboxes: AtomicBool::new(false),
+                polling_activity: AtomicBool::new(false),
+                last_prune_at_ms: TokioMutex::new(None),
+                wake_port: RwLock::new(None),
+                paused_gate: RwLock::new(None),
+                shutdown_flag: RwLock::new(None),
             }),
             discovered_transport: None,
             discovered_oauth: None,
@@ -2323,6 +2360,1212 @@ impl Integrations {
     /// composition root / `db.rs`; nothing further to prime.
     pub async fn ready(&self) -> ServiceResult<()> {
         Ok(())
+    }
+}
+
+// ---- Slice 6 background loops (upstream integrations.ts) ----
+//
+// One 5-second timer drives five phases (`drain`,
+// `pruneEvents`, `syncWatches`, `pollInboxes`,
+// `pollActivityChanges`) through the admission gate, every
+// call site swallowing rejection (integrations.ts:2488-2495).
+// Cadences: inbox poll 15 min per connection (claims set
+// `now()+15min`), activity poll 30 min (5 min on failure),
+// watch retry `LEAST(3600, 5*2^min(failures,10))` seconds,
+// prune hourly deleting terminal rows older than 30 days
+// (max 1000/run), drain claims up to 20 events per tick with
+// 5-minute stale reclaim. All writes are fenced on
+// `(account_id, watch_revision, claim_id, configuration_id)`
+// so a reconnect mid-poll can never write stale state.
+
+/// Wake port the composition root wires to triage:
+/// `record_event` is upstream `options.wake` (triage
+/// `recordEvent`: signal the proactive source for the
+/// event, returning false when the in-transaction
+/// current-connection recheck aborts the signal) and
+/// `settle` is upstream `options.settle` (proactivity
+/// `due`). Errors are strings: drain treats `Err` as a
+/// wake throw (requeue + stop batch, fail-closed).
+#[async_trait::async_trait]
+pub trait IntegrationWakePort: Send + Sync {
+    async fn record_event(
+        &self,
+        summary: &str,
+        event_id: &str,
+        connection_id: Option<Uuid>,
+    ) -> Result<bool, String>;
+    async fn settle(&self) -> Result<(), String>;
+}
+
+/// Admission gate for the loop driver (upstream
+/// `WorkAdmission.run` seam): every phase checks `enter()`
+/// before claiming work; paused/closed skips silently for
+/// background work. `pause()` is reserved for the
+/// composition root (preparation pause / Slice 7 channels).
+#[derive(Debug, Clone)]
+pub struct LoopGate {
+    shutdown: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+}
+
+impl LoopGate {
+    pub fn new(shutdown: Arc<AtomicBool>) -> Self {
+        Self {
+            shutdown,
+            paused: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn enter(&self) -> bool {
+        !self.shutdown.load(Ordering::SeqCst) && !self.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn shutdown_requested(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        self.shutdown.clone()
+    }
+}
+
+/// Watch-subscribe retry delay in seconds (upstream
+/// `LEAST(3600, 5*2^LEAST(failures,10))`): 5 s doubling to
+/// the 1-hour cap. `activate_watch`'s SQL spells the same
+/// formula atomically; this core pins it for tests.
+#[allow(dead_code)]
+fn watch_backoff_seconds(failures: i32) -> i64 {
+    let exponent = failures.clamp(0, 10) as u32;
+    (5i64 << exponent).min(3600)
+}
+
+/// Inbox success-path next-poll delay in milliseconds
+/// (upstream checkpoint): `Some` only when `hasMore` —
+/// provider `retryAfterMs` capped at 300_000, or 0 (poll
+/// again next tick) when absent/invalid; `None` keeps the
+/// claimed +15 min (`ELSE inbox_poll_at`).
+fn inbox_poll_delay_ms(has_more: bool, retry_after_ms: Option<i64>) -> Option<i64> {
+    if !has_more {
+        return None;
+    }
+    Some(match retry_after_ms {
+        Some(ms) if ms > 0 => ms.min(300_000),
+        _ => 0,
+    })
+}
+
+/// Webhook event identity (upstream `${providerId}:${id}`).
+fn webhook_event_id(provider_id: &str, event_id: &str) -> String {
+    format!("{provider_id}:{event_id}")
+}
+
+/// Poll event identity (`${providerId}:gmail:${accountId}:${msgId}`).
+fn poll_event_id(provider_id: &str, account_id: &str, message_id: &str) -> String {
+    format!("{provider_id}:gmail:{account_id}:{message_id}")
+}
+
+/// Synthetic cursor-expired event identity
+/// (`${providerId}:inbox-expired:${rowId}:${watchRevision}`).
+fn inbox_expired_event_id(provider_id: &str, connection_id: Uuid, watch_revision: i32) -> String {
+    format!("{provider_id}:inbox-expired:{connection_id}:{watch_revision}")
+}
+
+fn unix_ms_now() -> i64 {
+    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+/// Hourly prune gate (upstream `lastPruneAt`, 3_600_000 ms).
+fn prune_due(last_ms: Option<i64>, now_ms: i64) -> bool {
+    last_ms.is_none_or(|last| now_ms - last >= 3_600_000)
+}
+
+/// Failure reschedule: skip-and-retry 60 s out (upstream
+/// `lastPruneAt = now - 3_600_000 + 60_000`), never throws.
+fn prune_last_after_failure(now_ms: i64) -> i64 {
+    now_ms - 3_600_000 + 60_000
+}
+
+/// One inbox poll failure, classified for the fenced
+/// failure write (upstream catch in `pollInboxes`).
+#[derive(Debug, Clone, PartialEq)]
+enum InboxPollFailure {
+    CursorExpired,
+    Transient(i64),
+    Deadline,
+    Other,
+}
+
+impl InboxPollFailure {
+    fn classify(error: &nod_ports::IntegrationError) -> Self {
+        match error {
+            nod_ports::IntegrationError::InboxCursorExpired => Self::CursorExpired,
+            nod_ports::IntegrationError::InboxTransient(transient) => {
+                Self::Transient(transient.retry_after_ms)
+            }
+            _ => Self::Other,
+        }
+    }
+
+    fn reconnect_required(&self) -> bool {
+        matches!(self, Self::CursorExpired)
+    }
+
+    /// `retryAfterMs` for the failure write: transient
+    /// errors carry their own (60_000, or 300_000 for
+    /// `public_budget_exceeded` from the port class),
+    /// a 30 s deadline abort retries at 60_000, every
+    /// other failure leaves the claimed poll time standing.
+    fn retry_after_ms(&self) -> Option<i64> {
+        match self {
+            Self::Transient(ms) => Some(*ms),
+            Self::Deadline => Some(60_000),
+            Self::CursorExpired | Self::Other => None,
+        }
+    }
+}
+
+/// Change-token validity (upstream zod `string().min(1).max(2048)`).
+fn valid_change_token(token: &str) -> bool {
+    let len = token.chars().count();
+    (1..=2048).contains(&len)
+}
+
+/// Stored token or the `'initial'` sentinel (upstream
+/// `row.activity_token ?? 'initial'` in `activitySources`).
+fn change_token_or_initial(token: Option<&str>) -> String {
+    token
+        .map(str::to_string)
+        .unwrap_or_else(|| "initial".to_string())
+}
+
+/// Discovered-connection status is derived, never polled
+/// (upstream discovered `list()`: `reconnect_required`
+/// maps to `disconnected` + `canReconnect`, else
+/// `connected`; there is no status timer). This is the
+/// Slice 6 "status polling" semantics for discovered rows.
+pub fn discovered_status(reconnect_required: bool) -> &'static str {
+    if reconnect_required {
+        "disconnected"
+    } else {
+        "connected"
+    }
+}
+
+/// Upstream `canReconnect` accompanies `disconnected`.
+pub fn discovered_can_reconnect(reconnect_required: bool) -> bool {
+    reconnect_required
+}
+
+/// Activity revision fingerprint (upstream
+/// `activityRevision`: SHA-256 of JSON
+/// `[provider_id, configuration_id, slug, identity]`).
+fn activity_revision_hex(
+    provider_id: &str,
+    configuration_id: Option<&str>,
+    slug: &str,
+    identity: &str,
+) -> String {
+    let text = json!([provider_id, configuration_id, slug, identity]).to_string();
+    sha256_hex(&text)
+}
+
+/// One item of the `watchState` hash input (upstream
+/// JSON `[id, watch_revision, inbox_cursor, activity_token,
+/// latest event created_at]` per row, rows sorted by id).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchStateItem {
+    pub connection_id: String,
+    pub watch_revision: i32,
+    pub inbox_cursor: Option<String>,
+    pub activity_token: Option<String>,
+    pub latest_event: Option<String>,
+}
+
+fn watch_state_hash(items: &[WatchStateItem]) -> String {
+    let mut sorted: Vec<&WatchStateItem> = items.iter().collect();
+    sorted.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
+    let value: Vec<Value> = sorted
+        .iter()
+        .map(|item| {
+            json!([
+                item.connection_id,
+                item.watch_revision,
+                item.inbox_cursor,
+                item.activity_token,
+                item.latest_event,
+            ])
+        })
+        .collect();
+    sha256_hex(&Value::Array(value).to_string())
+}
+
+/// Plain watch facts decoupled from `ConnectionRow` so the
+/// `changeSignal` truth table is Tier-1 testable (upstream
+/// `changeSignal(row)`, integrations.ts:2055).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchFacts {
+    pub has_account: bool,
+    pub account_active: bool,
+    pub watch_requested: bool,
+    pub revoked: bool,
+    pub configuration_matches: bool,
+    pub inbox_polled_slug: bool,
+    pub inbox_failed: bool,
+    pub inbox_reconnect_required: bool,
+    pub has_activity_reader: bool,
+    pub activity_failed: bool,
+    pub triggers_enabled: bool,
+    pub has_trigger: bool,
+}
+
+/// Upstream `changeSignal`: watchable iff account present
+/// and active, watch requested, not revoked, configuration
+/// matches, and at least one signal path is healthy
+/// (inbox poll, activity change token, or live webhook).
+fn change_signal_facts(facts: &WatchFacts) -> bool {
+    facts.has_account
+        && facts.account_active
+        && facts.watch_requested
+        && !facts.revoked
+        && facts.configuration_matches
+        && ((facts.inbox_polled_slug && !facts.inbox_failed && !facts.inbox_reconnect_required)
+            || (facts.has_activity_reader && !facts.activity_failed)
+            || (facts.triggers_enabled && facts.has_trigger))
+}
+
+/// Upstream `activitySources` entry (integrations.ts:2027):
+/// the change-token surface proactivity consumes as its
+/// catalog (`getChanged` semantics — token plus revision,
+/// `active` false when the last poll failed).
+#[derive(Debug, Clone, Serialize)]
+pub struct ActivitySource {
+    #[serde(rename = "connectionId")]
+    pub connection_id: Uuid,
+    pub account: String,
+    pub service: String,
+    pub revision: String,
+    pub active: bool,
+    #[serde(rename = "changeToken", skip_serializing_if = "Option::is_none")]
+    pub change_token: Option<String>,
+    #[serde(rename = "eventDriven")]
+    pub event_driven: bool,
+}
+
+/// Gmail poll event summary (upstream `eventOverview` via
+/// `mailCheck`; paused → generic "read the source"). The
+/// Rust port has no `mailCheck` overview service yet, so
+/// the unpaused form carries the message facts verbatim
+/// and the proactive turn re-reads the source; the paused
+/// form matches upstream exactly in shape.
+fn inbox_event_summary(connection_id: Uuid, message: &InboxPollMessage, paused: bool) -> String {
+    if paused {
+        format!(
+            "Source connectionId: {connection_id}.\n\
+             A Gmail message arrived; read the source for its current state."
+        )
+    } else {
+        format!(
+            "Source connectionId: {connection_id}.\n\
+             Gmail message from {} at {}: {}",
+            message.sender, message.received_at, message.subject
+        )
+    }
+}
+
+/// Synthetic expired-history event summary (upstream
+/// `pollInboxes` catch insert, verbatim).
+fn inbox_expired_summary(connection_id: Uuid) -> String {
+    format!(
+        "Gmail inbox updates need reconnection because the saved history \
+         expired. Reconnect this account to resume future updates; the \
+         missing interval still needs a separate inbox review. \
+         Source connectionId: {connection_id}."
+    )
+}
+
+/// Upstream `matchingConnection` predicate fragment
+/// (alias `c` = app_connections, `e` = integration_events).
+const MATCHING_CONNECTION: &str = "c.owner_id=e.owner_id AND c.slug=e.slug \
+    AND c.account_id=e.account_id AND c.provider_id=e.provider_id AND NOT c.revoked AND ( \
+    (e.poll_connection_id IS NULL AND c.trigger_id=e.trigger_id AND c.triggers_enabled) OR \
+    (e.poll_connection_id=c.id AND c.watch_requested AND c.account_active))";
+
+impl Integrations {
+    /// Wire the triage wake port (composition root; takes
+    /// `&self` so an already-`Arc`ed service can be wired).
+    pub fn with_wake_port(&self, port: Arc<dyn IntegrationWakePort>) {
+        *self.state.wake_port.write().expect("wake port lock") = Some(port);
+    }
+
+    /// Wire the preparation-pause probe for `pollInboxes`.
+    pub fn with_paused_gate(&self, gate: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self.state.paused_gate.write().expect("paused gate lock") = Some(gate);
+    }
+
+    fn wake_port(&self) -> Option<Arc<dyn IntegrationWakePort>> {
+        self.state.wake_port.read().expect("wake port lock").clone()
+    }
+
+    fn paused(&self) -> bool {
+        self.state
+            .paused_gate
+            .read()
+            .expect("paused gate lock")
+            .as_ref()
+            .is_some_and(|gate| gate())
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.state
+            .shutdown_flag
+            .read()
+            .expect("shutdown flag lock")
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    fn watch_facts(&self, row: &ConnectionRow) -> WatchFacts {
+        WatchFacts {
+            has_account: row.account_id.is_some(),
+            account_active: row.account_active,
+            watch_requested: row.watch_requested,
+            revoked: row.revoked,
+            configuration_matches: self.configuration_matches(row),
+            inbox_polled_slug: self.inbox_polled(&row.slug),
+            inbox_failed: row.inbox_failed,
+            inbox_reconnect_required: row.inbox_reconnect_required,
+            has_activity_reader: self.provider.activity(&row.slug).is_some(),
+            activity_failed: row.activity_failed,
+            triggers_enabled: row.triggers_enabled,
+            has_trigger: row.trigger_id.is_some(),
+        }
+    }
+
+    fn change_signal(&self, row: &ConnectionRow) -> bool {
+        change_signal_facts(&self.watch_facts(row))
+    }
+
+    /// Fire one drain pass off the webhook path (upstream
+    /// `void background(drain)` after insert). Single-flight
+    /// inside `drain`; no-op without a wake port.
+    pub fn kick_drain(self: &Arc<Self>) {
+        if self.wake_port().is_none() {
+            return;
+        }
+        let service = self.clone();
+        tokio::spawn(async move {
+            service.drain().await;
+        });
+    }
+}
+
+impl Integrations {
+    /// Event delivery pass (upstream `drain()`,
+    /// integrations.ts:2389): discard pass for events whose
+    /// connection no longer matches (unless a same-account
+    /// connection under a different configuration exists),
+    /// then up to 20 claimed events delivered through the
+    /// wake port. Wake `Err` requeues fenced and breaks the
+    /// batch (head-of-line stop preserves order); a lost
+    /// fence leaves the row `processing` for the 5-minute
+    /// stale reclaim (at-least-once — downstream `signal()`
+    /// is an upsert). Settle failure is logged only.
+    pub async fn drain(&self) {
+        if !self.provider.configured() {
+            return;
+        }
+        if self.state.draining.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let outcome = self.drain_pass().await;
+        self.state.draining.store(false, Ordering::SeqCst);
+        if let Err(error) = outcome {
+            self.log_failure("integration_drain", &error);
+        }
+    }
+
+    async fn drain_pass(&self) -> ServiceResult<()> {
+        let Some(wake) = self.wake_port() else {
+            return Ok(());
+        };
+        let configuration_id = self.provider.configuration_id();
+        let scope_matching = MATCHING_CONNECTION.to_string();
+        // Discard pass.
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE integration_events e SET state='discarded' \
+             WHERE e.provider_id=$1 AND e.owner_id=$2 \
+             AND e.state IN ('queued','processing') \
+             AND NOT EXISTS (SELECT 1 FROM app_connections c WHERE {scope_matching} \
+               AND ($3::text IS NULL OR c.configuration_id=$3)) \
+             AND NOT EXISTS (SELECT 1 FROM app_connections c WHERE c.owner_id=e.owner_id \
+               AND c.provider_id=e.provider_id AND c.account_id=e.account_id \
+               AND $3::text IS NOT NULL AND c.configuration_id IS DISTINCT FROM $3)"
+        )))
+        .bind(&self.provider_id)
+        .bind(&self.owner_id)
+        .bind(&configuration_id)
+        .execute(&self.pool)
+        .await?;
+        let mut delivered_any = false;
+        for _ in 0..20 {
+            let claimed = sqlx::query(AssertSqlSafe(format!(
+                "WITH next AS (SELECT e.id FROM integration_events e \
+                 WHERE e.provider_id=$1 AND e.owner_id=$2 \
+                 AND e.state IN ('queued','processing') \
+                 AND (e.state='queued' OR e.claimed_at < now()-interval '5 minutes') \
+                 AND EXISTS (SELECT 1 FROM app_connections c WHERE {scope_matching} \
+                   AND ($3::text IS NULL OR c.configuration_id=$3)) \
+                 ORDER BY e.created_at LIMIT 1 FOR UPDATE SKIP LOCKED) \
+                 UPDATE integration_events e SET state='processing', claimed_at=now() \
+                 FROM next WHERE e.id=next.id \
+                 RETURNING e.id, e.summary, e.claimed_at"
+            )))
+            .bind(&self.provider_id)
+            .bind(&self.owner_id)
+            .bind(&configuration_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            let Some(claimed) = claimed else {
+                break;
+            };
+            let event_id: String = claimed.get("id");
+            let summary: String = claimed.get("summary");
+            let claim: time::OffsetDateTime = claimed.get("claimed_at");
+            if !self
+                .event_is_current(&event_id, claim, &configuration_id)
+                .await?
+            {
+                continue;
+            }
+            let connection_id = self
+                .matching_connection_id(&event_id, &configuration_id)
+                .await?;
+            match wake.record_event(&summary, &event_id, connection_id).await {
+                Ok(_) => {
+                    self.settle_event_state(&event_id, claim, &configuration_id, "delivered")
+                        .await?;
+                    delivered_any = true;
+                }
+                Err(error) => {
+                    self.log_failure("integration_wake", &error);
+                    let _ = self
+                        .settle_event_state(&event_id, claim, &configuration_id, "queued")
+                        .await;
+                    break;
+                }
+            }
+        }
+        if delivered_any && let Err(error) = wake.settle().await {
+            self.log_failure("proactive_due", &error);
+        }
+        Ok(())
+    }
+
+    async fn event_is_current(
+        &self,
+        event_id: &str,
+        claim: time::OffsetDateTime,
+        configuration_id: &Option<String>,
+    ) -> ServiceResult<bool> {
+        let row = sqlx::query(AssertSqlSafe(format!(
+            "SELECT e.id FROM integration_events e JOIN app_connections c \
+             ON {MATCHING_CONNECTION} \
+             WHERE e.provider_id=$1 AND e.owner_id=$2 \
+             AND ($3::text IS NULL OR c.configuration_id=$3) \
+             AND e.id=$4 AND e.state='processing' AND e.claimed_at=$5"
+        )))
+        .bind(&self.provider_id)
+        .bind(&self.owner_id)
+        .bind(configuration_id)
+        .bind(event_id)
+        .bind(claim)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    async fn matching_connection_id(
+        &self,
+        event_id: &str,
+        configuration_id: &Option<String>,
+    ) -> ServiceResult<Option<Uuid>> {
+        let row = sqlx::query(AssertSqlSafe(format!(
+            "SELECT c.id FROM integration_events e JOIN app_connections c \
+             ON {MATCHING_CONNECTION} \
+             WHERE e.id=$4 AND e.provider_id=$1 AND e.owner_id=$2 \
+             AND ($3::text IS NULL OR c.configuration_id=$3) LIMIT 1"
+        )))
+        .bind(&self.provider_id)
+        .bind(&self.owner_id)
+        .bind(configuration_id)
+        .bind(event_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(|row| row.get::<Uuid, _>("id")))
+    }
+
+    async fn settle_event_state(
+        &self,
+        event_id: &str,
+        claim: time::OffsetDateTime,
+        configuration_id: &Option<String>,
+        state: &str,
+    ) -> ServiceResult<()> {
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE integration_events e SET state=$6 \
+             WHERE e.provider_id=$1 AND e.owner_id=$2 AND e.id=$4 \
+             AND e.state='processing' AND e.claimed_at=$5 \
+             AND EXISTS (SELECT 1 FROM app_connections c WHERE {MATCHING_CONNECTION} \
+               AND ($3::text IS NULL OR c.configuration_id=$3))"
+        )))
+        .bind(&self.provider_id)
+        .bind(&self.owner_id)
+        .bind(configuration_id)
+        .bind(event_id)
+        .bind(claim)
+        .bind(state)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Hourly-gated prune (upstream `pruneEvents`): delete
+    /// terminal events older than 30 days, max 1000 rows;
+    /// failure reschedules 60 s out, never throws.
+    pub async fn prune_events(&self) {
+        let now_ms = unix_ms_now();
+        {
+            let last = self.state.last_prune_at_ms.lock().await;
+            if !prune_due(*last, now_ms) {
+                return;
+            }
+        }
+        let result = sqlx::query(
+            "DELETE FROM integration_events WHERE owner_id=$1 \
+             AND state IN ('delivered','discarded') \
+             AND created_at < now()-interval '30 days' \
+             AND id IN (SELECT id FROM integration_events \
+               WHERE owner_id=$1 AND state IN ('delivered','discarded') \
+               AND created_at < now()-interval '30 days' LIMIT 1000)",
+        )
+        .bind(&self.owner_id)
+        .execute(&self.pool)
+        .await;
+        let mut last = self.state.last_prune_at_ms.lock().await;
+        *last = Some(match result {
+            Ok(_) => now_ms,
+            Err(_) => prune_last_after_failure(now_ms),
+        });
+    }
+
+    /// Gmail cursor poll (upstream `pollInboxes`): claim
+    /// due rows (+15 min, claim-id fenced, LIMIT 4, `only`
+    /// bypasses due+limit), poll under a 30 s deadline,
+    /// then one transaction advancing cursor + inserting
+    /// one event per message (`ON CONFLICT` revives
+    /// `discarded`→`queued`, never touches `delivered`).
+    /// Without `only`, the preparation-pause gate skips the
+    /// whole poll. Failures are per-connection skip-with-
+    /// backoff via `inbox_poll_failed`; never a wake.
+    /// Rows run sequentially (upstream `Promise.all`);
+    /// per-row outcomes and fencing are identical.
+    /// Timer-shaped inbox poll (upstream `pollInboxes()`).
+    pub async fn poll_inboxes(&self) {
+        self.poll_inboxes_with_only(None).await;
+    }
+
+    /// Forced inbox poll for `watch_state` (upstream
+    /// `pollInboxes(ids)` — bypasses due filter and limit,
+    /// chains behind any in-flight poll).
+    pub async fn poll_inboxes_only(&self, only: &[Uuid]) {
+        self.poll_inboxes_with_only(Some(only)).await;
+    }
+
+    async fn poll_inboxes_with_only(&self, only: Option<&[Uuid]>) {
+        if self.state.polling_inboxes.swap(true, Ordering::SeqCst) {
+            if only.is_some() {
+                while self.state.polling_inboxes.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Box::pin(self.poll_inboxes_with_only(only)).await;
+            }
+            return;
+        }
+        let outcome = self.poll_inboxes_pass(only).await;
+        self.state.polling_inboxes.store(false, Ordering::SeqCst);
+        if let Err(error) = outcome {
+            self.log_failure("integration_inbox_poll", &error);
+        }
+    }
+
+    async fn poll_inboxes_pass(&self, only: Option<&[Uuid]>) -> ServiceResult<()> {
+        if !self.provider.configured() {
+            return Ok(());
+        }
+        if only.is_none() && self.paused() {
+            return Ok(());
+        }
+        let configuration_id = self.provider.configuration_id();
+        let only_ids: Option<Vec<Uuid>> = only.map(|ids| ids.to_vec());
+        let claim_id = Uuid::new_v4().simple().to_string();
+        let raw_rows = sqlx::query(
+            "WITH due AS (SELECT id FROM app_connections \
+             WHERE owner_id=$1 AND provider_id=$2 AND slug='gmail' \
+             AND watch_requested AND account_active AND NOT revoked \
+             AND NOT inbox_reconnect_required AND account_id IS NOT NULL \
+             AND ($3::text IS NULL OR configuration_id=$3) \
+             AND (($4::uuid[] IS NULL AND (inbox_poll_at IS NULL OR inbox_poll_at<=now())) \
+               OR id=ANY($4::uuid[])) \
+             ORDER BY inbox_poll_at NULLS FIRST \
+             LIMIT CASE WHEN $4::uuid[] IS NULL THEN 4 END \
+             FOR UPDATE SKIP LOCKED) \
+             UPDATE app_connections c SET inbox_poll_at=now()+interval '15 minutes', \
+             inbox_claim_id=$5 FROM due WHERE c.id=due.id RETURNING c.*",
+        )
+        .bind(&self.owner_id)
+        .bind(&self.provider_id)
+        .bind(&configuration_id)
+        .bind(&only_ids)
+        .bind(&claim_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let rows: Vec<ConnectionRow> = raw_rows.iter().map(ConnectionRow::from_row).collect();
+        for row in &rows {
+            self.poll_one_inbox(row, &configuration_id).await;
+        }
+        Ok(())
+    }
+
+    async fn poll_one_inbox(&self, row: &ConnectionRow, configuration_id: &Option<String>) {
+        let account_id = row.account_id.clone().unwrap_or_default();
+        let outcome: Result<nod_ports::IntegrationInboxPoll, InboxPollFailure> = async {
+            self.service_wait("background", None)
+                .map_err(|_| InboxPollFailure::Other)?;
+            match tokio::time::timeout(
+                Duration::from_secs(30),
+                self.provider
+                    .poll_inbox(&account_id, row.inbox_cursor.clone()),
+            )
+            .await
+            {
+                Ok(Ok(result)) => Ok(result),
+                Ok(Err(error)) => Err(InboxPollFailure::classify(&error)),
+                Err(_) => Err(InboxPollFailure::Deadline),
+            }
+        }
+        .await;
+        match outcome {
+            Ok(result) if !self.is_stopped() => {
+                if let Err(error) = self.inbox_checkpoint(row, configuration_id, &result).await {
+                    self.log_failure("integration_inbox_checkpoint", &error);
+                }
+            }
+            Ok(_) => {
+                self.release_inbox_claim(row).await;
+            }
+            Err(failure) => {
+                if self.is_stopped() {
+                    self.release_inbox_claim(row).await;
+                } else {
+                    self.inbox_poll_failed(row, configuration_id, &failure)
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn inbox_checkpoint(
+        &self,
+        row: &ConnectionRow,
+        configuration_id: &Option<String>,
+        result: &nod_ports::IntegrationInboxPoll,
+    ) -> ServiceResult<()> {
+        let account_id = row.account_id.clone().unwrap_or_default();
+        let delay_ms = inbox_poll_delay_ms(result.has_more, result.retry_after_ms).unwrap_or(0);
+        let mut tx = self.pool.begin().await?;
+        let saved = sqlx::query(
+            "UPDATE app_connections SET inbox_cursor=$1,inbox_checked_at=now(),\
+             inbox_failed=false, \
+             inbox_poll_at=CASE WHEN $2 THEN now()+$10::integer*interval '1 millisecond' \
+               ELSE inbox_poll_at END \
+             WHERE id=$3 AND owner_id=$4 AND provider_id=$5 AND account_id=$6 \
+             AND watch_revision=$7 AND inbox_claim_id=$8 \
+             AND watch_requested AND account_active AND NOT revoked \
+             AND ($9::text IS NULL OR configuration_id=$9) RETURNING id",
+        )
+        .bind(&result.cursor)
+        .bind(result.has_more)
+        .bind(row.id)
+        .bind(&self.owner_id)
+        .bind(&self.provider_id)
+        .bind(&account_id)
+        .bind(row.watch_revision)
+        .bind(row.inbox_claim_id.as_deref())
+        .bind(configuration_id)
+        .bind(delay_ms)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let mut saved_count = 0usize;
+        if saved.is_some() {
+            saved_count = 1;
+            let paused_now = self.paused();
+            for message in &result.messages {
+                let summary = inbox_event_summary(row.id, message, paused_now);
+                sqlx::query(
+                    "INSERT INTO integration_events \
+                     (id,owner_id,summary,slug,account_id,provider_id,poll_connection_id) \
+                     VALUES ($1,$2,$3,'gmail',$4,$5,$6) \
+                     ON CONFLICT(id) DO UPDATE SET \
+                       poll_connection_id=EXCLUDED.poll_connection_id, \
+                       state=CASE WHEN integration_events.state='discarded' \
+                         THEN 'queued' ELSE integration_events.state END \
+                     WHERE integration_events.owner_id=EXCLUDED.owner_id \
+                       AND integration_events.provider_id=EXCLUDED.provider_id \
+                       AND integration_events.account_id=EXCLUDED.account_id \
+                       AND integration_events.state<>'delivered'",
+                )
+                .bind(poll_event_id(&self.provider_id, &account_id, &message.id))
+                .bind(&self.owner_id)
+                .bind(&summary)
+                .bind(&account_id)
+                .bind(&self.provider_id)
+                .bind(row.id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        if saved_count > 0 {
+            self.events.refresh();
+        }
+        Ok(())
+    }
+
+    /// Fenced failure write (upstream catch): mark failed,
+    /// set reconnect-required only on cursor expiry (with
+    /// the synthetic expired-history event in the same
+    /// statement), and apply the classified retry delay.
+    async fn inbox_poll_failed(
+        &self,
+        row: &ConnectionRow,
+        configuration_id: &Option<String>,
+        failure: &InboxPollFailure,
+    ) {
+        let account_id = row.account_id.clone().unwrap_or_default();
+        let result = sqlx::query(
+            "WITH failed AS (UPDATE app_connections SET inbox_failed=true, \
+             inbox_reconnect_required=$7, \
+             inbox_poll_at=CASE WHEN $11::integer IS NULL THEN inbox_poll_at \
+               ELSE now()+$11::integer*interval '1 millisecond' END \
+             WHERE id=$1 AND owner_id=$2 AND provider_id=$3 AND account_id=$4 \
+             AND watch_revision=$5 AND inbox_claim_id=$6 \
+             AND watch_requested AND account_active AND NOT revoked \
+             AND ($10::text IS NULL OR configuration_id=$10) RETURNING id) \
+             INSERT INTO integration_events \
+               (id,owner_id,summary,slug,account_id,provider_id,poll_connection_id) \
+             SELECT $8,$2,$9,'gmail',$4,$3,id FROM failed WHERE $7 \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(row.id)
+        .bind(&self.owner_id)
+        .bind(&self.provider_id)
+        .bind(&account_id)
+        .bind(row.watch_revision)
+        .bind(row.inbox_claim_id.as_deref())
+        .bind(failure.reconnect_required())
+        .bind(inbox_expired_event_id(
+            &self.provider_id,
+            row.id,
+            row.watch_revision,
+        ))
+        .bind(inbox_expired_summary(row.id))
+        .bind(configuration_id)
+        .bind(failure.retry_after_ms())
+        .execute(&self.pool)
+        .await;
+        match result {
+            Ok(_) => self.events.refresh(),
+            Err(error) => self.log_failure("integration_inbox_failed_write", &error),
+        }
+    }
+
+    /// Stop-aborted mid-poll: release the claim with no
+    /// failure flag (upstream `stop.signal.aborted` path).
+    async fn release_inbox_claim(&self, row: &ConnectionRow) {
+        let account_id = row.account_id.clone().unwrap_or_default();
+        let _ = sqlx::query(
+            "UPDATE app_connections SET inbox_poll_at=now(),inbox_claim_id=NULL \
+             WHERE id=$1 AND owner_id=$2 AND provider_id=$3 AND account_id=$4 \
+             AND watch_revision=$5 AND inbox_claim_id=$6",
+        )
+        .bind(row.id)
+        .bind(&self.owner_id)
+        .bind(&self.provider_id)
+        .bind(&account_id)
+        .bind(row.watch_revision)
+        .bind(row.inbox_claim_id.as_deref())
+        .execute(&self.pool)
+        .await;
+    }
+
+    /// Change-token poll (upstream `pollActivityChanges`):
+    /// claim due activity-reader rows (+30 min, LIMIT 4,
+    /// `only` bypasses due+limit), read `change_token`
+    /// under a 15 s deadline, validate 1..2048 chars, then
+    /// fenced token write. Any failure (including backoff)
+    /// marks failed with a 5-minute retry. Emits no wake —
+    /// the token is consumed by proactivity catalog diff
+    /// and `watch_state`. Discovered rows are never polled
+    /// here: they live in `discovered_connections`, not
+    /// `app_connections`.
+    /// Timer-shaped activity poll (upstream
+    /// `pollActivityChanges()`).
+    pub async fn poll_activity_changes(&self) {
+        self.poll_activity_changes_with_only(None).await;
+    }
+
+    /// Forced activity poll for `watch_state` (upstream
+    /// `pollActivityChanges(ids)`).
+    pub async fn poll_activity_changes_only(&self, only: &[Uuid]) {
+        self.poll_activity_changes_with_only(Some(only)).await;
+    }
+
+    async fn poll_activity_changes_with_only(&self, only: Option<&[Uuid]>) {
+        if self.state.polling_activity.swap(true, Ordering::SeqCst) {
+            if only.is_some() {
+                while self.state.polling_activity.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Box::pin(self.poll_activity_changes_with_only(only)).await;
+            }
+            return;
+        }
+        let outcome = self.poll_activity_pass(only).await;
+        self.state.polling_activity.store(false, Ordering::SeqCst);
+        if let Err(error) = outcome {
+            self.log_failure("integration_activity_poll", &error);
+        }
+    }
+
+    async fn poll_activity_pass(&self, only: Option<&[Uuid]>) -> ServiceResult<()> {
+        if !self.provider.configured() {
+            return Ok(());
+        }
+        let snapshot = self.connection_rows().await?;
+        let mut services: Vec<String> = Vec::new();
+        for row in &snapshot {
+            if self.provider.activity(&row.slug).is_some() && !services.contains(&row.slug) {
+                services.push(row.slug.clone());
+            }
+        }
+        if services.is_empty() {
+            return Ok(());
+        }
+        let configuration_id = self.provider.configuration_id();
+        let only_ids: Option<Vec<Uuid>> = only.map(|ids| ids.to_vec());
+        let claim_id = Uuid::new_v4().simple().to_string();
+        let raw_rows = sqlx::query(
+            "WITH due AS (SELECT id FROM app_connections \
+             WHERE owner_id=$1 AND provider_id=$2 AND slug=ANY($3::text[]) \
+             AND watch_requested AND account_active AND NOT revoked \
+             AND account_id IS NOT NULL \
+             AND ($4::text IS NULL OR configuration_id=$4) \
+             AND (($6::uuid[] IS NULL AND (activity_poll_at IS NULL OR activity_poll_at<=now())) \
+               OR id=ANY($6::uuid[])) \
+             ORDER BY activity_poll_at NULLS FIRST \
+             LIMIT CASE WHEN $6::uuid[] IS NULL THEN 4 END \
+             FOR UPDATE SKIP LOCKED) \
+             UPDATE app_connections c SET activity_poll_at=now()+interval '30 minutes', \
+             activity_claim_id=$5 FROM due WHERE c.id=due.id RETURNING c.*",
+        )
+        .bind(&self.owner_id)
+        .bind(&self.provider_id)
+        .bind(&services)
+        .bind(&configuration_id)
+        .bind(&claim_id)
+        .bind(&only_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        let rows: Vec<ConnectionRow> = raw_rows.iter().map(ConnectionRow::from_row).collect();
+        for row in &rows {
+            self.poll_one_activity(row).await;
+        }
+        Ok(())
+    }
+
+    async fn poll_one_activity(&self, row: &ConnectionRow) {
+        let account_id = row.account_id.clone().unwrap_or_default();
+        let reader = self.provider.activity(&row.slug);
+        let account_for_poll = account_id.clone();
+        let token: Result<String, ()> = async move {
+            let reader = reader.ok_or(())?;
+            self.service_wait("background", None).map_err(|_| ())?;
+            match tokio::time::timeout(
+                Duration::from_secs(15),
+                reader.change_token(&account_for_poll),
+            )
+            .await
+            {
+                Ok(Ok(token)) if valid_change_token(&token) => Ok(token),
+                _ => Err(()),
+            }
+        }
+        .await;
+        match token {
+            Ok(token) => {
+                let _ = sqlx::query(
+                    "UPDATE app_connections SET activity_token=$1,activity_failed=false \
+                     WHERE id=$2 AND owner_id=$3 AND provider_id=$4 AND account_id=$5 \
+                     AND watch_revision=$6 AND activity_claim_id=$7 \
+                     AND watch_requested AND account_active AND NOT revoked \
+                     AND configuration_id IS NOT DISTINCT FROM $8",
+                )
+                .bind(&token)
+                .bind(row.id)
+                .bind(&self.owner_id)
+                .bind(&self.provider_id)
+                .bind(&account_id)
+                .bind(row.watch_revision)
+                .bind(row.activity_claim_id.as_deref())
+                .bind(row.configuration_id.as_deref())
+                .execute(&self.pool)
+                .await;
+            }
+            Err(()) => {
+                let _ = sqlx::query(
+                    "UPDATE app_connections SET activity_failed=true, \
+                     activity_poll_at=now()+interval '5 minutes' \
+                     WHERE id=$1 AND owner_id=$2 AND provider_id=$3 AND account_id=$4 \
+                     AND watch_revision=$5 AND activity_claim_id=$6 \
+                     AND configuration_id IS NOT DISTINCT FROM $7 \
+                     AND watch_requested AND account_active AND NOT revoked",
+                )
+                .bind(row.id)
+                .bind(&self.owner_id)
+                .bind(&self.provider_id)
+                .bind(&account_id)
+                .bind(row.watch_revision)
+                .bind(row.activity_claim_id.as_deref())
+                .bind(row.configuration_id.as_deref())
+                .execute(&self.pool)
+                .await;
+            }
+        }
+    }
+
+    /// Upstream `watchable(ids)` (§1f): every id exists and
+    /// carries a healthy change signal.
+    pub async fn watchable(&self, connection_ids: &[Uuid]) -> bool {
+        let Ok(rows) = self.connection_rows().await else {
+            return false;
+        };
+        connection_ids.iter().all(|id| {
+            rows.iter()
+                .any(|row| row.id == *id && self.change_signal(row))
+        })
+    }
+
+    /// Upstream `watchState(ids)`: force inline polls,
+    /// re-check, then SHA-256 over sorted
+    /// `[id, watch_revision, inbox_cursor, activity_token,
+    /// latest event]` — schedules use this as the
+    /// unchanged-marker. `None` when any id is unwatchable
+    /// before or after the forced polls.
+    pub async fn watch_state(&self, connection_ids: &[Uuid]) -> Option<String> {
+        if !self.watchable(connection_ids).await {
+            return None;
+        }
+        self.poll_inboxes_only(connection_ids).await;
+        self.poll_activity_changes_only(connection_ids).await;
+        let rows: Vec<ConnectionRow> = self
+            .connection_rows()
+            .await
+            .ok()?
+            .into_iter()
+            .filter(|row| connection_ids.contains(&row.id))
+            .collect();
+        if rows.len() != connection_ids.len() || !rows.iter().all(|row| self.change_signal(row)) {
+            return None;
+        }
+        let accounts: Vec<String> = rows
+            .iter()
+            .filter_map(|row| row.account_id.clone())
+            .collect();
+        let event_rows = sqlx::query(
+            "SELECT account_id,slug,max(created_at)::text AS latest \
+             FROM integration_events WHERE owner_id=$1 AND provider_id=$2 \
+             AND account_id=ANY($3::text[]) GROUP BY 1,2",
+        )
+        .bind(&self.owner_id)
+        .bind(&self.provider_id)
+        .bind(&accounts)
+        .fetch_all(&self.pool)
+        .await
+        .ok()?;
+        let latest_of = |account_id: &Option<String>, slug: &str| {
+            event_rows.iter().find_map(|row| {
+                let event_account: Option<String> = row.get("account_id");
+                let event_slug: String = row.get("slug");
+                if event_account.as_deref() == account_id.as_deref() && event_slug == slug {
+                    row.get::<Option<String>, _>("latest")
+                } else {
+                    None
+                }
+            })
+        };
+        let items: Vec<WatchStateItem> = rows
+            .iter()
+            .map(|row| WatchStateItem {
+                connection_id: row.id.to_string(),
+                watch_revision: row.watch_revision,
+                inbox_cursor: row.inbox_cursor.clone(),
+                activity_token: row.activity_token.clone(),
+                latest_event: latest_of(&row.account_id, &row.slug),
+            })
+            .collect();
+        Some(watch_state_hash(&items))
+    }
+
+    /// Upstream `activitySources()` (§1d): managed
+    /// connections with an activity reader, token fallback
+    /// `'initial'`, `active` false when failed. The Rust
+    /// port has no `changeToken` presence predicate, so
+    /// reader presence stands in for it (a failing reader
+    /// flips `activity_failed`, which gates `active`).
+    pub async fn activity_sources(&self) -> ServiceResult<Vec<ActivitySource>> {
+        let rows = self.connection_rows().await?;
+        let mut result = Vec::new();
+        for row in &rows {
+            let Some(reader) = self.provider.activity(&row.slug) else {
+                continue;
+            };
+            if row.account_id.is_none() || row.revoked || !self.configuration_matches(row) {
+                continue;
+            }
+            let account_id = row.account_id.clone().unwrap_or_default();
+            let identity = reader.identity(&account_id, row.account_email.as_deref());
+            // Reader presence stands in for upstream
+            // `checked = Boolean(reader.changeToken)` (see
+            // doc comment), so `active`/`eventDriven` below
+            // use it directly.
+            result.push(ActivitySource {
+                connection_id: row.id,
+                account: row
+                    .account_email
+                    .clone()
+                    .or_else(|| row.account_name.clone())
+                    .unwrap_or_else(|| row.slug.clone()),
+                service: row.slug.clone(),
+                revision: activity_revision_hex(
+                    &row.provider_id,
+                    row.configuration_id.as_deref(),
+                    &row.slug,
+                    &identity,
+                ),
+                active: row.account_active && row.watch_requested && !row.activity_failed,
+                change_token: Some(change_token_or_initial(row.activity_token.as_deref())),
+                // Upstream: `watch_requested && (checked ||
+                // native || live trigger)`; reader presence
+                // as `checked` collapses this to
+                // `watch_requested`.
+                event_driven: row.watch_requested,
+            });
+        }
+        Ok(result)
+    }
+
+    /// Derived discovered status for one row (no polling —
+    /// see `discovered_status`). Missing/replaced rows are
+    /// still reported from `reconnect_required` alone;
+    /// execution selection (`discovered_row(active_only)`)
+    /// remains the gate for calls.
+    pub async fn discovered_status_for(
+        &self,
+        connection_id: Uuid,
+    ) -> ServiceResult<Option<&'static str>> {
+        let row = sqlx::query(
+            "SELECT reconnect_required FROM discovered_connections \
+             WHERE owner_id=$1 AND id=$2",
+        )
+        .bind(&self.owner_id)
+        .bind(connection_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row
+            .as_ref()
+            .map(|row| discovered_status(row.get::<bool, _>("reconnect_required"))))
+    }
+}
+
+/// Schedules `WatchPort` over the integrations loops
+/// (upstream `watchable`/`watchState` dependencies).
+#[async_trait::async_trait]
+impl crate::schedules::WatchPort for Integrations {
+    async fn watchable(&self, connection_ids: &[Uuid]) -> bool {
+        Integrations::watchable(self, connection_ids).await
+    }
+
+    async fn watch_state(&self, connection_ids: &[Uuid]) -> Option<String> {
+        Integrations::watch_state(self, connection_ids).await
+    }
+}
+
+impl Integrations {
+    /// The 5-second loop body (spawnable task): upstream
+    /// single `setInterval` firing drain, prune,
+    /// sync-watches, inbox poll, activity poll in that
+    /// order, each phase admission-gated and single-flight
+    /// inside its own function, every failure logged and
+    /// swallowed. First tick after 5 s, like `setInterval`.
+    pub async fn run_loop(self: Arc<Self>, gate: LoopGate) {
+        *self.state.shutdown_flag.write().expect("shutdown lock") = Some(gate.shutdown_flag());
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        ticker.tick().await;
+        while !gate.shutdown_requested() {
+            ticker.tick().await;
+            if !gate.enter() {
+                continue;
+            }
+            self.drain().await;
+            if !gate.enter() {
+                continue;
+            }
+            self.prune_events().await;
+            if !gate.enter() {
+                continue;
+            }
+            self.sync_watches().await;
+            if !gate.enter() {
+                continue;
+            }
+            self.poll_inboxes().await;
+            if !gate.enter() {
+                continue;
+            }
+            self.poll_activity_changes().await;
+        }
+    }
+
+    /// Spawn `run_loop` (composition root owns the handle;
+    /// upstream `.unref()` timer never keeps the process
+    /// alive alone — the shutdown flag ends the task).
+    pub fn spawn_loop(self: &Arc<Self>, gate: LoopGate) -> tokio::task::JoinHandle<()> {
+        let service = self.clone();
+        tokio::spawn(async move {
+            service.run_loop(gate).await;
+        })
     }
 }
 
@@ -5001,7 +6244,7 @@ async fn webhook_handler(
         "Source connectionId: {}.\nConnected-app event from {}; trigger {}. Read the source for its current state.",
         row.id, event.service, event.trigger
     );
-    let event_id = format!("{}:{}", service.provider_id, event.id);
+    let event_id = webhook_event_id(&service.provider_id, &event.id);
     let _ = sqlx::query(
         "INSERT INTO integration_events (id,owner_id,summary,slug,account_id,trigger_id,provider_id) \
          VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO NOTHING",
@@ -5015,7 +6258,10 @@ async fn webhook_handler(
     .bind(&service.provider_id)
     .execute(&service.pool)
     .await;
-    // Event draining lands with the Phase 4 runtime wake loop.
+    // Kick one drain pass (upstream `void background(drain)`);
+    // single-flight inside `drain`, no-op until the wake port
+    // is wired. Reply stays 202 regardless (upstream).
+    service.kick_drain();
     (StatusCode::ACCEPTED, Json(json!({ "ok": true }))).into_response()
 }
 
@@ -5222,5 +6468,214 @@ mod execution_surface_tests {
             .await
             .expect("rejected is a value");
         assert_eq!(rejected["code"], json!("invalid_search_arguments"));
+    }
+}
+
+#[cfg(test)]
+mod slice6_loop_tests {
+    use super::*;
+
+    #[test]
+    fn watch_backoff_seconds_doubles_to_cap() {
+        assert_eq!(watch_backoff_seconds(0), 5);
+        assert_eq!(watch_backoff_seconds(1), 10);
+        assert_eq!(watch_backoff_seconds(2), 20);
+        assert_eq!(watch_backoff_seconds(5), 160);
+        assert_eq!(watch_backoff_seconds(9), 2560);
+        assert_eq!(watch_backoff_seconds(10), 3600);
+        assert_eq!(watch_backoff_seconds(99), 3600);
+        assert_eq!(watch_backoff_seconds(-3), 5);
+    }
+
+    #[test]
+    fn inbox_poll_delay_ms_cases() {
+        assert_eq!(inbox_poll_delay_ms(false, Some(5_000)), None);
+        assert_eq!(inbox_poll_delay_ms(true, Some(5_000)), Some(5_000));
+        assert_eq!(inbox_poll_delay_ms(true, Some(999_999)), Some(300_000));
+        assert_eq!(inbox_poll_delay_ms(true, None), Some(0));
+        assert_eq!(inbox_poll_delay_ms(true, Some(0)), Some(0));
+        assert_eq!(inbox_poll_delay_ms(true, Some(-5)), Some(0));
+    }
+
+    #[test]
+    fn event_id_shapes_match_upstream() {
+        assert_eq!(webhook_event_id("composio", "evt-1"), "composio:evt-1");
+        assert_eq!(
+            poll_event_id("composio", "acct-9", "msg-7"),
+            "composio:gmail:acct-9:msg-7"
+        );
+        assert_eq!(
+            inbox_expired_event_id("composio", Uuid::nil(), 3),
+            "composio:inbox-expired:00000000-0000-0000-0000-000000000000:3"
+        );
+    }
+
+    #[test]
+    fn prune_due_hourly_and_failure_reschedule() {
+        let now = 10_000_000_000i64;
+        assert!(prune_due(None, now));
+        assert!(!prune_due(Some(now), now + 3_599_999));
+        assert!(prune_due(Some(now), now + 3_600_000));
+        let after_failure = prune_last_after_failure(now);
+        assert_eq!(after_failure, now - 3_540_000);
+        assert!(!prune_due(Some(after_failure), now + 59_999));
+        assert!(prune_due(Some(after_failure), now + 60_000));
+    }
+
+    #[test]
+    fn inbox_failure_classification_and_retry() {
+        let expired = InboxPollFailure::classify(&nod_ports::IntegrationError::InboxCursorExpired);
+        assert!(expired.reconnect_required());
+        assert_eq!(expired.retry_after_ms(), None);
+        let budget = InboxPollFailure::classify(&nod_ports::IntegrationError::InboxTransient(
+            nod_ports::IntegrationInboxTransientError::new(
+                Some(429),
+                Some("public_budget_exceeded"),
+            ),
+        ));
+        assert!(!budget.reconnect_required());
+        assert_eq!(budget.retry_after_ms(), Some(300_000));
+        let generic = InboxPollFailure::classify(&nod_ports::IntegrationError::message("boom"));
+        assert_eq!(generic, InboxPollFailure::Other);
+        assert_eq!(generic.retry_after_ms(), None);
+        assert_eq!(InboxPollFailure::Deadline.retry_after_ms(), Some(60_000));
+        assert!(!InboxPollFailure::Deadline.reconnect_required());
+    }
+
+    #[test]
+    fn valid_change_token_bounds() {
+        assert!(!valid_change_token(""));
+        assert!(valid_change_token("x"));
+        assert!(valid_change_token(&"x".repeat(2048)));
+        assert!(!valid_change_token(&"x".repeat(2049)));
+    }
+
+    #[test]
+    fn change_token_or_initial_fallback() {
+        assert_eq!(change_token_or_initial(Some("tok")), "tok");
+        assert_eq!(change_token_or_initial(None), "initial");
+    }
+
+    #[test]
+    fn discovered_status_derived_from_reconnect_required() {
+        assert_eq!(discovered_status(true), "disconnected");
+        assert!(discovered_can_reconnect(true));
+        assert_eq!(discovered_status(false), "connected");
+        assert!(!discovered_can_reconnect(false));
+    }
+
+    #[test]
+    fn activity_revision_deterministic_and_sensitive() {
+        let base = activity_revision_hex("composio", None, "gmail", "acct-1");
+        assert_eq!(base.len(), 64);
+        assert_eq!(
+            base,
+            activity_revision_hex("composio", None, "gmail", "acct-1")
+        );
+        assert_ne!(
+            base,
+            activity_revision_hex("composio", None, "googlecalendar", "acct-1")
+        );
+        assert_ne!(
+            base,
+            activity_revision_hex("composio", Some("cfg"), "gmail", "acct-1")
+        );
+    }
+
+    #[test]
+    fn watch_state_hash_order_independent_and_sensitive() {
+        let item = |id: &str, cursor: Option<&str>| WatchStateItem {
+            connection_id: id.to_string(),
+            watch_revision: 2,
+            inbox_cursor: cursor.map(str::to_string),
+            activity_token: Some("tok".to_string()),
+            latest_event: None,
+        };
+        let forward = vec![item("b-id", None), item("a-id", Some("c1"))];
+        let reversed: Vec<WatchStateItem> = forward.iter().rev().cloned().collect();
+        assert_eq!(watch_state_hash(&forward), watch_state_hash(&reversed));
+        assert_eq!(watch_state_hash(&forward).len(), 64);
+        let changed = vec![item("b-id", None), item("a-id", Some("c2"))];
+        assert_ne!(watch_state_hash(&forward), watch_state_hash(&changed));
+    }
+
+    fn healthy_facts() -> WatchFacts {
+        WatchFacts {
+            has_account: true,
+            account_active: true,
+            watch_requested: true,
+            revoked: false,
+            configuration_matches: true,
+            inbox_polled_slug: true,
+            inbox_failed: false,
+            inbox_reconnect_required: false,
+            has_activity_reader: false,
+            activity_failed: false,
+            triggers_enabled: false,
+            has_trigger: false,
+        }
+    }
+
+    #[test]
+    fn change_signal_facts_truth_table() {
+        assert!(change_signal_facts(&healthy_facts()));
+        let mut facts = healthy_facts();
+        facts.revoked = true;
+        assert!(!change_signal_facts(&facts));
+        facts = healthy_facts();
+        facts.has_account = false;
+        assert!(!change_signal_facts(&facts));
+        facts = healthy_facts();
+        facts.account_active = false;
+        assert!(!change_signal_facts(&facts));
+        facts = healthy_facts();
+        facts.configuration_matches = false;
+        assert!(!change_signal_facts(&facts));
+        facts = healthy_facts();
+        facts.inbox_failed = true;
+        assert!(!change_signal_facts(&facts));
+        facts.triggers_enabled = true;
+        facts.has_trigger = true;
+        assert!(change_signal_facts(&facts));
+        facts = healthy_facts();
+        facts.has_activity_reader = true;
+        facts.activity_failed = true;
+        assert!(change_signal_facts(&facts));
+        facts.inbox_reconnect_required = true;
+        facts.inbox_failed = true;
+        assert!(!change_signal_facts(&facts));
+    }
+
+    #[test]
+    fn inbox_event_summary_paused_is_generic() {
+        let message = InboxPollMessage {
+            id: "m1".to_string(),
+            thread_id: "t1".to_string(),
+            subject: "Hello".to_string(),
+            sender: "a@example.com".to_string(),
+            received_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        let paused = inbox_event_summary(Uuid::nil(), &message, true);
+        assert!(paused.contains("read the source"), "{paused}");
+        assert!(!paused.contains("Hello"), "{paused}");
+        let live = inbox_event_summary(Uuid::nil(), &message, false);
+        assert!(live.contains("a@example.com"), "{live}");
+        assert!(live.contains("Hello"), "{live}");
+        assert!(live.contains("2026-01-01T00:00:00Z"), "{live}");
+    }
+
+    #[test]
+    fn loop_gate_enter_checks_shutdown_and_pause() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let gate = LoopGate::new(shutdown.clone());
+        assert!(gate.enter());
+        gate.pause();
+        assert!(!gate.enter());
+        assert!(gate.is_paused());
+        gate.resume();
+        assert!(gate.enter());
+        shutdown.store(true, Ordering::SeqCst);
+        assert!(!gate.enter());
+        assert!(gate.shutdown_requested());
     }
 }

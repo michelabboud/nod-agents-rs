@@ -4,15 +4,17 @@
 //! pairing-code issuance and redemption, and webhook
 //! registration recovery.
 //!
-//! The `apply` hook rebuilds the live channel transport from
-//! the full environment; the transport port itself lands with
-//! the Phase 4 runtime, so composition currently wires a no-op
-//! hook (settings persist and report correctly regardless).
+//! The `apply` hook rebuilds the live channel transport set
+//! from the full environment after every settings change
+//! (Phase 4 Slice 6 `RebuildingApplyHook`); the concrete
+//! transports consuming the applied environment land with
+//! Slice 7.
 //! Connection observations emitted on `status()` upstream feed
 //! analytics; that hook is not wired yet.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -82,7 +84,7 @@ impl From<sqlx::Error> for ChannelSettingsError {
 }
 
 /// Rebuilds live channel transports after settings change
-/// (upstream `apply`). No-op until the Phase 4 runtime lands.
+/// (upstream `apply`).
 #[async_trait::async_trait]
 pub trait ChannelApplyHook: Send + Sync {
     async fn apply(
@@ -91,6 +93,7 @@ pub trait ChannelApplyHook: Send + Sync {
     ) -> Result<(), ChannelSettingsError>;
 }
 
+/// Discarding hook for compositions without a transport layer.
 pub struct NoopApplyHook;
 
 #[async_trait::async_trait]
@@ -99,6 +102,61 @@ impl ChannelApplyHook for NoopApplyHook {
         &self,
         _environment: BTreeMap<String, String>,
     ) -> Result<(), ChannelSettingsError> {
+        Ok(())
+    }
+}
+
+/// Rebuilding hook (Phase 4 Slice 6): each `apply` atomically
+/// replaces the applied-environment snapshot and bumps the
+/// revision, so every settings write (and the startup recovery
+/// re-apply) is observable by the transport layer. Concrete
+/// transports read `environment()` from Slice 7.
+pub struct RebuildingApplyHook {
+    environment: RwLock<BTreeMap<String, String>>,
+    revision: AtomicU64,
+}
+
+impl RebuildingApplyHook {
+    pub fn new() -> Self {
+        Self {
+            environment: RwLock::new(BTreeMap::new()),
+            revision: AtomicU64::new(0),
+        }
+    }
+
+    /// The environment from the most recent `apply`.
+    pub fn environment(&self) -> BTreeMap<String, String> {
+        self.environment
+            .read()
+            .map(|snapshot| snapshot.clone())
+            .unwrap_or_default()
+    }
+
+    /// How many times the applied environment has been rebuilt.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for RebuildingApplyHook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait::async_trait]
+impl ChannelApplyHook for RebuildingApplyHook {
+    async fn apply(
+        &self,
+        environment: BTreeMap<String, String>,
+    ) -> Result<(), ChannelSettingsError> {
+        {
+            let mut snapshot = self.environment.write().map_err(|_| {
+                ChannelSettingsError::Internal("apply hook lock poisoned".to_string())
+            })?;
+            *snapshot = environment;
+        }
+        self.revision.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -1592,6 +1650,25 @@ mod tests {
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn rebuilding_apply_hook_swaps_environment() {
+        let hook = RebuildingApplyHook::new();
+        assert_eq!(hook.revision(), 0);
+        assert!(hook.environment().is_empty());
+
+        hook.apply(env(&[("TELEGRAM_ENABLED", "true")]))
+            .await
+            .unwrap();
+        assert_eq!(hook.revision(), 1);
+        assert_eq!(hook.environment()["TELEGRAM_ENABLED"], "true");
+
+        hook.apply(env(&[("TELEGRAM_ENABLED", "false")]))
+            .await
+            .unwrap();
+        assert_eq!(hook.revision(), 2);
+        assert_eq!(hook.environment()["TELEGRAM_ENABLED"], "false");
     }
 
     #[test]
