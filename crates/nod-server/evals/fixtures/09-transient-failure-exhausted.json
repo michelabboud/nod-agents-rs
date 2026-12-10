@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "id": "transient-failure-exhausted",
+  "description": "Transient failure after the one allowed retry settles failed, not retry. Mirrors executor test transient_failure_does_not_retry_after_one_retry.",
+  "context": {
+    "user_text": "Hello",
+    "owner_message_count": 1,
+    "retry_count": 1
+  },
+  "steps": [
+    {
+      "outcome": {
+        "kind": "failed",
+        "failure": { "kind": "unavailable" }
+      }
+    }
+  ],
+  "expect": {
+    "settle": "failed",
+    "failure_kind": "unavailable",
+    "model_steps": 1
+  }
+}

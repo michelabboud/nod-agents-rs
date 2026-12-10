@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "id": "delegate-cap-exceeded",
+  "description": "Delegate child allows six dispatches; the seventh step's call is rejected spent without dispatching and the turn settles failed. Seven identical recorded steps mirror executor test delegate_cap_counts_stop_checks_not_tool_calls.",
+  "context": {
+    "user_text": "Research flights to Lisbon",
+    "owner_message_count": 1,
+    "delegate_child": true
+  },
+  "tool_defs": [
+    {
+      "name": "memory",
+      "description": "Read saved memory.",
+      "parameters": {
+        "type": "object",
+        "properties": { "action": { "type": "string" } },
+        "required": ["action"]
+      },
+      "read_only": true
+    }
+  ],
+  "tools": [
+    { "name": "memory", "kind": "completed", "text": "fact" }
+  ],
+  "steps": [
+    { "outcome": { "kind": "tool_calls", "calls": [{ "id": "c1", "name": "memory", "arguments": { "action": "find" } }] } },
+    { "outcome": { "kind": "tool_calls", "calls": [{ "id": "c1", "name": "memory", "arguments": { "action": "find" } }] } },
+    { "outcome": { "kind": "tool_calls", "calls": [{ "id": "c1", "name": "memory", "arguments": { "action": "find" } }] } },
+    { "outcome": { "kind": "tool_calls", "calls": [{ "id": "c1", "name": "memory", "arguments": { "action": "find" } }] } },
+    { "outcome": { "kind": "tool_calls", "calls": [{ "id": "c1", "name": "memory", "arguments": { "action": "find" } }] } },
+    { "outcome": { "kind": "tool_calls", "calls": [{ "id": "c1", "name": "memory", "arguments": { "action": "find" } }] } },
+    { "outcome": { "kind": "tool_calls", "calls": [{ "id": "c1", "name": "memory", "arguments": { "action": "find" } }] } }
+  ],
+  "expect": {
+    "settle": "failed",
+    "tool_calls": ["memory", "memory", "memory", "memory", "memory", "memory"],
+    "model_steps": 7
+  }
+}

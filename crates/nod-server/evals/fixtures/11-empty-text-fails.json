@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "empty-text-fails",
+  "description": "Succeeded step with blank text and no tool calls settles failed with unknown kind. Mirrors executor test empty_success_text_settles_failed_unknown.",
+  "context": {
+    "user_text": "Hello",
+    "owner_message_count": 1
+  },
+  "steps": [
+    {
+      "outcome": { "kind": "text", "text": "   " }
+    }
+  ],
+  "expect": {
+    "settle": "failed",
+    "failure_kind": "unknown",
+    "model_steps": 1
+  }
+}

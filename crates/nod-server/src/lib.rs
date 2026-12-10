@@ -21,6 +21,7 @@ pub mod composition;
 pub mod cron;
 pub mod curator;
 pub mod db;
+pub mod evals;
 pub mod events;
 pub mod feedback;
 pub mod history;

@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "id": "tool-loop-completed",
+  "description": "A read-only tool call completes, its result feeds the next model step, and the final text settles succeeded.",
+  "context": {
+    "user_text": "Where did I leave the keys?",
+    "owner_message_count": 1
+  },
+  "tool_defs": [
+    {
+      "name": "memory",
+      "description": "Read saved memory.",
+      "parameters": {
+        "type": "object",
+        "properties": { "action": { "type": "string" } },
+        "required": ["action"]
+      },
+      "read_only": true
+    }
+  ],
+  "tools": [
+    { "name": "memory", "kind": "completed", "text": "found fact: the keys are by the door" }
+  ],
+  "steps": [
+    {
+      "outcome": {
+        "kind": "tool_calls",
+        "calls": [
+          { "id": "c1", "name": "memory", "arguments": { "action": "find" } }
+        ],
+        "usage": { "input_tokens": 5 }
+      }
+    },
+    {
+      "outcome": {
+        "kind": "text",
+        "text": "The keys are by the door.",
+        "usage": { "input_tokens": 7, "output_tokens": 2 }
+      }
+    }
+  ],
+  "expect": {
+    "settle": "succeeded",
+    "assistant_text": { "mode": "exact", "text": "The keys are by the door." },
+    "tool_calls": ["memory"],
+    "tool_results_seen": ["found fact"],
+    "model_steps": 2,
+    "ran_non_read_tool": false,
+    "usage": { "input_tokens": 12, "output_tokens": 2 }
+  }
+}

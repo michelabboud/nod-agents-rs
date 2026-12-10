@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "id": "tool-failure-result-recovers",
+  "description": "A failed dispatch is model-visible and the loop continues to a final text (tools port contract); a read-only failure does not mark ran_non_read_tool.",
+  "context": {
+    "user_text": "What do you remember about my trip?",
+    "owner_message_count": 1
+  },
+  "tool_defs": [
+    {
+      "name": "memory",
+      "description": "Read saved memory.",
+      "parameters": {
+        "type": "object",
+        "properties": { "action": { "type": "string" } },
+        "required": ["action"]
+      },
+      "read_only": true
+    }
+  ],
+  "tools": [
+    { "name": "memory", "kind": "failed", "text": "memory backend unavailable" }
+  ],
+  "steps": [
+    {
+      "outcome": {
+        "kind": "tool_calls",
+        "calls": [
+          { "id": "c1", "name": "memory", "arguments": { "action": "find" } }
+        ]
+      }
+    },
+    {
+      "outcome": {
+        "kind": "text",
+        "text": "I could not reach memory, but here is my best answer."
+      }
+    }
+  ],
+  "expect": {
+    "settle": "succeeded",
+    "assistant_text": { "mode": "contains", "text": "best answer" },
+    "tool_calls": ["memory"],
+    "tool_results_seen": ["memory backend unavailable"],
+    "ran_non_read_tool": false,
+    "model_steps": 2
+  }
+}

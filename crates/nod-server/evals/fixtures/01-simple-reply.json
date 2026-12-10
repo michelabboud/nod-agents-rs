@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "simple-reply",
+  "description": "A plain text turn with no tools settles succeeded with the recorded reply.",
+  "context": {
+    "history": [
+      { "role": "user", "text": "Earlier question" },
+      { "role": "assistant", "text": "Earlier answer" }
+    ],
+    "user_text": "Hello",
+    "owner_message_count": 1
+  },
+  "steps": [
+    {
+      "outcome": {
+        "kind": "text",
+        "text": "Hello! How can I help?",
+        "usage": { "input_tokens": 11, "output_tokens": 7 }
+      }
+    }
+  ],
+  "expect": {
+    "settle": "succeeded",
+    "assistant_text": { "mode": "exact", "text": "Hello! How can I help?" },
+    "model_steps": 1,
+    "tool_calls": [],
+    "usage": { "input_tokens": 11, "output_tokens": 7 }
+  }
+}

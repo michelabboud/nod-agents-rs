@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "id": "permanent-failure-fails",
+  "description": "Non-transient authentication failure never retries. Mirrors executor test non_transient_failure_never_retries.",
+  "context": {
+    "user_text": "Hello",
+    "owner_message_count": 1,
+    "retry_count": 0
+  },
+  "steps": [
+    {
+      "outcome": {
+        "kind": "failed",
+        "failure": { "kind": "authentication", "status": 401 }
+      }
+    }
+  ],
+  "expect": {
+    "settle": "failed",
+    "failure_kind": "authentication",
+    "model_steps": 1
+  }
+}

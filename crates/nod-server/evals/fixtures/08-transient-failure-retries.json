@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "id": "transient-failure-retries",
+  "description": "Transient rate_limited failure on a fresh single-owner turn settles retry (one read-only retry, plan section 2.3 rule 4). Mirrors executor test transient_failure_retries_once_when_eligible.",
+  "context": {
+    "user_text": "Hello",
+    "owner_message_count": 1,
+    "retry_count": 0
+  },
+  "steps": [
+    {
+      "outcome": {
+        "kind": "failed",
+        "failure": { "kind": "rate_limited", "status": 429 }
+      }
+    }
+  ],
+  "expect": {
+    "settle": "retry",
+    "failure_kind": "rate_limited",
+    "model_steps": 1
+  }
+}

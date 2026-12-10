@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "id": "delegate-child-turn",
+  "description": "A delegate child turn (fresh failure tracker, step cap installed) runs one tool round and answers within the cap.",
+  "context": {
+    "user_text": "Check whether the porch light is on",
+    "owner_message_count": 1,
+    "delegate_child": true
+  },
+  "tool_defs": [
+    {
+      "name": "memory",
+      "description": "Read saved memory.",
+      "parameters": {
+        "type": "object",
+        "properties": { "action": { "type": "string" } },
+        "required": ["action"]
+      },
+      "read_only": true
+    }
+  ],
+  "tools": [
+    { "name": "memory", "kind": "completed", "text": "fact: the porch light was left on" }
+  ],
+  "steps": [
+    {
+      "outcome": {
+        "kind": "tool_calls",
+        "calls": [
+          { "id": "c1", "name": "memory", "arguments": { "action": "find" } }
+        ]
+      }
+    },
+    {
+      "outcome": {
+        "kind": "text",
+        "text": "Child answer: the porch light was left on."
+      }
+    }
+  ],
+  "expect": {
+    "settle": "succeeded",
+    "assistant_text": { "mode": "exact", "text": "Child answer: the porch light was left on." },
+    "tool_calls": ["memory"],
+    "tool_results_seen": ["porch light was left on"],
+    "model_steps": 2
+  }
+}

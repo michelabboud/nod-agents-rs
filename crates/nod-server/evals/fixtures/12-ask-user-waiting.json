@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "id": "ask-user-waiting",
+  "description": "A waiting dispatch pauses as question with its message held on the settle. Mirrors executor test ask_user_waiting_dispatch_pauses_as_question.",
+  "context": {
+    "user_text": "Book a flight to Lisbon",
+    "owner_message_count": 1
+  },
+  "tool_defs": [
+    {
+      "name": "ask_user",
+      "description": "Ask the owner a question.",
+      "parameters": { "type": "object", "properties": {} }
+    }
+  ],
+  "tools": [
+    {
+      "name": "ask_user",
+      "kind": "waiting",
+      "reason": "question",
+      "message": "Which city?",
+      "browser_handoff": false
+    }
+  ],
+  "steps": [
+    {
+      "outcome": {
+        "kind": "tool_calls",
+        "calls": [
+          { "id": "c1", "name": "ask_user", "arguments": {} }
+        ]
+      }
+    }
+  ],
+  "expect": {
+    "settle": "waiting",
+    "waiting_reason": "question",
+    "tool_calls": ["ask_user"],
+    "model_steps": 1
+  }
+}

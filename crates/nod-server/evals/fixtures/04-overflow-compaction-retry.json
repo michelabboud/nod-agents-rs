@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "id": "overflow-compaction-retry",
+  "description": "A ContextTooLarge step triggers one keep-nothing compaction; the retry step sees the summary in history and succeeds.",
+  "context": {
+    "user_text": "Continue the earlier thread",
+    "owner_message_count": 1,
+    "context_window": 8192,
+    "session_entries": [
+      {
+        "id": "e1",
+        "kind": {
+          "kind": "message",
+          "message": { "role": "user", "text": "earlier question" }
+        }
+      },
+      {
+        "id": "e2",
+        "kind": {
+          "kind": "message",
+          "message": { "role": "assistant", "text": "earlier reply" }
+        }
+      }
+    ]
+  },
+  "summarizer": { "kind": "returns", "summary": "Summary after overflow." },
+  "steps": [
+    {
+      "outcome": {
+        "kind": "failed",
+        "failure": { "kind": "context_too_large" }
+      }
+    },
+    {
+      "outcome": {
+        "kind": "text",
+        "text": "Continuing after compaction."
+      }
+    }
+  ],
+  "expect": {
+    "settle": "succeeded",
+    "assistant_text": { "mode": "exact", "text": "Continuing after compaction." },
+    "model_steps": 2,
+    "summarizer_calls": 1,
+    "compaction": {
+      "entries_appended": 1,
+      "summary_contains": "Summary after overflow"
+    },
+    "history_contains": ["Summary after overflow"]
+  }
+}

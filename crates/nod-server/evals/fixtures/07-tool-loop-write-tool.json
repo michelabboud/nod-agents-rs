@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "id": "tool-loop-write-tool",
+  "description": "A non-read-only tool call with schema-valid arguments completes, marks ran_non_read_tool, and the final text matches by regex. Executor rule: any completed non-read-only tool sets the flag (SettlePlan docs).",
+  "context": {
+    "user_text": "Book dinner Friday at 7pm",
+    "owner_message_count": 1
+  },
+  "tool_defs": [
+    {
+      "name": "apps",
+      "description": "Call a connected action.",
+      "parameters": {
+        "type": "object",
+        "properties": { "action": { "type": "string" } },
+        "required": ["action"]
+      },
+      "read_only": false
+    }
+  ],
+  "tools": [
+    { "name": "apps", "kind": "completed", "text": "created event 42" }
+  ],
+  "steps": [
+    {
+      "outcome": {
+        "kind": "tool_calls",
+        "calls": [
+          { "id": "c1", "name": "apps", "arguments": { "action": "create" } }
+        ]
+      }
+    },
+    {
+      "outcome": { "kind": "text", "text": "Booked for Friday." }
+    }
+  ],
+  "expect": {
+    "settle": "succeeded",
+    "assistant_text": { "mode": "regex", "pattern": "Booked for Friday\\." },
+    "tool_calls": ["apps"],
+    "tool_results_seen": ["created event 42"],
+    "ran_non_read_tool": true,
+    "model_steps": 2
+  }
+}

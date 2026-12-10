@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "id": "final-dispatch-terminal",
+  "description": "send_message final dispatch settles succeeded with its text, takes no further step, and never dispatches later calls in the step. Mirrors executor test final_dispatch_settles_succeeded_without_another_step.",
+  "context": {
+    "user_text": "Tell the team the deploy is done",
+    "owner_message_count": 1
+  },
+  "tool_defs": [
+    {
+      "name": "send_message",
+      "description": "Send a message to the user.",
+      "parameters": { "type": "object", "properties": {} }
+    },
+    {
+      "name": "memory",
+      "description": "Read saved memory.",
+      "parameters": { "type": "object", "properties": {} },
+      "read_only": true
+    }
+  ],
+  "tools": [
+    { "name": "send_message", "kind": "final", "text": "done now" },
+    { "name": "memory", "kind": "completed", "text": "fact" }
+  ],
+  "steps": [
+    {
+      "outcome": {
+        "kind": "tool_calls",
+        "calls": [
+          { "id": "c1", "name": "send_message", "arguments": {} },
+          { "id": "c2", "name": "memory", "arguments": {} }
+        ]
+      }
+    }
+  ],
+  "expect": {
+    "settle": "succeeded",
+    "assistant_text": { "mode": "exact", "text": "done now" },
+    "tool_calls": ["send_message"],
+    "ran_non_read_tool": true,
+    "model_steps": 1
+  }
+}

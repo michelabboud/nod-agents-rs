@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "id": "steer-acknowledgment",
+  "description": "An owner message steered in during step 1 rides step 2's request, and the final text acknowledges it.",
+  "context": {
+    "user_text": "Check memory for the house notes",
+    "owner_message_count": 1
+  },
+  "tool_defs": [
+    {
+      "name": "memory",
+      "description": "Read saved memory.",
+      "parameters": {
+        "type": "object",
+        "properties": { "action": { "type": "string" } },
+        "required": ["action"]
+      },
+      "read_only": true
+    }
+  ],
+  "tools": [
+    { "name": "memory", "kind": "completed", "text": "fact: porch light code is on the list" }
+  ],
+  "steer_pushes": [
+    { "on_step": 1, "text": "Also check the porch" }
+  ],
+  "steps": [
+    {
+      "outcome": {
+        "kind": "tool_calls",
+        "calls": [
+          { "id": "c1", "name": "memory", "arguments": { "action": "find" } }
+        ]
+      }
+    },
+    {
+      "outcome": {
+        "kind": "text",
+        "text": "Noted the porch too: the porch light code is on the list."
+      }
+    }
+  ],
+  "expect": {
+    "settle": "succeeded",
+    "assistant_text": { "mode": "contains", "text": "porch" },
+    "tool_calls": ["memory"],
+    "steered_seen": ["Also check the porch"],
+    "model_steps": 2
+  }
+}

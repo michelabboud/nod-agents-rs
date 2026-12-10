@@ -1,10 +1,22 @@
-# Desktop decision — Electron parity first, Tauri second
+# Desktop decision — GPUI native shell (owner decided)
 
-> **OWNER DECISION REQUIRED — no desktop shell code before this is settled.**
-> Phase 5 slice 1 (this document) ships only server-side web serving.
-> It writes no Electron and no Tauri code. The recommendation below
-> follows `docs/05-migration-plan.md` (Desktop 5a/5b); the owner must
-> confirm or overrule it explicitly before slice 5a starts.
+> **DECIDED 2026-12-09 by the owner: Rust + GPUI.** Phase 5 slice 3
+> builds a native GPUI desktop app (Zed's GPU-accelerated Rust UI
+> framework) instead of an Electron/Tauri webview wrapper. This
+> overrules the original recommendation below (Electron parity
+> first, Tauri second, per `docs/05-migration-plan.md` Desktop
+> 5a/5b). Consequences, accepted with the decision:
+>
+> - The desktop UI is reimplemented natively in GPUI against the
+>   server HTTP API; the web SPA remains the browser/self-host UI
+>   and the two frontends share only the API contract.
+> - The server-side desktop-mode contract (loopback pinning,
+>   `x-nod-desktop-token`, `NOD_DESKTOP_*` config) stays as-is and
+>   is what the GPUI app uses in local mode; remote mode uses a
+>   saved URL + Bearer token like upstream.
+> - Upstream Electron evidence below is retained as the parity
+>   reference for behavior (launch contract, auth injection,
+>   feature set), not as the implementation shape.
 
 ## Upstream desktop evidence (inspected at `~/projects/nod`, `desktop/`)
 

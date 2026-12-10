@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "id": "tool-call-approval-gate",
+  "description": "A committing tool call whose dispatch asks the owner pauses as waiting/approval with the call held; it never auto-continues.",
+  "context": {
+    "user_text": "Send the update to the team",
+    "owner_message_count": 1
+  },
+  "tool_defs": [
+    {
+      "name": "apps",
+      "description": "Call a connected action.",
+      "parameters": {
+        "type": "object",
+        "properties": { "action": { "type": "string" } },
+        "required": ["action"]
+      }
+    }
+  ],
+  "tools": [
+    { "name": "apps", "kind": "app_confirmation" }
+  ],
+  "steps": [
+    {
+      "outcome": {
+        "kind": "tool_calls",
+        "calls": [
+          { "id": "c1", "name": "apps", "arguments": { "action": "send" } }
+        ]
+      }
+    }
+  ],
+  "expect": {
+    "settle": "waiting",
+    "waiting_reason": "approval",
+    "tool_calls": ["apps"],
+    "model_steps": 1
+  }
+}

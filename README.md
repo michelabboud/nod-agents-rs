@@ -261,6 +261,24 @@ approval snapshots (no optimistic-concurrency revision checks),
 and managed-environment channels without a settings row. The
 Phase 4 seams recorded above for the families listed here are
 superseded.
+Phase 6 slice 1 (checkpoint/1.32.0) lands the deterministic eval
+harness: `nod_server::evals` replays recorded scenarios through the
+real turn executor against a recorded agent, a scripted tool
+registry, and a scripted summarizer — no database, no network, and
+no live model calls by construction (the module cannot construct a
+provider client). The starter corpus in
+`crates/nod-server/evals/fixtures/` (15 scenarios: simple reply,
+tool loops, approval gate, overflow compaction, steering, delegate
+turns and caps, transient/permanent failures, ask-user waiting, and
+final-dispatch terminal) runs green as Tier 1 tests
+(`tests/evals.rs`, `tests/evals_harness.rs`) with byte-identical
+suite reports across runs; see `docs/evals.md` for the corpus format
+and the three evidence lines (Tier 1 recorded, Tier 2 DB suites,
+live-model gate), which are never merged into one number. The
+live-model half is not built: it remains an explicit owner-run
+manual gate (own credentials, recorded plan and result, never CI),
+so no live eval result is claimed here and the [EVAL LINE] below
+stays unfilled until a real owner run is recorded.
 [EVAL LINE — integrator fills from the recorded report before applying:
 manual live-model eval subset run on <date>, scenarios <list/link>,
 result <pass/fail per scenario>, recorded at <link>; trust corpus
