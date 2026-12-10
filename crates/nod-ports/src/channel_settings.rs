@@ -84,9 +84,17 @@ pub struct ChannelLinkStatus {
     pub rescan: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "linkedAt")]
     pub linked_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none", rename = "accountHandle")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "accountHandle"
+    )]
     pub account_handle: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none", rename = "accountName")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "accountName"
+    )]
     pub account_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -95,7 +103,9 @@ pub struct ChannelLinkStatus {
 impl ChannelLinkStatus {
     pub fn parse(value: &Value) -> Option<Self> {
         let status: ChannelLinkStatus = serde_json::from_value(value.clone()).ok()?;
-        LINK_STATES.contains(&status.state.as_str()).then_some(status)
+        LINK_STATES
+            .contains(&status.state.as_str())
+            .then_some(status)
     }
 
     pub fn to_value(&self) -> Value {
@@ -331,9 +341,7 @@ pub trait ChannelSetupVerifier: Send + Sync {
         _provider: ChannelProvider,
         _configuration: &ChannelSetupConfiguration,
     ) -> Result<(), ChannelSetupFailure> {
-        Err(ChannelSetupFailure::new(
-            SetupFailureReason::InvalidInput,
-        ))
+        Err(ChannelSetupFailure::new(SetupFailureReason::InvalidInput))
     }
 
     async fn unregister(

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use url::Url;
 
-use crate::model_error::{model_error_text, service_error};
+use crate::model_error::service_error;
 use crate::telegram::{TELEGRAM_UPDATE_TYPES, utf16_len};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -45,9 +45,7 @@ fn extract_bot_token(value: &str) -> String {
     let mut matches: Vec<String> = Vec::new();
     let mut index = 0usize;
     while index < chars.len() {
-        if chars[index].is_ascii_digit()
-            && (index == 0 || !bad_neighbor(chars[index - 1]))
-        {
+        if chars[index].is_ascii_digit() && (index == 0 || !bad_neighbor(chars[index - 1])) {
             let mut end = index;
             while end < chars.len() && chars[end].is_ascii_digit() {
                 end += 1;
@@ -97,7 +95,11 @@ fn base64url(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         out.push(ALPHABET[(b[0] >> 2) as usize] as char);
         out.push(ALPHABET[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
         if chunk.len() > 1 {
@@ -134,9 +136,7 @@ fn public_webhook(
     let hostname = url.host_str().unwrap_or("");
     let bad_suffix = ["localhost", "local", "internal", "test", "invalid"]
         .iter()
-        .any(|suffix| {
-            hostname == *suffix || hostname.ends_with(&format!(".{suffix}"))
-        });
+        .any(|suffix| hostname == *suffix || hostname.ends_with(&format!(".{suffix}")));
     if url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()
@@ -150,8 +150,7 @@ fn public_webhook(
     }
     let path_ok = match expected {
         Some(expected_href) => {
-            url.to_string() == expected_href
-                && valid_webhook_token_path(url.path(), provider)
+            url.to_string() == expected_href && valid_webhook_token_path(url.path(), provider)
         }
         None => url.path() == format!("/api/webhooks/{}", provider.as_str()),
     };
@@ -234,7 +233,10 @@ impl ChatSdkSetupVerifier {
         let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
         for _ in 0..4 {
             let Some(err) = current else { break };
-            if err.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_timeout()) {
+            if err
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|e| e.is_timeout())
+            {
                 return Some("timed out after 15 seconds".to_string());
             }
             current = err.source();
@@ -266,9 +268,7 @@ impl ChatSdkSetupVerifier {
                 .as_ref()
                 .map(|reason| format!(": {reason}"))
                 .unwrap_or_default();
-            verification_failed_details(format!(
-                "{service} could not be reached{suffix}."
-            ))
+            verification_failed_details(format!("{service} could not be reached{suffix}."))
         };
         let mut request = match method {
             "POST" => self.http.post(url),
@@ -338,7 +338,11 @@ fn status_text(code: u16, fallback: &str) -> String {
         .to_string()
 }
 
-fn strict_input(value: &Value, allowed: &[&str], required: &[&str]) -> Result<(), ChannelSetupFailure> {
+fn strict_input(
+    value: &Value,
+    allowed: &[&str],
+    required: &[&str],
+) -> Result<(), ChannelSetupFailure> {
     let map = value.as_object().ok_or_else(invalid_input)?;
     if map.keys().any(|key| !allowed.contains(&key.as_str()))
         || required.iter().any(|key| !map.contains_key(*key))
@@ -370,11 +374,7 @@ impl ChatSdkSetupVerifier {
         input: &Value,
     ) -> Result<ChannelSetupConfiguration, ChannelSetupFailure> {
         strict_input(input, &["botToken", "webhookUrl"], &["botToken"])?;
-        let token = parse_bot_token(
-            input
-                .get("botToken")
-                .ok_or_else(invalid_input)?,
-        )?;
+        let token = parse_bot_token(input.get("botToken").ok_or_else(invalid_input)?)?;
         let webhook_url = optional_url(input)?;
         let webhook_endpoint = self.endpoint(webhook_url.as_deref(), ChannelProvider::Telegram)?;
         let base = format!("https://api.telegram.org/bot{token}");
@@ -472,10 +472,7 @@ impl ChatSdkSetupVerifier {
             let mut environment = BTreeMap::new();
             environment.insert("WHATSAPP_ENABLED".to_string(), "true".to_string());
             environment.insert("WHATSAPP_MODE".to_string(), "linked".to_string());
-            environment.insert(
-                "WHATSAPP_POLICY_CONFIRMED".to_string(),
-                "true".to_string(),
-            );
+            environment.insert("WHATSAPP_POLICY_CONFIRMED".to_string(), "true".to_string());
             let mut summary = ChannelSetupSummary::new(ChannelProvider::Whatsapp, true);
             summary.mode = Some("linked".to_string());
             return Ok(ChannelSetupConfiguration {
@@ -515,9 +512,7 @@ impl ChatSdkSetupVerifier {
             return Err(invalid_input());
         }
         let app_secret = trimmed("appSecret")?;
-        if app_secret.len() != 32
-            || !app_secret.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
+        if app_secret.len() != 32 || !app_secret.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(invalid_input());
         }
         let phone_number_id = trimmed("phoneNumberId")?;
@@ -540,8 +535,8 @@ impl ChatSdkSetupVerifier {
         }
         let webhook_url = optional_url(input)?;
         let webhook_endpoint = self.endpoint(webhook_url.as_deref(), ChannelProvider::Whatsapp)?;
-        let mut mac = HmacSha256::new_from_slice(app_secret.as_bytes())
-            .expect("HMAC accepts any key length");
+        let mut mac =
+            HmacSha256::new_from_slice(app_secret.as_bytes()).expect("HMAC accepts any key length");
         mac.update(access_token.as_bytes());
         let proof = hex_lower(&mac.finalize().into_bytes());
         let url = format!(
@@ -644,9 +639,7 @@ impl ChatSdkSetupVerifier {
         if registered.get("ok") != Some(&Value::Bool(true))
             || registered.get("result") != Some(&Value::Bool(true))
         {
-            return Err(ChannelSetupFailure::new(
-                SetupFailureReason::WebhookFailed,
-            ));
+            return Err(ChannelSetupFailure::new(SetupFailureReason::WebhookFailed));
         }
         Ok(())
     }
@@ -688,11 +681,9 @@ impl ChannelSetupVerifier for ChatSdkSetupVerifier {
     ) -> Result<(), ChannelSetupFailure> {
         self.register_inner(provider, configuration)
             .await
-            .map_err(|error| {
-                ChannelSetupFailure {
-                    reason: SetupFailureReason::WebhookFailed,
-                    details: error.details,
-                }
+            .map_err(|error| ChannelSetupFailure {
+                reason: SetupFailureReason::WebhookFailed,
+                details: error.details,
             })
     }
 
@@ -720,13 +711,6 @@ impl ChannelSetupVerifier for ChatSdkSetupVerifier {
         .await?;
         Ok(())
     }
-}
-
-// Keep the redaction helper referenced for service-error paths
-// built on raw bodies (json() above routes through it).
-#[allow(dead_code)]
-fn redact_for_error(text: &str, secrets: &[&str]) -> String {
-    model_error_text(text, secrets)
 }
 
 #[cfg(test)]
@@ -769,10 +753,9 @@ mod tests {
                 "expected refusal: {bad}"
             );
         }
-        let expected = "https://hooks.example.com/api/webhooks/telegram/0123456789abcdef0123456789abcdef";
-        assert!(
-            public_webhook(expected, provider, Some(expected)).is_ok()
-        );
+        let expected =
+            "https://hooks.example.com/api/webhooks/telegram/0123456789abcdef0123456789abcdef";
+        assert!(public_webhook(expected, provider, Some(expected)).is_ok());
         assert!(public_webhook(expected, provider, None).is_err());
     }
 
@@ -836,33 +819,3 @@ mod tests {
             .unwrap();
     }
 }
-RSEOF
-python3 - <<'PYEOF'
-# get_me on TelegramClient
-p='crates/nod-providers/src/telegram.rs'
-s=open(p).read()
-anchor='''    pub async fn get_webhook_info(&self) -> Result<Value, TelegramError> {'''
-assert anchor in s
-s=s.replace(anchor, '''    pub async fn get_me(&self) -> Result<Value, TelegramError> {
-        self.call("getMe", json!({})).await
-    }
-
-'''+anchor,1)
-open(p,'w').write(s)
-
-# deps + lib registration
-p='crates/nod-providers/Cargo.toml'
-s=open(p).read()
-s=s.replace('pulldown-cmark = "0.13.6"\n','pulldown-cmark = "0.13.6"\ngetrandom.workspace = true\n',1)
-open(p,'w').write(s)
-
-p='crates/nod-providers/src/lib.rs'
-s=open(p).read()
-s=s.replace('pub mod llm;','pub mod llm;\npub mod model_error;\npub mod settings;',1)
-s=s.replace('pub use whatsapp::{WhatsAppClient, WhatsAppError};',
-'''pub use settings::ChatSdkSetupVerifier;
-pub use whatsapp::{WhatsAppClient, WhatsAppError};''',1)
-open(p,'w').write(s)
-print('wired')
-PYEOF
-cargo fmt --all && cargo test -p nod-providers settings:: model_error:: 2>&1 | tail -22; echo TESTDONE

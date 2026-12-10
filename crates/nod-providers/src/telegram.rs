@@ -1134,6 +1134,10 @@ impl TelegramClient {
         Ok(())
     }
 
+    pub async fn get_me(&self) -> Result<Value, TelegramError> {
+        self.call("getMe", json!({})).await
+    }
+
     pub async fn get_webhook_info(&self) -> Result<Value, TelegramError> {
         self.call("getWebhookInfo", json!({})).await
     }

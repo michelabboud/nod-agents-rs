@@ -12,7 +12,7 @@ pub mod key_store;
 
 pub use channel_settings::{
     ChannelLinkStatus, ChannelProvider, ChannelSetupConfiguration, ChannelSetupFailure,
-    ChannelSetupSummary, ChannelSetupVerifier, SetupFailureReason, LINK_STATES,
+    ChannelSetupSummary, ChannelSetupVerifier, LINK_STATES, SetupFailureReason,
     valid_telegram_secret, valid_telegram_user_id,
 };
 pub use decisions::{

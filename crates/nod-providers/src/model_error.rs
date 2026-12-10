@@ -15,8 +15,18 @@ pub fn encode_uri_component(value: &str) -> String {
     let mut out = String::new();
     for byte in value.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*'
-            | b'\'' | b'(' | b')' => out.push(byte as char),
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => out.push(byte as char),
             _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
@@ -52,12 +62,15 @@ pub fn model_error_text(value: &str, secrets: &[&str]) -> String {
     if variants.is_empty() {
         return value.to_string();
     }
-    variants.sort_by(|a, b| b.len().cmp(&a.len()));
+    variants.sort_by_key(|variant| std::cmp::Reverse(variant.len()));
     let mut result = String::new();
     let mut index = 0usize;
     while index < value.len() {
         let rest = &value[index..];
-        match variants.iter().find(|secret| rest.starts_with(secret.as_str())) {
+        match variants
+            .iter()
+            .find(|secret| rest.starts_with(secret.as_str()))
+        {
             Some(secret) => {
                 result.push_str("[redacted]");
                 index += secret.len();
@@ -129,7 +142,10 @@ pub fn service_error(
             }
         }
     }
-    let details: String = model_error_text(&reason, secrets).chars().take(2000).collect();
+    let details: String = model_error_text(&reason, secrets)
+        .chars()
+        .take(2000)
+        .collect();
     let message = if reason.is_empty() {
         format!("{service} failed (HTTP {status}).")
     } else {
@@ -159,10 +175,7 @@ mod tests {
             "token [redacted] leaked"
         );
         // Longest variant wins at each position.
-        assert_eq!(
-            model_error_text("xabcdy", &["abc", "abcd"]),
-            "x[redacted]y"
-        );
+        assert_eq!(model_error_text("xabcdy", &["abc", "abcd"]), "x[redacted]y");
         assert_eq!(model_error_text("nothing", &[]), "nothing");
         assert_eq!(model_error_text("nothing", &[""]), "nothing");
     }
@@ -180,23 +193,41 @@ mod tests {
             "Unauthorized",
             Some(&body),
             &["abc:def"],
-            &["message", "description", "type", "code", "error_code", "status", "param"],
+            &[
+                "message",
+                "description",
+                "type",
+                "code",
+                "error_code",
+                "status",
+                "param",
+            ],
         );
         assert_eq!(
             info.details,
-            "description: Unauthorized: token [redacted]"
+            "description: Unauthorized: token [redacted]; error_code: 401"
         );
         assert_eq!(
             info.message,
-            "Telegram getMe failed (HTTP 401): description: Unauthorized: token [redacted]"
+            "Telegram getMe failed (HTTP 401): description: Unauthorized: token [redacted]; error_code: 401"
         );
-        assert_eq!(info.reason.as_deref(), Some("Unauthorized: token [redacted]"));
+        assert_eq!(
+            info.reason.as_deref(),
+            Some("Unauthorized: token [redacted]")
+        );
         assert_eq!(info.status, Some(401));
     }
 
     #[test]
     fn service_error_falls_back_to_status_text() {
-        let info = service_error("WhatsApp Cloud API", 500, "Server Error", None, &[], &["message"]);
+        let info = service_error(
+            "WhatsApp Cloud API",
+            500,
+            "Server Error",
+            None,
+            &[],
+            &["message"],
+        );
         assert_eq!(
             info.message,
             "WhatsApp Cloud API failed (HTTP 500): Server Error"
@@ -220,5 +251,3 @@ mod tests {
         assert_eq!(info.reason.as_deref(), Some("quota hit"));
     }
 }
-RSEOF
-echo written

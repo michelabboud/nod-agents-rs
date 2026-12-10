@@ -8,9 +8,11 @@
 pub mod format;
 pub mod key_stores;
 pub mod llm;
+pub mod model_error;
 pub mod n8n;
 pub mod posthog;
 pub mod public_web;
+pub mod settings;
 pub mod telegram;
 pub mod whatsapp;
 
@@ -23,5 +25,6 @@ pub use public_web::{
     PreviewImage, PublicLinkPreview, SiteIcon, SystemResolver, fetch_pinned, is_public_address,
     is_public_ipv4_address, public_url, raster_image_type,
 };
+pub use settings::ChatSdkSetupVerifier;
 pub use telegram::{TelegramClient, TelegramError};
 pub use whatsapp::{WhatsAppClient, WhatsAppError};
