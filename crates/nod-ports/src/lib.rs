@@ -8,7 +8,10 @@
 
 pub mod channel_settings;
 pub mod decisions;
+pub mod integration_identity;
+pub mod integrations;
 pub mod key_store;
+pub mod proactivity;
 
 pub use channel_settings::{
     ChannelLinkStatus, ChannelProvider, ChannelSetupConfiguration, ChannelSetupFailure,
@@ -19,4 +22,10 @@ pub use decisions::{
     DecisionChoice, DecisionModel, DecisionQuestion, DecisionRequest, DecisionSelection, ForModel,
     ReviewModel,
 };
+pub use integration_identity::IntegrationIdentityCheckpoint;
+pub use integrations::*;
 pub use key_store::{CredentialKeyStore, KeyStoreError};
+pub use proactivity::{
+    ObservationBatch, ObservationCursorExpired, ObservationQuery, ObservationRecord,
+    ObservationSource,
+};
