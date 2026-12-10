@@ -1,16 +1,16 @@
 //! Agent runtime: turn loop, tools, prompt assembly.
 //!
-//! Phases 1–3 drive the original Pi harness through a sidecar behind the
-//! `Agent` port (see `docs/05-migration-plan.md`). The native harness on
-//! `genai` lands in Phase 4. What exists now is the turn-fence rule every
-//! later module must obey, ported from the upstream invariant: every
-//! write from a turn goes through `withTurnLock`, fenced by a turn lease
-//! and a monotonic `fence_token`, so a Stop or an expired lease refuses
-//! the write.
+//! Native agent runtime (Phase 4): turn loop, tools, prompt assembly
+//! and sessions over the `Agent` port. Every write from a turn goes
+//! through the fenced `TurnFence` rule every later module must obey,
+//! ported from the upstream invariant: every write from a turn goes
+//! through `withTurnLock`, fenced by a turn lease and a monotonic
+//! `fence_token`, so a Stop or an expired lease refuses the write.
 
 pub mod compaction;
 pub mod executor;
 pub mod guard;
+pub mod prompt;
 pub mod registry;
 pub mod session;
 pub mod tools;
@@ -37,6 +37,7 @@ pub use guard::{
     is_delimited_tool, is_invalid_tool_call_error, is_ordered_tool, is_repeated_tool_failure,
     is_time_annotated_tool, neutralise_untrusted,
 };
+pub use prompt::{CORE_SKILLS, SystemPromptOptions, guides_line, system_prompt, tool_guidelines};
 pub use registry::{RegisteredTurn, TurnRegistry};
 pub use session::{
     AUDIO_CUSTOM_TYPE, KEPT_TOOL_IMAGES, MAX_SESSION_BYTES, ProjectedMessage, REBASE_AT_BYTES,

@@ -703,6 +703,10 @@ pub enum ScreenState {
     Unavailable,
 }
 
+/// Live frame sink for [`Computer::view_stream`] (same shape as
+/// [`WorkspaceDataSink`]: invoked synchronously per frame).
+pub type BrowserViewSink = std::sync::Arc<dyn Fn(BrowserViewFrame) + Send + Sync>;
+
 /// Screen cache entry returned by `Computer::screen_status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -776,6 +780,25 @@ pub trait Computer: Send + Sync {
         thread_id: &str,
         signal: CancellationToken,
     ) -> BrowserResult<Vec<BrowserViewFrame>>;
+
+    /// Streaming live-view: each frame is pushed to `sink` as it
+    /// arrives (upstream `computer.view` async iterator). The
+    /// default impl drains the batch [`Self::view`] collection
+    /// into the sink, keeping existing implementations compiling;
+    /// the bridge client overrides it to forward frames live.
+    /// Returns when the view stream ends or `signal` cancels.
+    async fn view_stream(
+        &self,
+        thread_id: &str,
+        signal: CancellationToken,
+        sink: BrowserViewSink,
+    ) -> BrowserResult<()> {
+        let frames = self.view(thread_id, signal).await?;
+        for frame in frames {
+            sink(frame);
+        }
+        Ok(())
+    }
 
     /// Handoff typed-login capture. Optional upstream; the
     /// default captures nothing.

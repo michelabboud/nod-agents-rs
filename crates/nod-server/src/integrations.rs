@@ -5,21 +5,26 @@
 //! links, and the `/api/apps` HTTP routes.
 //!
 //! Scope deferrals (documented, no fake success):
-//! - Discovered connections (direct apps, MCP discovery
-//!   routes) are absent: no catalog/proposal service is
-//!   wired yet, so bundled direct apps do not appear in
-//!   list/catalog and `SEARCH_TOOLS` advertises no
-//!   `CONNECTED_*` pseudo-actions. The execution adapter
-//!   below (`discovered_execute`) is real: it resolves the
-//!   saved access path, asserts the account binding before
-//!   and after reading the vault grant, refreshes OAuth
-//!   tokens through the injected `DiscoveredOAuth` port
-//!   (deduped in-flight, versioned-CAS replace), and calls
-//!   the injected `DiscoveredTransport`.
-//! - `CONNECTED_CLI` execution fails explicitly `notRun`:
-//!   the turn-scoped CLI runner lands with the Phase 4
-//!   workspace (Slice 9). `LOCAL_FILES_*` likewise fails
-//!   explicitly: no local-files service exists in Rust yet.
+//! - Discovered execution and catalog are wired (Slices 3/6):
+//!   the execution adapter below (`discovered_execute`)
+//!   resolves the saved access path, asserts the account
+//!   binding before and after reading the vault grant,
+//!   refreshes OAuth tokens through the injected
+//!   `DiscoveredOAuth` port (deduped in-flight,
+//!   versioned-CAS replace), and calls the injected
+//!   `DiscoveredTransport`. Bundled direct-app icons are
+//!   deferred (no bundled icons yet).
+//! - `CONNECTED_CLI` execution dispatches through the
+//!   wired workspace runner (`with_connected_cli`): the
+//!   saved path's command/source run as their own Unix
+//!   user with the token mapped into the path's env names
+//!   (upstream `runCli`). Without a wired workspace or a
+//!   turn thread id it fails explicitly `notRun` 503.
+//!   Verify-on-propose (upstream `verifyCli`) is a seam:
+//!   proposing a CLI path validates shape only and never
+//!   probes the command.
+//!   `LOCAL_FILES_*` likewise fails explicitly: no
+//!   local-files service exists in Rust yet.
 //! - Agent-runtime execution surface (`execute`, `prepare`,
 //!   `assertOffered`, `executeApproved`) landed with Phase
 //!   4 Slice 3 over the Composio provider sessions.
@@ -35,7 +40,8 @@
 //!   provider runs with no browser (upstream's no-browser
 //!   error path).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -343,6 +349,13 @@ struct IntegrationsState {
     /// stop-release path (upstream `stop` signal). Set by
     /// `run_loop` / `spawn_loop` from their `LoopGate`.
     shutdown_flag: RwLock<Option<Arc<AtomicBool>>>,
+    /// Connected-CLI runner (upstream `options.runCli`,
+    /// wired from the workspace session in composition):
+    /// the workspace engine plus the host workspaces root
+    /// (`<data_root>/workspaces`). `None` until the
+    /// composition root wires it; `CONNECTED_CLI` then
+    /// fails explicitly `notRun` 503.
+    connected_cli: RwLock<Option<(Arc<dyn nod_ports::Workspace>, PathBuf)>>,
 }
 
 pub struct Integrations {
@@ -417,6 +430,7 @@ impl Integrations {
                 wake_port: RwLock::new(None),
                 paused_gate: RwLock::new(None),
                 shutdown_flag: RwLock::new(None),
+                connected_cli: RwLock::new(None),
             }),
             discovered_transport: None,
             discovered_oauth: None,
@@ -436,6 +450,30 @@ impl Integrations {
         self.discovered_transport = Some(transport);
         self.discovered_oauth = Some(oauth);
         self
+    }
+
+    /// Wire the connected-CLI runner (upstream
+    /// `options.runCli`): the workspace engine and the
+    /// host workspaces root the composition root built
+    /// (`<data_root>/workspaces`, same root the sandbox
+    /// tools open). Takes `&self` like `with_wake_port`
+    /// so an already-`Arc`ed service can be wired once
+    /// the workspace engine exists. Without it,
+    /// `CONNECTED_CLI` fails explicitly `notRun` 503.
+    pub fn with_connected_cli(&self, workspace: Arc<dyn nod_ports::Workspace>, root: PathBuf) {
+        *self
+            .state
+            .connected_cli
+            .write()
+            .expect("connected CLI lock") = Some((workspace, root));
+    }
+
+    fn connected_cli(&self) -> Option<(Arc<dyn nod_ports::Workspace>, PathBuf)> {
+        self.state
+            .connected_cli
+            .read()
+            .expect("connected CLI lock")
+            .clone()
     }
 
     pub fn provider_id(&self) -> &str {
@@ -3941,15 +3979,17 @@ impl Integrations {
     /// account identity and (when supplied) the account
     /// binding, and only then dispatch; every failure
     /// before that point is `notRun`. Discovered actions
-    /// delegate to `discovered_execute`; `LOCAL_FILES_*`
-    /// and `CONNECTED_CLI` fail explicitly as `notRun`
-    /// (no Rust service exists for either yet).
+    /// delegate to `discovered_execute` (with `thread_id`
+    /// for the `CONNECTED_CLI` workspace runner, upstream
+    /// `turn.threadId`); `LOCAL_FILES_*` fails explicitly
+    /// as `notRun` (no Rust service exists for it yet).
     pub async fn execute_approved(
         &self,
         action: &str,
         args: &Value,
         expected_binding: Option<&str>,
         cancel: Option<CancellationToken>,
+        thread_id: Option<Uuid>,
     ) -> ServiceResult<Value> {
         if is_local_files_action(action) {
             return Err(not_run_error(service_error(
@@ -3959,7 +3999,7 @@ impl Integrations {
         }
         if is_connected_action(action) {
             return self
-                .discovered_execute(action, args, expected_binding, cancel)
+                .discovered_execute(action, args, expected_binding, cancel, thread_id)
                 .await;
         }
         let observed = args
@@ -4060,6 +4100,7 @@ impl Integrations {
         expected_binding: Option<&str>,
         cancel: Option<CancellationToken>,
         work: &str,
+        thread_id: Option<Uuid>,
     ) -> ServiceResult<Value> {
         if let Some(token) = &cancel
             && token.is_cancelled()
@@ -4074,7 +4115,7 @@ impl Integrations {
         }
         self.service_wait(work, Some(action))?;
         let prepared = self.prepare(action, args).await?;
-        self.execute_approved(action, &prepared, expected_binding, cancel)
+        self.execute_approved(action, &prepared, expected_binding, cancel, thread_id)
             .await
     }
 
@@ -4756,9 +4797,11 @@ impl Integrations {
     /// `assertBinding` → transport dispatch with the token
     /// redacted from results and errors. Post-token
     /// transport failures wrap as 502 without `notRun`.
-    /// `CONNECTED_CLI` resolves and authenticates exactly
-    /// like upstream, then fails explicitly `notRun`: the
-    /// turn-scoped CLI runner is Slice 9 workspace work.
+    /// `CONNECTED_CLI` runs the saved command through the
+    /// wired workspace runner scoped to `thread_id`
+    /// (upstream `turn.threadId`); without a thread or a
+    /// wired workspace it fails explicitly `notRun` 503,
+    /// exactly like upstream's missing-turn/runner 503.
     /// Local-address paths fail `notRun` 503: Rust wires no
     /// per-origin local transport factory (upstream `via`).
     pub async fn discovered_execute(
@@ -4767,6 +4810,7 @@ impl Integrations {
         args: &Value,
         expected_binding: Option<&str>,
         cancel: Option<CancellationToken>,
+        thread_id: Option<Uuid>,
     ) -> ServiceResult<Value> {
         let Some(transport) = self.discovered_transport.clone() else {
             return Err(not_run_error(service_error(
@@ -4840,11 +4884,37 @@ impl Integrations {
                     }
                 }
             }
-            DiscoveredCall::Cli { .. } => {
-                return Err(not_run_error(service_error(
-                    503,
-                    "CLI connections are unavailable.",
-                )));
+            DiscoveredCall::Cli {
+                argv,
+                timeout_seconds,
+            } => {
+                // Upstream: missing turn or runner → 503
+                // before anything runs (the token is already
+                // read and binding-asserted above, as upstream).
+                let unavailable =
+                    || not_run_error(service_error(503, "CLI connections are unavailable."));
+                let (Some(thread_id), Some((workspace, root))) = (thread_id, self.connected_cli())
+                else {
+                    return Err(unavailable());
+                };
+                let cli = connected_cli_from_path(&path)?;
+                let environment = connected_cli_environment(&path, &token)?;
+                let mut secret_variants = variants.clone();
+                for value in environment.values() {
+                    secret_variants.extend(credential_variants(value));
+                }
+                run_connected_cli_dispatch(
+                    workspace.as_ref(),
+                    &root,
+                    &thread_id.to_string(),
+                    &cli,
+                    argv,
+                    &environment,
+                    timeout_seconds.and_then(|seconds| u64::try_from(seconds).ok()),
+                    cancel.clone().unwrap_or_default(),
+                    &secret_variants,
+                )
+                .await?
             }
             DiscoveredCall::Mcp { tool, input } => {
                 let endpoint = path
@@ -4894,15 +4964,146 @@ enum DiscoveredCall {
         url: String,
     },
     Cli {
-        #[allow(dead_code)]
         argv: Vec<String>,
-        #[allow(dead_code)]
         timeout_seconds: Option<i64>,
     },
     Mcp {
         tool: String,
         input: JsonMap<String, Value>,
     },
+}
+
+/// The saved CLI path as the workspace runner sees it
+/// (upstream `{id, command, source}`). `selected` already
+/// required `source` + `env` to be present; a malformed
+/// saved shape fails 409 plain, like that check.
+fn connected_cli_from_path(path: &Value) -> ServiceResult<nod_ports::ConnectedCli> {
+    let invalid = || {
+        service_error(
+            409,
+            "Propose this CLI again with its install source and connectionId.",
+        )
+    };
+    let id = path
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(invalid)?
+        .to_string();
+    let command = path
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|command| !command.is_empty())
+        .ok_or_else(invalid)?
+        .to_string();
+    let source: nod_ports::CliSource = path
+        .get("source")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .ok_or_else(invalid)?;
+    Ok(nod_ports::ConnectedCli {
+        id,
+        command,
+        source,
+    })
+}
+
+/// Upstream environment build (`discovered-connections.ts`
+/// execute): one env name → `{[name]: token}` verbatim;
+/// several names → the token parsed as a JSON string
+/// record. No env names → empty environment.
+fn connected_cli_environment(path: &Value, token: &str) -> ServiceResult<BTreeMap<String, String>> {
+    let invalid = || service_error(400, "The CLI credential is invalid.");
+    let names: Vec<String> = match path.get("env") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(invalid)
+            })
+            .collect::<ServiceResult<Vec<String>>>()?,
+        Some(_) => return Err(invalid()),
+    };
+    match names.len() {
+        0 => Ok(BTreeMap::new()),
+        1 => Ok(BTreeMap::from([(names[0].clone(), token.to_string())])),
+        _ => {
+            let record: serde_json::Map<String, Value> =
+                serde_json::from_str(token).map_err(|_| invalid())?;
+            let mut environment = BTreeMap::new();
+            for name in &names {
+                let value = record
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid)?;
+                environment.insert(name.clone(), value.to_string());
+            }
+            Ok(environment)
+        }
+    }
+}
+
+/// One `CONNECTED_CLI` dispatch over the workspace runner
+/// (upstream `runCli` + composition's session open):
+/// opens `<root>/<thread_id>`, runs the saved command,
+/// strips stdout/stderr, and redacts every credential
+/// variant from the output. `Unavailable` workspace
+/// failures (no runner on the session) map to the same
+/// `notRun` 503 as a missing runner; other failures wrap
+/// as 502 redacted, mirroring the HTTP/MCP arms.
+#[allow(clippy::too_many_arguments)]
+async fn run_connected_cli_dispatch(
+    workspace: &dyn nod_ports::Workspace,
+    root: &std::path::Path,
+    thread_id: &str,
+    cli: &nod_ports::ConnectedCli,
+    argv: &[String],
+    environment: &BTreeMap<String, String>,
+    timeout_seconds: Option<u64>,
+    cancel: CancellationToken,
+    secret_variants: &[String],
+) -> ServiceResult<Value> {
+    let unavailable = || not_run_error(service_error(503, "CLI connections are unavailable."));
+    let failed = |error: &nod_ports::WorkspaceError| {
+        let detail = error
+            .detail
+            .clone()
+            .unwrap_or_else(|| error.code.as_str().to_string());
+        service_error(
+            502,
+            &format!(
+                "The connected CLI command failed: {}",
+                redact_text_secret(&detail, secret_variants)
+            ),
+        )
+    };
+    let session = workspace
+        .open(thread_id, &root.join(thread_id), cancel.clone())
+        .await
+        .map_err(|error| {
+            if error.code == nod_ports::WorkspaceErrorCode::Unavailable {
+                unavailable()
+            } else {
+                failed(&error)
+            }
+        })?;
+    let result = session
+        .run_connected_cli(cli, argv, environment, timeout_seconds, cancel)
+        .await
+        .map_err(|error| {
+            if error.code == nod_ports::WorkspaceErrorCode::Unavailable {
+                unavailable()
+            } else {
+                failed(&error)
+            }
+        })?;
+    Ok(json!({
+        "exitCode": result.exit_code,
+        "output": redact_text_secret(&result.output, secret_variants),
+    }))
 }
 
 fn parse_cli_argv(value: Option<&Value>) -> ServiceResult<Vec<String>> {
@@ -5201,13 +5402,13 @@ impl crate::approvals::ActionExecutor for IntegrationsActionExecutor {
         if action == "SEARCH_TOOLS" {
             return self
                 .integrations
-                .execute(action, args, None, None, "action")
+                .execute(action, args, None, None, "action", Some(context.thread_id))
                 .await
                 .map_err(map_exec_failure);
         }
         if action.starts_with("mcp__") {
             return Err(ExecFailure::NotRun(format!(
-                "MCP tool expansion ({action}) lands with the model-facing tools. The action did not run."
+                "MCP tool expansion ({action}) is not dispatched through approvals. The action did not run."
             )));
         }
         if let Err(error) = self.integrations.service_wait("action", Some(action)) {
@@ -5245,7 +5446,13 @@ impl crate::approvals::ActionExecutor for IntegrationsActionExecutor {
             };
         }
         self.integrations
-            .execute_approved(action, &prepared, expected.as_deref(), None)
+            .execute_approved(
+                action,
+                &prepared,
+                expected.as_deref(),
+                None,
+                Some(context.thread_id),
+            )
             .await
             .map_err(map_exec_failure)
     }
@@ -6404,6 +6611,236 @@ mod execution_surface_tests {
         assert!(parse_cli_argv(Some(&json!(["a\0b"]))).is_err());
         assert!(parse_cli_argv(None).is_err());
         assert!(parse_cli_argv(Some(&json!("run"))).is_err());
+    }
+
+    #[test]
+    fn connected_cli_environment_single_multi_and_missing() {
+        let single = json!({ "env": ["TOKEN"] });
+        let env = connected_cli_environment(&single, "abc").expect("single");
+        assert_eq!(
+            env,
+            BTreeMap::from([("TOKEN".to_string(), "abc".to_string())])
+        );
+
+        let multi = json!({ "env": ["A", "B"] });
+        let env = connected_cli_environment(&multi, "{\"A\":\"1\",\"B\":\"2\"}").expect("multi");
+        assert_eq!(
+            env,
+            BTreeMap::from([
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "2".to_string()),
+            ])
+        );
+        // A named env missing from the token record refuses.
+        let missing = connected_cli_environment(&multi, "{\"A\":\"1\"}").expect_err("missing");
+        assert_eq!(missing.status_code, 400);
+        // No env names -> empty environment; malformed token -> 400.
+        assert!(
+            connected_cli_environment(&json!({ "env": [] }), "abc")
+                .expect("empty")
+                .is_empty()
+        );
+        assert!(connected_cli_environment(&multi, "not json").is_err());
+    }
+
+    #[test]
+    fn connected_cli_from_path_parses_saved_shape() {
+        let path = json!({
+            "id": "path-1",
+            "command": "gh",
+            "source": { "npm": "@scope/gh" },
+            "env": ["GH_TOKEN"],
+        });
+        let cli = connected_cli_from_path(&path).expect("cli");
+        assert_eq!(cli.id, "path-1");
+        assert_eq!(cli.command, "gh");
+        assert_eq!(
+            cli.source,
+            nod_ports::CliSource::Npm {
+                npm: "@scope/gh".into()
+            }
+        );
+        assert!(connected_cli_from_path(&json!({ "id": "p" })).is_err());
+    }
+
+    type CapturedCli = (Vec<String>, BTreeMap<String, String>, Option<u64>);
+
+    struct FakeCliSession {
+        captured: Arc<std::sync::Mutex<Option<CapturedCli>>>,
+        unavailable: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl nod_ports::WorkspaceSession for FakeCliSession {
+        fn path(&self) -> &str {
+            "/workspace/thread-1"
+        }
+        fn instructions(&self) -> &str {
+            ""
+        }
+        fn available(&self) -> bool {
+            true
+        }
+        async fn exec(
+            &self,
+            _script: &str,
+            _options: &nod_ports::WorkspaceExecOptions,
+            _signal: CancellationToken,
+        ) -> nod_ports::WorkspaceResult<nod_ports::WorkspaceExecResult> {
+            Err(nod_ports::WorkspaceError::unavailable("no exec in fake"))
+        }
+        async fn run_connected_cli(
+            &self,
+            _cli: &nod_ports::ConnectedCli,
+            args: &[String],
+            environment: &BTreeMap<String, String>,
+            timeout_seconds: Option<u64>,
+            _signal: CancellationToken,
+        ) -> nod_ports::WorkspaceResult<nod_ports::ConnectedCliResult> {
+            if self.unavailable {
+                return Err(nod_ports::WorkspaceError::unavailable(
+                    "connected CLIs are not available in this workspace",
+                ));
+            }
+            *self.captured.lock().expect("capture") =
+                Some((args.to_vec(), environment.clone(), timeout_seconds));
+            Ok(nod_ports::ConnectedCliResult {
+                exit_code: 7,
+                output: "ran with SECRET and tok123".to_string(),
+                stdout: Some("SECRET".to_string()),
+                stderr: Some("err".to_string()),
+            })
+        }
+    }
+
+    struct FakeCliWorkspace {
+        session: Arc<FakeCliSession>,
+        opened: Arc<std::sync::Mutex<Option<(String, PathBuf)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl nod_ports::Workspace for FakeCliWorkspace {
+        fn connected_cli_available(&self) -> bool {
+            true
+        }
+        fn available(&self) -> bool {
+            true
+        }
+        async fn open(
+            &self,
+            thread_id: &str,
+            workspace_path: &std::path::Path,
+            _signal: CancellationToken,
+        ) -> nod_ports::WorkspaceResult<Arc<dyn nod_ports::WorkspaceSession>> {
+            *self.opened.lock().expect("opened") =
+                Some((thread_id.to_string(), workspace_path.to_path_buf()));
+            Ok(self.session.clone())
+        }
+        async fn read_artifact(
+            &self,
+            _thread_id: &str,
+            _path: &str,
+            _max_bytes: usize,
+            _purpose: Option<nod_ports::ArtifactPurpose>,
+            _signal: CancellationToken,
+        ) -> nod_ports::WorkspaceResult<Vec<u8>> {
+            Err(nod_ports::WorkspaceError::unavailable(
+                "no artifacts in fake",
+            ))
+        }
+        async fn write_artifact(
+            &self,
+            _thread_id: &str,
+            _path: &str,
+            _bytes: &[u8],
+            _signal: CancellationToken,
+        ) -> nod_ports::WorkspaceResult<()> {
+            Err(nod_ports::WorkspaceError::unavailable(
+                "no artifacts in fake",
+            ))
+        }
+        async fn dispose(&self, _signal: CancellationToken) -> nod_ports::WorkspaceResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn connected_cli_dispatch_forwards_redacts_and_strips_streams() {
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let opened = Arc::new(std::sync::Mutex::new(None));
+        let workspace = FakeCliWorkspace {
+            session: Arc::new(FakeCliSession {
+                captured: captured.clone(),
+                unavailable: false,
+            }),
+            opened: opened.clone(),
+        };
+        let cli = nod_ports::ConnectedCli {
+            id: "path-1".to_string(),
+            command: "gh".to_string(),
+            source: nod_ports::CliSource::Npm {
+                npm: "@scope/gh".into(),
+            },
+        };
+        let environment = BTreeMap::from([("GH_TOKEN".to_string(), "tok123".to_string())]);
+        let mut variants = credential_variants("tok123");
+        variants.extend(credential_variants("SECRET"));
+        let value = run_connected_cli_dispatch(
+            &workspace,
+            std::path::Path::new("/data/workspaces"),
+            "thread-1",
+            &cli,
+            &["repo".to_string(), "list".to_string()],
+            &environment,
+            Some(45),
+            CancellationToken::new(),
+            &variants,
+        )
+        .await
+        .expect("dispatch");
+        assert_eq!(value["exitCode"], json!(7));
+        assert_eq!(value["output"], json!("ran with [redacted] and [redacted]"));
+        assert!(value.get("stdout").is_none() && value.get("stderr").is_none());
+        let (thread, path) = opened.lock().expect("opened").clone().expect("open");
+        assert_eq!(thread, "thread-1");
+        assert_eq!(path, PathBuf::from("/data/workspaces/thread-1"));
+        let (argv, env, timeout) = captured.lock().expect("capture").clone().expect("run");
+        assert_eq!(argv, vec!["repo".to_string(), "list".to_string()]);
+        assert_eq!(env, environment);
+        assert_eq!(timeout, Some(45));
+    }
+
+    #[tokio::test]
+    async fn connected_cli_dispatch_unavailable_is_not_run_503() {
+        let workspace = FakeCliWorkspace {
+            session: Arc::new(FakeCliSession {
+                captured: Arc::new(std::sync::Mutex::new(None)),
+                unavailable: true,
+            }),
+            opened: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let cli = nod_ports::ConnectedCli {
+            id: "path-1".to_string(),
+            command: "gh".to_string(),
+            source: nod_ports::CliSource::Npm {
+                npm: "@scope/gh".into(),
+            },
+        };
+        let error = run_connected_cli_dispatch(
+            &workspace,
+            std::path::Path::new("/data/workspaces"),
+            "thread-1",
+            &cli,
+            &["repo".to_string()],
+            &BTreeMap::new(),
+            None,
+            CancellationToken::new(),
+            &credential_variants("tok123"),
+        )
+        .await
+        .expect_err("unavailable must fail");
+        assert_eq!(error.status_code, 503);
+        assert!(error.not_run, "unavailable CLI is notRun: {error:?}");
     }
 
     struct StubProvider;

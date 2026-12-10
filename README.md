@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.28.0): core PostgreSQL schema, local access (file
+(checkpoint/1.29.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -183,10 +183,10 @@ that fail closed `NotRun` on any mismatch; with no engine
 configured (`NOD_BROWSER_CONTAINER` unset or unavailable) browser
 tools and replays fail closed without touching a page. Recorded
 seams: the SSRF loopback proxy stays container-side next to
-Chromium (the host URL gate is enforced client-side), and handoff
-streaming endpoints, the payments browser adapter, `browser_run`
-snippets, and container assets are deferred to follow-up Slice 8
-parts. Phase 4 Slice 9 lands the workspace sandbox core: the
+Chromium (the host URL gate is enforced client-side), and
+`browser_run` snippets and container assets are deferred
+(handoff streaming endpoints and the payments browser adapter
+landed in Slice 10). Phase 4 Slice 9 lands the workspace sandbox core: the
 `Workspace` port over a `docker exec` subprocess client (no
 Bollard; the transport decision is recorded in the workspace
 transport module) driving the in-container Python supervisor
@@ -203,19 +203,77 @@ any exec), and the pure-validation `NOD_vault_allow` handler
 is always wired; with no workspace container configured
 (`NOD_WORKSPACE_CONTAINER` unset or unavailable) sandbox
 execution fails closed without blocking server startup.
-Recorded seams: the sandbox tool decorator
-(`WorkspaceToolRegistry`) is implemented and unit-tested but
-not yet composed into the live thread registry, so until that
-follow-up lands model sandbox calls reach the server registry
-and fail closed unavailable while confirmed workspace-command
-replays already run through approvals; and this verification
-ran against fake transports and fake workspaces only — no
-real Docker workspace container was exercised, so a
-live-container smoke run remains outstanding. Remaining work: Phase 3e-3g provider
+Phase 4 is complete with Slice 10 (checkpoint/1.29.0): Pi sidecar
+removal and the eval gate. Slices 1–10 delivered the native runtime
+end to end — turn execution core over the `Agent` port with fenced
+settle (Slice 1), a real transactional `TaskRuntime` and intake parity
+(Slice 2), the confirm-to-execute-once approvals chain over
+integrations and discovered connections (Slice 3), the model-facing
+tool loop with admission gate, turn guard, tool-search and codemode
+exposure (Slice 4), native sessions in `private_objects` with
+compaction, checkpoint repair and cross-model fallback (Slice 5),
+live deferred loops — triage heartbeat, wake checks, proactivity
+chain and the channel apply hook (Slice 6), live Telegram and
+WhatsApp Cloud channel transports with audio messages (Slice 7), the
+Rust `Computer` browser bridge over `docker exec` to the
+container-side `agent-browser` worker (Slice 8), and the `Workspace`
+sandbox over `docker exec` with the behaviourally ported Python
+supervisor and no Bollard (Slice 9). No Pi sidecar runtime exists in
+`crates/` to remove: there are no `SessionManager`,
+`@mariozechner`, `.pi/`, `pi-coding-agent` or host node/pi process
+spawns, and no JS/Pi crate dependencies — the agent path is the
+native `ChatClientAgent` over the `reqwest` `ChatClient`. WhatsApp-
+linked and local-speech sidecars are unaffected, as planned.
+[EVAL LINE — integrator fills from the recorded report before applying:
+manual live-model eval subset run on <date>, scenarios <list/link>,
+result <pass/fail per scenario>, recorded at <link>; trust corpus
+<result>. Until this line is recorded, Phase 4 exit is not claimed
+met on eval evidence.]
+
+Recorded seams carried forward from Phase 4:
+
+- No token streaming: provider is explicitly non-streaming
+  (`crates/nod-providers/src/agent.rs:1`, `llm.rs:882` "streaming stays
+  out"); settle publishes `refresh()` only (plan §3.2 kept). The SSE
+  `delta` variant exists (`crates/nod-server/src/events.rs:15,27`) but
+  nothing emits token deltas.
+- Runtime-owned model tools (`delegate`, `task`, `memory`,
+  `skills`, `flights`, `send_message`, …) are bound into the
+  model-facing definitions but the production registry answers
+  `ToolDispatch::unavailable` for them, so in production these
+  tools fail closed model-visible (`ask_user` is wired and pauses
+  as a question). There is no production caller with
+  `delegate_child=true`.
+- `web_search` fail-closed until plan §5 pin 2 is resolved;
+  `fetch_content` is public-fetch grade only.
+- Personal slot: only `NOD_workspace_command` actually executes; every
+  other `NOD_*` management action still fails closed `NotRun` "until
+  the personal service slice wires `manage`".
+- The compaction trigger predicate is inferred from the upstream test
+  oracle, not the Pi-internal source — stated openly in
+  `compaction.rs:1-12` ("the Pi-internal rule inferred from the upstream
+  test oracle … pinned by test"). Plan §5 pin 1 remains only partially
+  discharged.
+- `on_task_done` stays unset (`tasks.rs:2045`) — recorded decision.
+  Wake-checked tasks therefore get no done-callback follow-up.
+- Linked WhatsApp (Baileys) has no process in this build —
+  `LinkedWhatsAppTransport::sidecar_placeholder` fails closed.
+- SSRF loopback proxy stays container-side; no Rust proxy surface exists.
+  The browser-handoff streaming endpoints exist, but
+  `POST /api/browser-handoff/save-login` answers 404 `Vault is
+  unavailable.` — the typed-login capture that feeds it has no
+  vault-save port yet, so `/done` resumes without a `savableLogin`
+  offer.
+- Browser/workspace slots are `None` (fail-closed `NotRun`/unavailable)
+  when `NOD_BROWSER_CONTAINER` / `NOD_WORKSPACE_CONTAINER` are unset.
+  Correct-by-default, but live execution needs the
+  containers configured; nothing in-repo proves that deployment.
+
+Remaining work: Phase 3e-3g provider
 edges (discovered/direct apps service),
-the remaining Phase 4 native runtime slices,
 Phase 5 web serving and desktop,
-and Phase 6 evals plus self-host release. The plan is in
+and Phase 6 evals plus self-host release. The recorded seams above
+carry forward into those phases. The plan is in
 [docs/05-migration-plan.md](docs/05-migration-plan.md).
 
 ```sh

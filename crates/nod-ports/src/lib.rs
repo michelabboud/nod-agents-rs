@@ -32,7 +32,7 @@ pub use computer::{
     BROWSER_FILE_BYTES, BROWSER_IMAGE_BYTES, BROWSER_REQUEST_BYTES, BROWSER_RESPONSE_BYTES,
     BrowserAction, BrowserActionKind, BrowserControl, BrowserDownloadInput, BrowserError,
     BrowserErrorCode, BrowserObservation, BrowserPage, BrowserPoint, BrowserResult,
-    BrowserUploadInput, BrowserViewFrame, CLI_INSTALL_TIMEOUT_MS,
+    BrowserUploadInput, BrowserViewFrame, BrowserViewSink, CLI_INSTALL_TIMEOUT_MS,
     CONNECTED_CLI_DEFAULT_TIMEOUT_SECONDS, CardDestinations, CardDetails, CardEntry,
     CardExpiryField, CardFields, CliSource, Computer, ConnectedCli, ConnectedCliResult,
     CredentialInput, CredentialKind, CredentialSelector, CredentialSubmission, DownloadedFile,

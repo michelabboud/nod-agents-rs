@@ -26,7 +26,7 @@ use crate::cron;
 use crate::events::EventBus;
 use crate::jobs::{self, Job, JobFailure, JobHandler, SendOptions};
 use crate::tasks::{EnqueueOptions, TaskRuntime};
-use crate::thread::AGENT_UNAVAILABLE_TEXT;
+use crate::thread::MODEL_UNCONFIGURED_TEXT;
 use crate::trust;
 
 #[derive(Debug, Clone)]
@@ -90,7 +90,7 @@ impl ServiceError {
     pub fn unavailable_runtime() -> Self {
         Self {
             status: 409,
-            message: AGENT_UNAVAILABLE_TEXT.into(),
+            message: MODEL_UNCONFIGURED_TEXT.into(),
             code: Some("runtime_unavailable".into()),
             not_run: false,
             extra: None,

@@ -16,10 +16,10 @@
 //! this core validates the name, reuses the one container for
 //! every command, gates on an optional daemon-`ready` hook, and
 //! fails closed (`Unavailable`, nothing spawned) when no container
-//! is configured. `Dockerfile.workspace` / compose parity assets
-//! and server composition wiring (`WORKSPACE_CONTAINER`,
-//! `AppState`, approvals, sandbox tool binding) are later Slice 9
-//! parts, not this core.
+//! is configured. Composition wiring landed in Slice 9 Part B
+//! (approvals; sandbox *tool* composition is threaded through
+//! the server tool registry); `Dockerfile.workspace` / compose
+//! parity assets remain operator-owned, not this core.
 //!
 //! `LOCAL_FILES_*` (owner computer) is deliberately not executed
 //! here: plan Slice 9 keeps it behind the `localFiles` seams in

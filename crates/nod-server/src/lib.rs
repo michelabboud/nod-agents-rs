@@ -12,6 +12,7 @@ pub mod account;
 pub mod analytics;
 pub mod approvals;
 pub mod artifacts;
+pub mod browser_handoff;
 pub mod channel_settings;
 pub mod channel_transports;
 pub mod channels;
@@ -120,6 +121,10 @@ pub struct AppState {
     /// it to abort in-process executors, not only DB-cancel their
     /// turns. The worker/sweep loops capture the same `Arc` directly.
     pub turn_registry: Option<Arc<nod_runtime::registry::TurnRegistry>>,
+    /// Pending browser-handoff frame acks keyed by client view id
+    /// (upstream `browserFrameAcks`): the stream endpoint registers
+    /// each frame it writes and pauses until `frame-ack` signals.
+    pub browser_frame_acks: browser_handoff::FrameAcks,
 }
 
 impl AppState {
@@ -156,6 +161,7 @@ impl AppState {
             channel_settings: None,
             integrations: None,
             turn_registry: None,
+            browser_frame_acks: Default::default(),
         }
     }
 
@@ -833,6 +839,7 @@ pub fn router(state: AppState) -> Router {
         .merge(schedule_ideas::routes())
         .merge(models::routes())
         .merge(payments::routes())
+        .merge(browser_handoff::routes())
         .merge(memory::routes())
         .merge(learned_skills::routes())
         .merge(feedback::routes())

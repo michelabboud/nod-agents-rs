@@ -119,7 +119,7 @@ pub trait TaskRuntime: Send + Sync {
     }
 }
 
-/// Phase 4 placeholder: every runtime action fails closed.
+/// Test-only fail-closed runtime: every runtime action fails closed.
 pub struct UnavailableTaskRuntime;
 
 #[async_trait]

@@ -402,7 +402,7 @@ async fn unconfigured_agent_fails_closed_with_placeholder() {
     assert_eq!(status_of(&pool, claimed.id).await, "failed");
     assert_eq!(
         assistant_texts(&pool, &owner, claimed.id).await,
-        vec![thread::AGENT_UNAVAILABLE_TEXT.to_string()]
+        vec![thread::MODEL_UNCONFIGURED_TEXT.to_string()]
     );
 }
 
@@ -2325,7 +2325,7 @@ async fn discovered_binding_mismatch_is_not_run_409() {
         "path": "users",
     });
     let error = integrations
-        .discovered_execute("CONNECTED_HTTP", &args, Some("stale-binding"), None)
+        .discovered_execute("CONNECTED_HTTP", &args, Some("stale-binding"), None, None)
         .await
         .expect_err("binding mismatch must fail");
     assert_eq!(error.status_code, 409);
@@ -2346,7 +2346,7 @@ async fn discovered_binding_mismatch_is_not_run_409() {
         .expect("current binding")
         .expect("binding present");
     let after = integrations
-        .discovered_execute("CONNECTED_HTTP", &args, Some(current.as_str()), None)
+        .discovered_execute("CONNECTED_HTTP", &args, Some(current.as_str()), None, None)
         .await
         .expect_err("vault unwired must fail closed");
     assert!(after.not_run, "pre-dispatch failure is notRun: {after:?}");
@@ -2422,8 +2422,12 @@ fn built_registry(
             mcp_targets: HashMap::new(),
             memory: None,
             learned_skills: None,
+            computer: None,
+            payments: None,
         }),
         defs: vec![apps, web_search],
+        memory: None,
+        learned_skills: None,
     }
 }
 
@@ -4060,7 +4064,7 @@ async fn discovered_reconnect_required_persists_and_blocks_binding() {
         "path": "users",
     });
     let error = integrations
-        .discovered_execute("CONNECTED_HTTP", &args, Some(current.as_str()), None)
+        .discovered_execute("CONNECTED_HTTP", &args, Some(current.as_str()), None, None)
         .await
         .expect_err("vault unwired must fail closed");
     assert!(error.not_run, "pre-dispatch failure is notRun: {error:?}");

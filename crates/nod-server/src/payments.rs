@@ -10,8 +10,9 @@
 //! one-shot vault-use row — payments never create approval rows.
 //!
 //! The browser page/fill/present/resume halves are injected ports;
-//! production wiring uses unavailable implementations until the
-//! Phase 4 browser/runtime ports land.
+//! production wiring uses the adapters at the bottom of this
+//! module over the Slice 8 `Computer` port and
+//! `resume_turn_on_conn` (upstream `composition.ts` wiring).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -28,6 +29,9 @@ use axum::{
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
+
+use nod_ports::computer::{CardDetails, CardEntry, CardFields, Computer};
+use tokio_util::sync::CancellationToken;
 
 use crate::vault::{self, CheckedKeyStore, PaymentCardInfo};
 use crate::vault_use::{
@@ -547,7 +551,7 @@ pub fn browser_error_message(code: &str) -> Option<&'static str> {
             "The browser wait needs exactly one condition: text, url, or load. Use waitMs to set the timeout for that condition."
         }
         "browser_card_paused" => {
-            "A private entry document is still open. Reload it before Pi reads or controls it. Check the result before another attempt."
+            "A private entry document is still open. Reload it before Nod reads or controls it. Check the result before another attempt."
         }
         "browser_script_paused" => {
             "Nod filled a private value on this page, so page scripts are paused here. Use snapshot or screenshot, or reload or move on before running a script."
@@ -1576,61 +1580,225 @@ pub fn routes() -> Router<AppState> {
 }
 
 // ---------------------------------------------------------------------------
-// Unavailable production ports (replaced by Phase 4 browser/runtime)
+// Production ports (upstream `composition.ts` wiring over the
+// Slice 8 `Computer` port): page read `currentPage`, destinations
+// `cardDestinations`, capture `checkoutImage`, fill `fillCard`,
+// resume `resumeAfterPayment` = `resumeTurn(turnId,
+// "credentials:{id}", prompt, true)`. With no browser engine
+// configured the browser adapter stays fail-closed with the old
+// unavailable message and nothing touches a page.
 // ---------------------------------------------------------------------------
 
-pub struct UnavailableBrowser;
+fn payment_card_fields(fields: &Value) -> Result<CardFields, String> {
+    serde_json::from_value(fields.clone()).map_err(|_| "Invalid payment request.".to_string())
+}
 
-#[async_trait]
-impl PaymentBrowser for UnavailableBrowser {
-    async fn page_origin(&self, _thread_id: &str) -> Result<String, String> {
-        Err("Payments are unavailable.".to_string())
+fn payment_card_entry(fill: &CardFill) -> Result<CardEntry, FillFailure> {
+    let fields: CardFields = serde_json::from_value(fill.fields.clone())
+        .map_err(|_| FillFailure { browser_code: None })?;
+    let destinations = serde_json::from_value(fill.destinations.clone())
+        .map_err(|_| FillFailure { browser_code: None })?;
+    Ok(CardEntry {
+        thread_id: fill.thread_id.clone(),
+        fields,
+        document: fill.document.clone(),
+        destinations,
+        submit_selector: fill.submit_selector.clone(),
+        card: CardDetails {
+            card_number: fill.card_number.clone(),
+            expiry_month: u32::try_from(fill.expiry_month).unwrap_or(0),
+            expiry_year: u32::try_from(fill.expiry_year).unwrap_or(0),
+            cardholder: fill.cardholder.clone(),
+            security_code: Some(fill.security_code.clone()),
+        },
+    })
+}
+
+pub struct ComputerPaymentBrowser {
+    computer: Option<Arc<dyn Computer>>,
+}
+
+impl ComputerPaymentBrowser {
+    pub fn new(computer: Option<Arc<dyn Computer>>) -> Self {
+        Self { computer }
     }
-    async fn destinations(
-        &self,
-        _thread_id: &str,
-        _fields: &Value,
-    ) -> Result<(String, Value), String> {
-        Err("Payments are unavailable.".to_string())
-    }
-    async fn capture(&self, _thread_id: &str) -> Result<Vec<u8>, String> {
-        Err("Payments are unavailable.".to_string())
-    }
-    async fn fill(
-        &self,
-        _fill: &CardFill,
-        _cancelled: &(dyn Fn() -> bool + Send + Sync),
-    ) -> Result<(), FillFailure> {
-        Err(FillFailure { browser_code: None })
+
+    fn engine(&self) -> Result<&Arc<dyn Computer>, String> {
+        self.computer
+            .as_ref()
+            .ok_or_else(|| "Payments are unavailable.".to_string())
     }
 }
 
-pub struct UnavailablePresenter;
+#[async_trait]
+impl PaymentBrowser for ComputerPaymentBrowser {
+    async fn page_origin(&self, thread_id: &str) -> Result<String, String> {
+        let page = self
+            .engine()?
+            .current_page(thread_id, None, CancellationToken::new())
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(page.origin)
+    }
+
+    async fn destinations(
+        &self,
+        thread_id: &str,
+        fields: &Value,
+    ) -> Result<(String, Value), String> {
+        let fields = payment_card_fields(fields)?;
+        let resolved = self
+            .engine()?
+            .card_destinations(thread_id, &fields, CancellationToken::new())
+            .await
+            .map_err(|error| error.to_string())?;
+        let destinations =
+            serde_json::to_value(&resolved.destinations).map_err(|error| error.to_string())?;
+        Ok((resolved.document, destinations))
+    }
+
+    async fn capture(&self, thread_id: &str) -> Result<Vec<u8>, String> {
+        self.engine()?
+            .checkout_image(thread_id, CancellationToken::new())
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn fill(
+        &self,
+        fill: &CardFill,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<(), FillFailure> {
+        let entry = payment_card_entry(fill)?;
+        let Some(computer) = self.computer.as_ref() else {
+            return Err(FillFailure { browser_code: None });
+        };
+        let token = CancellationToken::new();
+        let fill_future = computer.fill_card(&entry, token.clone());
+        tokio::pin!(fill_future);
+        // The port takes a `CancellationToken` (upstream
+        // `AbortSignal`); bridge the caller's cancelled closure by
+        // polling it on this task while the entry runs.
+        let result = loop {
+            tokio::select! {
+                result = &mut fill_future => break result,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
+                    if cancelled() {
+                        token.cancel();
+                    }
+                }
+            }
+        };
+        result.map_err(|error| FillFailure {
+            browser_code: Some(error.code.as_str().to_string()),
+        })
+    }
+}
+
+/// Deterministic payment presenter: the question is templated
+/// from the validated `details` (amount/currency, origin, saved
+/// card brand/last4, destination origins), never model-drafted.
+/// Same documented divergence as the approvals
+/// `DeterministicPresenter` in `main.rs` — Rust has no
+/// `communication.generate` port, so upstream model-drafted
+/// payment wording stays a seam.
+pub struct DeterministicPaymentPresenter;
+
+fn payment_detail_text(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control()).collect()
+}
 
 #[async_trait]
-impl PaymentPresenter for UnavailablePresenter {
+impl PaymentPresenter for DeterministicPaymentPresenter {
     async fn present(
         &self,
         _thread_id: Uuid,
         _turn_id: Uuid,
-        _details: &Value,
+        details: &Value,
     ) -> Result<(String, String), String> {
-        Err("Payments are unavailable.".to_string())
+        let text = |key: &str| {
+            details
+                .get(key)
+                .and_then(Value::as_str)
+                .map(payment_detail_text)
+                .unwrap_or_default()
+        };
+        let origin = text("origin");
+        let amount = text("amount");
+        let currency = text("currency");
+        let card = details.get("card");
+        let brand = card
+            .and_then(|card| card.get("brand"))
+            .and_then(Value::as_str)
+            .map(payment_detail_text)
+            .unwrap_or_default();
+        let last4 = card
+            .and_then(|card| card.get("last4"))
+            .and_then(Value::as_str)
+            .map(payment_detail_text)
+            .unwrap_or_default();
+        let destinations: Vec<String> = details
+            .get("destinations")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(payment_detail_text)
+                    .filter(|item| !item.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let card_label = if brand.is_empty() {
+            format!("the saved card ending {last4}")
+        } else {
+            format!("the {brand} card ending {last4}")
+        };
+        let destination_text = if destinations.is_empty() {
+            "the checkout page".to_string()
+        } else {
+            destinations.join(", ")
+        };
+        let question = format!(
+            "Nod has a payment of {amount} {currency} at {origin} using {card_label}. \
+             The card details go only to {destination_text}. Open the private payment \
+             form in Nod web or desktop to review and approve it. Nod has not \
+             submitted the payment."
+        );
+        Ok((question, "Review payment".to_string()))
     }
 }
 
-pub struct UnavailableResume;
+pub struct PaymentResumeAdapter {
+    owner_id: String,
+}
+
+impl PaymentResumeAdapter {
+    pub fn new(owner_id: String) -> Self {
+        Self { owner_id }
+    }
+}
 
 #[async_trait]
-impl PaymentResume for UnavailableResume {
+impl PaymentResume for PaymentResumeAdapter {
     async fn resume(
         &self,
-        _conn: &mut sqlx::PgConnection,
+        conn: &mut sqlx::PgConnection,
         _thread_id: Uuid,
-        _turn_id: Uuid,
-        _prompt: &str,
+        turn_id: Uuid,
+        prompt: &str,
     ) -> Result<(), String> {
-        Err("Payment resume is unavailable.".to_string())
+        crate::thread::resume_turn_on_conn(
+            conn,
+            &self.owner_id,
+            turn_id,
+            &format!("credentials:{turn_id}"),
+            prompt,
+            true,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
     }
 }
 
@@ -1665,6 +1833,88 @@ mod tests {
         assert!(!valid_amount("5."));
         assert!(!valid_amount("1.2.3"));
         assert!(!valid_amount("-5"));
+    }
+
+    #[tokio::test]
+    async fn deterministic_presenter_templates_details() {
+        let details = json!({
+            "kind": "payment",
+            "origin": "https://shop.example",
+            "amount": "43.20",
+            "amountMinor": 4320,
+            "currency": "EUR",
+            "card": { "brand": "Visa", "last4": "4242", "savedInNod": true },
+            "destinations": ["https://pay.example"],
+            "requires": "private_form",
+        });
+        let (question, action) = DeterministicPaymentPresenter
+            .present(Uuid::nil(), Uuid::nil(), &details)
+            .await
+            .unwrap();
+        assert!(question.contains("43.20 EUR"), "{question}");
+        assert!(question.contains("https://shop.example"), "{question}");
+        assert!(question.contains("Visa"), "{question}");
+        assert!(question.contains("4242"), "{question}");
+        assert!(question.contains("https://pay.example"), "{question}");
+        assert!(question.contains("not submitted"), "{question}");
+        assert!(!action.contains('\n') && action.chars().count() <= 64);
+    }
+
+    #[test]
+    fn card_entry_mapping_from_fill() {
+        let fill = CardFill {
+            thread_id: "browser-1".to_string(),
+            fields: json!({
+                "number": "#n",
+                "expiry": { "selector": "#e", "format": "MM/YY" },
+                "securityCode": "#c",
+                "name": "#name",
+            }),
+            document: "doc-1".to_string(),
+            destinations: json!({ "number": "https://pay.example" }),
+            submit_selector: Some("#pay".to_string()),
+            card_number: "4242424242424242".to_string(),
+            expiry_month: 3,
+            expiry_year: 2030,
+            cardholder: "Ada".to_string(),
+            security_code: "123".to_string(),
+        };
+        let entry = payment_card_entry(&fill).unwrap();
+        assert_eq!(entry.thread_id, "browser-1");
+        assert_eq!(entry.fields.number, "#n");
+        assert_eq!(
+            entry.destinations.get("number").map(String::as_str),
+            Some("https://pay.example")
+        );
+        assert_eq!(entry.card.card_number, "4242424242424242");
+        assert_eq!(entry.card.expiry_month, 3);
+        assert_eq!(entry.card.security_code.as_deref(), Some("123"));
+        // Negative expiry from a corrupt row maps to 0, never wraps.
+        let mut bad = fill;
+        bad.expiry_month = -1;
+        assert_eq!(payment_card_entry(&bad).unwrap().card.expiry_month, 0);
+    }
+
+    #[tokio::test]
+    async fn unconfigured_browser_adapter_stays_fail_closed() {
+        let browser = ComputerPaymentBrowser::new(None);
+        assert_eq!(
+            browser.page_origin("t").await.unwrap_err(),
+            "Payments are unavailable."
+        );
+        let fill = CardFill {
+            thread_id: "t".to_string(),
+            fields: json!({ "number": "#n", "expiry": "#e" }),
+            document: "d".to_string(),
+            destinations: json!({}),
+            submit_selector: None,
+            card_number: "1".to_string(),
+            expiry_month: 1,
+            expiry_year: 2030,
+            cardholder: "A".to_string(),
+            security_code: "1".to_string(),
+        };
+        assert!(browser.fill(&fill, &|| false).await.is_err());
     }
 
     #[test]

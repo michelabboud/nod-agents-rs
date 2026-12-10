@@ -59,8 +59,11 @@ pub const HISTORY_LIMIT: usize = 30;
 /// calling the executor.
 pub const TURN_EVENT_STARTED: &str = "started";
 
-/// Slice 1 system prompt: the minimal static prompt assembled here.
-/// TODO(phase4-slice4): replace with the four-layer prompt assembly.
+/// Fallback prompt stamped when the turn context carries no
+/// system prompt (no-tools entry, prompt-load failure): the
+/// production tool loop stamps `TurnContext::system_prompt`,
+/// assembled layer 1–2 in `crate::prompt` and set by nod-server
+/// `thread.rs` after its layer 3–4 load.
 pub const MINIMAL_SYSTEM_PROMPT: &str = "You are Nod, a helpful assistant. Reply helpfully to the user's latest message, \
      using the conversation history for context.";
 
@@ -83,6 +86,11 @@ pub struct TurnContext {
     pub fence_token: i32,
     pub history: Vec<HistoryMessage>,
     pub user_text: String,
+    /// Layer 1–2 system prompt for every model step of this turn
+    /// (`crate::prompt::system_prompt`, set by the server after
+    /// its prompt-context load). Empty stamps
+    /// [`MINIMAL_SYSTEM_PROMPT`] instead.
+    pub system_prompt: String,
     /// Native session log to project into history, when loaded.
     pub session_entries: Vec<SessionEntry>,
     /// Selected model context window in tokens, when known.
@@ -275,7 +283,11 @@ fn build_step_request_with_history(
         thread_id: ctx.thread_id,
         session_id: ctx.session_id,
         fence_token: ctx.fence_token,
-        system_prompt: MINIMAL_SYSTEM_PROMPT.to_string(),
+        system_prompt: if ctx.system_prompt.trim().is_empty() {
+            MINIMAL_SYSTEM_PROMPT.to_string()
+        } else {
+            ctx.system_prompt.clone()
+        },
         history,
         user_text: ctx.user_text.clone(),
         cancel,
@@ -1578,6 +1590,7 @@ mod tests {
             fence_token: 4,
             history: vec![HistoryMessage::assistant("earlier reply")],
             user_text: "hello".to_string(),
+            system_prompt: MINIMAL_SYSTEM_PROMPT.to_string(),
             session_entries: Vec::new(),
             context_window: None,
             owner_message_count: 1,
@@ -2522,6 +2535,20 @@ mod tests {
         assert_eq!(request.session_id, context.session_id);
         assert_eq!(request.fence_token, context.fence_token);
         assert_eq!(request.system_prompt, MINIMAL_SYSTEM_PROMPT);
+        // A context carrying a real prompt stamps it verbatim;
+        // an empty one falls back to the minimal prompt.
+        let mut custom = ctx();
+        custom.system_prompt = "REAL PROMPT".to_string();
+        assert_eq!(
+            build_turn_request(&custom, CancellationToken::new()).system_prompt,
+            "REAL PROMPT"
+        );
+        let mut bare = ctx();
+        bare.system_prompt = String::new();
+        assert_eq!(
+            build_turn_request(&bare, CancellationToken::new()).system_prompt,
+            MINIMAL_SYSTEM_PROMPT
+        );
         assert_eq!(request.history, context.history);
         assert_eq!(request.user_text, context.user_text);
         assert!(request.steered_messages.is_empty());

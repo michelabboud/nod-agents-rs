@@ -620,6 +620,10 @@ impl ContainerBridgeClient {
     /// request plus any extra frames (upload data), then reads
     /// frames until the matching response (or, for view
     /// collection, the response / frame cap / deadline / cancel).
+    /// With `view_sink` set, view frames are forwarded live to
+    /// the sink instead of collected, and the exchange runs
+    /// until `signal` cancels (the caller's deadline is replaced
+    /// by a far-future one; the handoff endpoint owns pacing).
     /// Transport failures fence mutating calls; the cancel frame
     /// is best-effort on timeout and cancellation.
     #[allow(clippy::too_many_arguments)]
@@ -634,6 +638,7 @@ impl ContainerBridgeClient {
         mutating: bool,
         collect_view: bool,
         signal: &CancellationToken,
+        view_sink: Option<nod_ports::BrowserViewSink>,
     ) -> BrowserResult<ExchangeOutcome> {
         let _io = self.io.lock().await;
         let frame = request_value(
@@ -650,7 +655,14 @@ impl ContainerBridgeClient {
                 return Err(err);
             }
         }
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now()
+            + if view_sink.is_some() {
+                // Streaming view: bounded only by the caller's
+                // cancellation token (handoff close / disconnect).
+                Duration::from_secs(24 * 60 * 60)
+            } else {
+                timeout
+            };
         let mut chunks: Vec<u8> = Vec::new();
         let mut views: Vec<BrowserViewFrame> = Vec::new();
         let mut stray: usize = 0;
@@ -760,7 +772,12 @@ impl ContainerBridgeClient {
                         continue;
                     }
                     let image = Self::decode_capped(&image_b64, BROWSER_IMAGE_BYTES, "view frame")?;
-                    views.push(BrowserViewFrame { image, origin });
+                    let frame = BrowserViewFrame { image, origin };
+                    if let Some(sink) = &view_sink {
+                        sink(frame);
+                        continue;
+                    }
+                    views.push(frame);
                     if collect_view && views.len() >= self.config.max_view_frames {
                         self.send_cancel(id).await;
                         return Ok(ExchangeOutcome {
@@ -818,6 +835,7 @@ impl ContainerBridgeClient {
                 mutating,
                 false,
                 signal,
+                None,
             )
             .await?
             .result)
@@ -1145,6 +1163,7 @@ impl Computer for ContainerBridgeClient {
             true,
             false,
             &signal,
+            None,
         );
         let outcome = result.await;
         self.set_busy(thread_id, false);
@@ -1228,6 +1247,7 @@ impl Computer for ContainerBridgeClient {
             true,
             false,
             &signal,
+            None,
         );
         let result = result.await;
         self.set_busy(thread_id, false);
@@ -1342,9 +1362,34 @@ impl Computer for ContainerBridgeClient {
                 false,
                 true,
                 &signal,
+                None,
             )
             .await?;
         Ok(outcome.views)
+    }
+
+    async fn view_stream(
+        &self,
+        thread_id: &str,
+        signal: CancellationToken,
+        sink: nod_ports::BrowserViewSink,
+    ) -> BrowserResult<()> {
+        self.ensure_session(thread_id)?;
+        self.check_fence(thread_id)?;
+        self.exchange(
+            &Uuid::new_v4().to_string(),
+            "view",
+            Some(thread_id),
+            json!({}),
+            Vec::new(),
+            self.config.view_timeout,
+            false,
+            false,
+            &signal,
+            Some(sink),
+        )
+        .await?;
+        Ok(())
     }
 
     async fn typed_login(

@@ -6,8 +6,8 @@
 //!
 //! The `apply` hook rebuilds the live channel transport set
 //! from the full environment after every settings change
-//! (Phase 4 Slice 6 `RebuildingApplyHook`); the concrete
-//! transports consuming the applied environment land with
+//! (Phase 4 Slice 6 `RebuildingApplyHook`); concrete
+//! transports consuming the applied environment landed with
 //! Slice 7.
 //! Connection observations emitted on `status()` upstream feed
 //! analytics; that hook is not wired yet.
@@ -91,19 +91,6 @@ pub trait ChannelApplyHook: Send + Sync {
         &self,
         environment: BTreeMap<String, String>,
     ) -> Result<(), ChannelSettingsError>;
-}
-
-/// Discarding hook for compositions without a transport layer.
-pub struct NoopApplyHook;
-
-#[async_trait::async_trait]
-impl ChannelApplyHook for NoopApplyHook {
-    async fn apply(
-        &self,
-        _environment: BTreeMap<String, String>,
-    ) -> Result<(), ChannelSettingsError> {
-        Ok(())
-    }
 }
 
 /// Rebuilding hook (Phase 4 Slice 6): each `apply` atomically

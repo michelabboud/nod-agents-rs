@@ -15,7 +15,7 @@
 //! heartbeated against its lease, and settled succeeded/failed/
 //! cancelled/requeued under the turn fence (plan §2.2 item 5, §2.3).
 //! With no model configured (`agent=None`) the turn still fails closed
-//! with `AGENT_UNAVAILABLE_TEXT` — visible to the owner, never a
+//! with `MODEL_UNCONFIGURED_TEXT` — visible to the owner, never a
 //! silent fake success.
 
 use std::collections::HashMap;
@@ -28,14 +28,18 @@ use nod_ports::agent::{
 use nod_ports::{
     Agent, AgentError, AgentOutcome, AgentOutcomeStatus, ModelFailure, ModelFailureKind,
     SteerQueue, ToolCall, ToolDef, ToolExchange, ToolLoopEvent, TurnRequest, WaitingOutcome,
+    WaitingReason,
 };
 use nod_runtime::compaction::{
     CompactionOutcome, bounding_edits, budget_for_window, compact_for_overflow, compact_if_needed,
     estimate_tokens_text,
 };
 use nod_runtime::executor::{
-    HISTORY_LIMIT, SettleStatus, TurnContext, TurnExecutor, terminal_turn_event,
+    BrowserToolRegistry, HISTORY_LIMIT, MINIMAL_SYSTEM_PROMPT, SANDBOX_TOOLS, SettleStatus,
+    TurnContext, TurnExecutor, WorkspaceToolRegistry, browser_is_committing_action,
+    terminal_turn_event,
 };
+use nod_runtime::prompt::{SystemPromptOptions, system_prompt};
 use nod_runtime::registry::TurnRegistry;
 use nod_runtime::session::{
     MAX_SESSION_BYTES, RepairReport, ensure_context_restart, has_context, history_from_entries,
@@ -59,7 +63,8 @@ use crate::tasks::{CancelScope, CancelledTask, CancelledTurns, EnqueueOptions, T
 
 pub use nod_runtime::TurnFence;
 
-pub const AGENT_UNAVAILABLE_TEXT: &str = "The agent runtime is not available in this build yet (Rust migration, Phase 4). Your message was saved and no actions were taken.";
+pub const MODEL_UNCONFIGURED_TEXT: &str =
+    "No model is configured for this build, so no actions were taken. Your message was saved.";
 
 /// User-visible text for a classified model failure (plan §2.3 rule
 /// 5). Slice 1 keeps one honest line for every failure kind; the
@@ -2260,8 +2265,8 @@ pub async fn run_heartbeat_phases(sweep: &HeartbeatPhase, due: &HeartbeatPhase) 
 }
 
 /// Real triage/heartbeat `JobHandler` replacing the
-/// migration `DeferredJobHandler` (which deferred every
-/// job +300 s forever): executes the injected sweep+due
+/// migration handler that deferred every job +300 s
+/// forever: executes the injected sweep+due
 /// phases and completes. Phase composition (tasks
 /// `wake_due`, turn sweep, artifacts, first-brief,
 /// once-per-day analytics) belongs to the composition
@@ -3781,6 +3786,7 @@ pub async fn load_turn_context_detailed(
             fence_token,
             history,
             user_text,
+            system_prompt: MINIMAL_SYSTEM_PROMPT.to_string(),
             session_entries: session.entries.clone(),
             context_window: window,
             owner_message_count: usize::try_from(owner_message_count.0).unwrap_or(0),
@@ -4032,6 +4038,99 @@ pub fn fetch_content_definition() -> ToolDef {
     }
 }
 
+/// Model-facing definitions for the sandbox family
+/// (`read`/`bash`/`write`/`edit`). Upstream these came from the
+/// Pi layer; Rust has no Pi layer, so production binds them
+/// here beside `fetch_content`. Argument shapes follow the Rust
+/// consumers: `read{path,offset,limit}` (executor read paging),
+/// `bash{command,cwd,timeoutSeconds}`, `write{path,content}`,
+/// `edit{path,edits:[{oldText,newText}]}` (approvals workspace
+/// snapshot, Slice 9). `read` runs directly against the
+/// workspace session; the committing three dispatch through the
+/// `NOD_workspace_command` approval snapshot.
+pub fn sandbox_tool_defs() -> Vec<ToolDef> {
+    fn sandbox_def(name: &str, description: &str, parameters: Value, read_only: bool) -> ToolDef {
+        ToolDef {
+            name: name.to_string(),
+            description: description.to_string(),
+            parameters,
+            eager: false,
+            parallel: false,
+            early: false,
+            read_only,
+            companions: Vec::new(),
+            deferred_namespace: None,
+            deferred_guide: None,
+        }
+    }
+    vec![
+        sandbox_def(
+            "read",
+            "Read a text file in the private Linux workspace by path. offset is a 1-based line start; limit caps the returned lines. Files stay inside the task workspace.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer" },
+                    "limit": { "type": "integer" },
+                },
+                "required": ["path"],
+            }),
+            true,
+        ),
+        sandbox_def(
+            "bash",
+            "Run a shell command in the private Linux workspace and return its output. cwd defaults to the workspace root; timeoutSeconds bounds the run. The command goes through owner approval first unless trust allows it.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "timeoutSeconds": { "type": "integer" },
+                },
+                "required": ["command"],
+            }),
+            false,
+        ),
+        sandbox_def(
+            "write",
+            "Write text content to a file in the private Linux workspace, creating parent folders as needed. Goes through owner approval first unless trust allows it.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" },
+                },
+                "required": ["path", "content"],
+            }),
+            false,
+        ),
+        sandbox_def(
+            "edit",
+            "Replace text in a workspace file: each edit {oldText,newText} must appear exactly once. Goes through owner approval first unless trust allows it.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "oldText": { "type": "string" },
+                                "newText": { "type": "string" },
+                            },
+                            "required": ["oldText", "newText"],
+                        },
+                    },
+                },
+                "required": ["path", "edits"],
+            }),
+            false,
+        ),
+    ]
+}
+
 /// Parse an `apps` tool call's arguments (`{action, args}`).
 /// `LOCAL_FILES_*`/`COMPUTER_*` actions are refused here exactly
 /// as upstream: those families have their own tools.
@@ -4123,6 +4222,12 @@ pub struct ServerToolRegistry {
     pub mcp_targets: HashMap<String, McpTarget>,
     pub memory: Option<Arc<crate::memory::MemoryService>>,
     pub learned_skills: Option<Arc<crate::learned_skills::LearnedSkills>>,
+    /// Browser engine for committing-action page snapshots
+    /// (cloned from the decorator's engine at composition).
+    pub computer: Option<Arc<dyn nod_ports::Computer>>,
+    /// Payments service for the `pay` arm; `None` keeps `pay`
+    /// fail-closed unavailable.
+    pub payments: Option<Arc<crate::payments::Payments>>,
 }
 
 impl ServerToolRegistry {
@@ -4218,6 +4323,211 @@ impl ServerToolRegistry {
             Err(message) => ToolDispatch::Failed(message),
         }
     }
+
+    /// Committing sandbox tools (`bash`/`write`/`edit`): route
+    /// through the `NOD_workspace_command` approval snapshot
+    /// (`{tool, ...arguments}`; trust read-only verdict allows,
+    /// else owner confirmation pause) exactly like `apps`.
+    /// Confirmed replay runs in the approvals workspace
+    /// executor, which re-confines the snapshot before acting.
+    async fn dispatch_workspace_committing(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        let Some(mut args) = call.arguments.as_object().cloned() else {
+            return ToolDispatch::Failed(format!(
+                "{} arguments must be a JSON object. The action did not run.",
+                call.name
+            ));
+        };
+        args.insert("tool".to_string(), Value::String(call.name.clone()));
+        self.dispatch_through_approvals("NOD_workspace_command", Value::Object(args), ctx)
+            .await
+    }
+
+    /// Committing `browser` actions (delegated here by
+    /// `BrowserToolRegistry`): parse the step, snapshot the
+    /// current page through the `Computer` port, and route the
+    /// `{browserId, page, step}` snapshot through the
+    /// `NOD_browser` approval (trust verdict allows, else owner
+    /// confirmation pause; confirmed replay re-reads the page
+    /// and refuses a changed target). The turn's `session_id`
+    /// is the browser key, matching the decorator. Recorded
+    /// divergence: upstream's `prepareConfirmation`
+    /// named-control/viewable-text guard has no Rust port.
+    async fn dispatch_browser_committing(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        let action_name = call
+            .arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        // `upload`/`download`/`share_screenshot` move bytes
+        // through server publish channels that are not wired in
+        // this registry: fail closed, never a fake snapshot.
+        if matches!(action_name, "upload" | "download" | "share_screenshot") {
+            return ToolDispatch::Failed(format!(
+                "Browser {action_name} is unavailable: its file channel is not wired in this \
+                 build. The action did not run."
+            ));
+        }
+        if !browser_is_committing_action(action_name) {
+            return ToolDispatch::Failed(format!(
+                "Browser action '{action_name}' is not a committing action here. \
+                 The action did not run."
+            ));
+        }
+        let step: nod_ports::BrowserAction = match serde_json::from_value(call.arguments.clone()) {
+            Ok(step) => step,
+            Err(error) => {
+                return ToolDispatch::Failed(format!(
+                    "Invalid browser action: {error}. The action did not run."
+                ));
+            }
+        };
+        let Some(computer) = &self.computer else {
+            return ToolDispatch::Failed(
+                "Browser is unavailable: no browser engine is wired \
+                 (missing browser binary or container). The action did not run."
+                    .to_string(),
+            );
+        };
+        let browser_id = ctx.session_id.to_string();
+        let page = match computer
+            .current_page(&browser_id, Some(&step), ctx.cancel.clone())
+            .await
+        {
+            Ok(page) => page,
+            Err(error) => {
+                let message = error.to_string();
+                return ToolDispatch::Failed(if message.contains("did not run") {
+                    message
+                } else {
+                    format!("{message} The action did not run.")
+                });
+            }
+        };
+        let args = serde_json::json!({
+            "browserId": browser_id,
+            "page": serde_json::to_value(&page).unwrap_or(Value::Null),
+            "step": serde_json::to_value(&step).unwrap_or(Value::Null),
+        });
+        self.dispatch_through_approvals("NOD_browser", args, ctx)
+            .await
+    }
+
+    /// `pay`: create the private payment request through the
+    /// payments service and pause as credentials. The checkout
+    /// image display (`show()` upstream) has no publish path in
+    /// the text tool loop; the returned question still pauses
+    /// the segment for the owner's private entry.
+    async fn dispatch_pay(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
+        let Some(payments) = &self.payments else {
+            return ToolDispatch::Failed(
+                "pay is unavailable: the payments executor is not wired in this build. \
+                 The action did not run."
+                    .to_string(),
+            );
+        };
+        let Some(mut raw) = call.arguments.as_object().cloned() else {
+            return ToolDispatch::Failed(
+                "pay arguments must be a JSON object. The action did not run.".to_string(),
+            );
+        };
+        // The browser key rides outside the strict payment
+        // input the parser accepts; default to the turn's
+        // session, which is the key the browser decorator used.
+        let browser_id = match raw.remove("browserId") {
+            Some(Value::String(id)) if !id.trim().is_empty() => id,
+            Some(_) => {
+                return ToolDispatch::Failed(
+                    "pay browserId must be a string. The action did not run.".to_string(),
+                );
+            }
+            None => ctx.session_id.to_string(),
+        };
+        let turn = crate::payments::TurnRef {
+            thread_id: ctx.thread_id,
+            turn_id: ctx.turn_id,
+            browser_id: Some(browser_id),
+        };
+        match payments.request(&turn, &Value::Object(raw)).await {
+            Ok(outcome) => ToolDispatch::Waiting {
+                reason: WaitingReason::Credentials,
+                message: Some(outcome.question),
+                browser_handoff: false,
+            },
+            Err(error) => ToolDispatch::Failed(error.to_string()),
+        }
+    }
+
+    /// `ask_user`: validate minimally (non-empty question,
+    /// presentation XOR choices, presentation type and choice
+    /// labels within the upstream schema bounds) and pause as a
+    /// question. The pending call carries the full arguments
+    /// (choices/presentation included) into the held segment.
+    fn dispatch_ask_user(&self, call: &ToolCall) -> ToolDispatch {
+        let question = call
+            .arguments
+            .get("question")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let Some(question) = question else {
+            return ToolDispatch::Failed(
+                "ask_user requires a non-empty question. The question was not asked.".to_string(),
+            );
+        };
+        let has_presentation = call
+            .arguments
+            .get("presentation")
+            .is_some_and(|v| !v.is_null());
+        let has_choices = call.arguments.get("choices").is_some_and(|v| !v.is_null());
+        if has_presentation && has_choices {
+            return ToolDispatch::Failed(
+                "Pass either presentation or choices to ask_user, not both.".to_string(),
+            );
+        }
+        if has_presentation {
+            let kind = call
+                .arguments
+                .get("presentation")
+                .and_then(|v| v.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !matches!(kind, "items" | "compare" | "flights") {
+                return ToolDispatch::Failed(
+                    "ask_user presentation must be items, compare, or flights.".to_string(),
+                );
+            }
+        }
+        if has_choices {
+            let choices = call.arguments.get("choices").and_then(Value::as_array);
+            let valid = choices.is_some_and(|choices| {
+                (1..=6).contains(&choices.len())
+                    && choices.iter().all(|choice| {
+                        choice
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .is_some_and(|label| !label.is_empty() && label.chars().count() <= 120)
+                    })
+            });
+            if !valid {
+                return ToolDispatch::Failed(
+                    "ask_user choices must be 1-6 short label-only answers.".to_string(),
+                );
+            }
+        }
+        ToolDispatch::Waiting {
+            reason: WaitingReason::Question,
+            message: Some(question.to_string()),
+            browser_handoff: false,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -4257,12 +4567,23 @@ impl ToolRegistry for ServerToolRegistry {
                     "Unknown tool {name}. Load it with nod_tool_search first."
                 )),
             },
-            // Sandbox (Slice 9), browser/sign-in/pay (Slice 8),
-            // files/computer substrates, and runtime-owned tools
-            // (send_message, ask_user, delegate, task, memory, nod,
+            // Committing sandbox tools delegate here from
+            // `WorkspaceToolRegistry` into the workspace-command
+            // approval snapshot.
+            "bash" | "write" | "edit" => self.dispatch_workspace_committing(call, ctx).await,
+            // Committing browser actions delegate here from
+            // `BrowserToolRegistry` into the `NOD_browser`
+            // approval snapshot; preparation actions never reach
+            // this registry in production composition.
+            "browser" => self.dispatch_browser_committing(call, ctx).await,
+            "pay" => self.dispatch_pay(call, ctx).await,
+            "ask_user" => self.dispatch_ask_user(call),
+            // Files/computer substrates and runtime-owned tools
+            // (send_message, delegate, task, memory, nod,
             // skills, share_file, create_audio, flights,
-            // react_to_message) are dispatched by the runtime loop
-            // or later slices — never executed here.
+            // react_to_message, manage_apps, …) are documented
+            // seams — dispatched by later slices, never executed
+            // here; fail closed unavailable.
             other => ToolDispatch::unavailable(other),
         }
     }
@@ -4271,11 +4592,14 @@ impl ToolRegistry for ServerToolRegistry {
 /// Built tool registry: the dispatch executor plus the model-facing
 /// definitions bound for this owner (builtins via the runtime
 /// `bind_tool_defs`, deferred MCP expansions from discovered
-/// catalogs, and the server-bound `fetch_content`).
+/// catalogs, and the server-bound `fetch_content` and sandbox
+/// `read`/`bash`/`write`/`edit`).
 #[derive(Clone)]
 pub struct BuiltToolRegistry {
-    pub registry: Arc<ServerToolRegistry>,
+    pub registry: Arc<dyn ToolRegistry>,
     pub defs: Vec<ToolDef>,
+    pub memory: Option<Arc<crate::memory::MemoryService>>,
+    pub learned_skills: Option<Arc<crate::learned_skills::LearnedSkills>>,
 }
 
 /// Construct the production tool registry: expand every discovered
@@ -4285,6 +4609,9 @@ pub struct BuiltToolRegistry {
 /// for a plain-chat main turn. Catalog failures fail closed per
 /// server (no definitions, calls answer unavailable); execution
 /// itself always goes through the approvals/integrations chain.
+/// [`build_tool_registry_with_payments`] with no payments
+/// service wired: `pay` stays fail-closed unavailable.
+#[allow(clippy::too_many_arguments)]
 pub async fn build_tool_registry(
     pool: &PgPool,
     owner_id: &str,
@@ -4293,6 +4620,42 @@ pub async fn build_tool_registry(
     transport: Option<Arc<dyn nod_ports::DiscoveredTransport>>,
     memory: Option<Arc<crate::memory::MemoryService>>,
     learned_skills: Option<Arc<crate::learned_skills::LearnedSkills>>,
+    browser: Option<Arc<dyn nod_ports::Computer>>,
+    workspace: Option<Arc<dyn nod_ports::Workspace>>,
+    workspace_root: std::path::PathBuf,
+) -> Result<BuiltToolRegistry, sqlx::Error> {
+    build_tool_registry_with_payments(
+        pool,
+        owner_id,
+        approvals,
+        trust,
+        transport,
+        memory,
+        learned_skills,
+        browser,
+        workspace,
+        workspace_root,
+        None,
+    )
+    .await
+}
+
+/// [`build_tool_registry`] plus the payments service behind the
+/// `pay` arm. The composition root passes its `Payments` handle
+/// here; `None` keeps `pay` fail-closed unavailable.
+#[allow(clippy::too_many_arguments)]
+pub async fn build_tool_registry_with_payments(
+    pool: &PgPool,
+    owner_id: &str,
+    approvals: Option<Arc<crate::approvals::Approvals>>,
+    trust: Option<Arc<crate::trust::Trust>>,
+    transport: Option<Arc<dyn nod_ports::DiscoveredTransport>>,
+    memory: Option<Arc<crate::memory::MemoryService>>,
+    learned_skills: Option<Arc<crate::learned_skills::LearnedSkills>>,
+    browser: Option<Arc<dyn nod_ports::Computer>>,
+    workspace: Option<Arc<dyn nod_ports::Workspace>>,
+    workspace_root: std::path::PathBuf,
+    payments: Option<Arc<crate::payments::Payments>>,
 ) -> Result<BuiltToolRegistry, sqlx::Error> {
     let rows: Vec<(Uuid, String, String, Value)> = sqlx::query_as(
         "SELECT id, service, name, paths FROM discovered_connections \
@@ -4405,16 +4768,33 @@ pub async fn build_tool_registry(
     };
     let mut defs = bind_tool_defs(&options, &mcp_defs);
     defs.push(fetch_content_definition());
+    defs.extend(sandbox_tool_defs());
 
+    let server: Arc<ServerToolRegistry> = Arc::new(ServerToolRegistry {
+        approvals,
+        trust,
+        mcp_targets,
+        memory: memory.clone(),
+        learned_skills: learned_skills.clone(),
+        computer: browser.clone(),
+        payments,
+    });
+    // Compose the browser/workspace decorators over the server
+    // registry (Slice 10): preparation-phase browser actions and
+    // sandbox `read` run against the engines when wired and fail
+    // closed when not; committing actions delegate to the inner
+    // server registry's approvals chain.
+    let with_browser: Arc<dyn ToolRegistry> = Arc::new(BrowserToolRegistry::new(server, browser));
+    let composed: Arc<dyn ToolRegistry> = Arc::new(WorkspaceToolRegistry::new(
+        with_browser,
+        workspace,
+        workspace_root,
+    ));
     Ok(BuiltToolRegistry {
-        registry: Arc::new(ServerToolRegistry {
-            approvals,
-            trust,
-            mcp_targets,
-            memory,
-            learned_skills,
-        }),
+        registry: composed,
         defs,
+        memory,
+        learned_skills,
     })
 }
 
@@ -4911,14 +5291,39 @@ async fn execute_claimed_registered(
         match load_prompt_context(
             pool,
             owner_id,
-            built.registry.memory.as_deref(),
-            built.registry.learned_skills.as_deref(),
+            built.memory.as_deref(),
+            built.learned_skills.as_deref(),
         )
         .await
         {
             Ok(mut prompt) => {
                 prompt.session_resumed = session_load.resumed;
                 apply_prompt_context(&mut ctx, &prompt);
+                // Layer 1 (+ layer-2 appendix): the real system
+                // prompt for every step of this turn. Defaults to
+                // MINIMAL_SYSTEM_PROMPT (set at load) when this
+                // load fails or no tools are built.
+                let learned_skill_names: Vec<String> = prompt
+                    .learned_skills
+                    .iter()
+                    .filter_map(|skill| {
+                        skill
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .collect();
+                ctx.system_prompt = system_prompt(&SystemPromptOptions {
+                    workspace_instructions: nod_providers::workspace::client::DEFAULT_INSTRUCTIONS
+                        .to_string(),
+                    learned_skill_names,
+                    has_sandbox_tools: built
+                        .defs
+                        .iter()
+                        .any(|def| SANDBOX_TOOLS.contains(&def.name.as_str())),
+                    has_browser_tool: built.defs.iter().any(|def| def.name == "browser"),
+                    has_deferred_tools: built.defs.iter().any(|def| def.is_deferred()),
+                });
             }
             Err(error) => {
                 tracing::warn!(
@@ -4939,8 +5344,8 @@ async fn execute_claimed_registered(
             owner_id,
             claimed,
             "failed",
-            Some(AGENT_UNAVAILABLE_TEXT),
-            Some(AGENT_UNAVAILABLE_TEXT),
+            Some(MODEL_UNCONFIGURED_TEXT),
+            Some(MODEL_UNCONFIGURED_TEXT),
         )
         .await?;
         if settled {
@@ -5980,6 +6385,7 @@ mod tests {
             fence_token: 1,
             history: Vec::new(),
             user_text: "hello".to_string(),
+            system_prompt: MINIMAL_SYSTEM_PROMPT.to_string(),
             session_entries: Vec::new(),
             context_window: None,
             owner_message_count: 1,
@@ -6002,6 +6408,8 @@ mod tests {
             mcp_targets: HashMap::new(),
             memory: None,
             learned_skills: None,
+            computer: None,
+            payments: None,
         };
         let ctx = ToolDispatchContext {
             turn_id: Uuid::new_v4(),
@@ -6049,6 +6457,167 @@ mod tests {
             registry.dispatch(&sandbox, &ctx).await,
             ToolDispatch::Failed(_)
         ));
+    }
+
+    fn bare_registry() -> ServerToolRegistry {
+        ServerToolRegistry {
+            approvals: None,
+            trust: None,
+            mcp_targets: HashMap::new(),
+            memory: None,
+            learned_skills: None,
+            computer: None,
+            payments: None,
+        }
+    }
+
+    fn dispatch_ctx() -> ToolDispatchContext {
+        ToolDispatchContext {
+            turn_id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            fence_token: 1,
+            cancel: CancellationToken::new(),
+            is_delegate_child: false,
+        }
+    }
+
+    fn tool_call(name: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            id: "c1".to_string(),
+            name: name.to_string(),
+            arguments,
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_user_pauses_as_question_and_validates() {
+        let registry = bare_registry();
+        let ctx = dispatch_ctx();
+        let call = tool_call(
+            "ask_user",
+            serde_json::json!({ "question": "Which file wins?", "choices": [{ "label": "A" }, { "label": "B" }] }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Waiting {
+                reason,
+                message,
+                browser_handoff,
+            } => {
+                assert_eq!(reason, WaitingReason::Question);
+                assert_eq!(message.as_deref(), Some("Which file wins?"));
+                assert!(!browser_handoff);
+            }
+            other => panic!("expected waiting question, got {other:?}"),
+        }
+        let both = tool_call(
+            "ask_user",
+            serde_json::json!({
+                "question": "Which?",
+                "choices": [{ "label": "A" }],
+                "presentation": { "type": "items" },
+            }),
+        );
+        assert!(matches!(
+            registry.dispatch(&both, &ctx).await,
+            ToolDispatch::Failed(_)
+        ));
+        let empty = tool_call("ask_user", serde_json::json!({ "question": "  " }));
+        assert!(matches!(
+            registry.dispatch(&empty, &ctx).await,
+            ToolDispatch::Failed(_)
+        ));
+        let bad_card = tool_call(
+            "ask_user",
+            serde_json::json!({
+                "question": "Which?",
+                "presentation": { "type": "quote" },
+            }),
+        );
+        assert!(matches!(
+            registry.dispatch(&bad_card, &ctx).await,
+            ToolDispatch::Failed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn committing_arms_route_or_fail_closed_without_engines() {
+        let registry = bare_registry();
+        let ctx = dispatch_ctx();
+        // Workspace committing routes to the approvals snapshot:
+        // with no approvals service the failure names the action.
+        let bash = tool_call("bash", serde_json::json!({ "command": "ls" }));
+        match registry.dispatch(&bash, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(text.contains("NOD_workspace_command"), "{text}");
+                assert!(text.contains("did not run"), "{text}");
+            }
+            other => panic!("expected failed, got {other:?}"),
+        }
+        // Browser committing with no engine fails closed before
+        // any snapshot is built.
+        let click = tool_call(
+            "browser",
+            serde_json::json!({ "action": "click", "selector": "@e1" }),
+        );
+        match registry.dispatch(&click, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(text.contains("no browser engine is wired"), "{text}");
+            }
+            other => panic!("expected failed, got {other:?}"),
+        }
+        // Non-committing browser actions never snapshot here.
+        let snapshot = tool_call("browser", serde_json::json!({ "action": "snapshot" }));
+        assert!(matches!(
+            registry.dispatch(&snapshot, &ctx).await,
+            ToolDispatch::Failed(_)
+        ));
+        // Byte-moving browser actions fail closed explicitly.
+        let download = tool_call("browser", serde_json::json!({ "action": "download" }));
+        match registry.dispatch(&download, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(text.contains("file channel is not wired"), "{text}");
+            }
+            other => panic!("expected failed, got {other:?}"),
+        }
+        // Unwired payments fail closed.
+        let pay = tool_call(
+            "pay",
+            serde_json::json!({
+                "amount": "1.00",
+                "currency": "USD",
+                "fields": { "number": "#n", "expiry": "#e" },
+            }),
+        );
+        match registry.dispatch(&pay, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(text.contains("payments executor is not wired"), "{text}");
+            }
+            other => panic!("expected failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_defs_carry_consumer_shapes() {
+        let defs = sandbox_tool_defs();
+        let names: Vec<&str> = defs.iter().map(|def| def.name.as_str()).collect();
+        assert_eq!(names, vec!["read", "bash", "write", "edit"]);
+        let read = &defs[0];
+        assert!(read.read_only);
+        assert_eq!(read.parameters["required"], serde_json::json!(["path"]));
+        let bash = &defs[1];
+        assert!(!bash.read_only);
+        assert_eq!(bash.parameters["required"], serde_json::json!(["command"]));
+        let write = &defs[2];
+        assert_eq!(
+            write.parameters["required"],
+            serde_json::json!(["path", "content"])
+        );
+        let edit = &defs[3];
+        assert_eq!(
+            edit.parameters["required"],
+            serde_json::json!(["path", "edits"])
+        );
     }
 
     #[test]

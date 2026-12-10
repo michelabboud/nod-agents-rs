@@ -201,8 +201,9 @@ fn def(name: &str, description: &str, parameters: Value, eager: bool, read_only:
 /// schemas follow the upstream TypeBox shapes, with union tools
 /// (`memory`, `nod`, `task`) in their `{action, args}` form.
 /// `browser`, `browser_run`, `sign_in`, and `pay` carry reduced
-/// field sets: full field parity lands with their substrates
-/// (Slices 8/9), and until then their registries fail closed.
+/// field sets; `browser_run` stays fail-closed (no snippet
+/// bridge), others dispatch via the Browser/Workspace tool
+/// registry decorators when composed.
 pub fn builtin_tool_defs() -> Vec<ToolDef> {
     vec![
         def(
@@ -288,8 +289,21 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         ),
         def(
             "pay",
-            "Submit the current checkout through private payment approval. The owner approves privately with the card security code. Never ask for card data in chat. Nod enters and submits once; inspect the result without submitting again.",
-            json!({"type":"object","properties":{}}),
+            "Submit the current checkout through private payment approval. Finish other checkout fields first. Pass the visible total as digits with a dot, its ISO currency, fresh field refs or CSS selectors, and the submit control. card selects the owner’s named card or last four digits. Expiry fields also accept {selector,format,locale?}, with M/MM/MMM/MMMM and YY/YYYY. The owner approves privately with the card security code. Never ask for card data in chat. Nod enters and submits once; inspect the result without submitting again. Card entry does not prove settlement. A newer owner message closes an unanswered request without entering the card; call pay again when the owner still wants to pay.",
+            json!({"type":"object","properties":{
+                "amount":{"type":"string"},
+                "currency":{"type":"string"},
+                "card":{"type":"string"},
+                "submitSelector":{"type":"string"},
+                "fields":{"type":"object","properties":{
+                    "number":{"type":"string"},
+                    "securityCode":{"type":"string"},
+                    "name":{"type":"string"},
+                    "expiry":{},
+                    "expiryMonth":{},
+                    "expiryYear":{}},
+                    "required":["number"]}},
+                "required":["amount","currency","fields"]}),
             false,
             false,
         ),
@@ -1286,7 +1300,10 @@ mod tests {
                 "sign_in",
                 json!({"origin": "https://example.com", "message": "sign in please"}),
             ),
-            ("pay", json!({})),
+            (
+                "pay",
+                json!({"amount": "1.00", "currency": "USD", "fields": {"number": "#card-number"}}),
+            ),
             ("apps", json!({"action": "SEARCH_TOOLS"})),
             ("files", json!({"action": "list"})),
             ("computer", json!({"action": "apps"})),

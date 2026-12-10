@@ -4,7 +4,7 @@ edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
 license.workspace = true
-description = "Agent turn loop, tools and prompt assembly (port of src/runtime). Native harness lands in Phase 4; see docs/05-migration-plan.md."
+description = "Agent turn loop, tools, prompt assembly and native sessions (Phase 4)."
 
 [dependencies]
 nod-shared = { path = "../nod-shared" }

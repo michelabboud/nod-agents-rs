@@ -4,8 +4,8 @@
 //! parts of `shared/json-schema.ts`).
 //!
 //! The discovered-connections *service* (proposals, catalog caching,
-//! verify-at-connect, approval execution) is Phase-4 work; this module
-//! is the transport + OAuth layer it will drive.
+//! verify-at-connect, approval execution) landed in Slices 3/6;
+//! this module is its transport + OAuth layer.
 
 pub mod fetch;
 pub mod legacy_sse;

@@ -305,6 +305,11 @@ async fn run() -> anyhow::Result<()> {
     let mut discovered_transport_for_tools: Option<
         std::sync::Arc<dyn nod_ports::DiscoveredTransport>,
     > = None;
+    // Same pattern for the browser/workspace engines: built in
+    // the composition block below, consumed by the tool-registry
+    // decorators in the later worker block.
+    let mut tool_browser_engine: Option<std::sync::Arc<dyn nod_ports::Computer>> = None;
+    let mut tool_workspace_engine: Option<std::sync::Arc<dyn nod_ports::Workspace>> = None;
 
     if let Some(pool) = &pool {
         let inner: std::sync::Arc<dyn nod_ports::CredentialKeyStore> =
@@ -605,20 +610,27 @@ async fn run() -> anyhow::Result<()> {
         let browser_engine = build_browser_engine(config.data_root.clone()).await;
         state.browser.clone_from(&browser_engine);
         // Slice 9 Part B: workspace engine beside the browser
-        // engine (same fail-closed `None` default). There is
-        // no `AppState.workspace` slot yet (Part A follow-up);
-        // the engine flows into the approvals `personal` slot
-        // here and must later also compose the sandbox tool
-        // decorator at the thread registry (see the
-        // `build_tool_registry` site below).
+        // engine (same fail-closed `None` default). The engines
+        // flow into the approvals slots here and, cloned below,
+        // into the browser/sandbox tool decorators composed by
+        // `build_tool_registry_with_payments` (see that site).
         let workspace_engine = build_workspace_engine(config.data_root.clone()).await;
+        tool_browser_engine = browser_engine.clone();
+        tool_workspace_engine = workspace_engine.clone();
+        // Slice 10 closeout: the connected-CLI runner over
+        // the same workspace engine (fail-closed `None`
+        // keeps the `notRun` 503 arm in `discovered_execute`).
+        if let Some(workspace) = &workspace_engine {
+            integrations_service
+                .with_connected_cli(workspace.clone(), config.data_root.join("workspaces"));
+        }
         let approvals_service = build_approvals(
             &state,
             pool.clone(),
             config.owner_id.clone(),
             integrations_service.clone(),
-            browser_engine,
-            workspace_engine,
+            browser_engine.clone(),
+            workspace_engine.clone(),
             config.data_root.join("workspaces"),
         );
         if let Err(error) = approvals_service.sweep_executing().await {
@@ -633,16 +645,25 @@ async fn run() -> anyhow::Result<()> {
             &config.owner_id,
         )
         .await;
-        // Browser fill/present/resume ports land with the Phase 4
-        // computer-use port; until then payment creation and entry
-        // fail closed through the unavailable implementations.
+        // Slice 10 closeout: payment browser/present/resume over
+        // the real Slice 8 computer engine (the same
+        // `browser_engine` the approvals slots use; `None` stays
+        // fail-closed — the adapter answers "Payments are
+        // unavailable." and nothing touches a page), the
+        // deterministic presenter, and `resumeAfterPayment`
+        // semantics (`credentials:{turnId}` source id, proactive
+        // follow-up) via `resume_turn_on_conn`.
         state.payments = Some(std::sync::Arc::new(nod_server::payments::Payments::new(
             pool.clone(),
             config.owner_id.clone(),
             state.vault_keys.clone(),
-            std::sync::Arc::new(nod_server::payments::UnavailableBrowser),
-            std::sync::Arc::new(nod_server::payments::UnavailablePresenter),
-            std::sync::Arc::new(nod_server::payments::UnavailableResume),
+            std::sync::Arc::new(nod_server::payments::ComputerPaymentBrowser::new(
+                browser_engine.clone(),
+            )),
+            std::sync::Arc::new(nod_server::payments::DeterministicPaymentPresenter),
+            std::sync::Arc::new(nod_server::payments::PaymentResumeAdapter::new(
+                config.owner_id.clone(),
+            )),
             analytics_sink.clone(),
         )));
         // Shared memory curator over the configured model (Phase
@@ -734,7 +755,7 @@ async fn run() -> anyhow::Result<()> {
         // catalog build failure logs and leaves tools unwired
         // (fail-closed unavailable results) instead of blocking
         // startup; the text loop keeps serving.
-        let built_tools = match nod_server::thread::build_tool_registry(
+        let built_tools = match nod_server::thread::build_tool_registry_with_payments(
             pool,
             &config.owner_id,
             state.approvals.clone(),
@@ -742,27 +763,14 @@ async fn run() -> anyhow::Result<()> {
             discovered_transport_for_tools.clone(),
             state.memory.clone(),
             state.learned_skills.clone(),
+            tool_browser_engine,
+            tool_workspace_engine,
+            config.data_root.join("workspaces"),
+            state.payments.clone(),
         )
         .await
         {
-            Ok(built) => {
-                // Slice 9 Part B composition note: the
-                // sandbox decorator (`WorkspaceToolRegistry`
-                // in `nod-runtime::executor`) cannot wrap
-                // `built.registry` here yet —
-                // `BuiltToolRegistry.registry` is still the
-                // concrete `Arc<ServerToolRegistry>` in
-                // `thread.rs`, and the workspace engine built
-                // above is not threaded into
-                // `build_tool_registry`. Composing it (with
-                // the browser decorator, same widening) is a
-                // Part A `thread.rs` follow-up; until then
-                // model sandbox calls reach the server
-                // registry and fail closed `unavailable`,
-                // while confirmed workspace-command replays
-                // already run through approvals above.
-                Some(built)
-            }
+            Ok(built) => Some(built),
             Err(error) => {
                 tracing::error!(
                     event = "tool_registry_build_failed",
@@ -1611,9 +1619,9 @@ impl nod_server::approvals::RepeatClassifier for TrustRepeatClassifier {
 /// no model call, `CONNECTED_HTTP` renders only the
 /// verified request, and everything else uses the upstream
 /// fallback wording with the display-safe content preview.
-/// The model-drafted wording path lands with Slice 4
-/// prompt assembly; until then no question is invented by
-/// a model call that production does not yet wire.
+/// Production presenter is deterministic by design (upstream
+/// fallback templates); a model-drafted wording variant is
+/// not wired, so no question is invented by a model call.
 struct DeterministicPresenter;
 
 fn presentation_markdown_value(value: &str) -> String {
