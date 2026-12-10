@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.21.0): core PostgreSQL schema, local access (file
+(checkpoint/1.22.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -91,7 +91,15 @@ caller's connection, registry-backed cancellation, fenced
 assistant inserts, resume, delayed wakes, and chat-context
 clearing), so schedule dispatch and `run_now` create real turns
 the worker executes instead of deferring; the fail-closed
-unavailable runtime remains only in tests. Configuration is read only in the composition root,
+unavailable runtime remains only in tests. Confirmed approvals now
+execute exactly once through the trusted worker (integrations
+`execute`/`prepare`/`executeApproved` plus discovered
+binding-asserted token fetch and transport dispatch, with
+`notRun` failures settling `expired` before dispatch and
+post-dispatch failures settling `uncertain`), and resume turns
+continue from the fixed outcome prompt; computer, browser, vault,
+and personal action families fail closed `notRun` until their
+slices wire handlers. Configuration is read only in the composition root,
 exactly as the original reads environment only in
 `src/server/composition.ts`. Remaining work: Phase 3e-3g provider
 edges (discovered/direct apps service, the

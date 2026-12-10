@@ -2022,9 +2022,35 @@ pub async fn execute_claimed(
     wake: &Arc<Notify>,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<ExecuteOutcome, sqlx::Error> {
+    execute_claimed_with_approvals(
+        pool, owner_id, claimed, agent, registry, events, wake, shutdown, None,
+    )
+    .await
+}
+
+/// `execute_claimed` with the approvals service wired (Phase 4
+/// Slice 3, plan §3.4): a `source='resume'` turn first runs its
+/// confirmed snapshot exactly once through
+/// `Approvals::execute_confirmed` and the model continues from
+/// the fixed outcome prompt; stopped outcomes of earlier
+/// cancelled/failed execution turns in the session are prepended
+/// so a cancel/fail never loses the execution result. Without an
+/// approvals service (`None`) the turn runs as in Slice 1.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_claimed_with_approvals(
+    pool: &PgPool,
+    owner_id: &str,
+    claimed: &ClaimedTurn,
+    agent: Option<Arc<dyn Agent>>,
+    registry: &TurnRegistry,
+    events: &EventBus,
+    wake: &Arc<Notify>,
+    shutdown: &Arc<AtomicBool>,
+    approvals: Option<Arc<crate::approvals::Approvals>>,
+) -> Result<ExecuteOutcome, sqlx::Error> {
     let cancel = registry.register(claimed.id, claimed.thread_id, claimed.fence_token);
     let outcome = execute_claimed_registered(
-        pool, owner_id, claimed, agent, cancel, events, wake, shutdown,
+        pool, owner_id, claimed, agent, cancel, events, wake, shutdown, approvals,
     )
     .await;
     registry.unregister(claimed.id, claimed.fence_token);
@@ -2041,8 +2067,9 @@ async fn execute_claimed_registered(
     events: &EventBus,
     wake: &Arc<Notify>,
     shutdown: &Arc<AtomicBool>,
+    approvals: Option<Arc<crate::approvals::Approvals>>,
 ) -> Result<ExecuteOutcome, sqlx::Error> {
-    let Some(ctx) = load_turn_context(pool, owner_id, claimed).await? else {
+    let Some(mut ctx) = load_turn_context(pool, owner_id, claimed).await? else {
         return Ok(ExecuteOutcome::default());
     };
 
@@ -2065,7 +2092,67 @@ async fn execute_claimed_registered(
         return Ok(ExecuteOutcome::default());
     }
 
+    // Heartbeat covers approvals execution as well as the model
+    // call: a slow confirmed action must not lose its lease.
+    let lease_lost = CancellationToken::new();
+    let heartbeat_done = CancellationToken::new();
+    let heartbeat = tokio::spawn(lease_heartbeat(
+        pool.clone(),
+        owner_id.to_string(),
+        claimed.id,
+        claimed.fence_token,
+        lease_lost.clone(),
+        heartbeat_done.clone(),
+    ));
+
+    // Phase 4 Slice 3 approvals routing (plan §3.4): resume turns
+    // execute their confirmed snapshot once through the trusted
+    // worker and continue from the outcome prompt; stopped
+    // outcomes from earlier cancelled/failed execution turns are
+    // prepended so the result is never lost on cancel/fail.
+    if let Some(approvals) = &approvals {
+        let mut prompts: Vec<String> = match approvals.stopped_outcomes(claimed.id).await {
+            Ok(stopped) => stopped,
+            Err(error) => {
+                tracing::error!(
+                    event = "approval_stopped_outcomes_failed",
+                    turn_id = %claimed.id,
+                    error = %error,
+                );
+                Vec::new()
+            }
+        };
+        let source: Option<String> =
+            sqlx::query_scalar("SELECT source FROM turns WHERE id = $1 AND owner_id = $2")
+                .bind(claimed.id)
+                .bind(owner_id)
+                .fetch_optional(pool)
+                .await?;
+        let mut resume_outcome: Option<String> = None;
+        if source.as_deref() == Some("resume") {
+            match approvals.execute_confirmed(claimed.id).await {
+                Ok(outcome) => resume_outcome = outcome,
+                Err(error) => {
+                    tracing::error!(
+                        event = "approval_execute_confirmed_failed",
+                        turn_id = %claimed.id,
+                        error = %error,
+                    );
+                }
+            }
+        }
+        if let Some(outcome) = resume_outcome {
+            prompts.push(outcome);
+            ctx.user_text = prompts.join("\n\n");
+        } else if !prompts.is_empty() {
+            ctx.user_text = format!("{}\n\n{}", prompts.join("\n\n"), ctx.user_text);
+        }
+    }
+
     let Some(agent) = agent else {
+        heartbeat_done.cancel();
+        heartbeat.abort();
+        let _ = heartbeat.await;
         let settled = settle_turn(
             pool,
             owner_id,
@@ -2084,16 +2171,6 @@ async fn execute_claimed_registered(
         });
     };
 
-    let lease_lost = CancellationToken::new();
-    let heartbeat_done = CancellationToken::new();
-    let heartbeat = tokio::spawn(lease_heartbeat(
-        pool.clone(),
-        owner_id.to_string(),
-        claimed.id,
-        claimed.fence_token,
-        lease_lost.clone(),
-        heartbeat_done.clone(),
-    ));
     let plan = TurnExecutor::default()
         .execute(agent.as_ref(), &ctx, cancel, Some(lease_lost))
         .await;
@@ -2683,6 +2760,34 @@ pub async fn run_worker(
     registry: Arc<TurnRegistry>,
     agent_factory: AgentFactory,
 ) {
+    run_worker_with_approvals(
+        pool,
+        owner_id,
+        events,
+        wake,
+        shutdown,
+        registry,
+        agent_factory,
+        None,
+    )
+    .await
+}
+
+/// `run_worker` with the approvals service wired (Phase 4
+/// Slice 3): claimed `source='resume'` turns execute their
+/// confirmed snapshot through the trusted worker before the
+/// model continues (see `execute_claimed_with_approvals`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_worker_with_approvals(
+    pool: PgPool,
+    owner_id: String,
+    events: EventBus,
+    wake: Arc<Notify>,
+    shutdown: Arc<AtomicBool>,
+    registry: Arc<TurnRegistry>,
+    agent_factory: AgentFactory,
+    approvals: Option<Arc<crate::approvals::Approvals>>,
+) {
     // Startup (upstream startThreadWorkers): fail stranded running
     // turns first, then claim. Errors are logged with cause, never
     // swallowed silently; the loop keeps serving other turns.
@@ -2717,8 +2822,9 @@ pub async fn run_worker(
                         let task_wake = wake.clone();
                         let task_shutdown = shutdown.clone();
                         let task_registry = registry.clone();
+                        let task_approvals = approvals.clone();
                         tokio::spawn(async move {
-                            if let Err(error) = execute_claimed(
+                            if let Err(error) = execute_claimed_with_approvals(
                                 &task_pool,
                                 &task_owner,
                                 &turn,
@@ -2727,6 +2833,7 @@ pub async fn run_worker(
                                 &task_events,
                                 &task_wake,
                                 &task_shutdown,
+                                task_approvals,
                             )
                             .await
                             {

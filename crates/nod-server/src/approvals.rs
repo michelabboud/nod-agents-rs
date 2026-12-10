@@ -1,8 +1,11 @@
 //! Approvals lifecycle (port of `src/server/approvals.ts`):
 //! persisted confirmation requests bound to their exact args
 //! snapshot, chat/button answers, and execute-confirmed dispatch.
-//! Execution itself is injected (`ActionExecutor`); the runtime
-//! implementation lands in Phase 4.
+//! Execution itself is injected (`ActionExecutor`); composition
+//! wires a `RoutingExecutor` over the concrete handlers. The
+//! confirmed path claims `executing` only once an executor exists,
+//! and action families without a wired handler fail closed as
+//! not-run (row settled `expired`) instead of stranding.
 
 use std::sync::Arc;
 
@@ -90,6 +93,9 @@ pub struct ExecContext {
     pub expected_revision: Option<i32>,
     pub basis: Option<Value>,
     pub instruction_change: Option<Value>,
+    /// The execution turn is a proactive/background turn: only
+    /// `NOD_read_source` may run there (upstream executor guard).
+    pub proactive: bool,
 }
 
 /// Executes a saved action snapshot. Phase 4 wires the agent tools;
@@ -102,6 +108,63 @@ pub trait ActionExecutor: Send + Sync {
         args: &Value,
         context: &ExecContext,
     ) -> Result<Value, ExecFailure>;
+}
+
+/// Upstream proactive-turn refusal (composition executor head):
+/// background sessions may only read/prepare private work.
+pub const PROACTIVE_REFUSAL: &str = "This background session can only read and prepare private work. \
+     Start an ordinary request to take this action.";
+
+pub fn proactive_refusal(action: &str, proactive: bool) -> Option<String> {
+    (proactive && action != "NOD_read_source").then(|| PROACTIVE_REFUSAL.to_string())
+}
+
+/// Concrete `ActionExecutor` dispatch over per-family handlers
+/// (upstream composition executor order, `composition.ts`):
+/// proactive guard, computer actions, `NOD_browser` replay,
+/// `NOD_vault_allow`, remaining `NOD_*` management actions, then
+/// connected-app actions (managed toolkit, `CONNECTED_*`,
+/// `LOCAL_FILES_*`, `mcp__*`). A family with no handler wired fails
+/// closed as `NotRun` -- the action did not run -- so the approval
+/// row settles `expired` and is never left in `executing`.
+#[derive(Default)]
+pub struct RoutingExecutor {
+    pub computer: Option<Arc<dyn ActionExecutor>>,
+    pub browser: Option<Arc<dyn ActionExecutor>>,
+    pub vault: Option<Arc<dyn ActionExecutor>>,
+    pub personal: Option<Arc<dyn ActionExecutor>>,
+    pub apps: Option<Arc<dyn ActionExecutor>>,
+}
+
+#[async_trait::async_trait]
+impl ActionExecutor for RoutingExecutor {
+    async fn execute(
+        &self,
+        action: &str,
+        args: &Value,
+        context: &ExecContext,
+    ) -> Result<Value, ExecFailure> {
+        if let Some(message) = proactive_refusal(action, context.proactive) {
+            return Err(ExecFailure::NotRun(message));
+        }
+        let (handler, family) = if action.starts_with("COMPUTER_") {
+            (&self.computer, "computer use")
+        } else if action == "NOD_browser" {
+            (&self.browser, "browser")
+        } else if action == "NOD_vault_allow" {
+            (&self.vault, "vault sign-in")
+        } else if action.starts_with("NOD_") {
+            (&self.personal, "Nod management")
+        } else {
+            (&self.apps, "connected app")
+        };
+        match handler {
+            Some(handler) => handler.execute(action, args, context).await,
+            None => Err(ExecFailure::NotRun(format!(
+                "No executor is wired for {family} actions ({action}). The action did not run."
+            ))),
+        }
+    }
 }
 
 /// Preflight revalidation before a snapshot runs (upstream
@@ -454,6 +517,10 @@ pub struct ApprovalRequest {
     pub source_message_id: Option<Uuid>,
 }
 
+/// Text redactor slot (upstream `redact`): scrubs secrets from
+/// failure text before it is stored on the row or shown to the model.
+pub type TextRedactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 pub struct Approvals {
     pub pool: PgPool,
     pub owner_id: String,
@@ -462,6 +529,7 @@ pub struct Approvals {
     pub interpreter: Option<Arc<dyn AnswerInterpreter>>,
     pub repeat_classifier: Option<Arc<dyn RepeatClassifier>>,
     pub preflight: Arc<dyn ApprovalPreflight>,
+    pub redactor: Option<TextRedactor>,
 }
 
 impl Approvals {
@@ -469,11 +537,16 @@ impl Approvals {
         Self {
             pool,
             owner_id,
-            executor: None,
+            // Fail-closed default: every action family reports
+            // not-run until composition wires real handlers, so a
+            // bare `Approvals::new` can never strand or silently
+            // skip execution.
+            executor: Some(Arc::new(RoutingExecutor::default())),
             presenter: Arc::new(StaticPresenter),
             interpreter: None,
             repeat_classifier: None,
             preflight: Arc::new(NoopPreflight),
+            redactor: None,
         }
     }
 
@@ -490,7 +563,18 @@ impl Approvals {
     }
 
     fn failure_reason(&self, message: &str) -> String {
-        let text = message.replace('\0', "\u{FFFD}");
+        // Upstream `failureReason`: empty falls back, redact first,
+        // then NUL replacement and the 4000-char bound.
+        let base = if message.is_empty() {
+            "The action failed."
+        } else {
+            message
+        };
+        let redacted = match &self.redactor {
+            Some(redact) => redact(base),
+            None => base.to_string(),
+        };
+        let text = redacted.replace('\0', "\u{FFFD}");
         text.chars().take(4000).collect()
     }
 }
@@ -1396,6 +1480,7 @@ impl Approvals {
         let mut needs_confirmation = !req.allowed;
         let mut checked_repeat: Option<RepeatCandidate> = None;
         let mut renewal: Option<RepeatCandidate> = None;
+        let mut repeat_uncertain = false;
 
         // First inspect (describing) under the turn lock.
         let first = {
@@ -1453,8 +1538,17 @@ impl Approvals {
                     checked_repeat = Some(candidate);
                     needs_confirmation = true;
                 }
+                Ok("same") => {
+                    checked_repeat = Some(candidate);
+                }
+                // 'uncertain' (or any unexpected verdict) fails
+                // closed after the re-inspect below: upstream throws
+                // a not-run conflict instead of returning the cached
+                // result, so a repeat never runs on an unsure answer
+                // and never silently reuses the old outcome either.
                 Ok(_) => {
                     checked_repeat = Some(candidate);
+                    repeat_uncertain = true;
                 }
                 Err(error) => return Err(error),
             }
@@ -1472,6 +1566,11 @@ impl Approvals {
                 )
                 .await?;
             tx.commit().await.map_err(ApprovalError::db)?;
+            if repeat_uncertain {
+                return Err(ApprovalError::conflict_not_run(
+                    "The action did not run again because Nod could not verify a new repeat request.",
+                ));
+            }
         }
 
         let (mut question, mut title, mut decline, mut card_question) = (
@@ -1503,17 +1602,40 @@ impl Approvals {
             // Re-inspect after admit-equivalent (no admit hook in this
             // port) to catch changes while describing.
             let work = inspected_fresh.work.clone();
+            // Upstream: channel and the schedule definition ride
+            // along only for instruction-replacing schedule actions.
+            let has_instruction_change = req.instruction_change.is_some();
+            let description_details = {
+                let mut details = req.details.clone();
+                if replaces_instruction && has_instruction_change {
+                    let after = req
+                        .instruction_change
+                        .as_ref()
+                        .and_then(|change| change.get("after"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    details = match details {
+                        Some(Value::Object(mut object)) => {
+                            object.insert("scheduleDefinition".to_string(), after);
+                            Some(Value::Object(object))
+                        }
+                        Some(other) => Some(other),
+                        None => Some(json!({ "scheduleDefinition": after })),
+                    };
+                }
+                details
+            };
             let description = ApprovalDescription {
                 turn_id: req.turn_id,
                 thread_id: req.thread_id,
-                channel: if replaces_instruction {
+                channel: if replaces_instruction && has_instruction_change {
                     Some(inspected_fresh.channel.clone())
                 } else {
                     None
                 },
                 action: req.action.clone(),
                 args: req.args.clone(),
-                details: req.details.clone(),
+                details: description_details,
                 work,
             };
             let presentation = self
@@ -1670,6 +1792,14 @@ impl Approvals {
                     .executor
                     .as_ref()
                     .ok_or_else(|| ApprovalError::plain("The action executor is unavailable."))?;
+                let proactive: bool =
+                    sqlx::query_scalar("SELECT proactive FROM turns WHERE id=$1 AND owner_id=$2")
+                        .bind(req.turn_id)
+                        .bind(&self.owner_id)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .map_err(ApprovalError::db)?
+                        .unwrap_or(false);
                 let context = ExecContext {
                     thread_id: req.thread_id,
                     turn_id: req.turn_id,
@@ -1678,7 +1808,15 @@ impl Approvals {
                     expected_revision: req.expected_revision,
                     basis: if req.allowed { req.basis.clone() } else { None },
                     instruction_change: req.instruction_change.clone(),
+                    proactive,
                 };
+                if let Some(message) = proactive_refusal(&req.action, proactive) {
+                    return Err(ApprovalError {
+                        status: 500,
+                        message: self.failure_reason(&message),
+                        not_run: true,
+                    });
+                }
                 match executor.execute(&req.action, &req.args, &context).await {
                     Ok(result) => Ok(RequestOutcome::Completed(Some(result))),
                     Err(ExecFailure::NotRun(message)) => Err(ApprovalError {
@@ -2013,6 +2151,12 @@ impl Approvals {
     /// Execute a confirmed snapshot (upstream `executeConfirmed`).
     /// Returns the outcome prompt for the resume turn.
     pub async fn execute_confirmed(&self, turn_id: Uuid) -> Result<Option<String>, ApprovalError> {
+        // Resolve the executor before the claim transaction: a
+        // missing executor is a pre-dispatch refusal settled
+        // `expired` inside the claim, never a bare error after the
+        // `executing` commit (which stranded the row until the
+        // startup sweep).
+        let executor = self.executor.clone();
         let mut tx = self.pool.begin().await.map_err(ApprovalError::db)?;
         let row = sqlx::query(
             "SELECT a.*,u.source AS turn_source FROM approvals a JOIN turns u ON u.id=a.turn_id \
@@ -2032,6 +2176,14 @@ impl Approvals {
         let args: Value = row.get("args");
         let expected_revision: Option<i32> = row.try_get("expected_revision").unwrap_or(None);
         let instruction_change: Option<Value> = row.try_get("instruction_change").unwrap_or(None);
+        let proactive: bool =
+            sqlx::query_scalar("SELECT proactive FROM turns WHERE id=$1 AND owner_id=$2")
+                .bind(turn_id)
+                .bind(&self.owner_id)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(ApprovalError::db)?
+                .unwrap_or(false);
         let refused: Option<String> = {
             let mut refused = None;
             if let Some(change) = &instruction_change
@@ -2054,6 +2206,12 @@ impl Approvals {
             {
                 refused = Some(message);
             }
+            if refused.is_none() {
+                refused = proactive_refusal(&action, proactive);
+            }
+            if refused.is_none() && executor.is_none() {
+                refused = Some("The action executor is unavailable.".to_string());
+            }
             refused
         };
         sqlx::query("UPDATE approvals SET status=$2,result=$3 WHERE id=$1")
@@ -2073,19 +2231,22 @@ impl Approvals {
         let outcome: (String, Option<Value>, Option<String>) = if let Some(error) = &refused {
             ("expired".to_string(), None, Some(error.clone()))
         } else {
-            let executor = self
-                .executor
-                .as_ref()
-                .ok_or_else(|| ApprovalError::plain("The action executor is unavailable."))?;
-            let replaces = action == "NOD_schedule_create"
-                || (action == "NOD_schedule_update"
-                    && instruction_change
-                        .as_ref()
-                        .and_then(|c| c.get("changes"))
-                        .and_then(|c| c.get("prompt"))
-                        .and_then(|v| v.as_str())
-                        .is_some());
-            let enriched_change = instruction_change.as_ref().map(|change| {
+            match &executor {
+                None => (
+                    "expired".to_string(),
+                    None,
+                    Some(self.failure_reason("The action executor is unavailable.")),
+                ),
+                Some(executor) => {
+                    let replaces = action == "NOD_schedule_create"
+                        || (action == "NOD_schedule_update"
+                            && instruction_change
+                                .as_ref()
+                                .and_then(|c| c.get("changes"))
+                                .and_then(|c| c.get("prompt"))
+                                .and_then(|v| v.as_str())
+                                .is_some());
+                    let enriched_change = instruction_change.as_ref().map(|change| {
                 let after_value = change.get("after").cloned().unwrap_or(Value::Null);
                 let changes_value = change.get("changes").cloned().unwrap_or(Value::Null);
                 let mut change = change.clone();
@@ -2115,27 +2276,30 @@ impl Approvals {
                 }
                 change
             });
-            let context = ExecContext {
-                thread_id: row.get("thread_id"),
-                turn_id,
-                source_message_id: row.try_get("source_message_id").unwrap_or(None),
-                details: row.try_get("details").unwrap_or(None),
-                expected_revision,
-                basis: None,
-                instruction_change: enriched_change,
-            };
-            match executor.execute(&action, &args, &context).await {
-                Ok(result) => ("completed".to_string(), Some(result), None),
-                Err(ExecFailure::NotRun(message)) => (
-                    "expired".to_string(),
-                    None,
-                    Some(self.failure_reason(&message)),
-                ),
-                Err(ExecFailure::Failed(message)) => (
-                    "uncertain".to_string(),
-                    None,
-                    Some(self.failure_reason(&message)),
-                ),
+                    let context = ExecContext {
+                        thread_id: row.get("thread_id"),
+                        turn_id,
+                        source_message_id: row.try_get("source_message_id").unwrap_or(None),
+                        details: row.try_get("details").unwrap_or(None),
+                        expected_revision,
+                        basis: None,
+                        instruction_change: enriched_change,
+                        proactive,
+                    };
+                    match executor.execute(&action, &args, &context).await {
+                        Ok(result) => ("completed".to_string(), Some(result), None),
+                        Err(ExecFailure::NotRun(message)) => (
+                            "expired".to_string(),
+                            None,
+                            Some(self.failure_reason(&message)),
+                        ),
+                        Err(ExecFailure::Failed(message)) => (
+                            "uncertain".to_string(),
+                            None,
+                            Some(self.failure_reason(&message)),
+                        ),
+                    }
+                }
             }
         };
         if refused.is_none() {
@@ -2622,5 +2786,178 @@ mod tests {
         assert!(uncertain.contains("boom"));
         let expired = confirmed_outcome("X", "expired", None, None, false);
         assert!(expired.contains("did not run"));
+    }
+
+    struct RecordingHandler {
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+        outcome: Result<Value, ExecFailure>,
+    }
+
+    #[async_trait::async_trait]
+    impl ActionExecutor for RecordingHandler {
+        async fn execute(
+            &self,
+            action: &str,
+            _args: &Value,
+            _context: &ExecContext,
+        ) -> Result<Value, ExecFailure> {
+            self.calls.lock().unwrap().push(action.to_string());
+            self.outcome.clone()
+        }
+    }
+
+    fn recording_handler(
+        calls: &Arc<std::sync::Mutex<Vec<String>>>,
+        outcome: Result<Value, ExecFailure>,
+    ) -> Arc<dyn ActionExecutor> {
+        Arc::new(RecordingHandler {
+            calls: calls.clone(),
+            outcome,
+        })
+    }
+
+    fn test_context(proactive: bool) -> ExecContext {
+        ExecContext {
+            thread_id: Uuid::nil(),
+            turn_id: Uuid::nil(),
+            source_message_id: None,
+            details: None,
+            expected_revision: None,
+            basis: None,
+            instruction_change: None,
+            proactive,
+        }
+    }
+
+    fn new_calls() -> Arc<std::sync::Mutex<Vec<String>>> {
+        Arc::new(std::sync::Mutex::new(Vec::new()))
+    }
+
+    #[tokio::test]
+    async fn routing_executor_dispatches_by_family() {
+        let computer_calls = new_calls();
+        let browser_calls = new_calls();
+        let vault_calls = new_calls();
+        let personal_calls = new_calls();
+        let apps_calls = new_calls();
+        let routing = RoutingExecutor {
+            computer: Some(recording_handler(&computer_calls, Ok(json!(1)))),
+            browser: Some(recording_handler(&browser_calls, Ok(json!(2)))),
+            vault: Some(recording_handler(&vault_calls, Ok(json!(3)))),
+            personal: Some(recording_handler(&personal_calls, Ok(json!(4)))),
+            apps: Some(recording_handler(&apps_calls, Ok(json!(5)))),
+        };
+        let context = test_context(false);
+        for action in [
+            "COMPUTER_ACT",
+            "NOD_browser",
+            "NOD_vault_allow",
+            "NOD_schedule_create",
+            "GMAIL_SEND_EMAIL",
+            "CONNECTED_HTTP",
+        ] {
+            routing
+                .execute(action, &json!({}), &context)
+                .await
+                .expect("handler result");
+        }
+        let taken = |mutex: &Arc<std::sync::Mutex<Vec<String>>>| mutex.lock().unwrap().clone();
+        assert_eq!(taken(&computer_calls), vec!["COMPUTER_ACT"]);
+        assert_eq!(taken(&browser_calls), vec!["NOD_browser"]);
+        assert_eq!(taken(&vault_calls), vec!["NOD_vault_allow"]);
+        assert_eq!(taken(&personal_calls), vec!["NOD_schedule_create"]);
+        assert_eq!(
+            taken(&apps_calls),
+            vec!["GMAIL_SEND_EMAIL", "CONNECTED_HTTP"]
+        );
+    }
+
+    #[tokio::test]
+    async fn routing_executor_fails_closed_without_handler() {
+        let routing = RoutingExecutor::default();
+        let context = test_context(false);
+        for action in [
+            "COMPUTER_ACT",
+            "NOD_browser",
+            "NOD_vault_allow",
+            "NOD_schedule_create",
+            "GMAIL_SEND_EMAIL",
+            "CONNECTED_CLI",
+            "LOCAL_FILES_READ",
+        ] {
+            match routing.execute(action, &json!({}), &context).await {
+                Err(ExecFailure::NotRun(message)) => {
+                    assert!(
+                        message.contains("No executor is wired") && message.contains("did not run"),
+                        "{action}: {message}"
+                    );
+                }
+                other => panic!("{action}: expected not-run failure, got {other:?}"),
+            }
+        }
+        // Handler failures pass through untouched (the
+        // completed/expired/uncertain mapping stays in
+        // `execute_confirmed`).
+        let apps_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let routing = RoutingExecutor {
+            apps: Some(recording_handler(
+                &apps_calls,
+                Err(ExecFailure::Failed("boom".to_string())),
+            )),
+            ..RoutingExecutor::default()
+        };
+        match routing
+            .execute("GMAIL_SEND_EMAIL", &json!({}), &context)
+            .await
+        {
+            Err(ExecFailure::Failed(message)) => assert_eq!(message, "boom"),
+            other => panic!("expected failed passthrough, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn routing_executor_proactive_guard_blocks_before_dispatch() {
+        let apps_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let personal_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let routing = RoutingExecutor {
+            apps: Some(recording_handler(&apps_calls, Ok(json!(true)))),
+            personal: Some(recording_handler(&personal_calls, Ok(json!(true)))),
+            ..RoutingExecutor::default()
+        };
+        match routing
+            .execute("GMAIL_SEND_EMAIL", &json!({}), &test_context(true))
+            .await
+        {
+            Err(ExecFailure::NotRun(message)) => assert_eq!(message, PROACTIVE_REFUSAL),
+            other => panic!("expected proactive refusal, got {other:?}"),
+        }
+        assert!(apps_calls.lock().unwrap().is_empty());
+        routing
+            .execute("NOD_read_source", &json!({}), &test_context(true))
+            .await
+            .expect("read source allowed on proactive turns");
+        assert_eq!(
+            personal_calls.lock().unwrap().clone(),
+            vec!["NOD_read_source"]
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_reason_redacts_truncates_and_falls_back() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nod:nod@localhost:5432/nod")
+            .expect("lazy pool");
+        let mut service = Approvals::new(pool, "owner".to_string());
+        service.redactor = Some(Arc::new(|text: &str| text.replace("SECRET", "[redacted]")));
+        assert_eq!(
+            service.failure_reason("token SECRET leaked"),
+            "token [redacted] leaked"
+        );
+        assert_eq!(service.failure_reason(""), "The action failed.");
+        assert!(!service.failure_reason("a\0b").contains('\0'));
+        assert_eq!(
+            service.failure_reason(&"x".repeat(5000)).chars().count(),
+            4000
+        );
     }
 }

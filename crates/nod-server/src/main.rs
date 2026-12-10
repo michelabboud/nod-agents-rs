@@ -18,6 +18,55 @@ fn build_memory_curator(
     ))
 }
 
+/// Approvals ports over the real services (Phase 4
+/// Slice 3): the integrations executor behind the shared
+/// routing executor's `apps` handler (computer/browser/
+/// vault/personal families fail closed `NotRun` until
+/// their slices wire handlers), the deterministic
+/// presenter, and the trust-backed answer interpreter +
+/// repeat classifier over the configured review model.
+/// Built after the integrations service exists, mirroring
+/// `build_memory_curator`; the caller sweeps interrupted
+/// `executing` rows before publishing the `Arc`.
+fn build_approvals(
+    state: &nod_server::AppState,
+    pool: sqlx::PgPool,
+    owner_id: String,
+    integrations: std::sync::Arc<nod_server::integrations::Integrations>,
+) -> nod_server::approvals::Approvals {
+    let review: std::sync::Arc<dyn nod_ports::ReviewModel> =
+        std::sync::Arc::new(ModelsReviewModel {
+            models: state.models.clone().expect("models service"),
+        });
+    let trust = std::sync::Arc::new(nod_server::trust::Trust {
+        pool: pool.clone(),
+        owner_id: owner_id.clone(),
+        review: std::sync::Arc::new(nod_server::trust::TrustReview {
+            review,
+            decisions: None,
+        }),
+    });
+    let mut service = nod_server::approvals::Approvals::new(pool, owner_id);
+    service.executor = Some(std::sync::Arc::new(
+        nod_server::approvals::RoutingExecutor {
+            apps: Some(std::sync::Arc::new(
+                nod_server::integrations::IntegrationsActionExecutor::new(integrations.clone()),
+            )),
+            ..Default::default()
+        },
+    ));
+    service.presenter = std::sync::Arc::new(DeterministicPresenter);
+    service.interpreter = Some(std::sync::Arc::new(TrustAnswerInterpreter {
+        trust: trust.clone(),
+    }));
+    service.repeat_classifier = Some(std::sync::Arc::new(TrustRepeatClassifier { trust }));
+    service.preflight = std::sync::Arc::new(nod_server::integrations::IntegrationsPreflight::new(
+        integrations,
+    ));
+    service.redactor = Some(build_env_redactor());
+    service
+}
+
 fn build_env_redactor() -> std::sync::Arc<dyn Fn(&str) -> String + Send + Sync> {
     nod_server::redaction::create_text_redactor(
         nod_server::redaction::environment_secrets_from_process(),
@@ -109,13 +158,9 @@ async fn run() -> anyhow::Result<()> {
         config.web_root.clone(),
     );
     state.owner_id.clone_from(&config.owner_id);
-    if let Some(pool) = &pool {
-        let service = nod_server::approvals::Approvals::new(pool.clone(), config.owner_id.clone());
-        if let Err(error) = service.sweep_executing().await {
-            anyhow::bail!("sweep interrupted approvals: {error}");
-        }
-        state.approvals = Some(std::sync::Arc::new(service));
-    }
+    // Approvals are built later, once the integrations
+    // service + vault keys exist (`build_approvals` below);
+    // nothing reads `state.approvals` before routes serve.
     state.data_root.clone_from(&config.data_root);
     if let Some(pool) = &pool {
         let inner: std::sync::Arc<dyn nod_ports::CredentialKeyStore> =
@@ -330,27 +375,56 @@ async fn run() -> anyhow::Result<()> {
             .public_url
             .clone()
             .unwrap_or_else(|| format!("http://{}:{}", config.host, config.port));
-        let integrations_service = std::sync::Arc::new(
-            nod_server::integrations::Integrations::new(
-                pool.clone(),
-                config.owner_id.clone(),
-                integration_provider,
-                integration_base_url,
-                config.desktop,
-                state.events.clone(),
-                Some(analytics_service.clone()),
-                state.vault_keys.clone(),
-                state.link_previews.clone(),
-            )
-            .map_err(|error| anyhow::anyhow!("{error:?}"))
-            .context("create integrations")?,
+        // Discovered transports (Phase 4 Slice 3): the
+        // SSRF-safe public fetch behind the remote MCP/HTTP
+        // transport and OAuth client the integrations
+        // execution adapter drives for `CONNECTED_*`.
+        let discovered_fetch =
+            std::sync::Arc::new(nod_providers::discovered::SafeRemoteFetch::public(
+                std::sync::Arc::new(nod_providers::public_web::SystemResolver),
+            ));
+        let discovered_transport: std::sync::Arc<dyn nod_ports::DiscoveredTransport> =
+            std::sync::Arc::new(nod_providers::discovered::RemoteTransport::new(
+                discovered_fetch.clone(),
+            ));
+        let discovered_oauth: std::sync::Arc<dyn nod_ports::DiscoveredOAuth> = std::sync::Arc::new(
+            nod_providers::discovered::RemoteDiscoveredOAuth::new(discovered_fetch),
         );
+        let integrations_value = nod_server::integrations::Integrations::new(
+            pool.clone(),
+            config.owner_id.clone(),
+            integration_provider,
+            integration_base_url,
+            config.desktop,
+            state.events.clone(),
+            Some(analytics_service.clone()),
+            state.vault_keys.clone(),
+            state.link_previews.clone(),
+        )
+        .map_err(|error| anyhow::anyhow!("{error:?}"))
+        .context("create integrations")?
+        .with_discovered(discovered_transport, discovered_oauth);
+        let integrations_service = std::sync::Arc::new(integrations_value);
         integrations_service
             .ready()
             .await
             .map_err(|error| anyhow::anyhow!("{error:?}"))
             .context("initialize integrations")?;
-        state.integrations = Some(integrations_service);
+        state.integrations = Some(integrations_service.clone());
+        // Approvals over the integrations executor (Phase 4
+        // Slice 3): sweep rows stranded in `executing` by a
+        // previous process before publishing, exactly like
+        // the pre-runtime wiring did.
+        let approvals_service = build_approvals(
+            &state,
+            pool.clone(),
+            config.owner_id.clone(),
+            integrations_service.clone(),
+        );
+        if let Err(error) = approvals_service.sweep_executing().await {
+            anyhow::bail!("sweep interrupted approvals: {error}");
+        }
+        state.approvals = Some(std::sync::Arc::new(approvals_service));
         nod_server::analytics::sync_from_settings(
             &analytics_service,
             state.traces.as_deref(),
@@ -441,7 +515,7 @@ async fn run() -> anyhow::Result<()> {
         turn_registry = Some(registry.clone());
         let agent_factory = nod_server::thread::production_agent_factory(state.models.clone());
         let worker_shutdown = shutdown.clone();
-        tokio::spawn(nod_server::thread::run_worker(
+        tokio::spawn(nod_server::thread::run_worker_with_approvals(
             pool.clone(),
             config.owner_id.clone(),
             state.events.clone(),
@@ -449,6 +523,7 @@ async fn run() -> anyhow::Result<()> {
             worker_shutdown,
             registry.clone(),
             agent_factory,
+            state.approvals.clone(),
         ));
         let sweep_shutdown = shutdown.clone();
         tokio::spawn(nod_server::thread::run_sweep_loop(
@@ -863,6 +938,400 @@ impl nod_server::schedules::RecentUsagePort for LedgerSchedulePorts {
         )
         .await
         .map_err(|error| error.to_string())
+    }
+}
+
+/// Production `ReviewModel` over the stored model
+/// selection (the `ModelCurator` resolution pattern):
+/// structured JSON review with a 10 s bound (upstream
+/// trust review timeout). Unconfigured models error;
+/// `Trust::answer` maps that to "no decision".
+struct ModelsReviewModel {
+    models: std::sync::Arc<nod_server::models::Models>,
+}
+
+fn parse_review_json(text: &str) -> Option<serde_json::Value> {
+    fn balanced(body: &str) -> Option<serde_json::Value> {
+        let start = body.find('{')?;
+        let end = body.rfind('}')?;
+        if end < start {
+            return None;
+        }
+        serde_json::from_str(&body[start..=end]).ok()
+    }
+    if let Some(parsed) = balanced(text) {
+        return Some(parsed);
+    }
+    let fenced = text
+        .split("```")
+        .nth(1)
+        .map(|chunk| chunk.strip_prefix("json").unwrap_or(chunk))
+        .unwrap_or("");
+    balanced(fenced)
+}
+
+#[async_trait::async_trait]
+impl nod_ports::ReviewModel for ModelsReviewModel {
+    async fn review(
+        &self,
+        instructions: &str,
+        input: &serde_json::Value,
+        question: Option<&nod_ports::DecisionQuestion>,
+        response_schema: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
+        let cache = self.models.snapshot();
+        let selection = cache
+            .selection
+            .clone()
+            .or_else(|| self.models.light_selection_now())
+            .ok_or_else(|| "The review model is not configured.".to_string())?;
+        let row = cache
+            .rows
+            .iter()
+            .find(|row| row.record.id == selection.connection_id)
+            .ok_or_else(|| "The review model is not configured.".to_string())?;
+        if row.record.status != "connected" {
+            return Err("The review model is not configured.".to_string());
+        }
+        let definition = row
+            .record
+            .models
+            .iter()
+            .find(|model| model.id() == selection.model_id)
+            .ok_or_else(|| "The review model is not configured.".to_string())?;
+        let credential = row
+            .record
+            .credential
+            .clone()
+            .ok_or_else(|| "The review model is not configured.".to_string())?;
+        let api_key = credential
+            .get("key")
+            .and_then(serde_json::Value::as_str)
+            .filter(|key| !key.is_empty())
+            .or_else(|| credential.get("access").and_then(serde_json::Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        if api_key.is_empty() {
+            return Err("The review model is not configured.".to_string());
+        }
+        let spec = &definition.spec;
+        let api = spec
+            .get("api")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("openai-completions")
+            .to_string();
+        let base_url = spec
+            .get("baseUrl")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if base_url.is_empty() {
+            return Err("The review model is not configured.".to_string());
+        }
+        let workspace_id = credential
+            .get("workspaceId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let client = nod_providers::llm::ChatClient::new(&api, &base_url, &api_key, workspace_id);
+        let mut prompt = format!("Input:\n{input}");
+        if let Some(question) = question {
+            let choices: Vec<String> = question
+                .choices
+                .iter()
+                .map(|choice| {
+                    format!(
+                        "{} ({})",
+                        serde_json::to_string(&choice.value).unwrap_or_else(|_| "null".to_string()),
+                        choice.description
+                    )
+                })
+                .collect();
+            prompt.push_str(&format!(
+                "\n\nQuestion \"{}\": choose exactly one of: {}.\nAnswer with JSON only, exactly: {{\"{}\": <choice>, \"probability\": <number from 0 to 1>}}",
+                question.name,
+                choices.join("; "),
+                question.name
+            ));
+            if let Some(extra) = &question.instructions
+                && !extra.is_empty()
+            {
+                prompt.push_str(&format!("\n{extra}"));
+            }
+        }
+        let request = nod_providers::llm::CompletionRequest {
+            system: instructions.to_string(),
+            prompt,
+            model: definition.id().to_string(),
+            schema: response_schema.cloned(),
+            images: Vec::new(),
+        };
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.complete(&request),
+        )
+        .await
+        .map_err(|_| "The review model timed out.".to_string())?
+        .map_err(|error| error.to_string())?;
+        parse_review_json(&response.text)
+            .ok_or_else(|| "The review model returned no JSON.".to_string())
+    }
+}
+
+/// Plain-chat approval interpreter over `Trust::answer`
+/// (upstream `interpret` slot): reply text only; review
+/// failures mean "no decision", matching upstream's
+/// swallow-unless-aborted rule (Rust has no signal here).
+struct TrustAnswerInterpreter {
+    trust: std::sync::Arc<nod_server::trust::Trust>,
+}
+
+#[async_trait::async_trait]
+impl nod_server::approvals::AnswerInterpreter for TrustAnswerInterpreter {
+    async fn interpret(&self, reply: &str) -> Option<bool> {
+        self.trust.answer(reply).await.ok().flatten()
+    }
+}
+
+/// Repeat-action classifier over
+/// `Trust::classify_repeated_action` (upstream
+/// `classifyRepeat` slot): 'new' | 'same' | 'uncertain'.
+struct TrustRepeatClassifier {
+    trust: std::sync::Arc<nod_server::trust::Trust>,
+}
+
+#[async_trait::async_trait]
+impl nod_server::approvals::RepeatClassifier for TrustRepeatClassifier {
+    async fn classify(
+        &self,
+        input: &nod_server::approvals::RepeatInput,
+    ) -> Result<&'static str, (String, Option<u16>)> {
+        let value = serde_json::json!({
+            "action": input.action,
+            "args": input.args,
+            "reply": input.reply,
+            "question": input.question,
+        });
+        match self.trust.classify_repeated_action(&value).await {
+            Ok(decision) if decision == "new" => Ok("new"),
+            Ok(decision) if decision == "same" => Ok("same"),
+            Ok(_) => Ok("uncertain"),
+            Err(error) => Err((error, None)),
+        }
+    }
+}
+
+/// Deterministic confirmation presenter (upstream
+/// `communication.describe` fallback + templates): Gmail
+/// permanent deletes render their identifying fields with
+/// no model call, `CONNECTED_HTTP` renders only the
+/// verified request, and everything else uses the upstream
+/// fallback wording with the display-safe content preview.
+/// The model-drafted wording path lands with Slice 4
+/// prompt assembly; until then no question is invented by
+/// a model call that production does not yet wire.
+struct DeterministicPresenter;
+
+fn presentation_markdown_value(value: &str) -> String {
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for ch in value.chars() {
+        if ch == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(longest + 1);
+    format!("{fence} {value} {fence}")
+}
+
+fn presentation_short_field(value: &str, incomplete: &mut bool) -> String {
+    let safe: String = value
+        .chars()
+        .map(|ch| {
+            if ch.is_control() {
+                format!("\\u{{{:x}}}", ch as u32)
+            } else {
+                ch.to_string()
+            }
+        })
+        .collect();
+    if safe != value {
+        *incomplete = true;
+    }
+    let text: String = safe.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() > 120 {
+        *incomplete = true;
+        format!("{} [truncated]", text.chars().take(108).collect::<String>())
+    } else {
+        text
+    }
+}
+
+fn gmail_delete_presentation(
+    description: &nod_server::approvals::ApprovalDescription,
+) -> Result<nod_server::approvals::Presentation, String> {
+    let details = description
+        .details
+        .clone()
+        .unwrap_or(serde_json::Value::Null);
+    let target = details.get("target").filter(|value| value.is_object());
+    let mut incomplete = false;
+    let mut fields: Vec<String> = Vec::new();
+    for field in ["subject", "from", "to", "cc", "bcc"] {
+        let raw = target
+            .and_then(|target| target.get(field))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let value = presentation_short_field(raw, &mut incomplete);
+        if !value.is_empty() {
+            fields.push(format!("{field} {}", presentation_markdown_value(&value)));
+        }
+    }
+    if fields.is_empty() {
+        return Err("Nod could not identify the Gmail deletion target.".to_string());
+    }
+    let account_raw = details
+        .get("account")
+        .and_then(|account| account.get("identity"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            details
+                .get("account")
+                .and_then(|account| account.get("name"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| details.get("account").and_then(serde_json::Value::as_str))
+        .unwrap_or_default();
+    let account = presentation_short_field(account_raw, &mut incomplete);
+    if !account.is_empty() {
+        fields.push(format!("account {}", presentation_markdown_value(&account)));
+    }
+    if let Some(work) = &description.work {
+        let title = presentation_short_field(&work.title, &mut incomplete);
+        if !title.is_empty() {
+            fields.push(format!(
+                "{} {}",
+                work.kind,
+                presentation_markdown_value(&title)
+            ));
+        }
+    }
+    let kind = if description.action == "GMAIL_DELETE_DRAFT" {
+        "unsent Gmail draft"
+    } else {
+        "Gmail message"
+    };
+    let suffix = if incomplete {
+        " Some details are hidden, so this description is incomplete."
+    } else {
+        ""
+    };
+    Ok(nod_server::approvals::Presentation {
+        question: format!(
+            "Can I permanently delete the {kind} ({})?{suffix}",
+            fields.join("; ")
+        ),
+        card_question: None,
+        action_label: Some(nod_server::approvals::approval_title(&description.action).title),
+        decline: None,
+    })
+}
+
+#[async_trait::async_trait]
+impl nod_server::approvals::ConfirmationPresenter for DeterministicPresenter {
+    async fn present(
+        &self,
+        description: &nod_server::approvals::ApprovalDescription,
+    ) -> Result<nod_server::approvals::Presentation, String> {
+        use nod_server::approvals::{approval_content, approval_title};
+        if description.action == "CONNECTED_HTTP" {
+            let request = description
+                .details
+                .as_ref()
+                .and_then(|details| details.get("request"))
+                .filter(|value| value.is_object())
+                .ok_or_else(|| {
+                    "The HTTP confirmation has no verified request details.".to_string()
+                })?;
+            let method = request
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let url = request
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let mut question = format!("Can Nod go ahead: call {method} {url}?");
+            if method != "GET"
+                && let Some(body) = request.get("body")
+            {
+                let rendered = serde_json::to_string(body).unwrap_or_default();
+                let preview: String = rendered.chars().take(500).collect();
+                question.push_str(&format!("\nBody: {preview}"));
+            }
+            return Ok(nod_server::approvals::Presentation {
+                question,
+                card_question: None,
+                action_label: Some(approval_title(&description.action).title),
+                decline: None,
+            });
+        }
+        if matches!(
+            description.action.as_str(),
+            "GMAIL_DELETE_DRAFT" | "GMAIL_DELETE_MESSAGE"
+        ) {
+            return gmail_delete_presentation(description);
+        }
+        let title = approval_title(&description.action).title;
+        let where_clause = if description.action == "NOD_browser" {
+            let control = match description.args.get("control") {
+                Some(serde_json::Value::String(text)) => text.clone(),
+                Some(serde_json::Value::Array(items)) => items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => String::new(),
+            };
+            match description
+                .args
+                .get("website")
+                .and_then(serde_json::Value::as_str)
+            {
+                Some(website) if !control.is_empty() => {
+                    format!(" ({control} on {website})")
+                }
+                Some(website) => format!(" ({website})"),
+                None => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        let mut question = format!("Can Nod go ahead: {title}{where_clause}?");
+        let content = approval_content(&description.action, &description.args);
+        if let Some(fields) = content.get("fields").and_then(serde_json::Value::as_array) {
+            for field in fields {
+                let label = field.get("label").and_then(serde_json::Value::as_str);
+                let value = field.get("value").and_then(serde_json::Value::as_str);
+                if let (Some(label), Some(value)) = (label, value) {
+                    question.push_str(&format!("\n{label}: {value}"));
+                }
+            }
+        }
+        if let Some(body) = content.get("body").and_then(serde_json::Value::as_str) {
+            question.push_str(&format!("\n\n{body}"));
+            if content.get("bodyCut") == Some(&serde_json::Value::Bool(true)) {
+                question.push_str(" [truncated]");
+            }
+        }
+        Ok(nod_server::approvals::Presentation {
+            question,
+            card_question: None,
+            action_label: Some(title),
+            decline: None,
+        })
     }
 }
 

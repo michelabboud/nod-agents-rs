@@ -1811,3 +1811,527 @@ async fn schedules_tasks_execute_on_real_runtime() {
     );
     stop_fake_worker(handle, &shutdown, &wake).await;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 4 Slice 3: approvals -> tool execution chain (plan §1 Slice 3,
+// §3.4). The worker routes `source='resume'` turns through
+// `execute_confirmed`; the model continues from the outcome prompt.
+
+struct RecordingActionExecutor {
+    calls: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+    failure: Option<nod_server::approvals::ExecFailure>,
+}
+
+#[async_trait::async_trait]
+impl nod_server::approvals::ActionExecutor for RecordingActionExecutor {
+    async fn execute(
+        &self,
+        action: &str,
+        args: &serde_json::Value,
+        _context: &nod_server::approvals::ExecContext,
+    ) -> Result<serde_json::Value, nod_server::approvals::ExecFailure> {
+        self.calls
+            .lock()
+            .expect("executor lock")
+            .push((action.to_string(), args.clone()));
+        match &self.failure {
+            Some(failure) => Err(failure.clone()),
+            None => Ok(json!({ "done": true })),
+        }
+    }
+}
+
+/// Seed a waiting user turn with a pending approval for `action`.
+async fn seed_pending_approval(
+    pool: &PgPool,
+    owner: &str,
+    service: &nod_server::approvals::Approvals,
+    action: &str,
+    args: serde_json::Value,
+) -> (Uuid, Uuid) {
+    let thread_id = Uuid::new_v4();
+    let user_message_id = Uuid::new_v4();
+    let turn_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO threads(id,owner_id) VALUES($1,$2)")
+        .bind(thread_id)
+        .bind(owner)
+        .execute(pool)
+        .await
+        .expect("insert thread");
+    sqlx::query(
+        "INSERT INTO messages(id,owner_id,role,text,thread_id) VALUES($1,$2,'user','Do that please',$3)",
+    )
+    .bind(user_message_id)
+    .bind(owner)
+    .bind(thread_id)
+    .execute(pool)
+    .await
+    .expect("insert user message");
+    sqlx::query(
+        "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,message_id,prompt,channel,status) \
+         VALUES($1,$2,$3,$3,'user','user:1',$4,'Do that please','web','running')",
+    )
+    .bind(turn_id)
+    .bind(owner)
+    .bind(thread_id)
+    .bind(user_message_id)
+    .execute(pool)
+    .await
+    .expect("insert waiting turn");
+    let outcome = service
+        .request(&nod_server::approvals::ApprovalRequest {
+            turn_id,
+            thread_id,
+            action: action.to_string(),
+            args,
+            allowed: false,
+            details: None,
+            expected_revision: None,
+            basis: None,
+            instruction_change: None,
+            source_message_id: None,
+        })
+        .await
+        .expect("request approval");
+    match outcome {
+        nod_server::approvals::RequestOutcome::Pending { approval_id, .. } => {
+            // The requesting turn pauses as waiting on the approval.
+            sqlx::query("UPDATE turns SET status='waiting' WHERE id=$1")
+                .bind(turn_id)
+                .execute(pool)
+                .await
+                .expect("pause turn as waiting");
+            (thread_id, approval_id)
+        }
+        other => panic!("expected pending, got {other:?}"),
+    }
+}
+
+/// Click-accept (or decline) via `accept_chat` in a caller
+/// transaction; returns the resume turn id.
+async fn accept_approval(
+    pool: &PgPool,
+    service: &nod_server::approvals::Approvals,
+    thread_id: Uuid,
+    approval_id: Uuid,
+    approved: bool,
+) -> Uuid {
+    let confirmation_id: Uuid =
+        sqlx::query_scalar("SELECT confirmation_message_id FROM approvals WHERE id=$1")
+            .bind(approval_id)
+            .fetch_one(pool)
+            .await
+            .expect("read confirmation id");
+    let mut tx = pool.begin().await.expect("begin");
+    let accepted = service
+        .accept_chat(
+            &mut tx,
+            &nod_server::approvals::ChatAnswerInput {
+                text: if approved { "yes" } else { "no" }.to_string(),
+                display_text: None,
+                channel: "web".to_string(),
+                thread_id,
+                reply_to_message_id: Some(confirmation_id),
+                seen_message_id: None,
+                client_message_id: None,
+                source_id: None,
+                has_attachments: false,
+                answer: Some(nod_server::approvals::AnswerSelection {
+                    approval_id,
+                    approved: Some(approved),
+                }),
+                clicked: true,
+            },
+        )
+        .await
+        .expect("accept chat");
+    tx.commit().await.expect("commit accept");
+    match accepted {
+        Some(nod_server::approvals::AcceptOutcome::Confirmed { turn_id, .. }) => turn_id,
+        other => panic!("expected confirmed resume turn, got {other:?}"),
+    }
+}
+
+/// Claim the queued resume turn and execute it through the
+/// approvals-aware worker entry with a capturing fake agent.
+async fn execute_resume_through_worker(
+    pool: &PgPool,
+    owner: &str,
+    thread_id: Uuid,
+    service: &Arc<nod_server::approvals::Approvals>,
+    seen: &Arc<Mutex<Vec<CapturedCall>>>,
+) -> Uuid {
+    let claimed = thread::claim_turns(pool, owner, thread_id)
+        .await
+        .expect("claim resume turn");
+    assert_eq!(claimed.len(), 1, "exactly one resume turn claimed");
+    let claimed = claimed.into_iter().next().expect("claimed");
+    let resume_id = claimed.id;
+    let (registry, events, wake, shutdown) = harness();
+    let agent = Arc::new(CapturingAgent { seen: seen.clone() }) as Arc<dyn Agent>;
+    thread::execute_claimed_with_approvals(
+        pool,
+        owner,
+        &claimed,
+        Some(agent),
+        registry.as_ref(),
+        &events,
+        &wake,
+        &shutdown,
+        Some(service.clone()),
+    )
+    .await
+    .expect("worker execute resume");
+    resume_id
+}
+
+async fn approval_status(pool: &PgPool, approval_id: Uuid) -> String {
+    sqlx::query_scalar("SELECT status FROM approvals WHERE id=$1")
+        .bind(approval_id)
+        .fetch_one(pool)
+        .await
+        .expect("read approval status")
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn approvals_resume_turn_executes_once_through_worker() {
+    let (pool, owner) = setup("slice3-resume").await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut service = nod_server::approvals::Approvals::new(pool.clone(), owner.clone());
+    service.executor = Some(Arc::new(RecordingActionExecutor {
+        calls: calls.clone(),
+        failure: None,
+    }));
+    let service = Arc::new(service);
+    let args = json!({ "id": "draft-9" });
+    let (thread_id, approval_id) =
+        seed_pending_approval(&pool, &owner, &service, "GMAIL_DELETE_DRAFT", args.clone()).await;
+    let resume_id = accept_approval(&pool, &service, thread_id, approval_id, true).await;
+    assert_eq!(approval_status(&pool, approval_id).await, "confirmed");
+
+    let seen: Arc<Mutex<Vec<CapturedCall>>> = Arc::new(Mutex::new(Vec::new()));
+    let executed_id =
+        execute_resume_through_worker(&pool, &owner, thread_id, &service, &seen).await;
+    assert_eq!(executed_id, resume_id);
+    assert_eq!(approval_status(&pool, approval_id).await, "completed");
+    assert_eq!(status_of(&pool, resume_id).await, "succeeded");
+    let recorded = calls.lock().expect("executor lock").clone();
+    assert_eq!(recorded, vec![("GMAIL_DELETE_DRAFT".to_string(), args)]);
+    let captured = seen.lock().expect("capture lock").clone();
+    assert_eq!(captured.len(), 1);
+    assert!(
+        captured[0]
+            .1
+            .contains("executed once by the trusted worker"),
+        "agent user_text carries the outcome prompt: {}",
+        captured[0].1
+    );
+    assert_eq!(assistant_texts(&pool, &owner, resume_id).await.len(), 1);
+
+    // Executing again is a no-op: the snapshot ran exactly once.
+    assert!(
+        service
+            .execute_confirmed(resume_id)
+            .await
+            .expect("second execute_confirmed")
+            .is_none()
+    );
+    assert_eq!(calls.lock().expect("executor lock").len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn approvals_declined_and_not_run_paths_through_worker() {
+    // Declined: the executor never runs and the resume turn
+    // completes from the original decline prompt.
+    let (pool, owner) = setup("slice3-declined").await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut service = nod_server::approvals::Approvals::new(pool.clone(), owner.clone());
+    service.executor = Some(Arc::new(RecordingActionExecutor {
+        calls: calls.clone(),
+        failure: None,
+    }));
+    let service = Arc::new(service);
+    let (thread_id, approval_id) = seed_pending_approval(
+        &pool,
+        &owner,
+        &service,
+        "GMAIL_DELETE_DRAFT",
+        json!({ "id": "draft-10" }),
+    )
+    .await;
+    accept_approval(&pool, &service, thread_id, approval_id, false).await;
+    assert_eq!(approval_status(&pool, approval_id).await, "declined");
+    let seen: Arc<Mutex<Vec<CapturedCall>>> = Arc::new(Mutex::new(Vec::new()));
+    let resume_id = execute_resume_through_worker(&pool, &owner, thread_id, &service, &seen).await;
+    assert!(calls.lock().expect("executor lock").is_empty());
+    assert_eq!(approval_status(&pool, approval_id).await, "declined");
+    assert_eq!(status_of(&pool, resume_id).await, "succeeded");
+
+    // NotRun: the approval settles `expired` and the model
+    // continues from the did-not-run outcome prompt.
+    let (pool, owner) = setup("slice3-notrun").await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut service = nod_server::approvals::Approvals::new(pool.clone(), owner.clone());
+    service.executor = Some(Arc::new(RecordingActionExecutor {
+        calls,
+        failure: Some(nod_server::approvals::ExecFailure::NotRun(
+            "This connected account changed.".to_string(),
+        )),
+    }));
+    let service = Arc::new(service);
+    let (thread_id, approval_id) = seed_pending_approval(
+        &pool,
+        &owner,
+        &service,
+        "GMAIL_DELETE_DRAFT",
+        json!({ "id": "draft-11" }),
+    )
+    .await;
+    accept_approval(&pool, &service, thread_id, approval_id, true).await;
+    let seen: Arc<Mutex<Vec<CapturedCall>>> = Arc::new(Mutex::new(Vec::new()));
+    execute_resume_through_worker(&pool, &owner, thread_id, &service, &seen).await;
+    assert_eq!(approval_status(&pool, approval_id).await, "expired");
+    let captured = seen.lock().expect("capture lock").clone();
+    assert_eq!(captured.len(), 1);
+    assert!(
+        captured[0].1.contains("did not run"),
+        "agent user_text carries the expired outcome prompt: {}",
+        captured[0].1
+    );
+}
+
+struct FixedInterpreter(Option<bool>);
+
+#[async_trait::async_trait]
+impl nod_server::approvals::AnswerInterpreter for FixedInterpreter {
+    async fn interpret(&self, _reply: &str) -> Option<bool> {
+        self.0
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn approvals_plain_chat_answer_classifies_with_interpreter() {
+    let (pool, owner) = setup("slice3-interpreter").await;
+    let mut service = nod_server::approvals::Approvals::new(pool.clone(), owner.clone());
+    let (thread_id, approval_id) = seed_pending_approval(
+        &pool,
+        &owner,
+        &service,
+        "GMAIL_DELETE_DRAFT",
+        json!({ "id": "d1" }),
+    )
+    .await;
+    let confirmation_id: Uuid =
+        sqlx::query_scalar("SELECT confirmation_message_id FROM approvals WHERE id=$1")
+            .bind(approval_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read confirmation id");
+    let input = |text: &str| nod_server::approvals::ChatAnswerInput {
+        text: text.to_string(),
+        display_text: None,
+        channel: "web".to_string(),
+        thread_id,
+        reply_to_message_id: Some(confirmation_id),
+        seen_message_id: None,
+        client_message_id: None,
+        source_id: None,
+        has_attachments: false,
+        answer: None,
+        clicked: false,
+    };
+
+    // Without an interpreter the plain reply is not classified
+    // (the Slice 3 wiring gap this test guards).
+    assert!(
+        service
+            .answer_chat(&input("yes do it"))
+            .await
+            .expect("answer without interpreter")
+            .is_none()
+    );
+
+    // With the interpreter wired (production `build_approvals`
+    // installs the trust-backed interpreter) the reply classifies.
+    service.interpreter = Some(Arc::new(FixedInterpreter(Some(true))));
+    let classified = service
+        .answer_chat(&input("yes do it"))
+        .await
+        .expect("answer with interpreter")
+        .expect("classified selection");
+    assert_eq!(classified.approval_id, approval_id);
+    assert_eq!(classified.approved, Some(true));
+
+    service.interpreter = Some(Arc::new(FixedInterpreter(None)));
+    let undecided = service
+        .answer_chat(&input("maybe"))
+        .await
+        .expect("answer undecided")
+        .expect("selection without decision");
+    assert_eq!(undecided.approval_id, approval_id);
+    assert_eq!(undecided.approved, None);
+}
+
+struct StubIntegrationProvider;
+
+#[async_trait::async_trait]
+impl nod_ports::IntegrationProvider for StubIntegrationProvider {
+    fn id(&self) -> &str {
+        "stub"
+    }
+    fn configured(&self) -> bool {
+        false
+    }
+}
+
+struct FakeDiscoveredTransport;
+
+#[async_trait::async_trait]
+impl nod_ports::DiscoveredTransport for FakeDiscoveredTransport {
+    async fn validate_endpoint(&self, endpoint: &str) -> nod_ports::DiscoveredResult<String> {
+        Ok(endpoint.to_string())
+    }
+    async fn http(
+        &self,
+        _endpoint: &str,
+        _headers: &serde_json::Map<String, serde_json::Value>,
+        _method: &str,
+        _body: Option<serde_json::Value>,
+        _cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> nod_ports::DiscoveredResult<nod_ports::DiscoveredHttpResponse> {
+        Ok(nod_ports::DiscoveredHttpResponse::Body {
+            status: 200,
+            body: json!({ "ok": true }),
+        })
+    }
+    async fn list_tools(
+        &self,
+        _endpoint: &str,
+        _headers: &serde_json::Map<String, serde_json::Value>,
+        _cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> nod_ports::DiscoveredResult<nod_ports::DiscoveredCatalog> {
+        Ok(nod_ports::DiscoveredCatalog {
+            tools: Vec::new(),
+            instructions: None,
+        })
+    }
+    async fn call_tool(
+        &self,
+        _endpoint: &str,
+        _headers: &serde_json::Map<String, serde_json::Value>,
+        _name: &str,
+        _input: &serde_json::Map<String, serde_json::Value>,
+        _cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> nod_ports::DiscoveredResult<serde_json::Value> {
+        Ok(json!({ "ok": true }))
+    }
+}
+
+struct FakeDiscoveredOAuth;
+
+#[async_trait::async_trait]
+impl nod_ports::DiscoveredOAuth for FakeDiscoveredOAuth {
+    async fn begin(
+        &self,
+        _endpoint: &str,
+        _redirect_uri: &str,
+        _state: &str,
+        _scope: Option<String>,
+        _client_id: Option<String>,
+        _metadata: Option<serde_json::Value>,
+    ) -> nod_ports::DiscoveredResult<nod_ports::DiscoveredOAuthBegin> {
+        Err(nod_ports::DiscoveredTransportError::new("unused in test"))
+    }
+    async fn finish(
+        &self,
+        _endpoint: &str,
+        _saved: nod_ports::DiscoveredOAuthState,
+        _code: &str,
+    ) -> nod_ports::DiscoveredResult<nod_ports::DiscoveredOAuthState> {
+        Err(nod_ports::DiscoveredTransportError::new("unused in test"))
+    }
+    async fn refresh(
+        &self,
+        _endpoint: &str,
+        saved: nod_ports::DiscoveredOAuthState,
+        _cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<nod_ports::DiscoveredOAuthState, nod_ports::DiscoveredOAuthError> {
+        Ok(saved)
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn discovered_binding_mismatch_is_not_run_409() {
+    let (pool, owner) = setup("slice3-binding").await;
+    let connection_id = Uuid::new_v4();
+    let path_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO discovered_connections(id,owner_id,service,name,account_name,account_id,paths) \
+         VALUES($1,$2,'example','Example','acct',$3,$4::jsonb)",
+    )
+    .bind(connection_id)
+    .bind(&owner)
+    .bind(Uuid::new_v4())
+    .bind(json!([{
+        "id": path_id.to_string(),
+        "kind": "http",
+        "endpoint": "https://api.example.com/v1",
+        "auth": "bearer",
+    }]))
+    .execute(&pool)
+    .await
+    .expect("insert discovered row");
+
+    let integrations = nod_server::integrations::Integrations::new(
+        pool.clone(),
+        owner.clone(),
+        Arc::new(StubIntegrationProvider),
+        "http://127.0.0.1:1".to_string(),
+        false,
+        EventBus::new(),
+        None,
+        None,
+        None,
+    )
+    .expect("integrations")
+    .with_discovered(
+        Arc::new(FakeDiscoveredTransport),
+        Arc::new(FakeDiscoveredOAuth),
+    );
+    let args = json!({
+        "connectionId": connection_id.to_string(),
+        "pathId": path_id.to_string(),
+        "method": "GET",
+        "path": "users",
+    });
+    let error = integrations
+        .discovered_execute("CONNECTED_HTTP", &args, Some("stale-binding"), None)
+        .await
+        .expect_err("binding mismatch must fail");
+    assert_eq!(error.status_code, 409);
+    assert!(error.not_run, "binding mismatch is notRun: {error:?}");
+    assert!(
+        error.message.contains("changed"),
+        "unexpected message: {}",
+        error.message
+    );
+
+    // The row's current binding is accepted by the assert
+    // (execution then reaches the credential vault, which this
+    // fixture deliberately leaves unwired -> notRun 503, never a
+    // silent dispatch).
+    let current = integrations
+        .discovered_binding(&connection_id.to_string())
+        .await
+        .expect("current binding")
+        .expect("binding present");
+    let after = integrations
+        .discovered_execute("CONNECTED_HTTP", &args, Some(current.as_str()), None)
+        .await
+        .expect_err("vault unwired must fail closed");
+    assert!(after.not_run, "pre-dispatch failure is notRun: {after:?}");
+}

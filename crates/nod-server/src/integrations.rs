@@ -6,14 +6,25 @@
 //!
 //! Scope deferrals (documented, no fake success):
 //! - Discovered connections (direct apps, MCP discovery
-//!   routes) are absent: the `discovered` seam is `None`,
-//!   so upstream's guarded branches degrade exactly as they
-//!   do with no discovered service injected. Bundled direct
-//!   apps therefore do not appear in list/catalog yet.
+//!   routes) are absent: no catalog/proposal service is
+//!   wired yet, so bundled direct apps do not appear in
+//!   list/catalog and `SEARCH_TOOLS` advertises no
+//!   `CONNECTED_*` pseudo-actions. The execution adapter
+//!   below (`discovered_execute`) is real: it resolves the
+//!   saved access path, asserts the account binding before
+//!   and after reading the vault grant, refreshes OAuth
+//!   tokens through the injected `DiscoveredOAuth` port
+//!   (deduped in-flight, versioned-CAS replace), and calls
+//!   the injected `DiscoveredTransport`.
+//! - `CONNECTED_CLI` execution fails explicitly `notRun`:
+//!   the turn-scoped CLI runner lands with the Phase 4
+//!   workspace (Slice 9). `LOCAL_FILES_*` likewise fails
+//!   explicitly: no local-files service exists in Rust yet.
 //! - Agent-runtime execution surface (`execute`, `prepare`,
-//!   `assertOffered`, activity reads/watches, inbox polling
-//!   loops, event draining) lands with the Phase 4 runtime
-//!   that consumes it; the methods exist and fail explicitly.
+//!   `assertOffered`, `executeApproved`) landed with Phase
+//!   4 Slice 3 over the Composio provider sessions; activity
+//!   reads/watches, inbox polling loops, and event draining
+//!   remain Phase 4/6 work behind their existing seams.
 //! - The hosted connection browser is constructed by the
 //!   composition root when available; until it ports, the
 //!   provider runs with no browser (upstream's no-browser
@@ -28,14 +39,18 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use nod_ports::{IntegrationProvider, IntegrationServiceInfo, builtin_service};
+use nod_ports::{
+    BUILTIN_SERVICES, DiscoveredOAuth, DiscoveredOAuthError, DiscoveredOAuthState,
+    DiscoveredTransport, IntegrationProvider, IntegrationServiceInfo, builtin_service,
+};
 use serde::Serialize;
 use serde_json::{Map as JsonMap, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::AssertSqlSafe;
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Row};
-use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::{Mutex as TokioMutex, OnceCell};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -291,6 +306,13 @@ struct IntegrationsState {
     service_catalog: TokioMutex<Option<HashMap<String, IntegrationServiceInfo>>>,
     active_callback_claims: TokioMutex<HashSet<String>>,
     refreshing: TokioMutex<bool>,
+    /// Actions a provider session has confirmed it offers
+    /// (upstream `offeredActions` memo for `assertOffered`).
+    offered_actions: TokioMutex<HashSet<String>>,
+    /// In-flight discovered OAuth refreshes, keyed by
+    /// `[connection_id, account_id, paths]` (upstream
+    /// `refreshes` map in `tokenFor`).
+    discovered_refreshes: TokioMutex<HashMap<String, Arc<OnceCell<ServiceResult<String>>>>>,
 }
 
 pub struct Integrations {
@@ -305,6 +327,8 @@ pub struct Integrations {
     vault_keys: Option<Arc<CheckedKeyStore>>,
     icons: Option<Arc<CachedIcons>>,
     state: Arc<IntegrationsState>,
+    discovered_transport: Option<Arc<dyn DiscoveredTransport>>,
+    discovered_oauth: Option<Arc<dyn DiscoveredOAuth>>,
 }
 
 fn valid_provider_id(value: &str) -> bool {
@@ -354,8 +378,27 @@ impl Integrations {
                 service_catalog: TokioMutex::new(None),
                 active_callback_claims: TokioMutex::new(HashSet::new()),
                 refreshing: TokioMutex::new(false),
+                offered_actions: TokioMutex::new(HashSet::new()),
+                discovered_refreshes: TokioMutex::new(HashMap::new()),
             }),
+            discovered_transport: None,
+            discovered_oauth: None,
         })
+    }
+
+    /// Inject the discovered (direct-app) transport + OAuth
+    /// ports the composition root constructs over the
+    /// SSRF-safe fetch (upstream `options.transport` /
+    /// `options.oauth`). Without them, `CONNECTED_*`
+    /// execution fails explicitly as unavailable.
+    pub fn with_discovered(
+        mut self,
+        transport: Arc<dyn DiscoveredTransport>,
+        oauth: Arc<dyn DiscoveredOAuth>,
+    ) -> Self {
+        self.discovered_transport = Some(transport);
+        self.discovered_oauth = Some(oauth);
+        self
     }
 
     pub fn provider_id(&self) -> &str {
@@ -1215,6 +1258,8 @@ impl Integrations {
             vault_keys: self.vault_keys.clone(),
             icons: self.icons.clone(),
             state: self.state.clone(),
+            discovered_transport: self.discovered_transport.clone(),
+            discovered_oauth: self.discovered_oauth.clone(),
         }
     }
 
@@ -2281,6 +2326,1733 @@ impl Integrations {
     }
 }
 
+// ---- Agent-runtime execution surface (Phase 4 Slice 3) ----
+//
+// Port of upstream `execute` / `prepare` / `assertOffered` /
+// `executeApproved` (`src/server/integrations.ts`). The
+// confirmed-approval path calls `execute_approved` directly;
+// the agent-runtime direct path calls `execute`, which adds
+// `SEARCH_TOOLS` inline handling, `service_wait`, and
+// `prepare`. Errors raised before the dispatch point carry
+// `not_run = true` (upstream `error.notRun`), which the
+// approvals executor maps to `expired`; post-dispatch
+// failures map to `uncertain`. Never retry either here.
+
+/// Upstream `matchingService`: the longest known slug whose
+/// upper-case form prefixes `action` as `${SLUG}_`.
+fn matching_service(action: &str, services: &HashSet<String>) -> Option<String> {
+    services
+        .iter()
+        .filter(|slug| action.starts_with(&format!("{}_", slug.to_uppercase())))
+        .max_by_key(|slug| slug.len())
+        .cloned()
+}
+
+/// Upstream `actionToolkit` action-shape guard:
+/// `^[A-Z][A-Z0-9_]*_[A-Z0-9_]+$`.
+fn valid_action_shape(action: &str) -> bool {
+    let mut parts = action.split('_');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let mut chars = first.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_uppercase() => {}
+        _ => return false,
+    }
+    if !first
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return false;
+    }
+    let rest: Vec<&str> = parts.collect();
+    !rest.is_empty()
+        && rest.iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        })
+}
+
+fn is_local_files_action(action: &str) -> bool {
+    action.starts_with("LOCAL_FILES_")
+}
+
+fn is_connected_action(action: &str) -> bool {
+    matches!(
+        action,
+        "CONNECTED_HTTP" | "CONNECTED_MCP_CALL" | "CONNECTED_CLI"
+    )
+}
+
+/// True when any nested object carries a `workspaceFile`
+/// string reference (upstream `hasWorkspaceFiles`).
+fn has_workspace_files(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            map.get("workspaceFile").is_some_and(Value::is_string)
+                || map.values().any(has_workspace_files)
+        }
+        Value::Array(items) => items.iter().any(has_workspace_files),
+        _ => false,
+    }
+}
+
+/// True when every `workspaceFile` reference is already
+/// pinned with `size` + `sha256` (upstream
+/// `pinnedWorkspaceFiles`).
+fn pinned_workspace_files(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            let own = match map.get("workspaceFile") {
+                Some(Value::String(_)) => {
+                    map.get("size").is_some_and(Value::is_number)
+                        && map
+                            .get("sha256")
+                            .and_then(Value::as_str)
+                            .is_some_and(|digest| {
+                                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                }
+                _ => true,
+            };
+            own && map.values().all(pinned_workspace_files)
+        }
+        Value::Array(items) => items.iter().all(pinned_workspace_files),
+        _ => true,
+    }
+}
+
+fn not_run_error(mut error: IntegrationError) -> IntegrationError {
+    error.not_run = true;
+    error
+}
+
+impl Integrations {
+    /// Upstream `knownServices`: builtins + provider-supported
+    /// + catalog-cached slugs + connected row slugs.
+    ///
+    /// The catalog snapshot is read without awaiting a fetch so
+    /// resolution never blocks on the network.
+    fn known_services(&self, rows: &[ConnectionRow]) -> HashSet<String> {
+        let mut services: HashSet<String> = BUILTIN_SERVICES
+            .iter()
+            .map(|service| service.slug.to_string())
+            .collect();
+        services.extend(
+            self.provider
+                .supported_services()
+                .into_iter()
+                .filter(|slug| slug != "notion_mcp"),
+        );
+        if let Ok(cache) = self.state.service_catalog.try_lock()
+            && let Some(catalog) = cache.as_ref()
+        {
+            services.extend(catalog.keys().cloned());
+        }
+        services.extend(rows.iter().map(|row| row.slug.clone()));
+        services
+    }
+
+    /// Upstream `actionToolkit`: validate the action shape,
+    /// resolve the owning service slug, and check a supplied
+    /// `connectionId` belongs to it.
+    async fn action_toolkit(
+        &self,
+        action: &str,
+        connection_id: Option<&str>,
+    ) -> ServiceResult<String> {
+        if !valid_action_shape(action) {
+            return Err(service_error(
+                403,
+                "This action is outside the connected apps.",
+            ));
+        }
+        let rows = self.connection_rows().await?;
+        let selected = match connection_id {
+            Some(connection_id) => Some(
+                rows.iter()
+                    .find(|row| row.id.to_string() == connection_id)
+                    .ok_or_else(|| service_error(404, "This connected account is unavailable."))?,
+            ),
+            None => None,
+        };
+        let slug = matching_service(action, &self.known_services(&rows))
+            .ok_or_else(|| service_error(403, "This action is outside the connected apps."))?;
+        if slug == "notion_mcp" {
+            return Err(service_error(409, RETIRED_NOTION_MESSAGE));
+        }
+        if let Some(row) = selected
+            && row.slug != slug
+        {
+            return Err(service_error(404, "This connected account is unavailable."));
+        }
+        Ok(slug)
+    }
+
+    /// Upstream `selectedConnection`: a UUID `connectionId`
+    /// is required, then toolkit slug + row selection.
+    async fn selected_connection(
+        &self,
+        action: &str,
+        args: &Value,
+    ) -> ServiceResult<ConnectionRow> {
+        let connection_id = args
+            .as_object()
+            .and_then(|object| object.get("connectionId"))
+            .and_then(Value::as_str)
+            .filter(|value| value.parse::<Uuid>().is_ok())
+            .ok_or_else(|| service_error(409, "Choose a connected account for this action."))?;
+        let slug = self.action_toolkit(action, Some(connection_id)).await?;
+        self.select_connection(&slug, Some(connection_id), false)
+            .await
+    }
+
+    /// Upstream `withAccountSession` prologue: provider
+    /// session creation for exactly `rows`, then a re-read
+    /// proving every row is unchanged (revoked / inactive /
+    /// reconfigured / account-switched rows refuse as
+    /// `notRun`). The caller owns `delete_session` on every
+    /// path (upstream `finally`).
+    async fn account_session(
+        &self,
+        rows: &[ConnectionRow],
+    ) -> ServiceResult<(
+        Arc<dyn nod_ports::IntegrationSession>,
+        Arc<dyn IntegrationProvider>,
+    )> {
+        for row in rows {
+            if !self.configuration_matches(row) {
+                return Err(not_run_error(service_error(
+                    404,
+                    "This connected account is unavailable.",
+                )));
+            }
+        }
+        let provider = self.required_provider()?;
+        let mut accounts: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            accounts
+                .entry(row.slug.clone())
+                .or_default()
+                .push(row.account_id.clone().unwrap_or_default());
+        }
+        let session = provider
+            .create_session(&self.owner_id, &accounts)
+            .await
+            .map_err(port_error)?;
+        let current = match self.connection_rows().await {
+            Ok(current) => current,
+            Err(error) => {
+                let _ = provider.delete_session(session.id()).await;
+                return Err(error);
+            }
+        };
+        for row in rows {
+            let latest = current.iter().find(|candidate| candidate.id == row.id);
+            let unchanged = latest.is_some_and(|latest| {
+                !latest.revoked
+                    && latest.account_active
+                    && self.configuration_matches(latest)
+                    && latest.provider_id == row.provider_id
+                    && latest.watch_revision == row.watch_revision
+                    && latest.account_id == row.account_id
+            });
+            if !unchanged {
+                let _ = provider.delete_session(session.id()).await;
+                return Err(not_run_error(service_error(
+                    404,
+                    "This connected account is unavailable.",
+                )));
+            }
+        }
+        Ok((session, provider))
+    }
+
+    async fn close_session(
+        provider: &dyn IntegrationProvider,
+        session: &dyn nod_ports::IntegrationSession,
+    ) {
+        let _ = provider.delete_session(session.id()).await;
+    }
+
+    /// Upstream `assertOffered` (request path only): when the
+    /// provider is configured, not backing off, and this
+    /// action is not already known-offered, ask a bounded
+    /// (15 s) account session whether it offers the action.
+    /// Asking failures fail open; a definite `false` refuses.
+    pub async fn assert_offered(&self, action: &str) -> ServiceResult<()> {
+        if self.state.offered_actions.lock().await.contains(action)
+            || !self.provider.configured()
+            || self.provider.connection_backoff().is_some()
+        {
+            return Ok(());
+        }
+        let rows = match self.connection_rows().await {
+            Ok(rows) => rows,
+            Err(_) => return Ok(()),
+        };
+        let Some(slug) = matching_service(action, &self.known_services(&rows)) else {
+            return Ok(());
+        };
+        if slug == "notion_mcp" {
+            return Ok(());
+        }
+        // Direct (discovered) apps have no Rust catalog
+        // service yet; there is no row to ask, so fail open
+        // exactly like upstream's no-row branch.
+        let Some(row) = rows.iter().find(|candidate| {
+            candidate.slug == slug
+                && candidate.account_id.is_some()
+                && !candidate.revoked
+                && candidate.account_active
+                && self.configuration_matches(candidate)
+        }) else {
+            return Ok(());
+        };
+        let row = row.clone();
+        let offered = async {
+            let (session, provider) = self.account_session(std::slice::from_ref(&row)).await?;
+            let answer =
+                tokio::time::timeout(Duration::from_secs(15), session.offers(action)).await;
+            Self::close_session(provider.as_ref(), session.as_ref()).await;
+            match answer {
+                Ok(Ok(offered)) => Ok(offered),
+                Ok(Err(error)) => Err(port_error(error)),
+                Err(_) => Err(service_error(504, "The connection service timed out.")),
+            }
+        }
+        .await;
+        match offered {
+            Ok(false) => Err(service_error(
+                404,
+                &format!(
+                    "{action} is not an action the connection service offers, so no app request was sent. Find the exact action name with SEARCH_TOOLS."
+                ),
+            )),
+            Ok(true) => {
+                self.state
+                    .offered_actions
+                    .lock()
+                    .await
+                    .insert(action.to_string());
+                Ok(())
+            }
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Upstream `prepare`: resolve and pin everything the
+    /// dispatch needs before any provider call. Managed
+    /// actions return args with the resolved `connectionId`
+    /// pinned; `CONNECTED_*` validates the saved access path
+    /// and returns args unchanged. Workspace-file uploads
+    /// need the turn-scoped workspace reader (Phase 4
+    /// Slice 9): already-pinned references pass through,
+    /// unpinned ones fail explicitly instead of uploading
+    /// different bytes than were confirmed.
+    pub async fn prepare(&self, action: &str, args: &Value) -> ServiceResult<Value> {
+        if is_local_files_action(action) {
+            return Err(service_error(503, "Local files are unavailable."));
+        }
+        if is_connected_action(action) {
+            if self.discovered_transport.is_none() {
+                return Err(service_error(
+                    503,
+                    "Discovered connections are unavailable.",
+                ));
+            }
+            self.discovered_validate(action, args).await?;
+            return Ok(args.clone());
+        }
+        let connection_id = args
+            .as_object()
+            .and_then(|object| object.get("connectionId"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let slug = self
+            .action_toolkit(action, connection_id.as_deref())
+            .await?;
+        let row = self
+            .select_connection(&slug, connection_id.as_deref(), false)
+            .await?;
+        if has_workspace_files(args) && !pinned_workspace_files(args) {
+            return Err(service_error(503, "Workspace file upload is unavailable."));
+        }
+        let Some(mut prepared) = args.as_object().cloned() else {
+            return Err(service_error(
+                409,
+                "Choose a connected account for this action.",
+            ));
+        };
+        prepared.insert("connectionId".to_string(), json!(row.id.to_string()));
+        Ok(Value::Object(prepared))
+    }
+
+    /// Upstream `executeApproved`: the confirmed-action
+    /// dispatch. Managed actions re-read the selected
+    /// connection inside an account session, re-check the
+    /// account identity and (when supplied) the account
+    /// binding, and only then dispatch; every failure
+    /// before that point is `notRun`. Discovered actions
+    /// delegate to `discovered_execute`; `LOCAL_FILES_*`
+    /// and `CONNECTED_CLI` fail explicitly as `notRun`
+    /// (no Rust service exists for either yet).
+    pub async fn execute_approved(
+        &self,
+        action: &str,
+        args: &Value,
+        expected_binding: Option<&str>,
+        cancel: Option<CancellationToken>,
+    ) -> ServiceResult<Value> {
+        if is_local_files_action(action) {
+            return Err(not_run_error(service_error(
+                503,
+                "Local files are unavailable.",
+            )));
+        }
+        if is_connected_action(action) {
+            return self
+                .discovered_execute(action, args, expected_binding, cancel)
+                .await;
+        }
+        let observed = args
+            .as_object()
+            .and_then(|object| object.get("connectionId"))
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<Uuid>().ok());
+        let known = match observed {
+            Some(id) => match self.row_by_id(None, id).await? {
+                Some(row) => row,
+                None => self
+                    .selected_connection(action, args)
+                    .await
+                    .map_err(not_run_error)?,
+            },
+            None => self
+                .selected_connection(action, args)
+                .await
+                .map_err(not_run_error)?,
+        };
+        let dispatched = std::sync::atomic::AtomicBool::new(false);
+        let permission: Arc<TokioMutex<Option<String>>> = Arc::new(TokioMutex::new(None));
+        let result = async {
+            let row = self.selected_connection(action, args).await?;
+            let mut provider_args = args.as_object().cloned().unwrap_or_default();
+            provider_args.remove("connectionId");
+            let (session, provider) = self.account_session(std::slice::from_ref(&row)).await?;
+            let operation = async {
+                let current = self.selected_connection(action, args).await?;
+                let binding = self.binding(&row.id.to_string()).await?;
+                if current.account_id != row.account_id
+                    || (expected_binding.is_some() && binding.as_deref() != expected_binding)
+                {
+                    return Err(not_run_error(service_error(
+                        409,
+                        "The selected account changed.",
+                    )));
+                }
+                if let Some(token) = &cancel
+                    && token.is_cancelled()
+                {
+                    return Err(service_error(
+                        502,
+                        "The app request was cancelled before it ran.",
+                    ));
+                }
+                dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
+                match session
+                    .execute(action, &provider_args, row.account_id.as_deref())
+                    .await
+                {
+                    Ok(value) => Ok(value),
+                    Err(nod_ports::IntegrationError::Permission(denied)) => {
+                        *permission.lock().await = Some(denied.to_string());
+                        Err(service_error(502, "The app request failed."))
+                    }
+                    Err(error) => Err(port_error(error)),
+                }
+            }
+            .await;
+            Self::close_session(provider.as_ref(), session.as_ref()).await;
+            operation
+        }
+        .await;
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let mut failed = if let Some(denied) = permission.lock().await.take() {
+                    service_error(
+                        403,
+                        &format!(
+                            "The app request failed: {denied} The selected {} connection ({}) lacks permissions for this action. Preserve this account and prepared work. Do not retry until permissions change. Ask before switching to browser sign-in unless the user already chose that recovery. The connection service's auth configuration must request the missing permission before reconnection can grant it; its operator may need to update it first. If the user chooses to reconnect, use manage_apps connect {}.",
+                            known.slug,
+                            known.id,
+                            json!({ "service": known.slug, "connectionId": known.id.to_string() })
+                        ),
+                    )
+                } else {
+                    error
+                };
+                if !dispatched.load(std::sync::atomic::Ordering::SeqCst) || failed.not_run {
+                    failed.not_run = true;
+                }
+                Err(failed)
+            }
+        }
+    }
+
+    /// Upstream `execute` (direct path): `SEARCH_TOOLS`
+    /// inline, otherwise `serviceWait` → `prepare` →
+    /// `executeApproved`. `work` is the admission class the
+    /// backoff gate reads (`action` for tool calls, `read`
+    /// for background reads that must not be gated).
+    pub async fn execute(
+        &self,
+        action: &str,
+        args: &Value,
+        expected_binding: Option<&str>,
+        cancel: Option<CancellationToken>,
+        work: &str,
+    ) -> ServiceResult<Value> {
+        if let Some(token) = &cancel
+            && token.is_cancelled()
+        {
+            return Err(service_error(
+                502,
+                "The app request was cancelled before it ran.",
+            ));
+        }
+        if action == "SEARCH_TOOLS" {
+            return self.search_tools(args, cancel, work).await;
+        }
+        self.service_wait(work, Some(action))?;
+        let prepared = self.prepare(action, args).await?;
+        self.execute_approved(action, &prepared, expected_binding, cancel)
+            .await
+    }
+
+    fn request_failure(prefix: &str, error: IntegrationError) -> IntegrationError {
+        let status = if error.status_code >= 400 {
+            error.status_code
+        } else {
+            502
+        };
+        let mut failed = IntegrationError::new(status, format!("{prefix}: {}", error.message));
+        failed.code = error.code;
+        failed
+    }
+
+    /// Upstream `SEARCH_TOOLS` inline handling (managed
+    /// half): provider session search over the connected
+    /// accounts, offered-action memoisation, exact-name and
+    /// indexed-schema selection. The discovered half needs
+    /// the discovered catalog service, which has no Rust
+    /// server counterpart yet, so `discovered` is empty and
+    /// no `CONNECTED_*` pseudo-actions are advertised.
+    async fn search_tools(
+        &self,
+        args: &Value,
+        _cancel: Option<CancellationToken>,
+        work: &str,
+    ) -> ServiceResult<Value> {
+        let invalid = || {
+            json!({
+                "status": "rejected",
+                "code": "invalid_search_arguments",
+                "message": "SEARCH_TOOLS requires a query of 1 to 1000 characters and accepts an optional UUID connectionId. No app request was sent. Correct the arguments before continuing.",
+            })
+        };
+        let Some(object) = args.as_object() else {
+            return Ok(invalid());
+        };
+        let extra_keys = object
+            .keys()
+            .any(|key| key != "query" && key != "connectionId");
+        let query = object
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| {
+                let length = utf16_len(text);
+                (1..=1000).contains(&length)
+            });
+        let connection_id = match object.get("connectionId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) if value.parse::<Uuid>().is_ok() => Some(value.clone()),
+            Some(_) => return Ok(invalid()),
+        };
+        let Some(query) = query.filter(|_| !extra_keys) else {
+            return Ok(invalid());
+        };
+        let search = async {
+            let inventory = self.list(false).await?;
+            if let Some(connection_id) = &connection_id
+                && !inventory.iter().any(|connection| {
+                    connection.connection_id.as_deref() == Some(connection_id.as_str())
+                })
+            {
+                return Err(service_error(
+                    404,
+                    "This connected account is unavailable.",
+                ));
+            }
+            let owner_rows = self.connection_rows().await?;
+            let rows: Vec<ConnectionRow> = owner_rows
+                .iter()
+                .filter(|row| {
+                    row.account_id.is_some()
+                        && !row.revoked
+                        && row.account_active
+                        && row.slug != "notion_mcp"
+                        && self.configuration_matches(row)
+                        && connection_id
+                            .as_deref()
+                            .is_none_or(|id| row.id.to_string() == id)
+                })
+                .cloned()
+                .collect();
+            let services = self.known_services(&owner_rows);
+            let mut tools: serde_json::Map<String, Value> = serde_json::Map::new();
+            let mut suggestions: Vec<nod_ports::SearchSuggestion> = Vec::new();
+            let mut searched = false;
+            let mut failed: Option<IntegrationError> = None;
+            if self.provider.configured()
+                && (connection_id.is_none() || !rows.is_empty())
+            {
+                match self.service_wait(work, None) {
+                    Ok(()) => {}
+                    Err(error) => failed = Some(error),
+                }
+                if failed.is_none() {
+                    match self.account_session(&rows).await {
+                        Ok((session, provider)) => {
+                            let found = session.search(query).await;
+                            Self::close_session(provider.as_ref(), session.as_ref()).await;
+                            match found {
+                                Ok(found) => {
+                                    if let Some(found_tools) = found.tools.as_object() {
+                                        for name in found_tools.keys() {
+                                            self.state
+                                                .offered_actions
+                                                .lock()
+                                                .await
+                                                .insert(name.clone());
+                                        }
+                                        for (name, definition) in found_tools {
+                                            let slug =
+                                                matching_service(name, &services);
+                                            let retired =
+                                                slug.as_deref() == Some("notion_mcp");
+                                            let selected = connection_id.is_none()
+                                                || slug.as_ref().is_some_and(|slug| {
+                                                    rows.iter()
+                                                        .any(|row| &row.slug == slug)
+                                                });
+                                            if !retired && selected {
+                                                tools.insert(
+                                                    name.clone(),
+                                                    definition.clone(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    suggestions = found
+                                        .suggestions
+                                        .into_iter()
+                                        .filter(|suggestion| {
+                                            suggestion.primary_tool_slugs.iter().all(|name| {
+                                                tools.contains_key(name)
+                                            })
+                                        })
+                                        .collect();
+                                    searched = true;
+                                }
+                                Err(error) => failed = Some(port_error(error)),
+                            }
+                        }
+                        Err(error) => failed = Some(error),
+                    }
+                }
+            }
+            if !searched {
+                if let Some(failed) = failed {
+                    return Err(failed);
+                }
+                if self.discovered_transport.is_none() {
+                    return Err(IntegrationError::new(
+                        502,
+                        "No app tool catalog is available.",
+                    ));
+                }
+            }
+            let accounts: Vec<Value> = inventory
+                .iter()
+                .filter(|connection| {
+                    connection_id.as_deref().is_none_or(|id| {
+                        connection.connection_id.as_deref() == Some(id)
+                    })
+                })
+                .filter_map(|connection| {
+                    connection.connection_id.as_ref().map(|id| {
+                        json!({
+                            "connectionId": id,
+                            "service": connection.slug,
+                            "accountName": connection.account_name,
+                            "accountEmail": connection.account_email,
+                        })
+                    })
+                })
+                .collect();
+            let catalog: Vec<(String, Value)> =
+                tools.into_iter().collect();
+            let requested: HashSet<String> = query
+                .to_lowercase()
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|part| !part.is_empty())
+                .map(str::to_string)
+                .collect();
+            let exact: Vec<(String, Value)> = catalog
+                .iter()
+                .filter(|(name, _)| requested.contains(&name.to_lowercase()))
+                .cloned()
+                .collect();
+            let exact_match = exact.len() == requested.len();
+            let selected = if exact_match { exact } else { catalog };
+            let indexed = !exact_match && selected.len() > 6;
+            let mut selected_tools = serde_json::Map::new();
+            for (index, (name, definition)) in selected.iter().enumerate() {
+                let value = if indexed
+                    && index >= 3
+                    && definition.as_object().is_some()
+                {
+                    let mut summary = serde_json::Map::new();
+                    if let Some(description) = definition.get("description") {
+                        summary.insert("description".to_string(), description.clone());
+                    }
+                    summary.insert("hasFullSchema".to_string(), json!(false));
+                    Value::Object(summary)
+                } else {
+                    definition.clone()
+                };
+                selected_tools.insert(name.clone(), value);
+            }
+            let mut result = json!({
+                "tools": selected_tools,
+                "suggestions": suggestions,
+                "accounts": accounts,
+                "discovered": [],
+            });
+            if !exact_match && valid_action_shape(query) {
+                result["schemaError"] = json!(format!(
+                    "No tool named {query} was returned. Choose a returned tool name and read its schema."
+                ));
+            }
+            if indexed {
+                result["schemaLookup"] = json!(
+                    "For a tool marked hasFullSchema:false, call SEARCH_TOOLS with its exact name as query to read its full schema. Several exact names can be separated by commas."
+                );
+            }
+            if let Some(failed) = &failed {
+                result["incomplete"] = json!(format!(
+                    "Could not search {}: {} Matching tools may be missing.",
+                    self.provider_id, failed.message
+                ));
+            }
+            Ok(result)
+        }
+        .await;
+        match search {
+            Ok(value) => Ok(value),
+            Err(error) => Err(Self::request_failure("App tool search failed", error)),
+        }
+    }
+
+    /// Load one discovered connection row. `active_only`
+    /// applies upstream `binding()`'s `NOT reconnect_required`
+    /// filter.
+    async fn discovered_row(
+        &self,
+        id: Uuid,
+        active_only: bool,
+    ) -> ServiceResult<Option<DiscoveredRow>> {
+        let sql = if active_only {
+            "SELECT id,account_id,paths,reconnect_required FROM discovered_connections \
+             WHERE owner_id=$1 AND id=$2 AND NOT reconnect_required"
+        } else {
+            "SELECT id,account_id,paths,reconnect_required FROM discovered_connections \
+             WHERE owner_id=$1 AND id=$2"
+        };
+        let row = sqlx::query(sql)
+            .bind(&self.owner_id)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.as_ref().map(|row| DiscoveredRow {
+            id: row.get("id"),
+            account_id: row.get("account_id"),
+            paths: row.get("paths"),
+            reconnect_required: row.get("reconnect_required"),
+        }))
+    }
+
+    /// Upstream discovered `binding(connectionId)`:
+    /// `JSON.stringify([account_id, paths])` for an active
+    /// (not reconnect-required) row, else `None`.
+    pub async fn discovered_binding(&self, connection_id: &str) -> ServiceResult<Option<String>> {
+        let id: Uuid = connection_id
+            .parse()
+            .map_err(|_| service_error(500, "Invalid connection id."))?;
+        Ok(self
+            .discovered_row(id, true)
+            .await?
+            .as_ref()
+            .map(discovered_binding_string))
+    }
+
+    /// Upstream `assertBinding`: the re-read binding must
+    /// equal both the row's own binding and the expected
+    /// binding (when supplied), else 409 `notRun`.
+    async fn discovered_assert_binding(
+        &self,
+        row: &DiscoveredRow,
+        expected: Option<&str>,
+    ) -> ServiceResult<()> {
+        let current = self
+            .discovered_row(row.id, true)
+            .await?
+            .as_ref()
+            .map(discovered_binding_string);
+        let own = discovered_binding_string(row);
+        if current.as_deref() != Some(own.as_str())
+            || (expected.is_some() && current.as_deref() != expected)
+        {
+            return Err(not_run_error(service_error(
+                409,
+                "This connected account changed.",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Upstream `selected(...)` for prepare-time validation:
+    /// resolve the row, path, and call shape without any
+    /// credential read or dispatch.
+    async fn discovered_validate(&self, action: &str, args: &Value) -> ServiceResult<()> {
+        self.discovered_selected(action, args).await?;
+        Ok(())
+    }
+
+    /// Upstream `selected(action, args)`: connectionId +
+    /// pathId resolution and per-kind arg validation.
+    /// Errors are plain here; `discovered_execute` marks
+    /// them `notRun` exactly like upstream's wrap.
+    async fn discovered_selected(
+        &self,
+        action: &str,
+        args: &Value,
+    ) -> ServiceResult<(DiscoveredRow, Value, DiscoveredCall)> {
+        let connection_id = args
+            .get("connectionId")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<Uuid>().ok());
+        let path_id = args
+            .get("pathId")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<Uuid>().ok());
+        let row = match connection_id {
+            Some(id) => self.discovered_row(id, false).await?,
+            None => None,
+        };
+        let path = row
+            .as_ref()
+            .and_then(|row| row.paths.as_array())
+            .and_then(|paths| {
+                paths.iter().find(|path| {
+                    path_id.is_some_and(|id| {
+                        path.get("id").and_then(Value::as_str) == Some(id.to_string()).as_deref()
+                    })
+                })
+            })
+            .cloned();
+        let (Some(row), Some(path)) = (row, path) else {
+            return Err(service_error(
+                404,
+                "This access path is unavailable. Use a connectionId and pathId listed under discovered by apps SEARCH_TOOLS, or the app's own action.",
+            ));
+        };
+        let kind = path.get("kind").and_then(Value::as_str);
+        let call = match action {
+            "CONNECTED_HTTP" => {
+                if kind != Some("http") {
+                    return Err(service_error(400, "Choose an HTTP access path."));
+                }
+                let method = args
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .filter(|method| {
+                        matches!(method, &"GET" | &"POST" | &"PUT" | &"PATCH" | &"DELETE")
+                    })
+                    .ok_or_else(|| {
+                        service_error(
+                            400,
+                            "Choose a supported HTTP method (GET, POST, PUT, PATCH or DELETE).",
+                        )
+                    })?
+                    .to_string();
+                let endpoint = path
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let relative = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| service_error(400, "Use a path in the saved API address."))?;
+                let url = app_request_url(endpoint, relative)
+                    .map_err(|message| service_error(400, &message))?;
+                DiscoveredCall::Http { method, url }
+            }
+            "CONNECTED_CLI" => {
+                if kind != Some("cli") {
+                    return Err(service_error(400, "Choose a CLI access path."));
+                }
+                if path.get("source").is_none() || path.get("env").is_none() {
+                    return Err(service_error(
+                        409,
+                        "Propose this CLI again with its install source and connectionId.",
+                    ));
+                }
+                let argv = parse_cli_argv(args.get("argv"))?;
+                let timeout_seconds = match args.get("timeoutSeconds") {
+                    None | Some(Value::Null) => None,
+                    Some(value) if value.as_i64().is_some_and(|n| n >= 1) => {
+                        Some(value.as_i64().expect("checked"))
+                    }
+                    Some(_) => {
+                        return Err(service_error(
+                            400,
+                            "Choose a CLI timeout of at least 1 second.",
+                        ));
+                    }
+                };
+                DiscoveredCall::Cli {
+                    argv,
+                    timeout_seconds,
+                }
+            }
+            _ => {
+                if action != "CONNECTED_MCP_CALL" || kind != Some("mcp") {
+                    return Err(service_error(400, "Choose an MCP access path."));
+                }
+                let tool = args
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .filter(|tool| {
+                        let length = utf16_len(tool);
+                        (1..=150).contains(&length)
+                    })
+                    .ok_or_else(|| service_error(400, "Choose an exact MCP tool name."))?
+                    .to_string();
+                let input = match args.get("input") {
+                    None | Some(Value::Null) => JsonMap::new(),
+                    Some(Value::Object(map)) => map.clone(),
+                    Some(_) => {
+                        return Err(service_error(400, "Choose exact MCP tool arguments."));
+                    }
+                };
+                DiscoveredCall::Mcp { tool, input }
+            }
+        };
+        Ok((row, path, call))
+    }
+
+    /// Upstream `signInRequired(row, required)`: flip
+    /// `reconnect_required` only when account + paths are
+    /// unchanged since the row was read.
+    async fn discovered_sign_in_required(&self, row: &DiscoveredRow, required: bool) {
+        let paths = serde_json::to_string(&row.paths).unwrap_or_default();
+        if let Err(error) = sqlx::query(
+            "UPDATE discovered_connections SET reconnect_required=$3 \
+             WHERE id=$1 AND owner_id=$2 AND reconnect_required<>$3 \
+             AND account_id=$4 AND paths=$5::jsonb",
+        )
+        .bind(row.id)
+        .bind(&self.owner_id)
+        .bind(required)
+        .bind(row.account_id)
+        .bind(paths)
+        .execute(&self.pool)
+        .await
+        {
+            self.log_failure("discovered_sign_in_required_failed", &error);
+        }
+    }
+
+    /// Upstream `tokenFor`: binding-asserted vault-grant
+    /// read; OAuth access tokens return directly while
+    /// fresh (`expiresAt > now + 60s` or absent); expired
+    /// ones refresh through the injected `DiscoveredOAuth`
+    /// port, deduped in-flight by `[id, account_id, paths]`,
+    /// replaced into the grant vault by versioned CAS (the
+    /// CAS loser re-reads the latest token). Sign-in-gone
+    /// flips `reconnect_required` and fails 409
+    /// `authentication` *without* `notRun` (upstream maps
+    /// that to `uncertain`); refresh transport failures
+    /// fail 502 `notRun`.
+    async fn discovered_token_for(
+        &self,
+        row: &DiscoveredRow,
+        path: &Value,
+        cancel: Option<CancellationToken>,
+    ) -> ServiceResult<String> {
+        if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+            return Err(service_error(500, "The action was cancelled."));
+        }
+        self.discovered_assert_binding(row, None).await?;
+        let Some(keys) = self.vault_keys.clone() else {
+            return Err(not_run_error(service_error(
+                503,
+                "The credential vault is unavailable.",
+            )));
+        };
+        let grant = crate::vault::grant_read_versioned(
+            &self.pool,
+            &keys,
+            &self.owner_id,
+            &row.id.to_string(),
+        )
+        .await
+        .map_err(|error| service_error(500, &error.to_string()))?;
+        let Some((secret, version)) = grant else {
+            return Err(service_error(409, "Connect this account again."));
+        };
+        if path.get("auth").and_then(Value::as_str) != Some("oauth") {
+            return Ok(secret);
+        }
+        let saved: DiscoveredOAuthState = serde_json::from_str(&secret)
+            .map_err(|error| service_error(400, &error.to_string()))?;
+        let Some(tokens) = saved.tokens.clone() else {
+            self.discovered_sign_in_required(row, true).await;
+            return Err(service_error(409, "Connect this account again."));
+        };
+        if tokens.access_token.is_empty() {
+            self.discovered_sign_in_required(row, true).await;
+            return Err(service_error(409, "Connect this account again."));
+        }
+        let now_ms =
+            i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
+                .unwrap_or(i64::MAX);
+        if saved
+            .expires_at
+            .is_none_or(|expires| expires > now_ms + 60_000)
+        {
+            return Ok(tokens.access_token);
+        }
+        let refresh_key = json!([
+            row.id.to_string(),
+            row.account_id.to_string(),
+            row.paths.clone()
+        ])
+        .to_string();
+        let cell = {
+            let mut refreshes = self.state.discovered_refreshes.lock().await;
+            refreshes
+                .entry(refresh_key.clone())
+                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .clone()
+        };
+        let endpoint = path
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let secrets = [
+            tokens.access_token.clone(),
+            tokens.refresh_token.clone().unwrap_or_default(),
+        ];
+        let pool = self.pool.clone();
+        let owner_id = self.owner_id.clone();
+        let oauth_port = self.discovered_oauth.clone();
+        let result = cell
+            .get_or_init(move || async move {
+                let inner = async {
+                    self.discovered_assert_binding(row, None).await?;
+                    let Some(oauth) = &oauth_port else {
+                        return Err(not_run_error(service_error(
+                            502,
+                            "Refreshing the sign-in failed, so nothing ran: the OAuth provider is unavailable.",
+                        )));
+                    };
+                    let child = cancel.as_ref().map(|token| token.child_token());
+                    if let Some(timer) = child.clone() {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            timer.cancel();
+                        });
+                    }
+                    let next = match oauth.refresh(&endpoint, saved.clone(), child).await {
+                        Ok(next) => next,
+                        Err(DiscoveredOAuthError::SignInRequired(required)) => {
+                            self.discovered_sign_in_required(row, true).await;
+                            return Err(service_error(409, &required.to_string()));
+                        }
+                        Err(DiscoveredOAuthError::Transport(failure)) => {
+                            let mut message = failure.message.clone();
+                            for secret in &secrets {
+                                if !secret.is_empty() {
+                                    message = redact_text_secret(
+                                        &message,
+                                        &credential_variants(secret),
+                                    );
+                                }
+                            }
+                            return Err(not_run_error(service_error(
+                                502,
+                                &format!(
+                                    "Refreshing the sign-in failed, so nothing ran: {message}"
+                                ),
+                            )));
+                        }
+                    };
+                    let Some(next_tokens) = next.tokens.clone() else {
+                        return Err(not_run_error(service_error(
+                            502,
+                            "Refreshing the sign-in failed, so nothing ran: The service returned no access token.",
+                        )));
+                    };
+                    if next_tokens.access_token.is_empty() {
+                        return Err(not_run_error(service_error(
+                            502,
+                            "Refreshing the sign-in failed, so nothing ran: The service returned no access token.",
+                        )));
+                    }
+                    let next_token = next_tokens.access_token.clone();
+                    self.discovered_assert_binding(row, None).await?;
+                    let serialized = serde_json::to_string(&next)
+                        .map_err(|error| service_error(500, &error.to_string()))?;
+                    let replaced = crate::vault::grant_replace(
+                        &pool,
+                        &keys,
+                        &owner_id,
+                        &row.id.to_string(),
+                        version,
+                        &serialized,
+                    )
+                    .await
+                    .map_err(|error| service_error(500, &error.to_string()))?;
+                    let token = if replaced {
+                        next_token
+                    } else {
+                        let latest = crate::vault::grant_read_versioned(
+                            &pool,
+                            &keys,
+                            &owner_id,
+                            &row.id.to_string(),
+                        )
+                        .await
+                        .map_err(|error| service_error(500, &error.to_string()))?;
+                        let Some((latest_secret, _)) = latest else {
+                            return Err(not_run_error(service_error(
+                                502,
+                                "Refreshing the sign-in failed, so nothing ran: The saved sign-in changed during the refresh.",
+                            )));
+                        };
+                        let latest_state: DiscoveredOAuthState =
+                            serde_json::from_str(&latest_secret).map_err(|_| {
+                                not_run_error(service_error(
+                                    502,
+                                    "Refreshing the sign-in failed, so nothing ran: The saved sign-in changed during the refresh.",
+                                ))
+                            })?;
+                        let latest_now = i64::try_from(
+                            time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000,
+                        )
+                        .unwrap_or(i64::MAX);
+                        let fresh = latest_state.tokens.as_ref().is_some_and(|latest| {
+                            !latest.access_token.is_empty()
+                                && latest_state
+                                    .expires_at
+                                    .is_some_and(|expires| expires > latest_now)
+                        });
+                        if !fresh {
+                            return Err(not_run_error(service_error(
+                                502,
+                                "Refreshing the sign-in failed, so nothing ran: The saved sign-in changed during the refresh.",
+                            )));
+                        }
+                        latest_state
+                            .tokens
+                            .expect("fresh checked")
+                            .access_token
+                    };
+                    self.discovered_assert_binding(row, None).await?;
+                    self.discovered_sign_in_required(row, false).await;
+                    Ok(token)
+                };
+                inner.await
+            })
+            .await
+            .clone();
+        if cell.get().is_some() {
+            let mut refreshes = self.state.discovered_refreshes.lock().await;
+            if refreshes
+                .get(&refresh_key)
+                .is_some_and(|candidate| Arc::ptr_eq(candidate, &cell))
+            {
+                refreshes.remove(&refresh_key);
+            }
+        }
+        result
+    }
+
+    /// Upstream discovered `execute`: `selected()` (failures
+    /// `notRun`) → `assertBinding` → `tokenFor` →
+    /// `assertBinding` → transport dispatch with the token
+    /// redacted from results and errors. Post-token
+    /// transport failures wrap as 502 without `notRun`.
+    /// `CONNECTED_CLI` resolves and authenticates exactly
+    /// like upstream, then fails explicitly `notRun`: the
+    /// turn-scoped CLI runner is Slice 9 workspace work.
+    /// Local-address paths fail `notRun` 503: Rust wires no
+    /// per-origin local transport factory (upstream `via`).
+    pub async fn discovered_execute(
+        &self,
+        action: &str,
+        args: &Value,
+        expected_binding: Option<&str>,
+        cancel: Option<CancellationToken>,
+    ) -> ServiceResult<Value> {
+        let Some(transport) = self.discovered_transport.clone() else {
+            return Err(not_run_error(service_error(
+                503,
+                "Discovered connections are unavailable.",
+            )));
+        };
+        let (row, path, call) = self
+            .discovered_selected(action, args)
+            .await
+            .map_err(not_run_error)?;
+        if path.get("local").and_then(Value::as_bool) == Some(true) {
+            return Err(not_run_error(service_error(
+                503,
+                "Connections to local addresses are unavailable.",
+            )));
+        }
+        if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+            return Err(service_error(500, "The action was cancelled."));
+        }
+        self.discovered_assert_binding(&row, expected_binding)
+            .await?;
+        let token = self
+            .discovered_token_for(&row, &path, cancel.clone())
+            .await?;
+        self.discovered_assert_binding(&row, expected_binding)
+            .await?;
+        if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+            return Err(service_error(502, "The connected request was cancelled."));
+        }
+        let variants = credential_variants(&token);
+        let headers = app_request_headers(&path, &token);
+        let result = match &call {
+            DiscoveredCall::Http { method, url } => {
+                let body = if method == "GET" {
+                    None
+                } else {
+                    args.get("body").cloned()
+                };
+                match transport
+                    .http(url, &headers, method, body, cancel.clone())
+                    .await
+                {
+                    Ok(nod_ports::DiscoveredHttpResponse::Body { status, body }) => {
+                        json!({ "status": status, "body": body })
+                    }
+                    Ok(nod_ports::DiscoveredHttpResponse::File { status, file }) => {
+                        let file_value = if contains_secret(&file.bytes, &variants) {
+                            json!({
+                                "name": redact_text_secret(&file.name, &variants),
+                                "mimeType": file.mime_type,
+                                "error": "The file was withheld because it contains the connection credential.",
+                            })
+                        } else {
+                            json!({
+                                "name": redact_text_secret(&file.name, &variants),
+                                "mimeType": file.mime_type,
+                                "bytes": file.bytes,
+                            })
+                        };
+                        json!({ "status": status, "body": file_value })
+                    }
+                    Err(failure) => {
+                        return Err(service_error(
+                            502,
+                            &format!(
+                                "The connected API request failed: {}",
+                                redact_text_secret(&failure.message, &variants)
+                            ),
+                        ));
+                    }
+                }
+            }
+            DiscoveredCall::Cli { .. } => {
+                return Err(not_run_error(service_error(
+                    503,
+                    "CLI connections are unavailable.",
+                )));
+            }
+            DiscoveredCall::Mcp { tool, input } => {
+                let endpoint = path
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match transport
+                    .call_tool(endpoint, &headers, tool, input, cancel.clone())
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(failure) => {
+                        return Err(service_error(
+                            502,
+                            &format!(
+                                "The connected MCP request failed: {}",
+                                redact_text_secret(&failure.message, &variants)
+                            ),
+                        ));
+                    }
+                }
+            }
+        };
+        Ok(redact_value_secret(result, &variants))
+    }
+}
+
+/// One `discovered_connections` row as the execution
+/// adapter reads it.
+#[derive(Debug, Clone)]
+struct DiscoveredRow {
+    id: Uuid,
+    account_id: Uuid,
+    paths: Value,
+    #[allow(dead_code)]
+    reconnect_required: bool,
+}
+
+/// Upstream binding string: `JSON.stringify([account_id, paths])`.
+fn discovered_binding_string(row: &DiscoveredRow) -> String {
+    json!([row.account_id.to_string(), row.paths.clone()]).to_string()
+}
+
+enum DiscoveredCall {
+    Http {
+        method: String,
+        url: String,
+    },
+    Cli {
+        #[allow(dead_code)]
+        argv: Vec<String>,
+        #[allow(dead_code)]
+        timeout_seconds: Option<i64>,
+    },
+    Mcp {
+        tool: String,
+        input: JsonMap<String, Value>,
+    },
+}
+
+fn parse_cli_argv(value: Option<&Value>) -> ServiceResult<Vec<String>> {
+    let invalid = || {
+        service_error(
+            400,
+            "Choose CLI arguments without the program name or a token.",
+        )
+    };
+    let Some(Value::Array(items)) = value else {
+        return Err(invalid());
+    };
+    if items.is_empty() {
+        return Err(invalid());
+    }
+    let mut argv = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(text) = item.as_str() else {
+            return Err(invalid());
+        };
+        if text.is_empty() || text.contains('\0') {
+            return Err(invalid());
+        }
+        argv.push(text.to_string());
+    }
+    Ok(argv)
+}
+
+/// Percent-decode `%XX` runs to bytes; invalid escapes stay
+/// literal (upstream's regex replace). Bytes map to chars
+/// latin-1 style, which is all segment comparison needs.
+fn percent_decode_loose(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[index + 1..index + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    out.iter().map(|byte| *byte as char).collect()
+}
+
+fn percent_decode_strict(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Upstream `leavesPath`: after repeated percent-decoding,
+/// no `.`/`..` segment (split on `/ ? # ;`) and no backslash.
+fn leaves_path(path: &str) -> bool {
+    let mut text = path.to_string();
+    loop {
+        if text.contains('\\')
+            || text
+                .split(['/', '?', '#', ';'])
+                .any(|part| part == "." || part == "..")
+        {
+            return true;
+        }
+        let decoded = percent_decode_loose(&text);
+        if decoded == text {
+            return false;
+        }
+        text = decoded;
+    }
+}
+
+/// Port of upstream `appRequestUrl` (`app-requests.ts`):
+/// resolve a model-supplied relative path inside the saved
+/// endpoint, rejecting escapes, traversal, and origin moves.
+fn app_request_url(endpoint: &str, relative: &str) -> Result<String, String> {
+    let invalid = |message: &str| message.to_string();
+    if relative.is_empty()
+        || utf16_len(relative) > 2048
+        || relative.starts_with("//")
+        || relative.contains('\\')
+        || relative.contains('#')
+    {
+        return Err(invalid("Use a path in the saved API address."));
+    }
+    let base =
+        url::Url::parse(endpoint).map_err(|_| invalid("Use a path in the saved API address."))?;
+    let mut base_dir = base.clone();
+    if !base_dir.path().ends_with('/') {
+        base_dir.set_path(&format!("{}/", base_dir.path()));
+    }
+    let joined = relative
+        .strip_prefix('/')
+        .map(|rest| format!("./{rest}"))
+        .unwrap_or_else(|| relative.to_string());
+    let url = base_dir
+        .join(&joined)
+        .map_err(|_| invalid("Use a path in the saved API address."))?;
+    if percent_decode_strict(url.path()).is_none() {
+        return Err(invalid("The API path has an invalid % escape."));
+    }
+    let relative_path = relative.split('?').next().unwrap_or_default();
+    if leaves_path(relative_path) || leaves_path(url.path()) {
+        return Err(invalid(
+            "The request must stay in the saved API address, so its path cannot contain a . or .. segment or a backslash, even percent-encoded.",
+        ));
+    }
+    let base_prefix = if base.path().ends_with('/') {
+        base.path().to_string()
+    } else {
+        format!("{}/", base.path())
+    };
+    if url.origin() != base.origin() || !url.path().starts_with(&base_prefix) {
+        return Err(invalid("The request must stay in the saved API address."));
+    }
+    Ok(url.to_string())
+}
+
+/// Port of upstream `appRequestHeaders`: Bearer auth by
+/// default, the path's configured header for `x-api-key`.
+fn app_request_headers(path: &Value, token: &str) -> JsonMap<String, Value> {
+    let mut headers = JsonMap::new();
+    if path.get("auth").and_then(Value::as_str) == Some("x-api-key") {
+        let name = path
+            .get("apiKeyHeader")
+            .and_then(Value::as_str)
+            .unwrap_or("X-API-Key");
+        headers.insert(name.to_string(), json!(token));
+    } else {
+        headers.insert(
+            "Authorization".to_string(),
+            json!(format!("Bearer {token}")),
+        );
+    }
+    headers
+}
+
+fn percent_encode_token(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    for byte in token.bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn lowercase_hex_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && bytes[index + 1].is_ascii_hexdigit()
+            && bytes[index + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push((bytes[index + 1] as char).to_ascii_lowercase());
+            out.push((bytes[index + 2] as char).to_ascii_lowercase());
+            index += 3;
+        } else {
+            out.push(bytes[index] as char);
+            index += 1;
+        }
+    }
+    out
+}
+
+/// Upstream `credentialVariants`: the token plus its
+/// JSON-escaped and percent-encoded forms (longest first).
+/// Rust approximates JS `encodeURIComponent` /
+/// `URLSearchParams` encoding closely enough for redaction;
+/// over-redaction is the safe direction.
+fn credential_variants(token: &str) -> Vec<String> {
+    let mut variants: HashSet<String> = HashSet::from([token.to_string()]);
+    let encoded = serde_json::to_string(token).unwrap_or_default();
+    if encoded.len() >= 2 {
+        variants.insert(encoded[1..encoded.len() - 1].to_string());
+    }
+    let percent = percent_encode_token(token);
+    variants.insert(lowercase_hex_escapes(&percent));
+    variants.insert(percent);
+    let mut variants: Vec<String> = variants.into_iter().collect();
+    variants.sort_by_key(|variant| std::cmp::Reverse(variant.len()));
+    variants
+}
+
+fn redact_text_secret(text: &str, variants: &[String]) -> String {
+    variants
+        .iter()
+        .filter(|variant| !variant.is_empty())
+        .fold(text.to_string(), |acc, variant| {
+            acc.replace(variant.as_str(), "[redacted]")
+        })
+}
+
+fn redact_value_secret(value: Value, variants: &[String]) -> Value {
+    match value {
+        Value::String(text) => json!(redact_text_secret(&text, variants)),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| redact_value_secret(item, variants))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, item)| {
+                    (
+                        redact_text_secret(&key, variants),
+                        redact_value_secret(item, variants),
+                    )
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn contains_secret(bytes: &[u8], variants: &[String]) -> bool {
+    variants.iter().filter(|v| !v.is_empty()).any(|variant| {
+        let needle = variant.as_bytes();
+        needle.len() <= bytes.len() && bytes.windows(needle.len()).any(|window| window == needle)
+    })
+}
+
+fn map_exec_failure(error: IntegrationError) -> crate::approvals::ExecFailure {
+    if error.not_run {
+        crate::approvals::ExecFailure::NotRun(error.message)
+    } else {
+        crate::approvals::ExecFailure::Failed(error.message)
+    }
+}
+
+/// The connected-app `ActionExecutor` (upstream composition
+/// executor's app branch): `SEARCH_TOOLS` inline, then
+/// `serviceWait` → `prepare` → binding derivation →
+/// `executeApproved`. Wired as the `apps` handler of
+/// `approvals::RoutingExecutor`; computer/browser/vault/
+/// personal families stay fail-closed `NotRun` there until
+/// their slices land their handlers.
+pub struct IntegrationsActionExecutor {
+    integrations: Arc<Integrations>,
+}
+
+impl IntegrationsActionExecutor {
+    pub fn new(integrations: Arc<Integrations>) -> Self {
+        Self { integrations }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::approvals::ActionExecutor for IntegrationsActionExecutor {
+    async fn execute(
+        &self,
+        action: &str,
+        args: &Value,
+        context: &crate::approvals::ExecContext,
+    ) -> Result<Value, crate::approvals::ExecFailure> {
+        use crate::approvals::{ExecFailure, proactive_refusal};
+        if let Some(message) = proactive_refusal(action, context.proactive) {
+            return Err(ExecFailure::NotRun(message));
+        }
+        if action == "SEARCH_TOOLS" {
+            return self
+                .integrations
+                .execute(action, args, None, None, "action")
+                .await
+                .map_err(map_exec_failure);
+        }
+        if action.starts_with("mcp__") {
+            return Err(ExecFailure::NotRun(format!(
+                "MCP tool expansion ({action}) lands with the model-facing tools. The action did not run."
+            )));
+        }
+        if let Err(error) = self.integrations.service_wait("action", Some(action)) {
+            return Err(ExecFailure::NotRun(error.message));
+        }
+        let prepared = match self.integrations.prepare(action, args).await {
+            Ok(prepared) => prepared,
+            Err(error) => return Err(ExecFailure::NotRun(error.message)),
+        };
+        // Upstream derives `verifiedBinding` at execution
+        // time (`verifyConfirmedTarget`); a producer-stored
+        // binding in details wins when present so an account
+        // changed since confirmation refuses as `notRun`.
+        let mut expected = context
+            .details
+            .as_ref()
+            .and_then(|details| details.get("verifiedBinding"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if expected.is_none()
+            && let Some(connection_id) = prepared.get("connectionId").and_then(Value::as_str)
+        {
+            expected = if is_connected_action(action) {
+                self.integrations
+                    .discovered_binding(connection_id)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                self.integrations
+                    .binding(connection_id)
+                    .await
+                    .ok()
+                    .flatten()
+            };
+        }
+        self.integrations
+            .execute_approved(action, &prepared, expected.as_deref(), None)
+            .await
+            .map_err(map_exec_failure)
+    }
+}
+
+/// Real `ApprovalPreflight` over `prepare` (upstream
+/// composition preflight): managed actions resolve their
+/// connection, `CONNECTED_*` validate the saved access
+/// path, `LOCAL_FILES_*` refuse (no service yet). `NOD_*`
+/// management actions refuse fail-closed here: their
+/// `personal.validateReview` counterpart belongs with the
+/// approvals-core personal handler wiring, and this slice
+/// executes no `NOD_*` family, so nothing runs unvalidated.
+pub struct IntegrationsPreflight {
+    integrations: Arc<Integrations>,
+}
+
+impl IntegrationsPreflight {
+    pub fn new(integrations: Arc<Integrations>) -> Self {
+        Self { integrations }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::approvals::ApprovalPreflight for IntegrationsPreflight {
+    async fn preflight(
+        &self,
+        _pool: &PgPool,
+        owner_id: &str,
+        action: &str,
+        args: &Value,
+        _expected_revision: Option<i32>,
+    ) -> Result<(), String> {
+        if owner_id != self.integrations.owner_id {
+            return Err("This account is unavailable.".to_string());
+        }
+        if action == "SEARCH_TOOLS" {
+            return Ok(());
+        }
+        if action.starts_with("NOD_") {
+            return Err("Nod management actions are not available yet.".to_string());
+        }
+        self.integrations
+            .prepare(action, args)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.message)
+    }
+}
+
 fn base64url_random_32() -> String {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("operating system randomness");
@@ -3254,5 +5026,201 @@ pub fn webhook_routes(state: &AppState) -> Router<AppState> {
             Router::new().route(&path, post(webhook_handler))
         }
         None => Router::new(),
+    }
+}
+
+#[cfg(test)]
+mod execution_surface_tests {
+    use super::*;
+
+    #[test]
+    fn matching_service_picks_longest_slug() {
+        let services: HashSet<String> = ["gmail", "google", "googlecalendar"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            matching_service("GOOGLECALENDAR_CREATE_EVENT", &services),
+            Some("googlecalendar".to_string())
+        );
+        assert_eq!(
+            matching_service("GOOGLE_READ", &services),
+            Some("google".to_string())
+        );
+        assert_eq!(matching_service("SLACK_SEND", &services), None);
+    }
+
+    #[test]
+    fn action_shape_matches_upstream_regex() {
+        for valid in ["GMAIL_SEND_EMAIL", "A_B", "GOOGLECALENDAR_CREATE_EVENT_2"] {
+            assert!(valid_action_shape(valid), "{valid}");
+        }
+        for invalid in [
+            "gmail_send",
+            "GMAIL",
+            "GMAIL_",
+            "_SEND",
+            "GMAIL SEND",
+            "mcp__ns__tool",
+            "SEARCH_TOOLS_EXTRA_",
+        ] {
+            assert!(!valid_action_shape(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn workspace_file_detection_and_pinning() {
+        let pinned = json!({
+            "file": { "workspaceFile": "a.txt", "size": 3, "sha256": "a".repeat(64) }
+        });
+        assert!(has_workspace_files(&pinned));
+        assert!(pinned_workspace_files(&pinned));
+        let unpinned = json!({ "file": { "workspaceFile": "a.txt" } });
+        assert!(has_workspace_files(&unpinned));
+        assert!(!pinned_workspace_files(&unpinned));
+        assert!(!has_workspace_files(&json!({ "name": "a.txt" })));
+    }
+
+    #[test]
+    fn request_url_stays_inside_saved_endpoint() {
+        let endpoint = "https://api.example.com/v1";
+        assert_eq!(
+            app_request_url(endpoint, "users/1").expect("join"),
+            "https://api.example.com/v1/users/1"
+        );
+        assert_eq!(
+            app_request_url(endpoint, "/users").expect("join"),
+            "https://api.example.com/v1/users"
+        );
+        for rejected in [
+            "../secret",
+            "%2e%2e/secret",
+            "%252e%252e/secret",
+            "//evil.example/x",
+            "a\\b",
+            "a#b",
+            "",
+        ] {
+            assert!(app_request_url(endpoint, rejected).is_err(), "{rejected}");
+        }
+        assert_eq!(
+            app_request_url("https://api.example.com/v1/", "x?y=1").expect("join"),
+            "https://api.example.com/v1/x?y=1"
+        );
+    }
+
+    #[test]
+    fn request_headers_follow_path_auth() {
+        let bearer = app_request_headers(&json!({ "auth": "bearer" }), "tok");
+        assert_eq!(bearer["Authorization"], json!("Bearer tok"));
+        let keyed = app_request_headers(
+            &json!({ "auth": "x-api-key", "apiKeyHeader": "X-Api-Key" }),
+            "tok",
+        );
+        assert_eq!(keyed["X-Api-Key"], json!("tok"));
+        let defaulted = app_request_headers(&json!({}), "tok");
+        assert_eq!(defaulted["Authorization"], json!("Bearer tok"));
+    }
+
+    #[test]
+    fn credential_redaction_covers_variants() {
+        let variants = credential_variants("s3cr3t value");
+        let text = "token is s3cr3t value and s3cr3t%20value end";
+        let redacted = redact_text_secret(text, &variants);
+        assert!(!redacted.contains("s3cr3t"), "{redacted}");
+        let value = redact_value_secret(json!({ "s3cr3t value": ["s3cr3t value"] }), &variants);
+        assert!(!value.to_string().contains("s3cr3t"));
+        assert!(contains_secret(b"xx s3cr3t value yy", &variants));
+        assert!(!contains_secret(b"nothing here", &variants));
+    }
+
+    #[test]
+    fn discovered_binding_string_shape() {
+        let row = DiscoveredRow {
+            id: Uuid::nil(),
+            account_id: Uuid::nil(),
+            paths: json!([{ "id": "p1", "kind": "http" }]),
+            reconnect_required: false,
+        };
+        assert_eq!(
+            discovered_binding_string(&row),
+            "[\"00000000-0000-0000-0000-000000000000\",[{\"id\":\"p1\",\"kind\":\"http\"}]]"
+        );
+    }
+
+    #[test]
+    fn cli_argv_validation() {
+        assert_eq!(
+            parse_cli_argv(Some(&json!(["--flag", "x"]))).expect("argv"),
+            vec!["--flag".to_string(), "x".to_string()]
+        );
+        assert!(parse_cli_argv(Some(&json!([]))).is_err());
+        assert!(parse_cli_argv(Some(&json!(["a\0b"]))).is_err());
+        assert!(parse_cli_argv(None).is_err());
+        assert!(parse_cli_argv(Some(&json!("run"))).is_err());
+    }
+
+    struct StubProvider;
+
+    #[async_trait::async_trait]
+    impl nod_ports::IntegrationProvider for StubProvider {
+        fn id(&self) -> &str {
+            "stub"
+        }
+        fn configured(&self) -> bool {
+            false
+        }
+    }
+
+    fn stub_integrations() -> Arc<Integrations> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nod:invalid@127.0.0.1:1/nod")
+            .expect("lazy pool");
+        Arc::new(
+            Integrations::new(
+                pool,
+                "owner-1".to_string(),
+                Arc::new(StubProvider),
+                "http://127.0.0.1:1".to_string(),
+                false,
+                crate::events::EventBus::new(),
+                None,
+                None,
+                None,
+            )
+            .expect("integrations"),
+        )
+    }
+
+    fn exec_context() -> crate::approvals::ExecContext {
+        crate::approvals::ExecContext {
+            thread_id: Uuid::nil(),
+            turn_id: Uuid::nil(),
+            source_message_id: None,
+            details: None,
+            expected_revision: None,
+            basis: None,
+            instruction_change: None,
+            proactive: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn executor_fails_closed_without_services() {
+        use crate::approvals::{ActionExecutor, ExecFailure};
+        let executor = IntegrationsActionExecutor::new(stub_integrations());
+        let local = executor
+            .execute("LOCAL_FILES_READ", &json!({}), &exec_context())
+            .await;
+        assert!(matches!(local, Err(ExecFailure::NotRun(_))), "{local:?}");
+        let mcp = executor
+            .execute("mcp__ns__tool", &json!({}), &exec_context())
+            .await;
+        assert!(matches!(mcp, Err(ExecFailure::NotRun(_))), "{mcp:?}");
+        let rejected = executor
+            .execute("SEARCH_TOOLS", &json!({ "query": "  " }), &exec_context())
+            .await
+            .expect("rejected is a value");
+        assert_eq!(rejected["code"], json!("invalid_search_arguments"));
     }
 }
