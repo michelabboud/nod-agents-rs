@@ -115,6 +115,10 @@ pub struct AppState {
     pub models: Option<Arc<models::Models>>,
     pub analytics: Option<Arc<analytics::AnalyticsService>>,
     pub traces: Option<Arc<traces::ModelTraces>>,
+    /// Onboarding updates-email delivery (n8n webhook) behind
+    /// `POST /api/onboarding/updates-email`; `None` keeps the
+    /// route on its documented 404 branch.
+    pub onboarding_email: Option<Arc<nod_providers::N8nOnboardingEmail>>,
     pub link_previews: Option<Arc<link_previews::CachedIcons>>,
     pub feedback: Option<Arc<feedback::FeedbackService>>,
     pub channel_settings: Option<Arc<channel_settings::ChannelSettings>>,
@@ -158,6 +162,7 @@ impl AppState {
             models: None,
             analytics: None,
             traces: None,
+            onboarding_email: None,
             link_previews: None,
             feedback: None,
             channel_settings: None,
@@ -373,6 +378,564 @@ async fn list_messages(
         messages,
         has_more,
     }))
+}
+
+/// `GET /api/desktop/status` (upstream app.ts, desktop mode only):
+/// running turns with source/visible/task flags, next enabled
+/// schedule, and enabled channel providers. Outside desktop mode
+/// the route does not exist upstream, so the handler answers the
+/// same JSON 404 as the catch-all.
+async fn desktop_status(State(state): State<AppState>) -> ApiResult<Value> {
+    if !state.auth.desktop {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Route not found."));
+    }
+    let pool = state.require_pool()?;
+    let running: Vec<(String, bool, bool)> = sqlx::query_as(
+        "SELECT source, source IN ('user','task','resume') AS visible, \
+         task_id IS NOT NULL AS task \
+         FROM turns WHERE owner_id = $1 AND status = 'running'",
+    )
+    .bind(&state.owner_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("desktop_status_running", e))?;
+    let next: Option<(String, OffsetDateTime)> = sqlx::query_as(
+        "SELECT title, next_run_at AS at FROM schedules \
+         WHERE owner_id = $1 AND enabled AND next_run_at > now() \
+         ORDER BY next_run_at LIMIT 1",
+    )
+    .bind(&state.owner_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::internal("desktop_status_next", e))?;
+    let channels: Vec<(String,)> = sqlx::query_as(
+        "SELECT provider FROM channel_settings WHERE owner_id = $1 AND enabled \
+         ORDER BY provider",
+    )
+    .bind(&state.owner_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("desktop_status_channels", e))?;
+    Ok(Json(json!({
+        "running": running
+            .into_iter()
+            .map(|(source, visible, task)| json!({
+                "source": source, "visible": visible, "task": task,
+            }))
+            .collect::<Vec<_>>(),
+        "next": next.map(|(title, at)| json!({
+            "title": title,
+            "at": at.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
+        })),
+        "channels": channels.into_iter().map(|(provider,)| provider).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchQuery {
+    q: Option<String>,
+}
+
+/// `GET /api/messages/search?q=` (upstream app.ts): trimmed query of
+/// 1..200 chars; hits are the newest 50 by text match.
+async fn search_messages(
+    State(state): State<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> ApiResult<Vec<thread::SearchMessageView>> {
+    let q = query.q.unwrap_or_default();
+    let q = q.trim();
+    if q.is_empty() || q.chars().count() > 200 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Invalid search query.",
+        ));
+    }
+    let pool = state.require_pool()?;
+    let rows = thread::search_messages(pool, &state.owner_id, q)
+        .await
+        .map_err(|e| ApiError::internal("search_messages", e))?;
+    Ok(Json(rows))
+}
+
+/// `GET /api/messages/around/{id}` (upstream app.ts): the ±1 day
+/// window around a hit message, hit first.
+async fn around_message(
+    State(state): State<AppState>,
+    axum::extract::Path(raw_id): axum::extract::Path<String>,
+) -> ApiResult<Vec<thread::MessageView>> {
+    let id = Uuid::parse_str(&raw_id)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid message id."))?;
+    let pool = state.require_pool()?;
+    let rows = thread::around_messages(pool, &state.owner_id, id)
+        .await
+        .map_err(|e| ApiError::internal("around_messages", e))?;
+    let Some(rows) = rows else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Message not found."));
+    };
+    Ok(Json(rows))
+}
+
+#[derive(Debug, Deserialize)]
+struct ReactionRequest {
+    reaction: Option<String>,
+}
+
+/// `POST /api/messages/{id}/reaction` (upstream app.ts): store the
+/// owner's emoji reaction; a new reaction also relays as a reply
+/// message when a model is ready (upstream `llmReady` wake).
+async fn react_to_message(
+    State(state): State<AppState>,
+    axum::extract::Path(raw_id): axum::extract::Path<String>,
+    Json(body): Json<ReactionRequest>,
+) -> ApiResult<Value> {
+    let id = Uuid::parse_str(&raw_id)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid message id."))?;
+    if let Some(reaction) = &body.reaction
+        && !thread::is_message_reaction(reaction)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Choose one emoji reaction.",
+        ));
+    }
+    let pool = state.require_pool()?.clone();
+    let stored = thread::react_to_assistant_message(
+        &pool,
+        &state.owner_id,
+        id,
+        body.reaction.as_deref(),
+        state.configuration.llm_ready,
+        Some("web"),
+        state.burst_coalesce_ms,
+    )
+    .await
+    .map_err(|error| match error {
+        thread::IntakeError::BadRequest(message) => {
+            ApiError::new(StatusCode::BAD_REQUEST, &message)
+        }
+        thread::IntakeError::Conflict(message) => ApiError::new(StatusCode::CONFLICT, &message),
+        thread::IntakeError::Db(db_error) => ApiError::internal("react_to_message", db_error),
+    })?;
+    let Some(stored) = stored else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Message not found."));
+    };
+    state.events.refresh();
+    state.wake.notify_waiters();
+    Ok(Json(json!({ "ok": true, "reaction": stored })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResetRequest {
+    thread_id: Uuid,
+    #[serde(default)]
+    forget: bool,
+}
+
+/// `POST /api/conversation/reset` (upstream app.ts): only in
+/// development (configuration gate); `forget` additionally needs
+/// the learned-memory clear, which upstream wires only outside
+/// desktop mode. Archives the active thread and returns the new
+/// thread id. Browser discard has no Rust port (`browsers` is the
+/// cancelled-turn browser list the core reports).
+async fn reset_conversation(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Value> {
+    if !state.configuration.conversation_reset_enabled {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Not found."));
+    }
+    let request: ResetRequest = serde_json::from_value(body)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid reset request."))?;
+    if request.forget {
+        let forget_learned = !state.auth.desktop && state.memory.is_some();
+        if !forget_learned {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "Not found."));
+        }
+        state
+            .memory
+            .as_ref()
+            .expect("checked above")
+            .control(&json!({ "clear": true }))
+            .await
+            .map_err(|e| ApiError::internal("reset_forget", e))?;
+    }
+    let pool = state.require_pool()?.clone();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("reset_tx", e))?;
+    let active = thread::lock_active_thread_on_conn(tx.as_mut(), &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("reset_lock", e))?;
+    if active != request.thread_id {
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "This conversation has changed. Reload it before clearing messages.",
+        ));
+    }
+    let scope = tasks::CancelScope {
+        session_id: None,
+        background: false,
+    };
+    let cancelled = thread::cancel_turns_for_reset(
+        tx.as_mut(),
+        &state.owner_id,
+        request.thread_id,
+        &scope,
+        state.turn_registry.as_deref(),
+    )
+    .await
+    .map_err(|e| ApiError::internal("reset_cancel", e))?;
+    sqlx::query("UPDATE threads SET archived_at = now(), updated_at = now() WHERE id = $1")
+        .bind(request.thread_id)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|e| ApiError::internal("reset_archive", e))?;
+    let new_thread_id = thread::active_thread_tx(&mut tx, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("reset_new_thread", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("reset_commit", e))?;
+    state.events.refresh();
+    Ok(Json(json!({
+        "ok": true,
+        "threadId": new_thread_id,
+        "previousThreadId": request.thread_id,
+        "browsers": cancelled,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestartContextRequest {
+    thread_id: Uuid,
+    turn_id: Uuid,
+}
+
+/// `POST /api/conversation/restart-context` (upstream app.ts):
+/// restart the chat context after a context-exhausted failure
+/// (upstream `chatRecovery` gate) by stamping `chat_restarted_at`.
+async fn restart_context(
+    State(state): State<AppState>,
+    Json(body): Json<RestartContextRequest>,
+) -> ApiResult<Value> {
+    let pool = state.require_pool()?.clone();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("restart_tx", e))?;
+    let active = thread::lock_active_thread_on_conn(tx.as_mut(), &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("restart_lock", e))?;
+    let recovered: Option<(Uuid,)> = if active == body.thread_id {
+        sqlx::query_as(
+            "SELECT u.id AS turn_id FROM (\
+               SELECT id, status, context_exhausted, created_at FROM turns \
+               WHERE owner_id = $1 AND thread_id = $2 AND session_id = $2 \
+               ORDER BY created_at DESC, id DESC LIMIT 1) u \
+             JOIN threads th ON th.id = $2 AND th.owner_id = $1 AND th.archived_at IS NULL \
+             WHERE u.status = 'failed' AND u.context_exhausted \
+               AND u.created_at > COALESCE(th.chat_restarted_at, '-infinity') \
+               AND NOT EXISTS (SELECT 1 FROM turns active \
+                 WHERE active.owner_id = $1 AND active.thread_id = $2 \
+                   AND active.session_id = $2 AND active.status IN ('queued','running'))",
+        )
+        .bind(&state.owner_id)
+        .bind(body.thread_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|e| ApiError::internal("restart_recovery", e))?
+    } else {
+        None
+    };
+    if recovered.as_ref().map(|(id,)| *id) != Some(body.turn_id) {
+        tx.rollback().await.ok();
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "This chat no longer needs a context restart. Reload it before trying again.",
+        ));
+    }
+    sqlx::query(
+        "UPDATE threads SET chat_restarted_at = now(), updated_at = now() \
+         WHERE id = $1 AND owner_id = $2",
+    )
+    .bind(body.thread_id)
+    .bind(&state.owner_id)
+    .execute(tx.as_mut())
+    .await
+    .map_err(|e| ApiError::internal("restart_stamp", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("restart_commit", e))?;
+    state.events.refresh();
+    Ok(Json(json!({ "ok": true })))
+}
+
+fn choice_answer_text(options: &[Value]) -> String {
+    options
+        .iter()
+        .map(|option| {
+            let label = option
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let detail = option
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if !detail.is_empty() && detail.to_lowercase() != label.to_lowercase() {
+                format!("{label}: {detail}")
+            } else {
+                label.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `POST /api/interactions/{id}/select` (upstream app.ts +
+/// card-interactions.ts `selectInteraction`): validate the picked
+/// options against the open card, mark it selected, and submit the
+/// choice text as the owner's answer in the same transaction.
+async fn select_interaction(
+    State(state): State<AppState>,
+    axum::extract::Path(raw_id): axum::extract::Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<Value> {
+    let id = raw_id;
+    let option_ids: Vec<String> = body
+        .get("optionIds")
+        .and_then(Value::as_array)
+        .filter(|items| (1..=6).contains(&items.len()))
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "Invalid selection."))?;
+    if !state.configuration.llm_ready {
+        return Err(ApiError::with_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Choose a model in Models before sending a message.",
+            "model_required",
+        ));
+    }
+    let pool = state.require_pool()?.clone();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("select_tx", e))?;
+    thread::lock_thread(&mut tx, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("select_lock", e))?;
+    #[allow(clippy::type_complexity)]
+    let row: Option<(
+        Uuid,
+        String,
+        Value,
+        bool,
+        Uuid,
+        Option<Value>,
+        Option<OffsetDateTime>,
+        Option<i32>,
+        Option<Uuid>,
+        Option<i32>,
+    )> = sqlx::query_as(
+        "SELECT ci.message_id, ci.status, ci.options, ci.multiple, ci.session_id, \
+         ci.selected_option_ids, ci.valid_until, ci.task_revision, ci.task_id, t.revision \
+         FROM card_interactions ci \
+         LEFT JOIN tasks t ON t.id = ci.task_id AND t.owner_id = ci.owner_id \
+         WHERE ci.id = $1 AND ci.owner_id = $2 FOR UPDATE OF ci",
+    )
+    .bind(&id)
+    .bind(&state.owner_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|e| ApiError::internal("select_read", e))?;
+    let Some((
+        message_id,
+        status,
+        options,
+        multiple,
+        _session_id,
+        selected_ids,
+        valid_until,
+        task_revision,
+        task_id,
+        current_revision,
+    )) = row
+    else {
+        tx.rollback().await.ok();
+        return Err(interaction_error(
+            StatusCode::NOT_FOUND,
+            "Interaction not found.",
+            "not_found",
+            "not_found",
+        ));
+    };
+    let options: Vec<Value> = options.as_array().cloned().unwrap_or_default();
+    let option_by_id = |option_id: &str| {
+        options
+            .iter()
+            .find(|option| option.get("id").and_then(Value::as_str) == Some(option_id))
+    };
+    // Already-selected replay with the same option set.
+    if status == "selected"
+        && let Some(existing) = selected_ids.as_ref().and_then(Value::as_array)
+        && existing.len() == option_ids.len()
+        && option_ids
+            .iter()
+            .all(|oid| existing.iter().any(|v| v.as_str() == Some(oid.as_str())))
+    {
+        tx.rollback().await.ok();
+        return Ok(Json(json!({
+            "interactionId": id,
+            "status": status,
+            "selectedOptionIds": option_ids,
+            "alreadySelected": true,
+        })));
+    }
+    if status != "open" {
+        tx.rollback().await.ok();
+        return Err(interaction_error(
+            StatusCode::CONFLICT,
+            "This card is no longer open for selection.",
+            "closed",
+            &status,
+        ));
+    }
+    if valid_until.is_some_and(|until| until < OffsetDateTime::now_utc()) {
+        sqlx::query(
+            "UPDATE card_interactions SET status = 'expired', updated_at = now() \
+             WHERE id = $1 AND owner_id = $2",
+        )
+        .bind(&id)
+        .bind(&state.owner_id)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|e| ApiError::internal("select_expire", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| ApiError::internal("select_expire_commit", e))?;
+        return Err(interaction_error(
+            StatusCode::CONFLICT,
+            "This card option has expired.",
+            "expired",
+            "expired",
+        ));
+    }
+    if task_id.is_some()
+        && task_revision.is_some()
+        && current_revision.is_some()
+        && current_revision != task_revision
+    {
+        sqlx::query(
+            "UPDATE card_interactions SET status = 'superseded', updated_at = now() \
+             WHERE id = $1 AND owner_id = $2",
+        )
+        .bind(&id)
+        .bind(&state.owner_id)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|e| ApiError::internal("select_supersede", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| ApiError::internal("select_supersede_commit", e))?;
+        return Err(interaction_error(
+            StatusCode::CONFLICT,
+            "This card is no longer open for selection.",
+            "closed",
+            "superseded",
+        ));
+    }
+    let mut unique: Vec<String> = Vec::new();
+    for oid in &option_ids {
+        if !unique.contains(oid) {
+            unique.push(oid.clone());
+        }
+    }
+    let selected: Vec<Value> = unique
+        .iter()
+        .filter_map(|oid| option_by_id(oid).cloned())
+        .collect();
+    if unique.is_empty()
+        || unique.len() != option_ids.len()
+        || selected.len() != unique.len()
+        || (!multiple && selected.len() != 1)
+    {
+        tx.rollback().await.ok();
+        return Err(interaction_error(
+            StatusCode::BAD_REQUEST,
+            "Choose an available option.",
+            "invalid_option",
+            &status,
+        ));
+    }
+    sqlx::query(
+        "UPDATE card_interactions SET status = 'selected', selected_option_ids = $3::jsonb, \
+         updated_at = now() WHERE id = $1 AND owner_id = $2",
+    )
+    .bind(&id)
+    .bind(&state.owner_id)
+    .bind(json!(unique.clone()))
+    .execute(tx.as_mut())
+    .await
+    .map_err(|e| ApiError::internal("select_mark", e))?;
+    let text = choice_answer_text(&selected);
+    let options_in = thread::SubmitUserMessageOptions {
+        reply_to_message_id: Some(message_id),
+        question_answer: Some(json!({ "choiceIds": unique.clone() })),
+        channel: Some("web".to_string()),
+        ..thread::SubmitUserMessageOptions::default()
+    };
+    let outcome = thread::submit_user_message_on_conn(
+        tx.as_mut(),
+        &state.owner_id,
+        &text,
+        &options_in,
+        state.burst_coalesce_ms,
+    )
+    .await
+    .map_err(|error| match error {
+        thread::IntakeError::BadRequest(message) => {
+            ApiError::new(StatusCode::BAD_REQUEST, &message)
+        }
+        thread::IntakeError::Conflict(message) => ApiError::new(StatusCode::CONFLICT, &message),
+        thread::IntakeError::Db(db_error) => ApiError::internal("select_submit", db_error),
+    })?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("select_commit", e))?;
+    state.events.refresh();
+    state.wake.notify_waiters();
+    Ok(Json(json!({
+        "interactionId": id,
+        "status": "selected",
+        "selectedOptionIds": unique,
+        "alreadySelected": false,
+        "submitted": {
+            "messageId": outcome.message_id,
+            "turnId": outcome.turn_id,
+            "threadId": outcome.thread_id,
+        },
+    })))
+}
+
+fn interaction_error(
+    status: StatusCode,
+    message: &str,
+    code: &str,
+    interaction_status: &str,
+) -> ApiError {
+    let mut error = ApiError::with_code(status, message, &format!("interaction_{code}"));
+    error.extra = Some(Box::new(json!({ "status": interaction_status })));
+    error
 }
 
 #[derive(Debug, Deserialize)]
@@ -794,13 +1357,57 @@ pub fn router(state: AppState) -> Router {
             "/api/phone-offer",
             axum::routing::post(account::phone_offer),
         )
-        .route("/api/sleep-notice", get(account::sleep_notice))
+        .route(
+            "/api/sleep-notice",
+            get(account::sleep_notice).post(account::sleep_notice_post),
+        )
         .route(
             "/api/sleep-notice/seen",
             axum::routing::post(account::sleep_notice_seen),
         )
+        .route("/api/desktop/status", get(desktop_status))
+        .route(
+            "/api/onboarding/updates-email",
+            axum::routing::post(account::updates_email),
+        )
+        .route(
+            "/api/computer-use",
+            get(account::computer_use_status).patch(account::computer_use_patch),
+        )
+        .route(
+            "/api/computer-use/permission",
+            axum::routing::post(account::computer_use_permission),
+        )
+        .route(
+            "/api/computer-use/keep-out",
+            axum::routing::delete(account::computer_use_keep_out_delete),
+        )
+        .route(
+            "/api/local-files/keep-out",
+            get(account::local_files_keep_out_get).delete(account::local_files_keep_out_delete),
+        )
         .route("/api/state", get(chat_state))
         .route("/api/messages", get(list_messages))
+        .route("/api/messages/search", get(search_messages))
+        .route("/api/messages/around/{id}", get(around_message))
+        .route(
+            "/api/messages/{id}/reaction",
+            axum::routing::post(react_to_message),
+        )
+        .route(
+            "/api/conversation/reset",
+            axum::routing::post(reset_conversation),
+        )
+        .route(
+            "/api/conversation/restart-context",
+            axum::routing::post(restart_context),
+        )
+        .route(
+            "/api/interactions/{id}/select",
+            axum::routing::post(select_interaction),
+        )
+        .route("/api/uploads", axum::routing::post(artifacts::upload))
+        .route("/api/uploads/renew", axum::routing::post(artifacts::renew))
         .route("/api/thread/stop", axum::routing::post(stop_chat))
         .route(
             "/api/artifacts/upload",
@@ -844,6 +1451,7 @@ pub fn router(state: AppState) -> Router {
         .merge(memory::routes())
         .merge(learned_skills::routes())
         .merge(feedback::routes())
+        .merge(traces::routes())
         .merge(channel_settings::routes())
         .merge(integrations::routes())
         .merge(speech::routes())
@@ -873,6 +1481,7 @@ pub fn router(state: AppState) -> Router {
                     "/api/vault/{id}/card-number",
                     axum::routing::post(vault::card_number_handler),
                 )
+                .route("/api/vault/activity", get(vault_use::activity_handler))
                 .route("/api/vault/{id}/icon", get(vault::icon_handler))
                 .route(
                     "/api/link-preview/opened",

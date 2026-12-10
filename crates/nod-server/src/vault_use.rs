@@ -490,6 +490,184 @@ fn clean_task_title(prompt: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// `GET /api/vault/activity` (upstream vault-access.ts `activity`):
+/// newest-first page of vault activity with the 7-day counts and a
+/// `{at, id}` cursor when more rows remain. Query params mirror
+/// upstream: `at`+`id` (both or neither), `origin`, `item`.
+pub async fn activity_handler(
+    axum::extract::State(state): axum::extract::State<crate::AppState>,
+    axum::extract::Query(query): axum::extract::Query<VaultActivityQuery>,
+) -> Result<axum::Json<serde_json::Value>, crate::ApiError> {
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    let bad = |message: &str| crate::ApiError::new(StatusCode::BAD_REQUEST, message);
+    let (cursor_at, cursor_id) = match (&query.at, &query.id) {
+        (None, None) => (None, None),
+        (Some(at), Some(id)) => {
+            let at =
+                time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
+                    .map_err(|_| bad("Invalid activity cursor."))?;
+            let id = Uuid::parse_str(id).map_err(|_| bad("Invalid activity cursor."))?;
+            (Some(at), Some(id))
+        }
+        _ => return Err(bad("Invalid activity cursor.")),
+    };
+    let origin = match &query.origin {
+        Some(raw) if !raw.is_empty() => {
+            Some(crate::vault::credential_origin(raw).map_err(|_| bad("Invalid origin."))?)
+        }
+        _ => None,
+    };
+    let item = match &query.item {
+        Some(raw) if !raw.is_empty() => {
+            Some(Uuid::parse_str(raw).map_err(|_| bad("Invalid item."))?)
+        }
+        _ => None,
+    };
+    let pool = state.require_pool()?;
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        Uuid,
+        time::OffsetDateTime,
+        String,
+        String,
+        String,
+        Option<Uuid>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        String,
+        String,
+        Option<serde_json::Value>,
+        bool,
+    )> = sqlx::query_as(
+        "SELECT id, at, \
+         to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS cursor, \
+         action, origin, item_id, item_kind, amount_minor, currency, task, reason, basis, \
+         EXISTS(SELECT 1 FROM messages m WHERE a.basis->>'kind' IN ('message','schedule') \
+           AND m.owner_id = $1 AND m.id = (a.basis->>'messageId')::uuid) AS said \
+         FROM vault_activity a \
+         WHERE owner_id = $1 AND ($2::text IS NULL OR origin = $2) \
+           AND ($5::uuid IS NULL OR item_id = $5) \
+           AND ($3::timestamptz IS NULL OR (at, id) < ($3, $4::uuid)) \
+         ORDER BY at DESC, id DESC LIMIT 51",
+    )
+    .bind(&state.owner_id)
+    .bind(origin)
+    .bind(cursor_at)
+    .bind(cursor_id)
+    .bind(item)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| crate::ApiError::internal("vault_activity", e))?;
+    let week: (i32, i32, i32) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE action IN ('sign_in','session'))::int AS signed, \
+         count(*) FILTER (WHERE action = 'card')::int AS paid, \
+         count(*) FILTER (WHERE action = 'held')::int AS held \
+         FROM vault_activity WHERE owner_id = $1 AND at > now() - interval '7 days'",
+    )
+    .bind(&state.owner_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| crate::ApiError::internal("vault_activity_week", e))?;
+    let has_more = rows.len() > 50;
+    let page: Vec<_> = rows.into_iter().take(50).collect();
+    let next = if has_more {
+        page.last().map(|row| json!({ "at": row.2, "id": row.0 }))
+    } else {
+        None
+    };
+    let mut body = json!({
+        "week": { "signIns": week.0, "payments": week.1, "held": week.2 },
+        "entries": page
+            .into_iter()
+            .map(
+                |(id, at, _cursor, action, origin, item_id, item_kind, amount_minor, currency, task, reason, basis, said)| {
+                    present_activity(
+                        id, at, action, origin, item_id, item_kind, amount_minor,
+                        currency, task, reason, basis, said,
+                    )
+                },
+            )
+            .collect::<Vec<_>>(),
+    });
+    if let Some(next) = next {
+        body["next"] = next;
+    }
+    Ok(axum::Json(body))
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct VaultActivityQuery {
+    pub at: Option<String>,
+    pub id: Option<String>,
+    pub origin: Option<String>,
+    pub item: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_activity(
+    id: Uuid,
+    at: time::OffsetDateTime,
+    action: String,
+    origin: String,
+    item_id: Option<Uuid>,
+    item_kind: Option<String>,
+    amount_minor: Option<i64>,
+    currency: Option<String>,
+    task: String,
+    reason: String,
+    basis: Option<serde_json::Value>,
+    said: bool,
+) -> serde_json::Value {
+    use serde_json::json;
+    let mut entry = json!({
+        "id": id,
+        "at": at
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default(),
+        "action": action,
+        "origin": origin,
+        "task": task,
+        "reason": reason,
+    });
+    if let Some(item_id) = item_id {
+        entry["itemId"] = json!(item_id);
+    }
+    if let Some(item_kind) = item_kind {
+        entry["itemKind"] = json!(item_kind);
+    }
+    if let (Some(minor), Some(currency)) = (amount_minor, currency) {
+        entry["amount"] = json!({ "minor": minor, "currency": currency });
+    }
+    if let Some(because) = because_of(basis.as_ref(), said) {
+        entry["because"] = because;
+    }
+    entry
+}
+
+/// Upstream `becauseOf` (trust-basis.ts) over the stored basis.
+fn because_of(basis: Option<&serde_json::Value>, said: bool) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let basis = basis?;
+    let kind = basis.get("kind").and_then(serde_json::Value::as_str)?;
+    match kind {
+        "read" => None,
+        "approved" => Some(json!({ "kind": "approved" })),
+        "scheduleApproval" => Some(json!({ "kind": "scheduleApproval" })),
+        "message" => {
+            if !said {
+                None
+            } else {
+                Some(json!({ "kind": kind, "text": basis.get("quote") }))
+            }
+        }
+        "schedule" if basis.get("messageId").is_some() && !said => None,
+        _ => Some(json!({ "kind": kind, "text": basis.get("quote") })),
+    }
+}
+
 fn shorten(text: &str, limit: usize) -> String {
     // Upstream shortens by grapheme segments; chars are the closest
     // dependency-free approximation (vault titles are prompt-first-lines).

@@ -473,6 +473,24 @@ async fn run() -> anyhow::Result<()> {
             Err(_) => tracing::warn!(event = "trace_key_unavailable"),
         }
         state.traces = Some(traces_service);
+        // Onboarding updates-email delivery (upstream composition
+        // `adapters.onboardingEmail`): n8n webhook, env URL with
+        // the upstream default. The route additionally gates on
+        // the analytics consent snapshot per request.
+        let onboarding_email_url = env_get("NOD_ONBOARDING_EMAIL_URL")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                "https://internal.users.n8n.cloud/webhook/nod/onboarding-updates".to_string()
+            });
+        match nod_providers::N8nOnboardingEmail::new(Some(&onboarding_email_url)) {
+            Ok(email) if email.configured() => {
+                state.onboarding_email = Some(std::sync::Arc::new(email));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(event = "onboarding_email_unavailable", error = %error);
+            }
+        }
         // Link-preview provider (Phase 3d): SSRF-guarded public
         // fetcher behind the site-icon cache.
         state.link_previews = Some(std::sync::Arc::new(

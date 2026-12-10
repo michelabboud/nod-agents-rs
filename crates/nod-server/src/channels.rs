@@ -754,6 +754,33 @@ fn json_error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
+/// `GET /api/webhooks/telegram`: upstream's generic channel route
+/// accepts GET for every provider; the Telegram transport answers
+/// 405 for non-POST (chat-sdk receive) and the channels layer
+/// answers 404 when Telegram is not configured.
+async fn telegram_webhook_get(State(state): State<AppState>) -> Response {
+    let Some(drain) = ChannelDrain::from_state(&state) else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Channel drain unavailable.",
+        );
+    };
+    let env = match drain.environment().await {
+        Ok(env) => env,
+        Err(error) => {
+            tracing::error!(event = "channel_webhook_env_failed", error = %error, "channel environment failed");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Request failed.");
+        }
+    };
+    match TelegramConfig::from_environment(&env) {
+        Ok(Some(_)) => json_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "This webhook method is unavailable.",
+        ),
+        _ => json_error(StatusCode::NOT_FOUND, "Channel is not configured."),
+    }
+}
+
 async fn telegram_webhook(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -886,7 +913,7 @@ pub fn webhook_routes() -> Router<AppState> {
     Router::new()
         .route(
             "/api/webhooks/telegram",
-            axum::routing::post(telegram_webhook),
+            axum::routing::get(telegram_webhook_get).post(telegram_webhook),
         )
         .route(
             "/api/webhooks/whatsapp",

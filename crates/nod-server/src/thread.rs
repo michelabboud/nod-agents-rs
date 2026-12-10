@@ -2324,6 +2324,24 @@ async fn withdraw_on_conn(
     Ok(())
 }
 
+/// Conversation-reset cancel (upstream `resetThread`'s
+/// `cancelTurns(client, threadId, {})`): cancel every live turn in
+/// the thread without withdrawing requests; returns the cancelled
+/// turns' browser ids.
+pub async fn cancel_turns_for_reset(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    thread_id: Uuid,
+    scope: &CancelScope,
+    registry: Option<&TurnRegistry>,
+) -> Result<Vec<Uuid>, IntakeError> {
+    Ok(
+        cancel_turns_core(conn, owner_id, thread_id, scope, false, registry)
+            .await?
+            .browsers,
+    )
+}
+
 async fn cancel_turns_core(
     conn: &mut PgConnection,
     owner_id: &str,
@@ -2743,6 +2761,247 @@ pub async fn list_messages(
     let has_more = page.len() > 60;
     let page = page.into_iter().skip(usize::from(has_more)).collect();
     Ok((thread_id, page, has_more))
+}
+
+/// One search hit: the message view plus its snippet (upstream
+/// `GET /api/messages/search` rows).
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchMessageView {
+    #[serde(flatten)]
+    pub view: MessageView,
+    pub snippet: String,
+}
+
+async fn row_views(
+    pool: &PgPool,
+    owner_id: &str,
+    rows: Vec<(Uuid, String, String, Option<Uuid>, OffsetDateTime)>,
+) -> Result<Vec<MessageView>, sqlx::Error> {
+    let mut views = Vec::with_capacity(rows.len());
+    for (id, role, text, turn_id, created_at) in rows {
+        let approval = if role == "assistant" {
+            crate::approvals::approval_view(pool, owner_id, id)
+                .await
+                .unwrap_or(None)
+        } else {
+            None
+        };
+        views.push(MessageView {
+            approval,
+            id,
+            role,
+            text,
+            turn_id,
+            created_at: created_at
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default(),
+        });
+    }
+    Ok(views)
+}
+
+/// Full-text message search (upstream `app.ts` `/api/messages/search`,
+/// text branch): newest 50 hits in the active thread. The upstream
+/// presentation-content branch (assistant visual text) has no Rust
+/// equivalent yet and is not searched.
+pub async fn search_messages(
+    pool: &PgPool,
+    owner_id: &str,
+    q: &str,
+) -> Result<Vec<SearchMessageView>, sqlx::Error> {
+    let thread_id = active_thread(pool, owner_id).await?;
+    let rows: Vec<(Uuid, String, String, Option<Uuid>, OffsetDateTime, String)> = sqlx::query_as(
+        "SELECT id, role, text, turn_id, created_at, \
+             ts_headline('english', text, websearch_to_tsquery('english', $3), \
+               'StartSel=\"\", StopSel=\"\", MaxWords=35, MinWords=15, ShortWord=0') AS snippet \
+             FROM messages \
+             WHERE owner_id = $1 AND thread_id = $2 AND hidden_at IS NULL AND (\
+               to_tsvector('english', text) @@ websearch_to_tsquery('english', $3) \
+               OR strpos(lower(text), lower($3)) > 0) \
+             ORDER BY created_at DESC, id DESC LIMIT 50",
+    )
+    .bind(owner_id)
+    .bind(thread_id)
+    .bind(q)
+    .fetch_all(pool)
+    .await?;
+    let snippets: Vec<String> = rows.iter().map(|row| row.5.clone()).collect();
+    let plain: Vec<(Uuid, String, String, Option<Uuid>, OffsetDateTime)> = rows
+        .into_iter()
+        .map(|row| (row.0, row.1, row.2, row.3, row.4))
+        .collect();
+    let views = row_views(pool, owner_id, plain).await?;
+    Ok(views
+        .into_iter()
+        .zip(snippets)
+        .map(|(view, snippet)| SearchMessageView { view, snippet })
+        .collect())
+}
+
+/// The ±1 day window around one message (upstream
+/// `GET /api/messages/around/:id`): hit first, then nearest by time.
+/// `None` when the hit is not in the active thread.
+pub async fn around_messages(
+    pool: &PgPool,
+    owner_id: &str,
+    id: Uuid,
+) -> Result<Option<Vec<MessageView>>, sqlx::Error> {
+    let thread_id = active_thread(pool, owner_id).await?;
+    let hit: Option<(OffsetDateTime,)> = sqlx::query_as(
+        "SELECT created_at FROM messages \
+         WHERE id = $1 AND owner_id = $2 AND thread_id = $3 AND hidden_at IS NULL",
+    )
+    .bind(id)
+    .bind(owner_id)
+    .bind(thread_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((hit_at,)) = hit else {
+        return Ok(None);
+    };
+    let rows: Vec<(Uuid, String, String, Option<Uuid>, OffsetDateTime)> = sqlx::query_as(
+        "SELECT id, role, text, turn_id, created_at FROM messages \
+         WHERE owner_id = $1 AND thread_id = $2 AND hidden_at IS NULL \
+           AND created_at BETWEEN $3::timestamptz - interval '1 day' \
+             AND $3::timestamptz + interval '1 day' \
+         ORDER BY (id = $4) DESC, abs(extract(epoch FROM created_at - $3::timestamptz)), id \
+         LIMIT 60",
+    )
+    .bind(owner_id)
+    .bind(thread_id)
+    .bind(hit_at)
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    Ok(Some(row_views(pool, owner_id, rows).await?))
+}
+
+fn extended_pictographic(ch: char) -> bool {
+    // Same range table as `nod_providers::telegram` (Extended_Pictographic).
+    matches!(ch as u32,
+        0x00A9 | 0x00AE | 0x203C | 0x2049 | 0x2122 | 0x2139
+        | 0x2194..=0x2199 | 0x21A9..=0x21AA | 0x231A..=0x231B | 0x2328 | 0x2388
+        | 0x23CF | 0x23E9..=0x23F3 | 0x23F8..=0x23FA | 0x24C2 | 0x25AA | 0x25AB
+        | 0x25B6 | 0x25C0 | 0x25FB..=0x25FE | 0x2600..=0x27BF | 0x2934 | 0x2935
+        | 0x2B05..=0x2B07 | 0x2B1B..=0x2B1C | 0x2B50 | 0x2B55 | 0x3030 | 0x303D
+        | 0x3297 | 0x3299 | 0x1F000..=0x1FAFF)
+}
+
+/// Upstream `isMessageReaction` (`shared/emoji.ts`): exactly one
+/// grapheme, never a lone emoji modifier, and an emoji form
+/// (RGI_Emoji, or Extended_Pictographic with optional U+FE0F; the
+/// pictographic range table stands in for the RGI property).
+pub fn is_message_reaction(value: &str) -> bool {
+    use unicode_segmentation::UnicodeSegmentation;
+    if value.is_empty() || value.encode_utf16().count() > 64 {
+        return false;
+    }
+    let mut graphemes = value.graphemes(true);
+    let Some(cluster) = graphemes.next() else {
+        return false;
+    };
+    if graphemes.next().is_some() {
+        return false;
+    }
+    if cluster.chars().count() == 1 {
+        let ch = cluster.chars().next().expect("one char");
+        if (0x1F3FB..=0x1F3FF).contains(&(ch as u32)) {
+            return false;
+        }
+    }
+    if cluster.ends_with('\u{20E3}') {
+        return true; // keycap sequence
+    }
+    cluster
+        .chars()
+        .filter(|ch| *ch != '\u{FE0F}')
+        .any(extended_pictographic)
+}
+
+/// Upstream `reactToAssistantMessage` (thread.ts:1389): store the
+/// owner's emoji reaction on an assistant message and, when waking,
+/// relay the emoji as the owner's reply message in the same
+/// transaction. Returns the stored reaction after the call
+/// (`Some(None)` = reaction removed), or `None` when the message is
+/// not found in the active thread. The upstream approval/question
+/// pre-answer (`messages.answer`) is not replicated: the relayed
+/// message goes through plain intake.
+#[allow(clippy::too_many_arguments)]
+pub async fn react_to_assistant_message(
+    pool: &PgPool,
+    owner_id: &str,
+    message_id: Uuid,
+    reaction: Option<&str>,
+    wake: bool,
+    reply_channel: Option<&str>,
+    burst_coalesce_ms: u64,
+) -> Result<Option<Option<String>>, IntakeError> {
+    if let Some(value) = reaction
+        && !is_message_reaction(value)
+    {
+        return Err(IntakeError::BadRequest(
+            "Choose one emoji reaction.".to_string(),
+        ));
+    }
+    let mut tx = pool.begin().await?;
+    let thread_id = lock_active_thread_on_conn(tx.as_mut(), owner_id).await?;
+    let found: Option<(Option<String>, i32, String)> = sqlx::query_as(
+        "SELECT m.reaction, m.reaction_revision, \
+         COALESCE(u.channel, m.delivered_channel, 'web') \
+         FROM messages m LEFT JOIN turns u ON u.id = m.turn_id AND u.owner_id = m.owner_id \
+         WHERE m.id = $1 AND m.owner_id = $2 AND m.role = 'assistant' AND m.thread_id = $3 \
+           AND m.hidden_at IS NULL",
+    )
+    .bind(message_id)
+    .bind(owner_id)
+    .bind(thread_id)
+    .fetch_optional(tx.as_mut())
+    .await?;
+    let Some((stored, revision, message_channel)) = found else {
+        tx.rollback().await.ok();
+        return Ok(None);
+    };
+    let same = stored.as_deref() == reaction
+        || matches!(
+            (&stored, reaction),
+            (Some(a), Some(b)) if is_message_reaction(a) && is_message_reaction(b) && a.as_str() == b
+        );
+    if same {
+        tx.rollback().await.ok();
+        return Ok(Some(stored));
+    }
+    let revision = revision + 1;
+    if let Some(value) = reaction
+        && wake
+    {
+        let channel = reply_channel.unwrap_or(&message_channel).to_string();
+        let options = SubmitUserMessageOptions {
+            source_id: Some(format!("reaction-reply:{message_id}:{revision}")),
+            channel: Some(channel),
+            reply_to_message_id: Some(message_id),
+            question_answer: None,
+            ..SubmitUserMessageOptions::default()
+        };
+        submit_user_message_on_conn(tx.as_mut(), owner_id, value, &options, burst_coalesce_ms)
+            .await?;
+    }
+    let updated = sqlx::query(
+        "UPDATE messages SET reaction = $2, reaction_revision = $3 \
+         WHERE id = $1 AND owner_id = $4 AND thread_id = $5 AND hidden_at IS NULL",
+    )
+    .bind(message_id)
+    .bind(reaction)
+    .bind(revision)
+    .bind(owner_id)
+    .bind(thread_id)
+    .execute(tx.as_mut())
+    .await?;
+    if updated.rows_affected() == 0 {
+        tx.rollback().await.ok();
+        return Ok(None);
+    }
+    tx.commit().await?;
+    Ok(Some(reaction.map(str::to_owned)))
 }
 
 /// Claim at most one queued turn per eligible session, in one
@@ -7006,6 +7265,64 @@ impl ServerToolRegistry {
     /// the tasks service's own turn lock. Task actions are not
     /// trust-gated: a task brief grants no permission, and the
     /// background turn's own committing tools gate themselves.
+    /// `react_to_message` (upstream `tools.ts` bind over
+    /// `context.reactToMessage`): background turns skip with the
+    /// pinned unavailable shape; otherwise the reaction is stored
+    /// and relayed like the web endpoint, waking only when a model
+    /// is configured (upstream `adapters.model.configured`).
+    async fn dispatch_react_to_message(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        let (Some(pool), Some(owner_id)) = (&self.pool, &self.owner_id) else {
+            return ToolDispatch::unavailable("react_to_message");
+        };
+        let Some(message_id) = call
+            .arguments
+            .get("messageId")
+            .and_then(Value::as_str)
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+        else {
+            return ToolDispatch::Failed("react_to_message requires a messageId.".to_string());
+        };
+        let reaction = match call.arguments.get("reaction") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) if is_message_reaction(value) => Some(value.as_str()),
+            Some(_) => return ToolDispatch::Failed("Choose one emoji reaction.".to_string()),
+        };
+        let background: Option<(bool,)> =
+            sqlx::query_as("SELECT background FROM turns WHERE id = $1 AND owner_id = $2")
+                .bind(ctx.turn_id)
+                .bind(owner_id.as_str())
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten();
+        if background.is_some_and(|(value,)| value) {
+            return ToolDispatch::Completed(
+                serde_json::json!({
+                    "status": "skipped",
+                    "reason": "unavailable",
+                    "message": "Reactions are only available in the conversation.",
+                })
+                .to_string(),
+            );
+        }
+        let wake = self.models.as_ref().is_some_and(|models| {
+            models.snapshot().selection.is_some() || models.light_selection_now().is_some()
+        });
+        match react_to_assistant_message(pool, owner_id, message_id, reaction, wake, None, 0).await
+        {
+            Ok(Some(stored)) => ToolDispatch::Completed(
+                serde_json::json!({ "ok": true, "reaction": stored }).to_string(),
+            ),
+            Ok(None) => ToolDispatch::Failed("Message not found.".to_string()),
+            Err(IntakeError::BadRequest(message)) => ToolDispatch::Failed(message),
+            Err(error) => ToolDispatch::Failed(error.to_string()),
+        }
+    }
+
     async fn dispatch_task(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
         let Some(tasks) = &self.tasks else {
             return ToolDispatch::Failed(
@@ -8591,9 +8908,10 @@ impl ToolRegistry for ServerToolRegistry {
             "skills" => self.dispatch_skills(call, ctx).await,
             "manage_apps" => self.dispatch_manage_apps(call, ctx).await,
             "send_message" => self.dispatch_send_message(call, ctx).await,
+            "react_to_message" => self.dispatch_react_to_message(call, ctx).await,
             // Remaining documented seams (files/computer
             // substrates, share_file, create_audio, flights,
-            // react_to_message, sign_in, read_source,
+            // sign_in, read_source,
             // proactive_issue, browser_run) are dispatched by
             // later slices, never executed here; fail closed
             // unavailable.
@@ -8838,8 +9156,9 @@ pub async fn build_tool_registry_with_services(
     defs.push(fetch_content_definition());
     defs.extend(sandbox_tool_defs());
     // Delegate child definitions: parent-only tools and
-    // `delegate` itself drop out; files/flights/computer stay
-    // available to the subagent like upstream's child tool set.
+    // `delegate` itself drop out. `bind_tool_defs` also filters
+    // `computer` out for children (upstream `parentTools` excludes
+    // it too); files/flights stay bound for the child.
     let child_defs = bind_tool_defs(
         &ToolBindOptions {
             is_delegate_child: true,

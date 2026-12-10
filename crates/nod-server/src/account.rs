@@ -721,6 +721,157 @@ pub async fn sleep_notice_seen(State(state): State<AppState>) -> ApiResult<Value
     Ok(Json(json!({ "show": false })))
 }
 
+/// Upstream `POST /api/sleep-notice` (sleep-notice.ts): mark seen
+/// and answer `{ ok: true }`. The GET/`/seen` split above stays for
+/// the existing Rust web client.
+pub async fn sleep_notice_post(State(state): State<AppState>) -> ApiResult<Value> {
+    let _ = sleep_notice_seen(State(state)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// `POST /api/onboarding/updates-email` (onboarding-profile.ts):
+/// signature opt-in gated on the analytics consent snapshot. The
+/// upstream composition also records the email/profile as PostHog
+/// person properties (`setUpdatesEmail`); that write has no Rust
+/// analytics equivalent yet, so the n8n webhook submit is the only
+/// delivery here. Consent re-checks mirror upstream's
+/// enabled/version/revision equality through the submit.
+pub async fn updates_email(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Value> {
+    let email = body
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty()
+                && value.chars().count() <= 254
+                && value.split('@').count() == 2
+                && value
+                    .split('@')
+                    .all(|part| !part.is_empty() && !part.chars().any(char::is_whitespace))
+        })
+        .ok_or_else(|| bad_request("Invalid email address.".to_string()))?;
+    if body.get("consent") != Some(&Value::Bool(true)) {
+        return Err(bad_request("Consent is required.".to_string()));
+    }
+    let profile = body.get("profile").filter(|value| value.is_object());
+    let Some(provider) = &state.onboarding_email else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Email updates aren’t available in this version of Nod.",
+        ));
+    };
+    let Some(analytics) = &state.analytics else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Email updates aren’t available in this version of Nod.",
+        ));
+    };
+    let consent = analytics.consent(&state.owner_id);
+    if !consent.enabled {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Turn on Share usage data before signing up for updates.",
+        ));
+    }
+    let owner = state.owner_id.clone();
+    let analytics_for_check = analytics.clone();
+    let initial = consent.clone();
+    let still_enabled = move || {
+        let current = analytics_for_check.consent(&owner);
+        current.enabled
+            && current.version == initial.version
+            && current.revision == initial.revision
+    };
+    let saved = provider.submit(email, profile, &still_enabled).await;
+    if !still_enabled() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Sharing was turned off while submitting. Your email may already \
+             have been saved. Write to privacy@n8n.io to request deletion.",
+        ));
+    }
+    if !saved {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "Nod couldn’t finish signing you up. Your email may already be \
+             saved. Try again, or write to privacy@n8n.io to request deletion.",
+        ));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+fn node_platform() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    }
+}
+
+/// `GET /api/computer-use` (computer-use.ts `status`): without the
+/// desktop host there is nothing to report, exactly upstream's
+/// no-desktop branch.
+pub async fn computer_use_status() -> ApiResult<Value> {
+    Ok(Json(json!({
+        "available": false,
+        "platform": node_platform(),
+        "enabled": false,
+        "keptOut": [],
+        "permissions": {
+            "accessibility": "unknown",
+            "screen": "unknown",
+            "ready": false,
+            "sandboxed": false,
+        },
+    })))
+}
+
+/// `PATCH /api/computer-use` (computer-use.ts): the no-desktop
+/// branch answers 503 before any body validation.
+pub async fn computer_use_patch() -> ApiResult<Value> {
+    Err(ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Computer use works only in the Nod desktop app.",
+    ))
+}
+
+/// `POST /api/computer-use/permission` (computer-use.ts): same
+/// no-desktop 503 branch.
+pub async fn computer_use_permission() -> ApiResult<Value> {
+    Err(ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Computer use works only in the Nod desktop app.",
+    ))
+}
+
+/// `DELETE /api/computer-use/keep-out` (computer-use.ts): same
+/// no-desktop 503 branch.
+pub async fn computer_use_keep_out_delete() -> ApiResult<Value> {
+    Err(ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Computer use works only in the Nod desktop app.",
+    ))
+}
+
+/// `GET /api/local-files/keep-out` (local-files.ts): the service is
+/// unavailable in this build, upstream's `{ available: false }`
+/// branch.
+pub async fn local_files_keep_out_get() -> ApiResult<Value> {
+    Ok(Json(json!({ "available": false, "paths": [] })))
+}
+
+/// `DELETE /api/local-files/keep-out` (local-files.ts): the
+/// unavailable branch answers 503 before body validation.
+pub async fn local_files_keep_out_delete() -> ApiResult<Value> {
+    Err(ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Local files work only in the Nod desktop app.",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

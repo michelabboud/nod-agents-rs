@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::personal_data::{PersonalProfile, PersonalRedactor, without_personal_fields};
 use crate::redaction::{TextRedactor, without_secret_keys};
+use crate::{ApiError, ApiResult, AppState};
 
 #[derive(Debug, Clone, Default)]
 pub struct TraceUsage {
@@ -627,6 +628,171 @@ pub fn trace_key(data_root: &std::path::Path) -> Result<Vec<u8>, String> {
             Err(error.to_string())
         }
     }
+}
+
+/// Turn-trace HTTP surface (upstream `turn-traces.ts` routes):
+/// list recent started turns and read one turn with its stored
+/// model calls and step events. Stored calls are empty until the
+/// capture path persists rows into `model_call_traces` (the
+/// delivery gate above only forwards to the n8n sink today).
+pub fn routes() -> axum::Router<AppState> {
+    axum::Router::new()
+        .route("/api/traces", axum::routing::get(list_traces))
+        .route("/api/turns/{id}/trace", axum::routing::get(read_trace))
+}
+
+fn iso(at: Option<time::OffsetDateTime>) -> Value {
+    match at {
+        Some(value) => json!(
+            value
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default()
+        ),
+        None => Value::Null,
+    }
+}
+
+async fn list_traces(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> ApiResult<Value> {
+    let pool = state.require_pool()?;
+    let rows: Vec<(
+        Uuid,
+        String,
+        String,
+        String,
+        time::OffsetDateTime,
+        Option<time::OffsetDateTime>,
+    )> = sqlx::query_as(
+        "SELECT id, source, status, prompt, created_at, started_at FROM turns \
+         WHERE owner_id = $1 AND started_at IS NOT NULL \
+         ORDER BY started_at DESC, id DESC LIMIT 40",
+    )
+    .bind(&state.owner_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("list_traces", e))?;
+    Ok(axum::Json(json!({
+        "turns": rows
+            .into_iter()
+            .map(|(id, source, status, prompt, created_at, started_at)| json!({
+                "id": id,
+                "source": source,
+                "status": status,
+                "prompt": prompt.chars().take(120).collect::<String>(),
+                "createdAt": iso(Some(created_at)),
+                "startedAt": iso(started_at),
+            }))
+            .collect::<Vec<_>>(),
+    })))
+}
+
+async fn read_trace(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(raw_id): axum::extract::Path<String>,
+) -> ApiResult<Value> {
+    let id = Uuid::parse_str(&raw_id)
+        .map_err(|_| ApiError::new(axum::http::StatusCode::BAD_REQUEST, "Invalid turn id."))?;
+    let pool = state.require_pool()?;
+    #[allow(clippy::type_complexity)]
+    let turn: Option<(
+        Uuid,
+        Uuid,
+        String,
+        String,
+        bool,
+        Option<Uuid>,
+        String,
+        time::OffsetDateTime,
+        Option<time::OffsetDateTime>,
+        Option<time::OffsetDateTime>,
+    )> = sqlx::query_as(
+        "SELECT id, thread_id, source, status, background, parent_turn_id, prompt, \
+         created_at, started_at, finished_at \
+         FROM turns WHERE id = $1 AND owner_id = $2",
+    )
+    .bind(id)
+    .bind(&state.owner_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::internal("read_trace_turn", e))?;
+    let Some((
+        turn_id,
+        thread_id,
+        source,
+        status,
+        background,
+        parent_turn_id,
+        prompt,
+        created_at,
+        started_at,
+        finished_at,
+    )) = turn
+    else {
+        return Err(ApiError::new(
+            axum::http::StatusCode::NOT_FOUND,
+            "Turn not found.",
+        ));
+    };
+    let calls: Vec<(Value,)> = sqlx::query_as(
+        "SELECT call FROM model_call_traces WHERE turn_id = $1 AND owner_id = $2 \
+         ORDER BY created_at, id",
+    )
+    .bind(id)
+    .bind(&state.owner_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("read_trace_calls", e))?;
+    #[allow(clippy::type_complexity)]
+    let steps: Vec<(
+        Uuid,
+        String,
+        String,
+        Option<String>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        time::OffsetDateTime,
+    )> = sqlx::query_as(
+        "SELECT e.id, e.type, e.summary, e.detail, e.run_id, e.parent_run_id, \
+         e.call_id, e.created_at \
+         FROM turn_events e JOIN turns t ON t.id = e.turn_id \
+         WHERE e.turn_id = $1 AND t.owner_id = $2 \
+         ORDER BY e.created_at, e.id",
+    )
+    .bind(id)
+    .bind(&state.owner_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("read_trace_steps", e))?;
+    Ok(axum::Json(json!({
+        "turn": {
+            "id": turn_id,
+            "threadId": thread_id,
+            "source": source,
+            "status": status,
+            "background": background,
+            "parentTurnId": parent_turn_id,
+            "prompt": prompt,
+            "createdAt": iso(Some(created_at)),
+            "startedAt": iso(started_at),
+            "finishedAt": iso(finished_at),
+        },
+        "calls": calls.into_iter().map(|(call,)| call).collect::<Vec<_>>(),
+        "steps": steps
+            .into_iter()
+            .map(|(step_id, kind, summary, detail, run_id, parent_run_id, call_id, at)| json!({
+                "id": step_id,
+                "type": kind,
+                "summary": summary,
+                "detail": detail,
+                "runId": run_id,
+                "parentRunId": parent_run_id,
+                "callId": call_id,
+                "createdAt": iso(Some(at)),
+            }))
+            .collect::<Vec<_>>(),
+    })))
 }
 
 #[cfg(test)]
