@@ -28,6 +28,7 @@ use nod_ports::{
     ToolDef, ToolExchange, ToolResult, TurnRequest, WaitingOutcome, WaitingReason,
 };
 use nod_runtime::registry::TurnRegistry;
+use nod_runtime::tools::{ToolBindOptions, ToolRegistry, bind_tool_defs};
 use nod_server::events::EventBus;
 use nod_server::jobs;
 use nod_server::schedules::{SCHEDULE_QUEUE, Schedules};
@@ -2424,6 +2425,18 @@ fn built_registry(
             learned_skills: None,
             computer: None,
             payments: None,
+            pool: None,
+            owner_id: None,
+            tasks: None,
+            integrations: None,
+            discovered_transport: None,
+            mcp_guides: HashMap::new(),
+            documentation: None,
+            feedback: None,
+            memory_learning: None,
+            history_search: None,
+            schedules: None,
+            models: None,
         }),
         defs: vec![apps, web_search],
         memory: None,
@@ -2455,6 +2468,34 @@ async fn execute_tools_turn(
     .await
     .expect("execute claimed with tools");
     (outcome, registry)
+}
+
+/// [`execute_tools_turn`] over a caller-owned turn registry, for
+/// scenarios whose services (tasks) check the live fence against
+/// the same registry the turn executes on.
+async fn execute_tools_turn_with_registry(
+    pool: &PgPool,
+    owner: &str,
+    claimed: &ClaimedTurn,
+    agent: Arc<dyn Agent>,
+    registry: &TurnRegistry,
+    built: thread::BuiltToolRegistry,
+) -> thread::ExecuteOutcome {
+    let (_unused, events, wake, shutdown) = harness();
+    thread::execute_claimed_with_tools(
+        pool,
+        owner,
+        claimed,
+        Some(agent),
+        registry,
+        &events,
+        &wake,
+        &shutdown,
+        None,
+        Some(built),
+    )
+    .await
+    .expect("execute claimed with tools")
 }
 
 fn step_results(step: &ScriptedStep) -> Vec<ToolResult> {
@@ -5234,4 +5275,1393 @@ async fn vault_allow_approval_gates_without_credential_entry() {
     let seen: Arc<Mutex<Vec<CapturedCall>>> = Arc::new(Mutex::new(Vec::new()));
     execute_resume_through_worker(&pool, &owner, thread_id, &service, &seen).await;
     assert_eq!(approval_status(&pool, approval_id).await, "expired");
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5 Slice 2: runtime-owned tools through the production
+// registry (delegate/task/memory/manage_apps/send_message and the
+// personal NOD_* approval gate), fake model turns only.
+
+use nod_ports::{
+    CallbackOutcome, InspectOutcome, IntegrationAuthorization, IntegrationError,
+    IntegrationProvider, IntegrationServiceInfo, ReconnectAuthorization,
+};
+
+/// Minimal fake integrations provider (same shape as the one in
+/// `tests/integrations.rs`): a configured catalog with only Gmail,
+/// fixed authorize/reconnect links, no live calls.
+#[derive(Default)]
+struct Slice2FakeProvider {
+    delete_calls: Mutex<Vec<String>>,
+    inspect: Mutex<Option<InspectOutcome>>,
+    parse_account_id: Mutex<Option<String>>,
+}
+
+impl Slice2FakeProvider {
+    fn default_inspect(&self) -> InspectOutcome {
+        self.inspect
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| InspectOutcome {
+                active: true,
+                service: "gmail".to_string(),
+                account_name: Some("Ada".to_string()),
+                account_email: Some("ada@example.com".to_string()),
+                auth_config_id: Some("acfg-1".to_string()),
+            })
+    }
+}
+
+#[async_trait::async_trait]
+impl IntegrationProvider for Slice2FakeProvider {
+    fn id(&self) -> &str {
+        "composio"
+    }
+    fn configured(&self) -> bool {
+        true
+    }
+    fn configuration_id(&self) -> Option<String> {
+        Some("cfg-1".to_string())
+    }
+    fn owns_connection_url(&self, url: &str) -> bool {
+        url.starts_with("https://provider.example.com/")
+    }
+    fn supported_services(&self) -> Vec<String> {
+        vec!["gmail".to_string(), "slack".to_string()]
+    }
+    async fn list_services(&self) -> Result<Vec<IntegrationServiceInfo>, IntegrationError> {
+        Ok(vec![IntegrationServiceInfo {
+            slug: "gmail".to_string(),
+            name: "Gmail".to_string(),
+            description: "Mail".to_string(),
+            logo_url: None,
+            categories: None,
+        }])
+    }
+    async fn authorize(
+        &self,
+        _owner_id: &str,
+        _service: &str,
+        _callback_url: &str,
+    ) -> Result<IntegrationAuthorization, IntegrationError> {
+        Ok(IntegrationAuthorization {
+            account_id: "pending-1".to_string(),
+            url: "https://provider.example.com/auth".to_string(),
+            verification_secret: Some("verifier-1".to_string()),
+        })
+    }
+    async fn parse_callback(
+        &self,
+        query: &serde_json::Value,
+        pending: Option<&nod_ports::PendingCallback>,
+    ) -> Result<CallbackOutcome, IntegrationError> {
+        let state = query
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        Ok(CallbackOutcome {
+            state,
+            account_id: self
+                .parse_account_id
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| {
+                    query
+                        .get("accountId")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("acct-1")
+                        .to_string()
+                }),
+            pending_account_id: pending.and_then(|pending| {
+                (!pending.account_id.is_empty()).then(|| pending.account_id.clone())
+            }),
+            success: match query.get("success") {
+                Some(serde_json::Value::Bool(flag)) => *flag,
+                Some(serde_json::Value::String(text)) => text == "true",
+                _ => false,
+            },
+        })
+    }
+    async fn inspect_account(
+        &self,
+        _id: &str,
+        _owner_id: &str,
+        _verify_owner: bool,
+    ) -> Result<InspectOutcome, IntegrationError> {
+        Ok(self.default_inspect())
+    }
+    fn supports_reconnect(&self, service: &str) -> bool {
+        service == "gmail"
+    }
+    async fn reconnect_account(
+        &self,
+        _owner_id: &str,
+        _service: &str,
+        _account_id: &str,
+        _callback_url: &str,
+    ) -> Result<ReconnectAuthorization, IntegrationError> {
+        Ok(ReconnectAuthorization {
+            account_id: "pending-2".to_string(),
+            url: "https://provider.example.com/reauth".to_string(),
+            verification_secret: Some("verifier-2".to_string()),
+            auth_config_id: "acfg-2".to_string(),
+        })
+    }
+    async fn delete_account(
+        &self,
+        id: &str,
+        _owner_id: Option<&str>,
+    ) -> Result<(), IntegrationError> {
+        self.delete_calls.lock().unwrap().push(id.to_string());
+        Ok(())
+    }
+}
+
+/// Stub memory curator: always saves the oat-milk note from the
+/// owner's current message (ordinal 1 is the only owner message
+/// in the round-trip test).
+struct StubCurator;
+
+#[async_trait::async_trait]
+impl nod_server::memory::MemoryCurator for StubCurator {
+    fn configured(&self) -> bool {
+        true
+    }
+    async fn curate(
+        &self,
+        _task: &str,
+        _instructions: &str,
+        _input: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Ok(json!({
+            "ops": [{
+                "op": "add",
+                "area": "about",
+                "slug": "coffee",
+                "text": "The owner drinks oat milk coffee every morning.",
+                "m": [1],
+                "sensitive": false,
+            }]
+        }))
+    }
+}
+
+fn memory_service(pool: &PgPool, owner: &str) -> Arc<nod_server::memory::MemoryService> {
+    Arc::new(nod_server::memory::MemoryService::new(
+        pool.clone(),
+        owner.to_string(),
+        Arc::new(nod_server::memory::NoopMemorySink),
+    ))
+}
+
+/// Bare production registry with only pool/owner wired; each test
+/// sets the service slots it exercises.
+fn server_registry_with(pool: &PgPool, owner: &str) -> thread::ServerToolRegistry {
+    thread::ServerToolRegistry {
+        approvals: None,
+        trust: None,
+        mcp_targets: HashMap::new(),
+        memory: None,
+        learned_skills: None,
+        computer: None,
+        payments: None,
+        pool: Some(pool.clone()),
+        owner_id: Some(owner.to_string()),
+        tasks: None,
+        integrations: None,
+        discovered_transport: None,
+        mcp_guides: HashMap::new(),
+        documentation: None,
+        feedback: None,
+        memory_learning: None,
+        history_search: None,
+        schedules: None,
+        models: None,
+    }
+}
+
+/// Parent-turn definitions with `delegate` bound (production
+/// shape for a plain-chat main turn).
+fn bound_defs() -> Vec<ToolDef> {
+    bind_tool_defs(
+        &ToolBindOptions {
+            include_delegate: true,
+            coordinator_plain_chat: true,
+            ..ToolBindOptions::default()
+        },
+        &[],
+    )
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn delegate_spawns_child_turn_and_returns_answer() {
+    let (pool, owner) = setup("slice2-delegate").await;
+    let (_thread_id, claimed) = submit_and_claim(&pool, &owner, "check oat milk tea").await;
+    // One scripted queue serves parent and child: parent calls
+    // `delegate`, the child answers plain text, the parent
+    // finishes. The factory returns the same fake agent, exactly
+    // like production returns the configured model per turn.
+    let (agent, steps) = scripted_agent(vec![
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c1",
+                "delegate",
+                json!({
+                    "title": "Look up oat milk tea",
+                    "instruction": "Find whether oat milk tea exists and report back."
+                }),
+            )],
+            None,
+        ),
+        AgentOutcome::succeeded("child findings: oat milk tea exists", None),
+        AgentOutcome::succeeded("Parent done.", None),
+    ]);
+    let child_defs = bind_tool_defs(
+        &ToolBindOptions {
+            is_delegate_child: true,
+            coordinator_plain_chat: true,
+            include_files: true,
+            include_flights: true,
+            include_computer: true,
+            ..ToolBindOptions::default()
+        },
+        &[],
+    );
+    let inner: Arc<dyn ToolRegistry> = Arc::new(server_registry_with(&pool, &owner));
+    let spawner: Arc<dyn nod_runtime::executor::DelegateSpawner> =
+        Arc::new(nod_runtime::executor::ExecutorDelegateSpawner::new(
+            agent.clone(),
+            inner.clone(),
+            child_defs,
+        ));
+    let registry: Arc<dyn ToolRegistry> = Arc::new(
+        nod_runtime::executor::DelegateToolRegistry::with_spawner(inner, spawner),
+    );
+    let built = thread::BuiltToolRegistry {
+        registry,
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+
+    let (outcome, _registry) =
+        execute_tools_turn(&pool, &owner, &claimed, agent, None, built).await;
+
+    assert!(outcome.settled && !outcome.requeued);
+    assert_eq!(status_of(&pool, claimed.id).await, "succeeded");
+    assert_eq!(
+        assistant_texts(&pool, &owner, claimed.id).await,
+        vec!["Parent done.".to_string()]
+    );
+    let steps = steps.lock().expect("steps lock").clone();
+    assert_eq!(steps.len(), 3, "parent step, child step, parent step");
+    let child_tools = &steps[1].1;
+    for forbidden in ["delegate", "send_message", "task", "manage_apps"] {
+        assert!(
+            !child_tools.iter().any(|name| name == forbidden),
+            "child must not see {forbidden}: {child_tools:?}"
+        );
+    }
+    assert!(
+        child_tools.iter().any(|name| name == "memory"),
+        "child keeps memory: {child_tools:?}"
+    );
+    let results = step_results(&steps[2]);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].name, "delegate");
+    assert!(!results[0].is_error, "result: {}", results[0].content);
+    assert!(
+        results[0].content.contains("child findings"),
+        "child answer reached the parent: {}",
+        results[0].content
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn task_tool_lifecycle_start_list_stop() {
+    let (pool, owner) = setup("slice2-task").await;
+    let (_thread_id, claimed) = submit_and_claim(&pool, &owner, "watch tea prices for me").await;
+    let (task_registry, task_events, task_wake, task_shutdown) = harness();
+    let runtime: Arc<dyn nod_server::tasks::TaskRuntime> = Arc::new(ThreadTaskRuntime::new(
+        owner.clone(),
+        task_registry.clone(),
+        task_wake,
+        task_shutdown,
+    ));
+    let tasks = Arc::new(Tasks::new(
+        pool.clone(),
+        owner.clone(),
+        runtime,
+        task_events,
+    ));
+    let mut reg = server_registry_with(&pool, &owner);
+    reg.tasks = Some(tasks);
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(reg),
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    let (agent, steps) = scripted_agent(vec![
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c1",
+                "task",
+                json!({
+                    "action": "start",
+                    "args": {
+                        "title": "Watch tea prices",
+                        "doneWhen": "Tea prices compared",
+                        "message": "Watching tea prices for you."
+                    }
+                }),
+            )],
+            None,
+        ),
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c2",
+                "task",
+                json!({ "action": "list", "args": {} }),
+            )],
+            None,
+        ),
+        AgentOutcome::succeeded("Task started.", None),
+    ]);
+
+    let outcome =
+        execute_tools_turn_with_registry(&pool, &owner, &claimed, agent, &task_registry, built)
+            .await;
+
+    assert!(outcome.settled && !outcome.requeued);
+    assert_eq!(status_of(&pool, claimed.id).await, "succeeded");
+    let steps = steps.lock().expect("steps lock").clone();
+    assert_eq!(steps.len(), 3);
+    let start_results = step_results(&steps[1]);
+    assert_eq!(start_results.len(), 1);
+    assert!(
+        !start_results[0].is_error && start_results[0].content.contains("Watch tea prices"),
+        "start result: {}",
+        start_results[0].content
+    );
+    let list_results: Vec<_> = step_results(&steps[2])
+        .into_iter()
+        .filter(|result| result.tool_call_id == "c2")
+        .collect();
+    assert_eq!(list_results.len(), 1);
+    assert!(
+        !list_results[0].is_error && list_results[0].content.contains("Watch tea prices"),
+        "list result: {}",
+        list_results[0].content
+    );
+    let (task_id, state): (Uuid, String) =
+        sqlx::query_as("SELECT id, state FROM tasks WHERE owner_id = $1 AND title = $2")
+            .bind(&owner)
+            .bind("Watch tea prices")
+            .fetch_one(&pool)
+            .await
+            .expect("task row exists");
+    assert_eq!(state, "open");
+    let (background_turns,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM turns WHERE owner_id = $1 AND source = 'task' \
+         AND session_id = $2 AND status = 'queued'",
+    )
+    .bind(&owner)
+    .bind(task_id)
+    .fetch_one(&pool)
+    .await
+    .expect("background task turn enqueued");
+    assert_eq!(
+        background_turns, 1,
+        "start enqueued the background task turn"
+    );
+
+    // Stop from a fresh chat turn. The enqueued background turn is
+    // cancelled first so the claim below deterministically takes
+    // the new main-session turn (its existence is asserted above).
+    sqlx::query(
+        "UPDATE turns SET status = 'cancelled', finished_at = now() \
+         WHERE owner_id = $1 AND source = 'task' AND status = 'queued'",
+    )
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .expect("retire background turn");
+    let (_thread_2, claimed_2) = submit_and_claim(&pool, &owner, "stop watching tea").await;
+    let registry_2 = Arc::new(TurnRegistry::new());
+    let tasks_again = Arc::new(Tasks::new(
+        pool.clone(),
+        owner.clone(),
+        Arc::new(ThreadTaskRuntime::new(
+            owner.clone(),
+            registry_2.clone(),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        )) as Arc<dyn nod_server::tasks::TaskRuntime>,
+        EventBus::new(),
+    ));
+    let mut reg_2 = server_registry_with(&pool, &owner);
+    reg_2.tasks = Some(tasks_again);
+    let built_2 = thread::BuiltToolRegistry {
+        registry: Arc::new(reg_2),
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    let (agent_2, steps_2) = scripted_agent(vec![
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c1",
+                "task",
+                json!({ "action": "stop", "args": { "id": task_id.to_string() } }),
+            )],
+            None,
+        ),
+        AgentOutcome::succeeded("Stopped.", None),
+    ]);
+
+    let outcome_2 =
+        execute_tools_turn_with_registry(&pool, &owner, &claimed_2, agent_2, &registry_2, built_2)
+            .await;
+
+    assert!(outcome_2.settled && !outcome_2.requeued);
+    assert_eq!(status_of(&pool, claimed_2.id).await, "succeeded");
+    let steps_2 = steps_2.lock().expect("steps lock").clone();
+    let stop_results = step_results(&steps_2[1]);
+    assert_eq!(stop_results.len(), 1);
+    assert!(
+        !stop_results[0].is_error,
+        "stop result: {}",
+        stop_results[0].content
+    );
+    let (state_after,): (String,) = sqlx::query_as("SELECT state FROM tasks WHERE id = $1")
+        .bind(task_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read task state");
+    assert_eq!(state_after, "cancelled");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn memory_tool_round_trip_learn_then_find() {
+    let (pool, owner) = setup("slice2-memory").await;
+    let memory = memory_service(&pool, &owner);
+    let learning = Arc::new(nod_server::memory_learning::MemoryLearning::new(
+        pool.clone(),
+        owner.clone(),
+        memory.clone(),
+        Arc::new(StubCurator),
+    ));
+    let (_thread_id, claimed) = submit_and_claim(
+        &pool,
+        &owner,
+        "Please remember that I drink oat milk coffee every morning.",
+    )
+    .await;
+    let mut reg = server_registry_with(&pool, &owner);
+    reg.memory = Some(memory.clone());
+    reg.memory_learning = Some(learning);
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(reg),
+        defs: bound_defs(),
+        memory: Some(memory.clone()),
+        learned_skills: None,
+    };
+    let (agent, steps) = scripted_agent(vec![
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c1",
+                "memory",
+                json!({ "action": "memory_learn", "args": {} }),
+            )],
+            None,
+        ),
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c2",
+                "memory",
+                json!({ "action": "memory_find", "args": { "query": "oat milk" } }),
+            )],
+            None,
+        ),
+        AgentOutcome::succeeded("Saved and found it.", None),
+    ]);
+
+    let (outcome, _registry) =
+        execute_tools_turn(&pool, &owner, &claimed, agent, None, built).await;
+
+    assert!(outcome.settled && !outcome.requeued);
+    assert_eq!(status_of(&pool, claimed.id).await, "succeeded");
+    assert_eq!(
+        assistant_texts(&pool, &owner, claimed.id).await,
+        vec!["Saved and found it.".to_string()]
+    );
+    let steps = steps.lock().expect("steps lock").clone();
+    assert_eq!(steps.len(), 3);
+    let learn_results = step_results(&steps[1]);
+    assert_eq!(learn_results.len(), 1);
+    assert!(
+        !learn_results[0].is_error && learn_results[0].content.contains("\"saved\""),
+        "learn saved a note: {}",
+        learn_results[0].content
+    );
+    let find_results: Vec<_> = step_results(&steps[2])
+        .into_iter()
+        .filter(|result| result.tool_call_id == "c2")
+        .collect();
+    assert_eq!(find_results.len(), 1);
+    assert!(
+        !find_results[0].is_error && find_results[0].content.contains("oat milk"),
+        "find returned the learned note: {}",
+        find_results[0].content
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn manage_apps_list_and_discover_via_integrations() {
+    let (pool, owner) = setup("slice2-apps").await;
+    let provider: Arc<dyn IntegrationProvider> = Arc::new(Slice2FakeProvider::default());
+    let integrations = Arc::new(
+        nod_server::integrations::Integrations::new(
+            pool.clone(),
+            owner.clone(),
+            provider,
+            "http://localhost:3000".to_string(),
+            false,
+            EventBus::new(),
+            None,
+            None,
+            None,
+        )
+        .expect("integrations service"),
+    );
+    let (_thread_id, claimed) =
+        submit_and_claim(&pool, &owner, "which mail apps are connected").await;
+    let mut reg = server_registry_with(&pool, &owner);
+    reg.integrations = Some(integrations);
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(reg),
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    let (agent, steps) = scripted_agent(vec![
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c1",
+                "manage_apps",
+                json!({ "action": "list", "query": "gmail" }),
+            )],
+            None,
+        ),
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c2",
+                "manage_apps",
+                json!({ "action": "discover", "query": "gmail" }),
+            )],
+            None,
+        ),
+        AgentOutcome::succeeded("Gmail is listed.", None),
+    ]);
+
+    let (outcome, _registry) =
+        execute_tools_turn(&pool, &owner, &claimed, agent, None, built).await;
+
+    assert!(outcome.settled && !outcome.requeued);
+    assert_eq!(status_of(&pool, claimed.id).await, "succeeded");
+    let steps = steps.lock().expect("steps lock").clone();
+    assert_eq!(steps.len(), 3);
+    let list_results = step_results(&steps[1]);
+    assert_eq!(list_results.len(), 1);
+    assert!(
+        !list_results[0].is_error && list_results[0].content.contains("gmail"),
+        "list reached the integrations service: {}",
+        list_results[0].content
+    );
+    let discover_results: Vec<_> = step_results(&steps[2])
+        .into_iter()
+        .filter(|result| result.tool_call_id == "c2")
+        .collect();
+    assert_eq!(discover_results.len(), 1);
+    assert!(
+        !discover_results[0].is_error && discover_results[0].content.contains("gmail"),
+        "discover reached the catalog: {}",
+        discover_results[0].content
+    );
+}
+
+fn dispatch_ctx_for(claimed: &ClaimedTurn) -> nod_runtime::tools::ToolDispatchContext {
+    nod_runtime::tools::ToolDispatchContext {
+        turn_id: claimed.id,
+        thread_id: claimed.thread_id,
+        session_id: claimed.session_id,
+        fence_token: claimed.fence_token,
+        cancel: tokio_util::sync::CancellationToken::new(),
+        is_delegate_child: false,
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn send_message_update_persists_presentations() {
+    let (pool, owner) = setup("closeout2-presentation").await;
+    let (_thread_id, claimed) = submit_and_claim(&pool, &owner, "show places").await;
+    let registry = server_registry_with(&pool, &owner);
+    let ctx = dispatch_ctx_for(&claimed);
+
+    // Text + presentation update persists the normalized visual.
+    let call = tool_call(
+        "c1",
+        "send_message",
+        json!({
+            "text": "Here",
+            "intent": "update",
+            "presentation": {
+                "version": 1,
+                "type": "items",
+                "title": "Places",
+                "items": [{ "title": "Cafe", "status": "Pending review" }],
+            },
+        }),
+    );
+    match registry.dispatch(&call, &ctx).await {
+        nod_runtime::tools::ToolDispatch::Completed(text) => {
+            assert!(text.contains("\"delivered\":true"), "{text}");
+            assert!(text.contains("\"presentation\":\"original\""), "{text}");
+        }
+        other => panic!("expected delivered, got {other:?}"),
+    }
+    let (presentation,): (Option<serde_json::Value>,) = sqlx::query_as(
+        "SELECT presentation FROM messages WHERE owner_id = $1 AND turn_id = $2 AND text = 'Here'",
+    )
+    .bind(&owner)
+    .bind(claimed.id)
+    .fetch_one(&pool)
+    .await
+    .expect("read presentation row");
+    let presentation = presentation.expect("presentation persisted");
+    assert_eq!(presentation["type"], "items");
+    assert_eq!(presentation["items"][0]["status"]["tone"], "waiting");
+    assert_eq!(presentation["sources"], json!([]));
+
+    // Presentation-only update inserts an empty-text row.
+    let call = tool_call(
+        "c2",
+        "send_message",
+        json!({
+            "text": "",
+            "intent": "update",
+            "presentation": {
+                "version": 1,
+                "type": "facts",
+                "title": "Order",
+                "reference": { "label": "Order", "value": "A1" },
+            },
+        }),
+    );
+    match registry.dispatch(&call, &ctx).await {
+        nod_runtime::tools::ToolDispatch::Completed(_) => {}
+        other => panic!("expected presentation-only delivery, got {other:?}"),
+    }
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM messages WHERE owner_id = $1 AND turn_id = $2 \
+         AND role = 'assistant' AND presentation->>'type' = 'facts'",
+    )
+    .bind(&owner)
+    .bind(claimed.id)
+    .fetch_one(&pool)
+    .await
+    .expect("count facts rows");
+    assert_eq!(count, 1);
+
+    // Invalid presentations fail closed and insert nothing.
+    let before = assistant_texts(&pool, &owner, claimed.id).await.len();
+    let call = tool_call(
+        "c3",
+        "send_message",
+        json!({
+            "text": "Nope",
+            "intent": "update",
+            "presentation": { "version": 1, "type": "quote", "title": "T" },
+        }),
+    );
+    match registry.dispatch(&call, &ctx).await {
+        nod_runtime::tools::ToolDispatch::Failed(text) => {
+            assert!(text.starts_with("invalid_presentation:"), "{text}");
+        }
+        other => panic!("expected invalid_presentation failure, got {other:?}"),
+    }
+    assert_eq!(
+        assistant_texts(&pool, &owner, claimed.id).await.len(),
+        before
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn manage_apps_propose_stores_validated_proposal() {
+    let (pool, owner) = setup("closeout2-propose").await;
+    let (_thread_id, claimed) = submit_and_claim(&pool, &owner, "connect my mail").await;
+    let provider: Arc<dyn nod_ports::IntegrationProvider> = Arc::new(Slice2FakeProvider::default());
+    let integrations = Arc::new(
+        nod_server::integrations::Integrations::new(
+            pool.clone(),
+            owner.clone(),
+            provider,
+            "http://localhost:3000".to_string(),
+            false,
+            EventBus::new(),
+            None,
+            None,
+            None,
+        )
+        .expect("integrations service"),
+    );
+    let mut registry = server_registry_with(&pool, &owner);
+    registry.integrations = Some(integrations);
+    registry.discovered_transport = Some(Arc::new(FakeDiscoveredTransport));
+    let ctx = dispatch_ctx_for(&claimed);
+    let proposal = json!({
+        "service": "acme-mail",
+        "name": "Acme Mail",
+        "paths": [{
+            "kind": "http",
+            "endpoint": "https://api.acme.example/v1",
+            "testPath": "/health",
+        }],
+    });
+
+    let call = tool_call(
+        "c1",
+        "manage_apps",
+        json!({ "action": "propose", "proposal": proposal.clone() }),
+    );
+    let connect_url = match registry.dispatch(&call, &ctx).await {
+        nod_runtime::tools::ToolDispatch::Waiting {
+            reason,
+            message,
+            browser_handoff,
+        } => {
+            assert_eq!(reason, WaitingReason::Question);
+            assert!(!browser_handoff);
+            message.expect("connect link")
+        }
+        other => panic!("expected waiting question, got {other:?}"),
+    };
+    assert!(connect_url.starts_with("/apps?connect="), "{connect_url}");
+    let proposal_id = connect_url
+        .strip_prefix("/apps?connect=")
+        .expect("connect id")
+        .to_string();
+    let (service, paths): (String, serde_json::Value) =
+        sqlx::query_as("SELECT service,paths FROM discovered_connection_proposals WHERE id = $1")
+            .bind(Uuid::parse_str(&proposal_id).expect("uuid"))
+            .fetch_one(&pool)
+            .await
+            .expect("proposal row");
+    assert_eq!(service, "acme-mail");
+    assert_eq!(paths[0]["id"], proposal_id.as_str());
+    assert_eq!(paths[0]["auth"], "bearer");
+    assert_eq!(paths[0]["endpoint"], "https://api.acme.example/v1");
+
+    // Malformed proposals store nothing.
+    let call = tool_call(
+        "c2",
+        "manage_apps",
+        json!({
+            "action": "propose",
+            "proposal": { "service": "acme-mail", "name": "Acme Mail", "paths": [] },
+        }),
+    );
+    assert!(matches!(
+        registry.dispatch(&call, &ctx).await,
+        nod_runtime::tools::ToolDispatch::Failed(_)
+    ));
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM discovered_connection_proposals WHERE owner_id = $1")
+            .bind(&owner)
+            .fetch_one(&pool)
+            .await
+            .expect("count proposals");
+    assert_eq!(count, 1);
+
+    // Without a discovered transport the arm fails closed with
+    // upstream's unavailable text and stores nothing.
+    let mut unwired = server_registry_with(&pool, &owner);
+    unwired.integrations = registry.integrations.clone();
+    let call = tool_call(
+        "c3",
+        "manage_apps",
+        json!({ "action": "propose", "proposal": proposal }),
+    );
+    match unwired.dispatch(&call, &ctx).await {
+        nod_runtime::tools::ToolDispatch::Failed(text) => {
+            assert_eq!(text, "Discovered connections are unavailable.");
+        }
+        other => panic!("expected unavailable failure, got {other:?}"),
+    }
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM discovered_connection_proposals WHERE owner_id = $1")
+            .bind(&owner)
+            .fetch_one(&pool)
+            .await
+            .expect("count proposals after unwired");
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn channels_get_maps_stored_rows() {
+    let (pool, owner) = setup("closeout2-channels").await;
+    let (thread_id, claimed) = submit_and_claim(&pool, &owner, "which chats are linked").await;
+    let registry = server_registry_with(&pool, &owner);
+    let ctx = dispatch_ctx_for(&claimed);
+
+    // Empty store reads as upstream's empty array block.
+    let call = tool_call("c1", "nod", json!({ "action": "channels_get", "args": {} }));
+    match registry.dispatch(&call, &ctx).await {
+        nod_runtime::tools::ToolDispatch::Completed(text) => {
+            assert!(text.contains("channels"), "{text}");
+            assert!(text.contains("[]"), "{text}");
+        }
+        other => panic!("expected empty channels block, got {other:?}"),
+    }
+
+    sqlx::query(
+        "INSERT INTO channel_settings(owner_id,provider,enabled,summary) \
+         VALUES($1,'telegram',true,$2::jsonb),($1,'whatsapp',true,$3::jsonb)",
+    )
+    .bind(&owner)
+    .bind(json!({ "allowedUserId": "424242" }).to_string())
+    .bind(json!({ "connectionState": "failed", "error": "boom" }).to_string())
+    .execute(&pool)
+    .await
+    .expect("seed channel settings");
+    sqlx::query(
+        "INSERT INTO channel_inbox \
+         (source_id,provider,account_id,sender_id,thread_id,text,received_at,turn_id,state,owner_id,channel) \
+         VALUES($1,'telegram','bot','424242',$2,'hi',now(),$3,'handled',$4,'telegram:424242')",
+    )
+    .bind(format!("closeout2:{}", Uuid::new_v4()))
+    .bind(thread_id.to_string())
+    .bind(claimed.id)
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .expect("seed inbox row");
+
+    let call = tool_call("c2", "nod", json!({ "action": "channels_get", "args": {} }));
+    match registry.dispatch(&call, &ctx).await {
+        nod_runtime::tools::ToolDispatch::Completed(text) => {
+            assert!(text.contains("\"channel\":\"telegram\""), "{text}");
+            assert!(text.contains("\"connected\":true"), "{text}");
+            assert!(
+                text.contains("\"lastMessageFromOwner\":\""),
+                "telegram last message mapped: {text}"
+            );
+            assert!(text.contains("\"channel\":\"whatsapp\""), "{text}");
+            assert!(text.contains("\"connected\":false"), "{text}");
+            assert!(text.contains("\"error\":\"boom\""), "{text}");
+        }
+        other => panic!("expected channels block, got {other:?}"),
+    }
+}
+
+struct ConfiguredFeedbackDelivery;
+
+#[async_trait::async_trait]
+impl nod_server::feedback::FeedbackDeliveryPort for ConfiguredFeedbackDelivery {
+    fn configured(&self) -> bool {
+        true
+    }
+
+    fn recipient(&self) -> Option<String> {
+        Some("team@example.com".to_string())
+    }
+
+    async fn submit(&self, _envelope: &serde_json::Value) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+
+    async fn status(&self, _submission_id: &str, _payload_hash: &str) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn bug_report_draft_inserts_draft_and_card() {
+    let (pool, owner) = setup("closeout2-bugdraft").await;
+    let (thread_id, claimed) = submit_and_claim(&pool, &owner, "the button is gone").await;
+    let feedback = Arc::new(nod_server::feedback::FeedbackService::new(
+        pool.clone(),
+        owner.clone(),
+        Arc::new(ConfiguredFeedbackDelivery),
+        nod_server::feedback::TechnicalContext::new(),
+    ));
+    let mut registry = server_registry_with(&pool, &owner);
+    registry.feedback = Some(feedback);
+    let ctx = dispatch_ctx_for(&claimed);
+    let draft_count = |pool: PgPool, owner: String| async move {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM feedback_drafts WHERE owner_id = $1 AND thread_id = $2",
+        )
+        .bind(owner)
+        .bind(thread_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count drafts");
+        count
+    };
+
+    // Empty and oversized summaries fail before any insert.
+    for summary in [String::new(), "x".repeat(4001)] {
+        let call = tool_call(
+            "c1",
+            "nod",
+            json!({ "action": "bug_report_draft", "args": { "summary": summary } }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            nod_runtime::tools::ToolDispatch::Failed(text) => {
+                assert!(text.contains("1 to 4000 characters"), "{text}");
+            }
+            other => panic!("expected summary failure, got {other:?}"),
+        }
+    }
+    assert_eq!(draft_count(pool.clone(), owner.clone()).await, 0);
+
+    let call = tool_call(
+        "c2",
+        "nod",
+        json!({
+            "action": "bug_report_draft",
+            "args": { "summary": "  The button is gone  " },
+        }),
+    );
+    match registry.dispatch(&call, &ctx).await {
+        nod_runtime::tools::ToolDispatch::Completed(text) => {
+            assert_eq!(
+                text,
+                "The owner now sees this bug report with a Send report \
+                 button, or can reply \"send\" in a chat app. \
+                 Do not repeat the summary."
+            );
+        }
+        other => panic!("expected draft confirmation, got {other:?}"),
+    }
+    let (draft_id, summary): (Uuid, String) = sqlx::query_as(
+        "SELECT id,summary FROM feedback_drafts WHERE owner_id = $1 AND thread_id = $2",
+    )
+    .bind(&owner)
+    .bind(thread_id)
+    .fetch_one(&pool)
+    .await
+    .expect("draft row");
+    assert_eq!(summary, "The button is gone");
+    let (presentation,): (Option<serde_json::Value>,) = sqlx::query_as(
+        "SELECT presentation FROM messages WHERE owner_id = $1 AND turn_id = $2 \
+         AND presentation->>'type' = 'bug-report'",
+    )
+    .bind(&owner)
+    .bind(claimed.id)
+    .fetch_one(&pool)
+    .await
+    .expect("bug report card row");
+    let presentation = presentation.expect("card presentation");
+    assert_eq!(presentation["draftId"], draft_id.to_string());
+    assert_eq!(presentation["summary"], "The button is gone");
+    assert_eq!(presentation["title"], "Bug report for the Nod team");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn send_message_update_inserts_and_final_settles_once() {
+    let (pool, owner) = setup("slice2-send").await;
+    let (_thread_id, claimed) = submit_and_claim(&pool, &owner, "do the thing and report").await;
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(server_registry_with(&pool, &owner)),
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    let (agent, steps) = scripted_agent(vec![
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c1",
+                "send_message",
+                json!({ "text": "Working on it", "intent": "update" }),
+            )],
+            None,
+        ),
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c2",
+                "send_message",
+                json!({ "text": "All done", "intent": "final" }),
+            )],
+            None,
+        ),
+        // Scripted but never consumed: the `final` dispatch is
+        // terminal, so the model is not polled a third time to
+        // repeat the text as a plain message.
+        AgentOutcome::succeeded("All done", None),
+    ]);
+
+    let (outcome, _registry) =
+        execute_tools_turn(&pool, &owner, &claimed, agent, None, built).await;
+
+    assert!(outcome.settled && !outcome.requeued);
+    assert_eq!(status_of(&pool, claimed.id).await, "succeeded");
+    // The update landed mid-turn; the final settled exactly once
+    // through the settle row (no double-post from the final arm).
+    let texts = assistant_texts(&pool, &owner, claimed.id).await;
+    assert_eq!(
+        texts,
+        vec!["Working on it".to_string(), "All done".to_string()]
+    );
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.as_str() == "All done")
+            .count(),
+        1,
+        "exactly one final assistant row"
+    );
+    let steps = steps.lock().expect("steps lock").clone();
+    assert_eq!(
+        steps.len(),
+        2,
+        "the final dispatch ends the turn; no third model step ran"
+    );
+    let update_results = step_results(&steps[1]);
+    assert_eq!(update_results.len(), 1);
+    assert!(
+        !update_results[0].is_error && update_results[0].content.contains("\"delivered\":true"),
+        "update acknowledged delivery: {}",
+        update_results[0].content
+    );
+}
+
+/// Text + presentation final (plan B1 + B2 half 2): the settle
+/// plan carries the normalized presentation onto the single
+/// terminal row instead of dropping it.
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn send_message_final_persists_presentation_on_settle_row() {
+    let (pool, owner) = setup("closeout2-final-presentation").await;
+    let (_thread_id, claimed) = submit_and_claim(&pool, &owner, "show places and finish").await;
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(server_registry_with(&pool, &owner)),
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    let (agent, steps) = scripted_agent(vec![AgentOutcome::tool_calls(
+        vec![tool_call(
+            "c1",
+            "send_message",
+            json!({
+                "text": "Here is the plan",
+                "intent": "final",
+                "presentation": {
+                    "version": 1,
+                    "type": "items",
+                    "title": "Places",
+                    "items": [{ "title": "Cafe", "status": "Pending review" }],
+                },
+            }),
+        )],
+        None,
+    )]);
+
+    let (outcome, _registry) =
+        execute_tools_turn(&pool, &owner, &claimed, agent, None, built).await;
+
+    assert!(outcome.settled && !outcome.requeued);
+    assert_eq!(status_of(&pool, claimed.id).await, "succeeded");
+    assert_eq!(
+        steps.lock().expect("steps lock").len(),
+        1,
+        "the final dispatch settled the turn; no second model step ran"
+    );
+    assert_eq!(
+        assistant_texts(&pool, &owner, claimed.id).await,
+        vec!["Here is the plan".to_string()],
+        "exactly one assistant row, from the Final settle"
+    );
+    let (presentation,): (Option<serde_json::Value>,) = sqlx::query_as(
+        "SELECT presentation FROM messages WHERE owner_id = $1 AND turn_id = $2 \
+         AND stream_id = $3",
+    )
+    .bind(&owner)
+    .bind(claimed.id)
+    .bind(format!("assistant:{}", claimed.id))
+    .fetch_one(&pool)
+    .await
+    .expect("read settle-row presentation");
+    let presentation = presentation.expect("final presentation persisted on settle row");
+    assert_eq!(presentation["type"], "items");
+    assert_eq!(presentation["items"][0]["status"]["tone"], "waiting");
+}
+
+/// Presentation-only final (plan B2 half 2 gate lifted): empty
+/// text settles an empty-text row carrying the visual.
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn send_message_presentation_only_final_settles_with_visual() {
+    let (pool, owner) = setup("closeout2-final-visual-only").await;
+    let (_thread_id, claimed) = submit_and_claim(&pool, &owner, "visual only please").await;
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(server_registry_with(&pool, &owner)),
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    let (agent, _steps) = scripted_agent(vec![AgentOutcome::tool_calls(
+        vec![tool_call(
+            "c1",
+            "send_message",
+            json!({
+                "text": "",
+                "intent": "final",
+                "presentation": {
+                    "version": 1,
+                    "type": "facts",
+                    "title": "Order",
+                    "reference": { "label": "Order", "value": "A1" },
+                },
+            }),
+        )],
+        None,
+    )]);
+
+    let (outcome, _registry) =
+        execute_tools_turn(&pool, &owner, &claimed, agent, None, built).await;
+
+    assert!(outcome.settled && !outcome.requeued);
+    assert_eq!(status_of(&pool, claimed.id).await, "succeeded");
+    assert_eq!(
+        assistant_texts(&pool, &owner, claimed.id).await,
+        vec![String::new()],
+        "one empty-text settle row carrying the visual"
+    );
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM messages WHERE owner_id = $1 AND turn_id = $2 \
+         AND role = 'assistant' AND presentation->>'type' = 'facts' AND stream_id = $3",
+    )
+    .bind(&owner)
+    .bind(claimed.id)
+    .bind(format!("assistant:{}", claimed.id))
+    .fetch_one(&pool)
+    .await
+    .expect("count settle-row facts presentation");
+    assert_eq!(count, 1);
+}
+
+/// Final-only turn on a channel thread: one fake-model step emits
+/// `send_message` with `intent: "final"`, the `Final` dispatch
+/// settles the turn with that text (no second model step, exactly
+/// one assistant row), and the settle row is the one the slice-7
+/// outbox tick discovers and enqueues for channel delivery. The
+/// tick itself is private and posts through real env-configured
+/// transports, so this pins its discovery predicate + enqueue
+/// insert rather than a fake transport post.
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn send_message_final_only_settles_and_enqueues_channel_delivery() {
+    let (pool, owner) = setup("slice2-send-final-channel").await;
+    let (_thread_id, claimed) = submit_and_claim(&pool, &owner, "report back on telegram").await;
+    // Shape the claimed turn like a slice-7 channel turn: a
+    // non-web `turns.channel` plus a submitted inbox row linked
+    // to this turn (the join the outbox tick discovers on).
+    let source_id = format!("channel:telegram:123456:{}", Uuid::new_v4());
+    sqlx::query("UPDATE turns SET channel = 'telegram:424242' WHERE id = $1")
+        .bind(claimed.id)
+        .execute(&pool)
+        .await
+        .expect("mark turn as channel turn");
+    sqlx::query(
+        "INSERT INTO channel_inbox(source_id, provider, account_id, sender_id, thread_id, \
+         text, received_at, state, turn_id, owner_id, channel) \
+         VALUES($1, 'telegram', '123456', '424242', '424242', \
+         'report back on telegram', now(), 'submitted', $2, $3, 'telegram:424242')",
+    )
+    .bind(&source_id)
+    .bind(claimed.id)
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .expect("link submitted inbox row");
+
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(server_registry_with(&pool, &owner)),
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    let (agent, steps) = scripted_agent(vec![AgentOutcome::tool_calls(
+        vec![tool_call(
+            "c1",
+            "send_message",
+            json!({ "text": "Final answer via channel", "intent": "final" }),
+        )],
+        None,
+    )]);
+
+    let (outcome, _registry) =
+        execute_tools_turn(&pool, &owner, &claimed, agent, None, built).await;
+
+    assert!(outcome.settled && !outcome.requeued);
+    assert_eq!(status_of(&pool, claimed.id).await, "succeeded");
+    assert_eq!(
+        steps.lock().expect("steps lock").len(),
+        1,
+        "the final dispatch settled the turn; no second model step ran"
+    );
+    assert_eq!(
+        assistant_texts(&pool, &owner, claimed.id).await,
+        vec!["Final answer via channel".to_string()],
+        "exactly one assistant row, from the Final settle"
+    );
+
+    // Slice-7 outbox discovery predicate (channels.rs tick): the
+    // settle row joins a submitted channel inbox row, so the
+    // next tick enqueues it for the provider transport.
+    let discovered: Vec<(String,)> = sqlx::query_as(
+        "SELECT m.text FROM messages m \
+         JOIN turns t ON t.id = m.turn_id AND t.owner_id = m.owner_id \
+         JOIN channel_inbox i ON i.turn_id = t.id AND i.owner_id = m.owner_id \
+           AND i.state = 'submitted' \
+         WHERE m.owner_id = $1 AND m.role = 'assistant' \
+           AND t.channel IS NOT NULL AND t.channel <> 'web' AND m.turn_id = $2 \
+         ORDER BY m.created_at, m.id",
+    )
+    .bind(&owner)
+    .bind(claimed.id)
+    .fetch_all(&pool)
+    .await
+    .expect("run channel outbox discovery");
+    assert_eq!(
+        discovered
+            .into_iter()
+            .map(|(text,)| text)
+            .collect::<Vec<_>>(),
+        vec!["Final answer via channel".to_string()]
+    );
+
+    // The tick's enqueue insert records the pending channel send.
+    sqlx::query(
+        "INSERT INTO channel_outbox(message_id, source_id) \
+         SELECT m.id, i.source_id FROM messages m \
+         JOIN turns t ON t.id = m.turn_id AND t.owner_id = m.owner_id \
+         JOIN channel_inbox i ON i.turn_id = t.id AND i.owner_id = m.owner_id \
+           AND i.state = 'submitted' \
+         WHERE m.owner_id = $1 AND m.role = 'assistant' \
+           AND t.channel IS NOT NULL AND t.channel <> 'web' \
+         ON CONFLICT (message_id) DO NOTHING",
+    )
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .expect("enqueue channel outbox row");
+    let (state, enqueued_source): (String, String) = sqlx::query_as(
+        "SELECT o.state, o.source_id FROM channel_outbox o \
+         JOIN messages m ON m.id = o.message_id \
+         WHERE m.turn_id = $1 AND m.stream_id = $2",
+    )
+    .bind(claimed.id)
+    .bind(format!("assistant:{}", claimed.id))
+    .fetch_one(&pool)
+    .await
+    .expect("outbox row for the final settle row");
+    assert_eq!(state, "pending");
+    assert_eq!(enqueued_source, source_id);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn personal_manage_write_is_approval_gated() {
+    let (pool, owner) = setup("slice2-gated").await;
+    let memory = memory_service(&pool, &owner);
+    let path = memory
+        .add(&json!({ "area": "about", "text": "The owner likes jasmine tea." }))
+        .await
+        .expect("seed note");
+    let (_thread_id, claimed) = submit_and_claim(&pool, &owner, "forget my tea note").await;
+    let turn_id = claimed.id;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut service = nod_server::approvals::Approvals::new(pool.clone(), owner.clone());
+    service.executor = Some(Arc::new(RecordingActionExecutor {
+        calls: calls.clone(),
+        failure: None,
+    }));
+    let service = Arc::new(service);
+    let mut reg = server_registry_with(&pool, &owner);
+    reg.approvals = Some(service.clone());
+    reg.memory = Some(memory.clone());
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(reg),
+        defs: bound_defs(),
+        memory: Some(memory.clone()),
+        learned_skills: None,
+    };
+    let (agent, steps) = scripted_agent(vec![AgentOutcome::tool_calls(
+        vec![tool_call(
+            "c1",
+            "memory",
+            json!({ "action": "memory_forget", "args": { "path": path } }),
+        )],
+        None,
+    )]);
+
+    let (outcome, _registry) =
+        execute_tools_turn(&pool, &owner, &claimed, agent, Some(service), built).await;
+
+    assert!(outcome.settled && !outcome.requeued);
+    let (status, waiting_reason, _fence, _lease, _unfinished) =
+        slice4_turn_row(&pool, turn_id).await;
+    assert_eq!(status, "waiting");
+    assert_eq!(waiting_reason.as_deref(), Some("approval"));
+    assert_eq!(
+        steps.lock().expect("steps lock").len(),
+        1,
+        "the gated write paused the segment; no further model step ran"
+    );
+    assert!(
+        calls.lock().expect("executor lock").is_empty(),
+        "the confirmed action did not execute before approval"
+    );
+    let pending: Vec<(String, serde_json::Value, String)> = sqlx::query_as(
+        "SELECT action, args, status FROM approvals \
+         WHERE turn_id = $1 AND status = 'pending'",
+    )
+    .bind(turn_id)
+    .fetch_all(&pool)
+    .await
+    .expect("read pending approvals");
+    assert_eq!(
+        pending,
+        vec![(
+            "NOD_memory_forget".to_string(),
+            json!({ "path": path }),
+            "pending".to_string()
+        )]
+    );
+    // The note survives until the owner confirms.
+    let found = memory
+        .find(&json!({ "query": "jasmine" }))
+        .await
+        .expect("find seeded note");
+    assert!(
+        found.to_string().contains("jasmine tea"),
+        "note still present while approval is pending: {found}"
+    );
 }

@@ -35,9 +35,9 @@ use nod_runtime::compaction::{
     estimate_tokens_text,
 };
 use nod_runtime::executor::{
-    BrowserToolRegistry, HISTORY_LIMIT, MINIMAL_SYSTEM_PROMPT, SANDBOX_TOOLS, SettleStatus,
-    TurnContext, TurnExecutor, WorkspaceToolRegistry, browser_is_committing_action,
-    terminal_turn_event,
+    BrowserToolRegistry, DelegateToolRegistry, ExecutorDelegateSpawner, HISTORY_LIMIT,
+    MINIMAL_SYSTEM_PROMPT, SANDBOX_TOOLS, SettleStatus, TurnContext, TurnExecutor,
+    WorkspaceToolRegistry, browser_is_committing_action, terminal_turn_event,
 };
 use nod_runtime::prompt::{SystemPromptOptions, system_prompt};
 use nod_runtime::registry::TurnRegistry;
@@ -2450,7 +2450,26 @@ pub async fn insert_assistant_message_on_conn(
     reply_to: Option<Uuid>,
     registry: Option<&TurnRegistry>,
 ) -> Result<Uuid, IntakeError> {
-    if text.trim().is_empty() {
+    insert_assistant_message_with_presentation_on_conn(
+        conn, owner_id, turn, text, reply_to, None, registry,
+    )
+    .await
+}
+
+/// [`insert_assistant_message_on_conn`] with the presentation
+/// (upstream `insertAssistantMessage` visual parameter) persisted
+/// to `messages.presentation`. Empty text is accepted when a
+/// presentation rides along, matching the guard's own message.
+pub async fn insert_assistant_message_with_presentation_on_conn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    turn: &TurnRef,
+    text: &str,
+    reply_to: Option<Uuid>,
+    presentation: Option<&Value>,
+    registry: Option<&TurnRegistry>,
+) -> Result<Uuid, IntakeError> {
+    if text.trim().is_empty() && presentation.is_none() {
         return Err(IntakeError::BadRequest(
             "A message needs text, an attachment or a presentation.".to_string(),
         ));
@@ -2479,8 +2498,8 @@ pub async fn insert_assistant_message_on_conn(
     assert_reply_target_on_conn(conn, owner_id, turn.thread_id, effective_reply, false).await?;
     let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,reply_to_message_id) \
-         VALUES($1,$2,'assistant',$3,$4,$5,$6)",
+        "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,reply_to_message_id,presentation) \
+         VALUES($1,$2,'assistant',$3,$4,$5,$6,$7)",
     )
     .bind(id)
     .bind(owner_id)
@@ -2488,6 +2507,7 @@ pub async fn insert_assistant_message_on_conn(
     .bind(turn.thread_id)
     .bind(turn.turn_id)
     .bind(effective_reply)
+    .bind(presentation.cloned())
     .execute(&mut *conn)
     .await?;
     Ok(id)
@@ -4228,9 +4248,3991 @@ pub struct ServerToolRegistry {
     /// Payments service for the `pay` arm; `None` keeps `pay`
     /// fail-closed unavailable.
     pub payments: Option<Arc<crate::payments::Payments>>,
+    /// Pool + owner for the Phase 5 slice 2 runtime-owned arms
+    /// (`task` turn lookup, `send_message` insert, preferences
+    /// and ledger reads). `None` keeps those arms fail-closed.
+    pub pool: Option<PgPool>,
+    pub owner_id: Option<String>,
+    /// Saved-background-work service behind the `task` arm.
+    pub tasks: Option<Arc<crate::tasks::Tasks>>,
+    /// Connections service behind `manage_apps` list/discover/
+    /// connect/propose.
+    pub integrations: Option<Arc<crate::integrations::Integrations>>,
+    /// Discovered-connections transport behind `manage_apps`
+    /// `propose` endpoint validation (the build-time transport,
+    /// upstream `options.transport`). `None` keeps `propose`
+    /// fail-closed unavailable.
+    pub discovered_transport: Option<Arc<dyn nod_ports::DiscoveredTransport>>,
+    /// MCP namespace guides (`mcp__<namespace>` skill reads):
+    /// namespace → server instructions (empty when the server
+    /// supplied none), populated at registry build from the MCP
+    /// catalog (upstream `mcpGuide`).
+    pub mcp_guides: HashMap<String, String>,
+    /// Documentation port behind `nod` `docs_search`/`docs_read`.
+    /// `None` keeps those actions fail-closed unavailable.
+    pub documentation: Option<Arc<Documentation>>,
+    /// Feedback service behind `nod` `bug_report_draft` (the
+    /// `bug_report_send` replay already resolves drafts through
+    /// the personal executor). `None` reads as unconfigured.
+    pub feedback: Option<Arc<crate::feedback::FeedbackService>>,
+    /// Curator-backed `memory_learn` service (the `memory` arm).
+    pub memory_learning: Option<Arc<crate::memory_learning::MemoryLearning>>,
+    /// History search behind `history_search` (the `memory` arm).
+    pub history_search: Option<Arc<crate::history::HistorySearch>>,
+    /// Schedules behind `nod` `schedule_list` /
+    /// `schedule_record_observation` reads (writes route through
+    /// approvals as `NOD_schedule_*`).
+    pub schedules: Option<Arc<crate::schedules::Schedules>>,
+    /// Models service behind `nod` `models_get` (writes route
+    /// through approvals as `NOD_model_select`).
+    pub models: Option<Arc<crate::models::Models>>,
+}
+
+/// Services behind the Phase 5 slice 2 runtime-owned tool arms,
+/// handed to [`build_tool_registry_with_services`]. Every slot is
+/// optional; an unwired slot keeps its arm fail-closed with a
+/// model-visible unavailable message, never a fake success. The
+/// composition root (`main.rs`) hoists `Tasks`/`Schedules`/
+/// `Integrations` construction above the registry build and
+/// passes the handles here.
+#[derive(Default)]
+pub struct RuntimeToolServices {
+    pub tasks: Option<Arc<crate::tasks::Tasks>>,
+    pub integrations: Option<Arc<crate::integrations::Integrations>>,
+    pub memory_learning: Option<Arc<crate::memory_learning::MemoryLearning>>,
+    pub history_search: Option<Arc<crate::history::HistorySearch>>,
+    pub schedules: Option<Arc<crate::schedules::Schedules>>,
+    pub models: Option<Arc<crate::models::Models>>,
+    /// Agent producer for the `delegate` spawner, resolved once
+    /// at registry-build time (the runtime spawner holds one
+    /// concrete agent); `None` keeps `delegate` fail-closed.
+    pub agent_factory: Option<AgentFactory>,
+    /// Documentation corpus behind `nod` `docs_search` /
+    /// `docs_read`; `None` keeps those actions fail-closed.
+    pub documentation: Option<Arc<Documentation>>,
+    /// Feedback service behind `nod` `bug_report_draft`;
+    /// `None` reads as unconfigured.
+    pub feedback: Option<Arc<crate::feedback::FeedbackService>>,
+}
+
+/// Built-in skill guide bodies (Phase 5 slice 2 closeout; upstream
+/// `src/runtime/skills/<name>/SKILL.md`, embedded verbatim under
+/// `assets/builtin_skills/` — the `include_str!` asset pattern of
+/// `payments.rs`/`trust.rs`). One entry per
+/// `learned_skills::BUILT_IN_CATALOG` name; reference files are
+/// allowlisted exactly, which is the embedded-set equivalent of
+/// upstream's contained-path check (`providers/pi/skills.ts`
+/// `checkedPath`).
+const BUILT_IN_SKILL_BODIES: &[(&str, &str)] = &[
+    (
+        "connected-apps",
+        include_str!("../assets/builtin_skills/connected-apps/SKILL.md"),
+    ),
+    (
+        "schedules-and-watches",
+        include_str!("../assets/builtin_skills/schedules-and-watches/SKILL.md"),
+    ),
+    (
+        "artifacts",
+        include_str!("../assets/builtin_skills/artifacts/SKILL.md"),
+    ),
+    (
+        "video-links",
+        include_str!("../assets/builtin_skills/video-links/SKILL.md"),
+    ),
+];
+
+/// Built-in reference files (`references/<file>.md` per guide).
+const BUILT_IN_SKILL_FILES: &[(&str, &str, &str)] = &[
+    (
+        "artifacts",
+        "references/pages.md",
+        include_str!("../assets/builtin_skills/artifacts/references/pages.md"),
+    ),
+    (
+        "artifacts",
+        "references/page-layouts.md",
+        include_str!("../assets/builtin_skills/artifacts/references/page-layouts.md"),
+    ),
+];
+
+fn built_in_skill_body(name: &str) -> Option<&'static str> {
+    BUILT_IN_SKILL_BODIES
+        .iter()
+        .find(|(entry, _)| *entry == name)
+        .map(|(_, body)| *body)
+}
+
+fn built_in_skill_file(name: &str, file: &str) -> Option<&'static str> {
+    BUILT_IN_SKILL_FILES
+        .iter()
+        .find(|(entry, path, _)| *entry == name && *path == file)
+        .map(|(_, _, body)| *body)
+}
+
+// ---------------------------------------------------------------------
+// Presentation port (plan B2 half 1): `normalizePresentationInput`
+// (`tools.ts:267-483`) plus a `presentationInputSchema` validator
+// for the model-writable variants (upstream `shared/presentation.ts`
+// minus the server-written `flights`/`map`/`booking`/`chart`/
+// `bug-report`/`schedule-run` types). The normalized value is what
+// gets persisted to `messages.presentation`.
+// ---------------------------------------------------------------------
+
+fn pres_utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// Upstream `clip`: slice to `max - 1` UTF-16 units, trim the end,
+/// append an ellipsis when the value exceeds `max`.
+fn pres_clip(text: &str, max: usize) -> String {
+    if pres_utf16_len(text) <= max {
+        return text.to_string();
+    }
+    let mut units = 0usize;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let width = ch.len_utf16();
+        if units + width > max.saturating_sub(1) {
+            break;
+        }
+        units += width;
+        out.push(ch);
+    }
+    let trimmed = out.trim_end();
+    let mut clipped = trimmed.to_string();
+    clipped.push('…');
+    clipped
+}
+
+fn pres_coerce_status(label: &str) -> Option<Value> {
+    let label = label.trim();
+    if label.is_empty() {
+        return None;
+    }
+    let lower = label.to_lowercase();
+    let tone = if [
+        "fail", "error", "block", "refus", "declin", "cancel", "reject", "overdue", "missed",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        "failed"
+    } else if ["wait", "pend", "hold"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        "waiting"
+    } else if [
+        "done", "paid", "sent", "confirm", "approv", "complet", "resolv", "deliver", "closed",
+        "settled",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        "done"
+    } else if ["open", "schedul", "review", "progress"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        "waiting"
+    } else {
+        "new"
+    };
+    Some(serde_json::json!({ "label": pres_clip(label, 40), "tone": tone }))
+}
+
+/// Upstream `safeHttpsUrl`: a previewable URL on `https`.
+fn pres_safe_https_url(value: &Value) -> bool {
+    value
+        .as_str()
+        .and_then(crate::tasks::previewable_url)
+        .is_some_and(|url| url.starts_with("https://"))
+}
+
+/// Upstream `appPagePath` over `shared/app-pages.json` (plus the
+/// `/trust` and `/memory` redirects and `/prepared/<uuid>`).
+fn pres_app_page_path(path: &str) -> Option<String> {
+    match path {
+        "/trust" => return Some("/usage".to_string()),
+        "/memory" => return Some("/settings/memory".to_string()),
+        _ => {}
+    }
+    if let Some(id) = path.strip_prefix("/prepared/")
+        && Uuid::parse_str(id).is_ok()
+        && id.matches('-').count() == 4
+    {
+        return Some(path.to_string());
+    }
+    const APP_PAGES: &[&str] = &[
+        "/",
+        "/tasks",
+        "/apps",
+        "/channels",
+        "/usage",
+        "/vault",
+        "/artifacts",
+        "/settings",
+        "/settings/notifications",
+        "/settings/models",
+        "/settings/voice",
+        "/settings/memory",
+        "/settings/computer-use",
+        "/settings/privacy",
+    ];
+    APP_PAGES.contains(&path).then(|| path.to_string())
+}
+
+fn pres_sensitive_key(key: &str) -> bool {
+    let lower = key.to_lowercase();
+    [
+        "token",
+        "secret",
+        "password",
+        "passcode",
+        "credential",
+        "signature",
+        "session",
+        "authorization",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || [
+            "key",
+            "auth",
+            "sig",
+            "jwt",
+            "state",
+            "nonce",
+            "grant",
+            "challenge",
+        ]
+        .iter()
+        .any(|needle| {
+            lower == *needle
+                || lower.starts_with(&format!("{needle}_"))
+                || lower.starts_with(&format!("{needle}-"))
+                || lower.ends_with(&format!("_{needle}"))
+                || lower.ends_with(&format!("-{needle}"))
+                || lower.contains(&format!("_{needle}_"))
+                || lower.contains(&format!("-{needle}-"))
+        })
+}
+
+/// Conservative port of upstream `publicActionUrl`: public HTTPS
+/// (no credentials, no auth/composio hosts), no sensitive path
+/// segments or query keys, no long opaque path tokens. The
+/// previewable-URL gate already rejects the sensitive-path set.
+fn pres_public_action_url(value: &str) -> Option<String> {
+    if value.chars().count() > 2048 {
+        return None;
+    }
+    let url = crate::tasks::previewable_url(value)?;
+    if !url.starts_with("https://") {
+        return None;
+    }
+    let parsed = url::Url::parse(&url).ok()?;
+    let host = parsed.host_str()?.to_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    if host.starts_with("auth.")
+        || host.starts_with("login.")
+        || host.starts_with("accounts.")
+        || host == "connect.composio.dev"
+        || host == "app.composio.dev"
+    {
+        return None;
+    }
+    if parsed.path().split('/').any(|part| {
+        part.len() >= 64
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }) {
+        return None;
+    }
+    for pair in parsed.query().unwrap_or_default().split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split('=').next().unwrap_or_default();
+        if pres_sensitive_key(key) {
+            return None;
+        }
+    }
+    Some(url)
+}
+
+/// Upstream `safeActionUrl`: an allowed Nod page path or a public
+/// action URL.
+fn pres_safe_action_url(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    pres_app_page_path(trimmed).or_else(|| pres_public_action_url(trimmed))
+}
+
+/// Port of `normalizePresentationInput`. Non-objects pass through
+/// untouched (validation rejects them); object fields are clipped,
+/// coerced, and pruned exactly as upstream before the schema parse.
+fn normalize_presentation_input(value: &Value) -> Value {
+    let Some(record) = value.as_object() else {
+        return value.clone();
+    };
+    let mut record = record.clone();
+    let record_type = record
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match record.get("sources").cloned() {
+        None => {
+            record.insert("sources".to_string(), Value::Array(Vec::new()));
+        }
+        Some(Value::Array(sources)) => {
+            let kept: Vec<Value> = sources
+                .iter()
+                .filter(|entry| {
+                    entry.as_object().is_some_and(|object| {
+                        object
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .is_some_and(|label| !label.trim().is_empty())
+                            && object.get("url").is_some_and(pres_safe_https_url)
+                    })
+                })
+                .take(8)
+                .map(|entry| {
+                    let label = entry["label"].as_str().unwrap_or_default().trim();
+                    serde_json::json!({
+                        "label": pres_clip(label, 100),
+                        "url": entry["url"].clone(),
+                    })
+                })
+                .collect();
+            record.insert("sources".to_string(), Value::Array(kept));
+        }
+        Some(_) => {}
+    }
+    if let Some(title) = record.get("title").and_then(Value::as_str) {
+        let clipped = pres_clip(title.trim(), 120);
+        record.insert("title".to_string(), Value::String(clipped));
+    }
+    for key in ["caption", "asOf", "note", "verdict"] {
+        let max = match key {
+            "caption" => 600,
+            "asOf" => 120,
+            "note" => 220,
+            _ => 240,
+        };
+        if let Some(text) = record.get(key).and_then(Value::as_str) {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                record.remove(key);
+            } else {
+                let clipped = pres_clip(trimmed, max);
+                record.insert(key.to_string(), Value::String(clipped));
+            }
+        }
+    }
+    if record_type.as_deref() == Some("facts")
+        && let Some(status) = record.get("status").and_then(Value::as_str)
+    {
+        match pres_coerce_status(status) {
+            Some(coerced) => {
+                record.insert("status".to_string(), coerced);
+            }
+            None => {
+                record.remove("status");
+            }
+        }
+    }
+    if record_type.as_deref() == Some("facts")
+        && let Some(reference) = record.get_mut("reference").and_then(Value::as_object_mut)
+    {
+        if let Some(label) = reference.get("label").and_then(Value::as_str) {
+            let clipped = pres_clip(label.trim(), 40);
+            reference.insert("label".to_string(), Value::String(clipped));
+        }
+        if let Some(value) = reference.get("value").and_then(Value::as_str) {
+            let trimmed = value.trim().to_string();
+            reference.insert("value".to_string(), Value::String(trimmed));
+        }
+    }
+    if record_type.as_deref() == Some("facts") && record.contains_key("action") {
+        match record.get("action").cloned() {
+            Some(Value::String(action)) => {
+                let trimmed = action.trim();
+                let url = pres_safe_action_url(trimmed).unwrap_or_else(|| trimmed.to_string());
+                record.insert("action".to_string(), serde_json::json!({ "url": url }));
+            }
+            Some(Value::Object(mut action)) => {
+                if let Some(url) = action.get("url").and_then(Value::as_str) {
+                    let trimmed = url.trim();
+                    let resolved =
+                        pres_safe_action_url(trimmed).unwrap_or_else(|| trimmed.to_string());
+                    action.insert("url".to_string(), Value::String(resolved));
+                }
+                if let Some(label) = action.get("label").and_then(Value::as_str) {
+                    let trimmed = label.trim();
+                    if trimmed.is_empty() {
+                        action.remove("label");
+                    } else {
+                        let clipped = pres_clip(trimmed, 60);
+                        action.insert("label".to_string(), Value::String(clipped));
+                    }
+                }
+                record.insert("action".to_string(), Value::Object(action));
+            }
+            _ => {}
+        }
+    }
+    if record_type.as_deref() == Some("draft") {
+        for key in ["to", "cc"] {
+            let list = match record.get(key) {
+                Some(Value::String(text)) => Some(vec![Value::String(text.clone())]),
+                Some(Value::Array(list)) => Some(list.clone()),
+                _ => None,
+            };
+            if let Some(list) = list {
+                let kept: Vec<Value> = list
+                    .into_iter()
+                    .map(|entry| match entry.as_str() {
+                        Some(text) => Value::String(text.trim().to_string()),
+                        None => entry,
+                    })
+                    .filter(|entry| entry.as_str().is_none_or(|text| !text.is_empty()))
+                    .collect();
+                if kept.is_empty() {
+                    record.remove(key);
+                } else {
+                    record.insert(key.to_string(), Value::Array(kept));
+                }
+            }
+        }
+    }
+    if let Some(Value::Array(columns)) = record.get("columns").cloned() {
+        let mapped: Vec<Value> = columns
+            .into_iter()
+            .map(|entry| match entry {
+                Value::String(text) => Value::String(pres_clip(text.trim(), 60)),
+                Value::Object(mut column) => {
+                    if let Some(label) = column.get("label").and_then(Value::as_str) {
+                        let clipped = pres_clip(label.trim(), 60);
+                        column.insert("label".to_string(), Value::String(clipped));
+                    }
+                    if let Some(sub) = column.get("sub").and_then(Value::as_str) {
+                        let trimmed = sub.trim();
+                        if trimmed.is_empty() {
+                            column.remove("sub");
+                        } else {
+                            let clipped = pres_clip(trimmed, 60);
+                            column.insert("sub".to_string(), Value::String(clipped));
+                        }
+                    }
+                    if column.contains_key("url")
+                        && !column.get("url").is_some_and(pres_safe_https_url)
+                    {
+                        column.remove("url");
+                    }
+                    if let Some(image) = column.get("image").and_then(Value::as_str)
+                        && !pres_safe_https_url(&Value::String(image.to_string()))
+                    {
+                        column.remove("image");
+                    }
+                    Value::Object(column)
+                }
+                other => other,
+            })
+            .collect();
+        record.insert("columns".to_string(), Value::Array(mapped));
+    }
+    if let Some(Value::Array(items)) = record.get("items").cloned() {
+        let detail_max = if record_type.as_deref() == Some("schedule") {
+            180
+        } else {
+            360
+        };
+        let mut mapped: Vec<Value> = items
+            .into_iter()
+            .map(|entry| match entry {
+                Value::Object(mut item) => {
+                    if let Some(title) = item.get("title").and_then(Value::as_str) {
+                        let clipped = pres_clip(title.trim(), 120);
+                        item.insert("title".to_string(), Value::String(clipped));
+                    }
+                    for (key, max) in [("sub", 160usize), ("badge", 24usize)] {
+                        if let Some(text) = item.get(key).and_then(Value::as_str) {
+                            let trimmed = text.trim();
+                            if trimmed.is_empty() {
+                                item.remove(key);
+                            } else {
+                                let clipped = pres_clip(trimmed, max);
+                                item.insert(key.to_string(), Value::String(clipped));
+                            }
+                        }
+                    }
+                    if let Some(Value::Array(tags)) = item.get("tags").cloned() {
+                        let kept: Vec<Value> = tags
+                            .iter()
+                            .filter_map(|tag| tag.as_str())
+                            .filter(|tag| !tag.trim().is_empty())
+                            .take(3)
+                            .map(|tag| Value::String(pres_clip(tag.trim(), 24)))
+                            .collect();
+                        if kept.is_empty() {
+                            item.remove("tags");
+                        } else {
+                            item.insert("tags".to_string(), Value::Array(kept));
+                        }
+                    }
+                    if let Some(detail) = item.get("detail").and_then(Value::as_str) {
+                        let trimmed = detail.trim();
+                        if trimmed.is_empty() {
+                            item.remove("detail");
+                        } else {
+                            let clipped = pres_clip(trimmed, detail_max);
+                            item.insert("detail".to_string(), Value::String(clipped));
+                        }
+                    }
+                    if let Some(status) = item.get("status").and_then(Value::as_str) {
+                        match pres_coerce_status(status) {
+                            Some(coerced) => {
+                                item.insert("status".to_string(), coerced);
+                            }
+                            None => {
+                                item.remove("status");
+                            }
+                        }
+                    }
+                    if item.contains_key("url") && !item.get("url").is_some_and(pres_safe_https_url)
+                    {
+                        item.remove("url");
+                    }
+                    if let Some(image) = item.get("image").and_then(Value::as_str)
+                        && !pres_safe_https_url(&Value::String(image.to_string()))
+                    {
+                        item.remove("image");
+                    }
+                    Value::Object(item)
+                }
+                other => other,
+            })
+            .collect();
+        if record_type.as_deref() == Some("facts") {
+            let ref_value = record
+                .get("reference")
+                .and_then(|reference| reference.get("value"))
+                .and_then(Value::as_str)
+                .map(|value| value.trim().to_lowercase());
+            let action_href = record
+                .get("action")
+                .and_then(|action| action.get("url"))
+                .and_then(Value::as_str)
+                .and_then(|url| pres_safe_action_url(url).map(|resolved| resolved.to_lowercase()));
+            mapped.retain(|entry| {
+                let Some(value) = entry.get("value").and_then(Value::as_str) else {
+                    return true;
+                };
+                let trimmed = value.trim();
+                let lower = trimmed.to_lowercase();
+                if ref_value.as_deref() == Some(lower.as_str()) {
+                    return false;
+                }
+                if let Some(action_href) = &action_href
+                    && (lower == *action_href
+                        || pres_safe_action_url(trimmed)
+                            .is_some_and(|resolved| resolved.to_lowercase() == *action_href))
+                {
+                    return false;
+                }
+                let internal = {
+                    let lower_trimmed = trimmed.to_lowercase();
+                    lower_trimmed == "/api" || lower_trimmed.starts_with("/api/")
+                };
+                !internal
+            });
+        }
+        record.insert("items".to_string(), Value::Array(mapped));
+    }
+    Value::Object(record)
+}
+
+fn pres_err(message: impl Into<String>) -> String {
+    message.into()
+}
+
+fn pres_strict_keys(
+    object: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    path: &str,
+) -> Result<(), String> {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(pres_err(format!(
+                "{path} has an unrecognized field '{key}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Upstream `text(max)`: a string of 1..=max UTF-16 units with a
+/// non-blank trim.
+fn pres_check_text(value: &Value, max: usize, path: &str) -> Result<(), String> {
+    let Some(text) = value.as_str() else {
+        return Err(pres_err(format!("{path} must be a string")));
+    };
+    if pres_utf16_len(text) == 0 || pres_utf16_len(text) > max || text.trim().is_empty() {
+        return Err(pres_err(format!("{path} must be 1 to {max} characters")));
+    }
+    Ok(())
+}
+
+fn pres_field_text(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    max: usize,
+    required: bool,
+    path: &str,
+) -> Result<(), String> {
+    match object.get(key) {
+        Some(value) => pres_check_text(value, max, &format!("{path}.{key}")),
+        None if required => Err(pres_err(format!("{path}.{key} is required"))),
+        None => Ok(()),
+    }
+}
+
+fn pres_field_bool(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<(), String> {
+    match object.get(key) {
+        Some(value) if value.is_boolean() => Ok(()),
+        Some(_) => Err(pres_err(format!("{path}.{key} must be true or false"))),
+        None => Ok(()),
+    }
+}
+
+fn pres_field_int(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    min: i64,
+    max: i64,
+    required: bool,
+    path: &str,
+) -> Result<Option<i64>, String> {
+    match object.get(key) {
+        Some(value) => {
+            let number = value
+                .as_f64()
+                .filter(|number| {
+                    number.fract() == 0.0 && *number >= min as f64 && *number <= max as f64
+                })
+                .ok_or_else(|| {
+                    pres_err(format!(
+                        "{path}.{key} must be a whole number from {min} to {max}"
+                    ))
+                })?;
+            Ok(Some(number as i64))
+        }
+        None if required => Err(pres_err(format!("{path}.{key} is required"))),
+        None => Ok(None),
+    }
+}
+
+fn pres_field_array<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    key: &str,
+    min: usize,
+    max: usize,
+    required: bool,
+    path: &str,
+) -> Result<Option<&'a Vec<Value>>, String> {
+    match object.get(key) {
+        Some(Value::Array(items)) => {
+            if items.len() < min || items.len() > max {
+                return Err(pres_err(format!(
+                    "{path}.{key} needs {min} to {max} entries"
+                )));
+            }
+            Ok(Some(items))
+        }
+        Some(_) => Err(pres_err(format!("{path}.{key} must be a list"))),
+        None if required => Err(pres_err(format!("{path}.{key} is required"))),
+        None => Ok(None),
+    }
+}
+
+/// Upstream `id`: `text(40)` restricted to `[A-Za-z0-9_-]`.
+fn pres_check_id(value: &Value, path: &str) -> Result<(), String> {
+    pres_check_text(value, 40, path)?;
+    let text = value.as_str().unwrap_or_default();
+    if !text
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return Err(pres_err(format!(
+            "{path} may only contain letters, digits, _ and -"
+        )));
+    }
+    Ok(())
+}
+
+fn pres_check_uuid(value: &Value, path: &str) -> Result<(), String> {
+    match value.as_str().and_then(|text| Uuid::parse_str(text).ok()) {
+        Some(_) => Ok(()),
+        None => Err(pres_err(format!("{path} must be an id"))),
+    }
+}
+
+/// Upstream `url`: public HTTPS without credentials or private
+/// links (the previewable gate, https only).
+fn pres_check_url(value: &Value, path: &str) -> Result<(), String> {
+    if pres_check_text(value, 2048, path).is_err() || !pres_safe_https_url(value) {
+        return Err(pres_err(format!(
+            "{path} must be a public HTTPS link without credentials or private links"
+        )));
+    }
+    Ok(())
+}
+
+/// Upstream `actionUrl`: an allowed Nod page path or a public
+/// action URL.
+fn pres_check_action_url(value: &Value, path: &str) -> Result<(), String> {
+    let ok = value.as_str().is_some_and(|text| {
+        pres_utf16_len(text) >= 1
+            && pres_utf16_len(text) <= 2048
+            && !text.trim().is_empty()
+            && pres_safe_action_url(text).is_some()
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(pres_err(format!(
+            "{path} must be a public HTTPS link without credentials, auth paths or sensitive query tokens, or an allowed Nod page path"
+        )))
+    }
+}
+
+fn pres_check_photo_or_url(value: &Value, path: &str) -> Result<(), String> {
+    match value {
+        Value::Object(object) => {
+            pres_strict_keys(object, &["artifactId", "alt"], path)?;
+            match object.get("artifactId") {
+                Some(id) => pres_check_uuid(id, &format!("{path}.artifactId"))?,
+                None => return Err(pres_err(format!("{path}.artifactId is required"))),
+            }
+            pres_field_text(object, "alt", 500, true, path)
+        }
+        _ => pres_check_url(value, path),
+    }
+}
+
+fn pres_check_status(value: &Value, path: &str) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(pres_err(format!("{path} must be a status object")));
+    };
+    pres_strict_keys(object, &["label", "tone"], path)?;
+    pres_field_text(object, "label", 40, true, path)?;
+    match object.get("tone").and_then(Value::as_str) {
+        Some("new" | "waiting" | "done" | "failed") => Ok(()),
+        _ => Err(pres_err(format!(
+            "{path}.tone must be new, waiting, done or failed"
+        ))),
+    }
+}
+
+fn pres_check_fact(value: &Value, path: &str) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(pres_err(format!("{path} must be a label and value pair")));
+    };
+    pres_strict_keys(object, &["label", "value"], path)?;
+    pres_field_text(object, "label", 80, true, path)?;
+    pres_field_text(object, "value", 400, true, path)
+}
+
+fn pres_check_place(value: &Value, path: &str) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(pres_err(format!("{path} must be a place")));
+    };
+    pres_strict_keys(object, &["place", "time", "note"], path)?;
+    pres_field_text(object, "place", 80, true, path)?;
+    pres_field_text(object, "time", 40, false, path)?;
+    pres_field_text(object, "note", 80, false, path)
+}
+
+fn pres_check_common(object: &serde_json::Map<String, Value>) -> Result<(), String> {
+    match object.get("version").and_then(Value::as_f64) {
+        Some(1.0) => {}
+        _ => return Err(pres_err("presentation.version must be 1")),
+    }
+    pres_field_text(object, "title", 120, true, "presentation")?;
+    pres_field_text(object, "caption", 600, false, "presentation")?;
+    pres_field_text(object, "asOf", 120, false, "presentation")?;
+    let sources = pres_field_array(object, "sources", 0, 8, false, "presentation")?
+        .cloned()
+        .unwrap_or_default();
+    for (index, source) in sources.iter().enumerate() {
+        let path = format!("presentation.sources[{index}]");
+        let Some(source_object) = source.as_object() else {
+            return Err(pres_err(format!("{path} must be a label and url")));
+        };
+        pres_strict_keys(source_object, &["label", "url"], &path)?;
+        pres_field_text(source_object, "label", 100, true, &path)?;
+        match source_object.get("url") {
+            Some(url) => pres_check_url(url, &format!("{path}.url"))?,
+            None => return Err(pres_err(format!("{path}.url is required"))),
+        }
+    }
+    Ok(())
+}
+
+fn pres_check_journey(value: &Value, path: &str) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(pres_err(format!("{path} must be a journey")));
+    };
+    pres_strict_keys(object, &["label", "summary", "legs"], path)?;
+    pres_field_text(object, "label", 80, true, path)?;
+    pres_field_text(object, "summary", 120, false, path)?;
+    let legs = pres_field_array(object, "legs", 1, 8, true, path)?
+        .cloned()
+        .unwrap_or_default();
+    for (index, leg) in legs.iter().enumerate() {
+        let leg_path = format!("{path}.legs[{index}]");
+        let Some(leg_object) = leg.as_object() else {
+            return Err(pres_err(format!("{leg_path} must be a journey leg")));
+        };
+        pres_strict_keys(
+            leg_object,
+            &["from", "to", "name", "detail", "after"],
+            &leg_path,
+        )?;
+        match leg_object.get("from") {
+            Some(place) => pres_check_place(place, &format!("{leg_path}.from"))?,
+            None => return Err(pres_err(format!("{leg_path}.from is required"))),
+        }
+        match leg_object.get("to") {
+            Some(place) => pres_check_place(place, &format!("{leg_path}.to"))?,
+            None => return Err(pres_err(format!("{leg_path}.to is required"))),
+        }
+        pres_field_text(leg_object, "name", 80, true, &leg_path)?;
+        pres_field_text(leg_object, "detail", 160, false, &leg_path)?;
+        pres_field_text(leg_object, "after", 160, false, &leg_path)?;
+    }
+    Ok(())
+}
+
+fn pres_check_item(value: &Value, path: &str) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(pres_err(format!("{path} must be an item")));
+    };
+    pres_strict_keys(
+        object,
+        &[
+            "title", "sub", "badge", "tags", "status", "value", "valueSub", "route", "warning",
+            "location", "detail", "facts", "journeys", "url", "image",
+        ],
+        path,
+    )?;
+    pres_field_text(object, "title", 120, true, path)?;
+    pres_field_text(object, "sub", 160, false, path)?;
+    pres_field_text(object, "badge", 24, false, path)?;
+    if let Some(tags) = pres_field_array(object, "tags", 1, 3, false, path)? {
+        for (index, tag) in tags.iter().enumerate() {
+            pres_check_text(tag, 24, &format!("{path}.tags[{index}]"))?;
+        }
+    }
+    if let Some(status) = object.get("status") {
+        pres_check_status(status, &format!("{path}.status"))?;
+    }
+    pres_field_text(object, "value", 40, false, path)?;
+    pres_field_text(object, "valueSub", 48, false, path)?;
+    if let Some(route) = object.get("route") {
+        let route_path = format!("{path}.route");
+        let Some(route_object) = route.as_object() else {
+            return Err(pres_err(format!("{route_path} must be a route")));
+        };
+        pres_strict_keys(
+            route_object,
+            &["from", "to", "middle", "duration", "stops"],
+            &route_path,
+        )?;
+        match route_object.get("from") {
+            Some(place) => pres_check_place(place, &format!("{route_path}.from"))?,
+            None => return Err(pres_err(format!("{route_path}.from is required"))),
+        }
+        match route_object.get("to") {
+            Some(place) => pres_check_place(place, &format!("{route_path}.to"))?,
+            None => return Err(pres_err(format!("{route_path}.to is required"))),
+        }
+        if let Some(middle) = pres_field_array(route_object, "middle", 1, 3, false, &route_path)? {
+            for (index, place) in middle.iter().enumerate() {
+                pres_check_text(place, 80, &format!("{route_path}.middle[{index}]"))?;
+            }
+        }
+        pres_field_text(route_object, "duration", 40, false, &route_path)?;
+        if let Some(stops) = pres_field_array(route_object, "stops", 1, 4, false, &route_path)? {
+            for (index, stop) in stops.iter().enumerate() {
+                let stop_path = format!("{route_path}.stops[{index}]");
+                let Some(stop_object) = stop.as_object() else {
+                    return Err(pres_err(format!("{stop_path} must be a stop")));
+                };
+                pres_strict_keys(stop_object, &["label", "place", "detail"], &stop_path)?;
+                pres_field_text(stop_object, "label", 40, true, &stop_path)?;
+                pres_field_text(stop_object, "place", 80, true, &stop_path)?;
+                pres_field_text(stop_object, "detail", 160, false, &stop_path)?;
+            }
+        }
+    }
+    pres_field_text(object, "warning", 200, false, path)?;
+    if let Some(location) = object.get("location") {
+        let location_path = format!("{path}.location");
+        let Some(location_object) = location.as_object() else {
+            return Err(pres_err(format!("{location_path} must be coordinates")));
+        };
+        pres_strict_keys(location_object, &["latitude", "longitude"], &location_path)?;
+        for (key, min, max) in [("latitude", -90.0, 90.0), ("longitude", -180.0, 180.0)] {
+            let valid = location_object
+                .get(key)
+                .and_then(Value::as_f64)
+                .is_some_and(|number| number.is_finite() && number >= min && number <= max);
+            if !valid {
+                return Err(pres_err(format!(
+                    "{location_path}.{key} must be from {min} to {max}"
+                )));
+            }
+        }
+    }
+    pres_field_text(object, "detail", 360, false, path)?;
+    if let Some(facts) = pres_field_array(object, "facts", 1, 12, false, path)? {
+        for (index, fact) in facts.iter().enumerate() {
+            pres_check_fact(fact, &format!("{path}.facts[{index}]"))?;
+        }
+    }
+    if let Some(journeys) = pres_field_array(object, "journeys", 1, 6, false, path)? {
+        for (index, journey) in journeys.iter().enumerate() {
+            pres_check_journey(journey, &format!("{path}.journeys[{index}]"))?;
+        }
+    }
+    if let Some(url) = object.get("url") {
+        pres_check_url(url, &format!("{path}.url"))?;
+    }
+    if let Some(image) = object.get("image") {
+        pres_check_photo_or_url(image, &format!("{path}.image"))?;
+    }
+    Ok(())
+}
+
+fn pres_check_seat(value: &Value, path: &str) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(pres_err(format!("{path} must be a seat or null")));
+    };
+    pres_strict_keys(object, &["label", "status", "note", "price"], path)?;
+    pres_field_text(object, "label", 20, true, path)?;
+    match object.get("status").and_then(Value::as_str) {
+        Some("available" | "unavailable" | "unknown") => {}
+        _ => {
+            return Err(pres_err(format!(
+                "{path}.status must be available, unavailable or unknown"
+            )));
+        }
+    }
+    pres_field_text(object, "note", 240, false, path)?;
+    pres_field_text(object, "price", 80, false, path)
+}
+
+fn pres_unique(values: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    values.iter().all(|value| seen.insert(value.clone()))
+}
+
+/// Validate one model-sent presentation after normalization
+/// (upstream `presentationInputSchema.parse(normalize(...))` plus
+/// the `presentationCore` refinements that apply to writable
+/// types). Returns the normalized value to persist.
+fn validate_presentation_input(value: &Value) -> Result<Value, String> {
+    if !value.is_object() {
+        return Err(pres_err("presentation must be an object"));
+    }
+    let mut normalized = normalize_presentation_input(value);
+    let Some(object) = normalized.as_object().cloned() else {
+        return Err(pres_err("presentation must be an object"));
+    };
+    let Some(kind) = object.get("type").and_then(Value::as_str) else {
+        return Err(pres_err("presentation.type is required"));
+    };
+    let kind = kind.to_string();
+    // `stripLegacyPick` (presentationCore preprocess).
+    if kind == "items" || kind == "compare" {
+        let mut stripped = object.clone();
+        stripped.remove("pick");
+        normalized = Value::Object(stripped);
+    }
+    let object = normalized
+        .as_object()
+        .cloned()
+        .expect("normalized presentation object");
+    if kind == "flights" {
+        // Flight cards resolve through `withFlights` over the
+        // conversation's stored flight offers; this registry holds
+        // no offer store, so references cannot resolve here.
+        let first_id = object
+            .get("options")
+            .and_then(Value::as_array)
+            .and_then(|options| options.first())
+            .and_then(|option| option.get("id"))
+            .and_then(Value::as_str)
+            .map(|id| id.split('+').next().unwrap_or_default().trim().to_string())
+            .filter(|id| !id.is_empty());
+        return Err(match first_id {
+            Some(id) => pres_err(format!(
+                "Flight option {id} is not in this conversation's flights results. Search again or include its journeys."
+            )),
+            None => pres_err("flights presentations need flight search results"),
+        });
+    }
+    if !matches!(
+        kind.as_str(),
+        "items"
+            | "schedule"
+            | "facts"
+            | "compare"
+            | "draft"
+            | "image"
+            | "seats"
+            | "apps"
+            | "diagram"
+    ) {
+        return Err(pres_err(format!(
+            "presentation type '{kind}' cannot be sent with send_message"
+        )));
+    }
+    if serde_json::to_vec(&normalized)
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX)
+        > 24 * 1024
+    {
+        return Err(pres_err("A presentation must fit within 24 KB."));
+    }
+    pres_check_common(&object)?;
+    let common_keys = ["version", "title", "caption", "sources", "asOf", "type"];
+    match kind.as_str() {
+        "items" => {
+            let mut allowed = common_keys.to_vec();
+            allowed.extend(["label", "layout", "ranked", "items", "note"]);
+            pres_strict_keys(&object, &allowed, "presentation")?;
+            pres_field_text(&object, "label", 80, false, "presentation")?;
+            match object.get("layout") {
+                Some(Value::String(layout)) if layout == "list" || layout == "tiles" => {}
+                Some(_) => {
+                    return Err(pres_err("presentation.layout must be list or tiles"));
+                }
+                None => {}
+            }
+            pres_field_bool(&object, "ranked", "presentation")?;
+            let items = pres_field_array(&object, "items", 1, 20, true, "presentation")?
+                .cloned()
+                .unwrap_or_default();
+            for (index, item) in items.iter().enumerate() {
+                pres_check_item(item, &format!("presentation.items[{index}]"))?;
+            }
+            pres_field_text(&object, "note", 220, false, "presentation")?;
+        }
+        "schedule" => {
+            let mut allowed = common_keys.to_vec();
+            allowed.extend(["items", "note"]);
+            pres_strict_keys(&object, &allowed, "presentation")?;
+            let items = pres_field_array(&object, "items", 1, 24, true, "presentation")?
+                .cloned()
+                .unwrap_or_default();
+            for (index, item) in items.iter().enumerate() {
+                let path = format!("presentation.items[{index}]");
+                let Some(item_object) = item.as_object() else {
+                    return Err(pres_err(format!("{path} must be a schedule item")));
+                };
+                pres_strict_keys(
+                    item_object,
+                    &["day", "start", "end", "title", "detail", "quiet", "clash"],
+                    &path,
+                )?;
+                pres_field_text(item_object, "day", 40, false, &path)?;
+                pres_field_text(item_object, "start", 40, true, &path)?;
+                pres_field_text(item_object, "end", 40, false, &path)?;
+                pres_field_text(item_object, "title", 120, true, &path)?;
+                pres_field_text(item_object, "detail", 180, false, &path)?;
+                pres_field_bool(item_object, "quiet", &path)?;
+                pres_field_bool(item_object, "clash", &path)?;
+            }
+            pres_field_text(&object, "note", 220, false, "presentation")?;
+        }
+        "facts" => {
+            let mut allowed = common_keys.to_vec();
+            allowed.extend(["status", "reference", "stats", "items", "action", "note"]);
+            pres_strict_keys(&object, &allowed, "presentation")?;
+            if let Some(status) = object.get("status") {
+                pres_check_status(status, "presentation.status")?;
+            }
+            if let Some(reference) = object.get("reference") {
+                let Some(reference_object) = reference.as_object() else {
+                    return Err(pres_err("presentation.reference must be a label and value"));
+                };
+                pres_strict_keys(
+                    reference_object,
+                    &["label", "value"],
+                    "presentation.reference",
+                )?;
+                pres_field_text(
+                    reference_object,
+                    "label",
+                    40,
+                    true,
+                    "presentation.reference",
+                )?;
+                pres_field_text(
+                    reference_object,
+                    "value",
+                    80,
+                    true,
+                    "presentation.reference",
+                )?;
+            }
+            if let Some(stats) = pres_field_array(&object, "stats", 1, 4, false, "presentation")? {
+                for (index, stat) in stats.iter().enumerate() {
+                    let path = format!("presentation.stats[{index}]");
+                    let Some(stat_object) = stat.as_object() else {
+                        return Err(pres_err(format!("{path} must be a label and value")));
+                    };
+                    pres_strict_keys(stat_object, &["label", "value", "sub"], &path)?;
+                    pres_field_text(stat_object, "label", 40, true, &path)?;
+                    pres_field_text(stat_object, "value", 24, true, &path)?;
+                    pres_field_text(stat_object, "sub", 60, false, &path)?;
+                }
+            }
+            if let Some(items) = pres_field_array(&object, "items", 0, 20, false, "presentation")? {
+                for (index, item) in items.iter().enumerate() {
+                    let path = format!("presentation.items[{index}]");
+                    let Some(item_object) = item.as_object() else {
+                        return Err(pres_err(format!("{path} must be a label and value")));
+                    };
+                    pres_strict_keys(item_object, &["label", "value", "strong", "copy"], &path)?;
+                    pres_field_text(item_object, "label", 80, true, &path)?;
+                    pres_field_text(item_object, "value", 400, true, &path)?;
+                    pres_field_bool(item_object, "strong", &path)?;
+                    pres_field_bool(item_object, "copy", &path)?;
+                }
+            }
+            if let Some(action) = object.get("action") {
+                let Some(action_object) = action.as_object() else {
+                    return Err(pres_err("presentation.action must be a label and url"));
+                };
+                pres_strict_keys(action_object, &["label", "url"], "presentation.action")?;
+                pres_field_text(action_object, "label", 60, false, "presentation.action")?;
+                match action_object.get("url") {
+                    Some(url) => {
+                        pres_check_action_url(url, "presentation.action.url")?;
+                    }
+                    None => {
+                        return Err(pres_err("presentation.action.url is required"));
+                    }
+                }
+            }
+            pres_field_text(&object, "note", 220, false, "presentation")?;
+            let has_content = object
+                .get("items")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty())
+                || object
+                    .get("stats")
+                    .and_then(Value::as_array)
+                    .is_some_and(|stats| !stats.is_empty())
+                || object.contains_key("reference")
+                || object.contains_key("action");
+            if !has_content {
+                return Err(pres_err(
+                    "A facts card needs items, stats, a reference or an action.",
+                ));
+            }
+        }
+        "compare" => {
+            let mut allowed = common_keys.to_vec();
+            allowed.extend(["columns", "winner", "rows", "verdict", "note"]);
+            pres_strict_keys(&object, &allowed, "presentation")?;
+            let columns = pres_field_array(&object, "columns", 2, 4, true, "presentation")?
+                .cloned()
+                .unwrap_or_default();
+            for (index, column) in columns.iter().enumerate() {
+                let path = format!("presentation.columns[{index}]");
+                match column {
+                    Value::String(_) => pres_check_text(column, 60, &path)?,
+                    Value::Object(column_object) => {
+                        pres_strict_keys(column_object, &["label", "sub", "image", "url"], &path)?;
+                        pres_field_text(column_object, "label", 60, true, &path)?;
+                        pres_field_text(column_object, "sub", 60, false, &path)?;
+                        if let Some(image) = column_object.get("image") {
+                            pres_check_photo_or_url(image, &format!("{path}.image"))?;
+                        }
+                        if let Some(url) = column_object.get("url") {
+                            pres_check_url(url, &format!("{path}.url"))?;
+                        }
+                    }
+                    _ => return Err(pres_err(format!("{path} must be a name or column"))),
+                }
+            }
+            let winner = pres_field_int(&object, "winner", 0, 3, false, "presentation")?;
+            if winner.is_some_and(|index| index as usize >= columns.len()) {
+                return Err(pres_err("The winner must point to a column."));
+            }
+            let rows = pres_field_array(&object, "rows", 1, 12, true, "presentation")?
+                .cloned()
+                .unwrap_or_default();
+            for (index, row) in rows.iter().enumerate() {
+                let path = format!("presentation.rows[{index}]");
+                let Some(row_object) = row.as_object() else {
+                    return Err(pres_err(format!("{path} must be a compare row")));
+                };
+                pres_strict_keys(row_object, &["label", "values", "best", "amounts"], &path)?;
+                pres_field_text(row_object, "label", 60, true, &path)?;
+                let values = pres_field_array(row_object, "values", 2, 4, true, &path)?
+                    .cloned()
+                    .unwrap_or_default();
+                if values.len() != columns.len() {
+                    return Err(pres_err("Each compare row needs one value per column."));
+                }
+                for (value_index, value) in values.iter().enumerate() {
+                    pres_check_text(value, 80, &format!("{path}.values[{value_index}]"))?;
+                }
+                if let Some(best) = pres_field_int(row_object, "best", 0, 3, false, &path)?
+                    && best as usize >= columns.len()
+                {
+                    return Err(pres_err("The best value must point to a column."));
+                }
+                if let Some(amounts) = pres_field_array(row_object, "amounts", 2, 4, false, &path)?
+                {
+                    if amounts.len() != columns.len() {
+                        return Err(pres_err("Compare amounts need one number per column."));
+                    }
+                    for amount in amounts {
+                        let valid = amount.as_f64().is_some_and(|number| {
+                            number.is_finite() && (0.0..=1e12).contains(&number)
+                        });
+                        if !valid {
+                            return Err(pres_err(format!(
+                                "{path}.amounts must be numbers from 0 to 1000000000000"
+                            )));
+                        }
+                    }
+                }
+            }
+            pres_field_text(&object, "verdict", 240, false, "presentation")?;
+            pres_field_text(&object, "note", 220, false, "presentation")?;
+        }
+        "draft" => {
+            let mut allowed = common_keys.to_vec();
+            allowed.extend([
+                "status",
+                "via",
+                "from",
+                "to",
+                "cc",
+                "subject",
+                "body",
+                "attachments",
+                "when",
+                "open",
+            ]);
+            pres_strict_keys(&object, &allowed, "presentation")?;
+            match object.get("status").and_then(Value::as_str) {
+                Some("draft" | "sent" | "scheduled") => {}
+                _ => {
+                    return Err(pres_err(
+                        "presentation.status must be draft, sent or scheduled",
+                    ));
+                }
+            }
+            pres_field_text(&object, "via", 40, false, "presentation")?;
+            pres_field_text(&object, "from", 320, false, "presentation")?;
+            for key in ["to", "cc"] {
+                let required = key == "to";
+                if let Some(recipients) =
+                    pres_field_array(&object, key, 1, 20, required, "presentation")?
+                {
+                    for (index, recipient) in recipients.iter().enumerate() {
+                        pres_check_text(recipient, 320, &format!("presentation.{key}[{index}]"))?;
+                    }
+                }
+            }
+            pres_field_text(&object, "subject", 300, false, "presentation")?;
+            pres_field_text(&object, "body", 8000, true, "presentation")?;
+            if let Some(attachments) =
+                pres_field_array(&object, "attachments", 1, 10, false, "presentation")?
+            {
+                for (index, attachment) in attachments.iter().enumerate() {
+                    pres_check_text(
+                        attachment,
+                        160,
+                        &format!("presentation.attachments[{index}]"),
+                    )?;
+                }
+            }
+            pres_field_text(&object, "when", 80, false, "presentation")?;
+            if let Some(open) = object.get("open") {
+                // `appLink`: an HTTPS previewable link.
+                let ok = open.as_str().is_some_and(|text| {
+                    pres_utf16_len(text) >= 1
+                        && pres_utf16_len(text) <= 2048
+                        && crate::tasks::previewable_url(text)
+                            .is_some_and(|url| url.starts_with("https://"))
+                });
+                if !ok {
+                    return Err(pres_err(
+                        "presentation.open must be an HTTPS link to the draft in its app",
+                    ));
+                }
+            }
+        }
+        "image" => {
+            let mut allowed = common_keys.to_vec();
+            allowed.extend(["artifactId", "alt"]);
+            pres_strict_keys(&object, &allowed, "presentation")?;
+            match object.get("artifactId") {
+                Some(id) => pres_check_uuid(id, "presentation.artifactId")?,
+                None => return Err(pres_err("presentation.artifactId is required")),
+            }
+            pres_field_text(&object, "alt", 500, true, "presentation")?;
+        }
+        "seats" => {
+            let mut allowed = common_keys.to_vec();
+            allowed.extend(["aircraft", "flight", "coverage", "sections", "recommended"]);
+            pres_strict_keys(&object, &allowed, "presentation")?;
+            pres_field_text(&object, "aircraft", 120, false, "presentation")?;
+            pres_field_text(&object, "flight", 200, false, "presentation")?;
+            if let Some(coverage) = object.get("coverage") {
+                let Some(coverage_object) = coverage.as_object() else {
+                    return Err(pres_err(
+                        "presentation.coverage must have a scope and description",
+                    ));
+                };
+                pres_strict_keys(
+                    coverage_object,
+                    &["scope", "description"],
+                    "presentation.coverage",
+                )?;
+                match coverage_object.get("scope").and_then(Value::as_str) {
+                    Some("full-aircraft" | "cabin" | "selection") => {}
+                    _ => {
+                        return Err(pres_err(
+                            "presentation.coverage.scope must be full-aircraft, cabin or selection",
+                        ));
+                    }
+                }
+                pres_field_text(
+                    coverage_object,
+                    "description",
+                    240,
+                    true,
+                    "presentation.coverage",
+                )?;
+            }
+            let sections = pres_field_array(&object, "sections", 1, 8, true, "presentation")?
+                .cloned()
+                .unwrap_or_default();
+            let mut section_ids: Vec<String> = Vec::new();
+            let mut total_rows = 0usize;
+            for (index, section) in sections.iter().enumerate() {
+                let path = format!("presentation.sections[{index}]");
+                let Some(section_object) = section.as_object() else {
+                    return Err(pres_err(format!("{path} must be a seat section")));
+                };
+                pres_strict_keys(section_object, &["id", "name", "deck", "rows"], &path)?;
+                match section_object.get("id") {
+                    Some(id) => {
+                        pres_check_id(id, &format!("{path}.id"))?;
+                        section_ids.push(id.as_str().unwrap_or_default().to_string());
+                    }
+                    None => return Err(pres_err(format!("{path}.id is required"))),
+                }
+                pres_field_text(section_object, "name", 80, true, &path)?;
+                pres_field_text(section_object, "deck", 40, false, &path)?;
+                let rows = pres_field_array(section_object, "rows", 1, 60, true, &path)?
+                    .cloned()
+                    .unwrap_or_default();
+                total_rows += rows.len();
+                let mut row_labels: Vec<String> = Vec::new();
+                let mut seat_labels: Vec<String> = Vec::new();
+                for (row_index, row) in rows.iter().enumerate() {
+                    let row_path = format!("{path}.rows[{row_index}]");
+                    let Some(row_object) = row.as_object() else {
+                        return Err(pres_err(format!("{row_path} must be a seat row")));
+                    };
+                    pres_strict_keys(row_object, &["label", "groups"], &row_path)?;
+                    pres_field_text(row_object, "label", 12, true, &row_path)?;
+                    row_labels.push(
+                        row_object
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                    let groups = pres_field_array(row_object, "groups", 1, 4, true, &row_path)?
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut row_has_seat = false;
+                    let mut positions = groups.len().saturating_sub(1);
+                    for (group_index, group) in groups.iter().enumerate() {
+                        let group_path = format!("{row_path}.groups[{group_index}]");
+                        let Some(seats) = group.as_array() else {
+                            return Err(pres_err(format!("{group_path} must be a list of seats")));
+                        };
+                        if seats.is_empty() || seats.len() > 12 {
+                            return Err(pres_err(format!("{group_path} needs 1 to 12 entries")));
+                        }
+                        positions += seats.len();
+                        for (seat_index, seat) in seats.iter().enumerate() {
+                            if seat.is_null() {
+                                continue;
+                            }
+                            row_has_seat = true;
+                            let seat_path = format!("{group_path}[{seat_index}]");
+                            pres_check_seat(seat, &seat_path)?;
+                            seat_labels.push(
+                                seat.get("label")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    if !row_has_seat {
+                        return Err(pres_err("Each row must contain a seat."));
+                    }
+                    if positions > 12 {
+                        return Err(pres_err(
+                            "Each row can contain at most 12 positions including aisles.",
+                        ));
+                    }
+                }
+                if !pres_unique(&row_labels) || !pres_unique(&seat_labels) {
+                    return Err(pres_err(
+                        "Seat and row labels must be unique within each section.",
+                    ));
+                }
+            }
+            if !pres_unique(&section_ids) {
+                return Err(pres_err("Seat section IDs must be unique."));
+            }
+            if total_rows > 60 {
+                return Err(pres_err("A seat plan can contain at most 60 rows."));
+            }
+            if let Some(recommended) = object.get("recommended") {
+                let Some(recommended_object) = recommended.as_object() else {
+                    return Err(pres_err(
+                        "presentation.recommended must name a section and seat",
+                    ));
+                };
+                pres_strict_keys(
+                    recommended_object,
+                    &["sectionId", "seatLabel"],
+                    "presentation.recommended",
+                )?;
+                match recommended_object.get("sectionId") {
+                    Some(id) => pres_check_id(id, "presentation.recommended.sectionId")?,
+                    None => return Err(pres_err("presentation.recommended.sectionId is required")),
+                }
+                pres_field_text(
+                    recommended_object,
+                    "seatLabel",
+                    20,
+                    true,
+                    "presentation.recommended",
+                )?;
+                let section_id = recommended_object["sectionId"].as_str().unwrap_or_default();
+                let seat_label = recommended_object["seatLabel"].as_str().unwrap_or_default();
+                let exists = sections.iter().any(|section| {
+                    section.get("id").and_then(Value::as_str) == Some(section_id)
+                        && section
+                            .get("rows")
+                            .and_then(Value::as_array)
+                            .is_some_and(|rows| {
+                                rows.iter().any(|row| {
+                                    row.get("groups").and_then(Value::as_array).is_some_and(
+                                        |groups| {
+                                            groups.iter().any(|group| {
+                                                group.as_array().is_some_and(|seats| {
+                                                    seats.iter().any(|seat| {
+                                                        seat.get("label").and_then(Value::as_str)
+                                                            == Some(seat_label)
+                                                    })
+                                                })
+                                            })
+                                        },
+                                    )
+                                })
+                            })
+                });
+                if !exists {
+                    return Err(pres_err("The recommended seat must exist in its section."));
+                }
+            }
+        }
+        "apps" => {
+            let mut allowed = common_keys.to_vec();
+            allowed.push("services");
+            pres_strict_keys(&object, &allowed, "presentation")?;
+            let services = pres_field_array(&object, "services", 1, 3, true, "presentation")?
+                .cloned()
+                .unwrap_or_default();
+            let mut names: Vec<String> = Vec::new();
+            for (index, service) in services.iter().enumerate() {
+                let path = format!("presentation.services[{index}]");
+                let text = service
+                    .as_str()
+                    .filter(|text| {
+                        let mut chars = text.chars();
+                        matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
+                            && text.len() <= 80
+                            && text.chars().all(|ch| {
+                                ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_'
+                            })
+                    })
+                    .ok_or_else(|| pres_err(format!("{path} must be a service slug")))?;
+                names.push(text.to_string());
+            }
+            if !pres_unique(&names) {
+                return Err(pres_err("Apps must be unique."));
+            }
+        }
+        "diagram" => {
+            let mut allowed = common_keys.to_vec();
+            allowed.extend(["nodes", "edges"]);
+            pres_strict_keys(&object, &allowed, "presentation")?;
+            let nodes = pres_field_array(&object, "nodes", 1, 20, true, "presentation")?
+                .cloned()
+                .unwrap_or_default();
+            let mut node_ids: Vec<String> = Vec::new();
+            for (index, node) in nodes.iter().enumerate() {
+                let path = format!("presentation.nodes[{index}]");
+                let Some(node_object) = node.as_object() else {
+                    return Err(pres_err(format!("{path} must be a diagram node")));
+                };
+                pres_strict_keys(node_object, &["id", "label", "detail"], &path)?;
+                match node_object.get("id") {
+                    Some(id) => {
+                        pres_check_id(id, &format!("{path}.id"))?;
+                        node_ids.push(id.as_str().unwrap_or_default().to_string());
+                    }
+                    None => return Err(pres_err(format!("{path}.id is required"))),
+                }
+                pres_field_text(node_object, "label", 120, true, &path)?;
+                pres_field_text(node_object, "detail", 300, false, &path)?;
+            }
+            if !pres_unique(&node_ids) {
+                return Err(pres_err("Diagram node IDs must be unique."));
+            }
+            let edges = pres_field_array(&object, "edges", 0, 32, true, "presentation")?
+                .cloned()
+                .unwrap_or_default();
+            for (index, edge) in edges.iter().enumerate() {
+                let path = format!("presentation.edges[{index}]");
+                let Some(edge_object) = edge.as_object() else {
+                    return Err(pres_err(format!("{path} must be a diagram edge")));
+                };
+                pres_strict_keys(edge_object, &["from", "to", "label"], &path)?;
+                for key in ["from", "to"] {
+                    match edge_object.get(key) {
+                        Some(id) => {
+                            pres_check_id(id, &format!("{path}.{key}"))?;
+                            if !node_ids
+                                .iter()
+                                .any(|node_id| node_id == id.as_str().unwrap_or_default())
+                            {
+                                return Err(pres_err(
+                                    "Diagram edges must reference existing nodes.",
+                                ));
+                            }
+                        }
+                        None => return Err(pres_err(format!("{path}.{key} is required"))),
+                    }
+                }
+                pres_field_text(edge_object, "label", 120, false, &path)?;
+            }
+        }
+        _ => unreachable!("kind filtered above"),
+    }
+    Ok(normalized)
+}
+
+// ---------------------------------------------------------------------
+// Documentation port (`server/documentation.ts`): recursive
+// `.md`/`.mdx` corpus scan, frontmatter titles, heading sections,
+// stopword-filtered BM25-style search, 8000-character read windows.
+// Markdown structure is approximated line-wise (no Markdown parser
+// is vendored in this crate): leading `import` lines are skipped
+// like upstream's leading-import paragraph, headings are ATX
+// lines, and inline formatting is flattened for indexing.
+// ---------------------------------------------------------------------
+
+const DOC_SITE: &str = "https://nod.n8n.io/docs/";
+const DOC_READ_SIZE: usize = 8000;
+
+struct DocSection {
+    id: String,
+    title: String,
+    heading: String,
+    url: String,
+    content: String,
+    terms: HashMap<String, usize>,
+    labels: std::collections::HashSet<String>,
+    title_phrase: String,
+    heading_phrase: String,
+    length: usize,
+}
+
+/// The `nod` documentation corpus behind `docs_search` /
+/// `docs_read` (upstream `createDocumentation`).
+pub struct Documentation {
+    sections: Vec<DocSection>,
+    frequencies: HashMap<String, usize>,
+    average_length: f64,
+}
+
+fn doc_stopwords() -> std::collections::HashSet<&'static str> {
+    "a about an and are be can do does for from how i in is it its me my of on or that the this to what when where which why with you your"
+        .split(' ')
+        .collect()
+}
+
+fn doc_tokens(text: &str) -> Vec<String> {
+    use unicode_normalization::UnicodeNormalization;
+    let lowered = text.to_lowercase();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in lowered.nfd() {
+        // Strip combining marks (upstream `\p{M}` removal) over
+        // the common combining ranges after NFD decomposition.
+        let combining = ('\u{0300}'..='\u{036f}').contains(&ch)
+            || ('\u{1ab0}'..='\u{1aff}').contains(&ch)
+            || ('\u{1dc0}'..='\u{1dff}').contains(&ch)
+            || ('\u{20d0}'..='\u{20ff}').contains(&ch)
+            || ('\u{fe20}'..='\u{fe2f}').contains(&ch);
+        if combining {
+            continue;
+        }
+        if ch.is_alphanumeric() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn doc_words(text: &str, stopwords: &std::collections::HashSet<&'static str>) -> Vec<String> {
+    doc_tokens(text)
+        .into_iter()
+        .filter(|word| !stopwords.contains(word.as_str()))
+        .collect()
+}
+
+fn doc_phrase(text: &str) -> String {
+    doc_tokens(text).join(" ")
+}
+
+/// Flatten inline Markdown for indexing (links keep their text,
+/// images their alt, code/emphasis markers and tags drop).
+fn doc_plain_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '!' if chars.peek() == Some(&'[') => {
+                chars.next();
+                let mut alt = String::new();
+                for inner in chars.by_ref() {
+                    if inner == ']' {
+                        break;
+                    }
+                    alt.push(inner);
+                }
+                if chars.peek() == Some(&'(') {
+                    for inner in chars.by_ref() {
+                        if inner == ')' {
+                            break;
+                        }
+                    }
+                }
+                out.push_str(&alt);
+            }
+            '[' => {
+                let mut label = String::new();
+                for inner in chars.by_ref() {
+                    if inner == ']' {
+                        break;
+                    }
+                    label.push(inner);
+                }
+                if chars.peek() == Some(&'(') {
+                    for inner in chars.by_ref() {
+                        if inner == ')' {
+                            break;
+                        }
+                    }
+                }
+                out.push_str(&label);
+            }
+            '<' => {
+                for inner in chars.by_ref() {
+                    if inner == '>' {
+                        break;
+                    }
+                }
+            }
+            '`' | '*' | '_' | '~' | '>' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn doc_collect_files(directory: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut paths: Vec<std::path::PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            doc_collect_files(&path, out);
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext == "md" || ext == "mdx")
+        {
+            out.push(path);
+        }
+    }
+}
+
+impl Documentation {
+    /// Load and index the corpus under `root` (upstream loads
+    /// lazily with the same scan; an unreadable root fails here).
+    pub fn load(root: &std::path::Path) -> Result<Self, String> {
+        if !root.is_dir() {
+            return Err(format!(
+                "documentation root {} is not a directory",
+                root.display()
+            ));
+        }
+        let stopwords = doc_stopwords();
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        doc_collect_files(root, &mut files);
+        files.sort();
+        let mut sections: Vec<DocSection> = Vec::new();
+        for file in &files {
+            let source = std::fs::read_to_string(file)
+                .map_err(|error| format!("reading {} failed: {error}", file.display()))?;
+            let (frontmatter, body_start) = doc_frontmatter(&source);
+            let title = frontmatter
+                .and_then(|text| {
+                    text.lines().find_map(|line| {
+                        line.strip_prefix("title:")
+                            .map(|value| doc_unquote(value.trim()))
+                    })
+                })
+                .or_else(|| {
+                    file.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+                .unwrap_or_default();
+            let content = source[body_start..].trim();
+            // Skip leading `import` lines (upstream drops leading
+            // import paragraphs before the first real node).
+            let mut body = content;
+            loop {
+                let trimmed = body.trim_start();
+                let Some(rest) = trimmed.strip_prefix("import ") else {
+                    body = trimmed;
+                    break;
+                };
+                body = match rest.find('\n') {
+                    Some(index) => &rest[index + 1..],
+                    None => "",
+                };
+            }
+            let body = body.trim();
+            let relative = file
+                .strip_prefix(root)
+                .unwrap_or(file.as_path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mut path = relative
+                .strip_suffix(".mdx")
+                .or_else(|| relative.strip_suffix(".md"))
+                .unwrap_or(&relative)
+                .to_string();
+            if path == "index" {
+                path = String::new();
+            } else if let Some(stripped) = path.strip_suffix("/index") {
+                path = stripped.to_string();
+            }
+            while path.ends_with('/') {
+                path.pop();
+            }
+            let url = format!(
+                "{DOC_SITE}{}",
+                if path.is_empty() {
+                    String::new()
+                } else {
+                    format!("{path}/")
+                }
+            );
+            // Heading starts as byte offsets into `body`.
+            let mut starts: Vec<(usize, String, String)> =
+                vec![(0usize, title.clone(), String::new())];
+            let mut anchors = std::collections::HashSet::new();
+            let mut offset = 0usize;
+            for line in body.split_inclusive('\n') {
+                let line_without_newline = line.trim_end_matches(['\n', '\r']);
+                let hashes = line_without_newline
+                    .chars()
+                    .take_while(|ch| *ch == '#')
+                    .count();
+                if (1..=6).contains(&hashes)
+                    && line_without_newline[hashes..].starts_with(' ')
+                    && !line_without_newline[hashes..].starts_with("  ")
+                {
+                    let heading = doc_plain_text(
+                        line_without_newline[hashes + 1..]
+                            .trim()
+                            .trim_end_matches('#')
+                            .trim(),
+                    );
+                    if !heading.trim().is_empty() {
+                        let slug: String = heading
+                            .to_lowercase()
+                            .chars()
+                            .filter(|ch| {
+                                ch.is_alphanumeric() || *ch == ' ' || *ch == '_' || *ch == '-'
+                            })
+                            .map(|ch| if ch == ' ' { '-' } else { ch })
+                            .collect();
+                        let mut anchor = slug.clone();
+                        for count in 1usize.. {
+                            if !anchors.contains(&anchor) {
+                                break;
+                            }
+                            anchor = format!("{slug}-{count}");
+                        }
+                        anchors.insert(anchor.clone());
+                        starts.push((offset, heading, anchor));
+                    }
+                }
+                offset += line.len();
+            }
+            for (index, (start, heading, anchor)) in starts.iter().enumerate() {
+                let end = starts
+                    .get(index + 1)
+                    .map(|next| next.0)
+                    .unwrap_or(body.len());
+                let section_content = body[*start..end].trim();
+                if section_content.is_empty() {
+                    continue;
+                }
+                let id = format!(
+                    "{}{}",
+                    if path.is_empty() { "index" } else { &path },
+                    if anchor.is_empty() {
+                        String::new()
+                    } else {
+                        format!("#{anchor}")
+                    }
+                );
+                let visible = doc_plain_text(&body[*start..end]);
+                let tokens = doc_words(&format!("{title} {heading} {visible}"), &stopwords);
+                let mut terms: HashMap<String, usize> = HashMap::new();
+                for word in &tokens {
+                    *terms.entry(word.clone()).or_default() += 1;
+                }
+                let labels: std::collections::HashSet<String> =
+                    doc_words(&format!("{title} {heading}"), &stopwords)
+                        .into_iter()
+                        .collect();
+                sections.push(DocSection {
+                    id,
+                    title: title.clone(),
+                    heading: heading.clone(),
+                    url: format!(
+                        "{url}{}",
+                        if anchor.is_empty() {
+                            String::new()
+                        } else {
+                            format!("#{anchor}")
+                        }
+                    ),
+                    content: section_content.to_string(),
+                    terms,
+                    labels,
+                    title_phrase: doc_phrase(&title),
+                    heading_phrase: doc_phrase(heading),
+                    length: tokens.len().max(1),
+                });
+            }
+        }
+        let mut frequencies: HashMap<String, usize> = HashMap::new();
+        for section in &sections {
+            for word in section.terms.keys() {
+                *frequencies.entry(word.clone()).or_default() += 1;
+            }
+        }
+        let average_length = if sections.is_empty() {
+            1.0
+        } else {
+            sections.iter().map(|section| section.length).sum::<usize>() as f64
+                / sections.len() as f64
+        };
+        Ok(Self {
+            sections,
+            frequencies,
+            average_length,
+        })
+    }
+
+    /// Upstream `search`: BM25-style scoring with phrase priority,
+    /// returning at most five `{id,title,heading,url,excerpt}`.
+    pub fn search(&self, query: &str) -> Value {
+        let stopwords = doc_stopwords();
+        let mut terms: Vec<String> = doc_words(query, &stopwords);
+        terms.sort();
+        terms.dedup();
+        let query_phrase = doc_phrase(query);
+        let total = self.sections.len() as f64;
+        let weights: HashMap<String, f64> = terms
+            .iter()
+            .map(|word| {
+                let df = self.frequencies.get(word).copied().unwrap_or(0) as f64;
+                (word.clone(), (1.0 + (total - df + 0.5) / (df + 0.5)).ln())
+            })
+            .collect();
+        let mut scored: Vec<(i32, f64, &DocSection)> = Vec::new();
+        for section in &self.sections {
+            let priority = if section.heading_phrase == query_phrase && !query_phrase.is_empty() {
+                2
+            } else if section.title_phrase == query_phrase && !query_phrase.is_empty() {
+                1
+            } else {
+                0
+            };
+            let score: f64 = terms
+                .iter()
+                .map(|word| {
+                    let frequency = section.terms.get(word).copied().unwrap_or(0) as f64;
+                    let normalized = (frequency * 2.2)
+                        / (frequency
+                            + 1.2 * (0.25 + 0.75 * section.length as f64 / self.average_length));
+                    weights[word]
+                        * normalized
+                        * if section.labels.contains(word) {
+                            2.0
+                        } else {
+                            1.0
+                        }
+                })
+                .sum();
+            if score > 0.0 || priority > 0 {
+                scored.push((priority, score, section));
+            }
+        }
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.2.id.cmp(&b.2.id))
+        });
+        Value::Array(
+            scored
+                .into_iter()
+                .take(5)
+                .map(|(_, _, section)| {
+                    serde_json::json!({
+                        "id": section.id,
+                        "title": section.title,
+                        "heading": section.heading,
+                        "url": section.url,
+                        "excerpt": section.content.chars().take(400).collect::<String>(),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// Upstream `read`: one 8000-character window of a section.
+    pub fn read(&self, id: &str, offset: usize) -> Result<Value, String> {
+        let Some(section) = self.sections.iter().find(|section| section.id == id) else {
+            return Err(format!("The Nod documentation section was not found: {id}"));
+        };
+        let chars: Vec<char> = section.content.chars().collect();
+        if offset >= chars.len() {
+            return Err("The Nod documentation offset is outside this section.".to_string());
+        }
+        let end = (offset + DOC_READ_SIZE).min(chars.len());
+        let mut out = serde_json::json!({
+            "id": section.id,
+            "title": section.title,
+            "heading": section.heading,
+            "url": section.url,
+            "content": chars[offset..end].iter().collect::<String>(),
+        });
+        if end < chars.len() {
+            out["nextOffset"] = serde_json::json!(end);
+        }
+        Ok(out)
+    }
+}
+
+fn doc_frontmatter(source: &str) -> (Option<&str>, usize) {
+    let rest = if let Some(stripped) = source.strip_prefix("---\r\n") {
+        stripped
+    } else if let Some(stripped) = source.strip_prefix("---\n") {
+        stripped
+    } else {
+        return (None, 0);
+    };
+    let mut search_from = 0usize;
+    while let Some(found) = rest[search_from..].find("\n---") {
+        let at = search_from + found + 1;
+        let after = &rest[at + 3..];
+        if after.starts_with("\r\n") || after.starts_with('\n') || after.is_empty() {
+            let consumed = source.len() - rest.len() + at + 3;
+            let consumed = if after.starts_with("\r\n") {
+                consumed + 2
+            } else if after.starts_with('\n') {
+                consumed + 1
+            } else {
+                consumed
+            };
+            return (Some(&rest[..at]), consumed);
+        }
+        search_from = at + 3;
+    }
+    (None, 0)
+}
+
+fn doc_unquote(value: &str) -> String {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        value[1..value.len() - 1].to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+// ---------------------------------------------------------------------
+// `manage_apps propose` validation: ports of upstream
+// `proposalSchema` (`discovered-connections.ts:38-49`) and
+// `appAccessSchema` (`app-access.ts:48-91`) with their shared
+// helpers (`shared/app-definitions.ts`).
+// ---------------------------------------------------------------------
+
+#[derive(Debug)]
+struct ParsedProposal {
+    service: String,
+    name: String,
+    paths: Vec<Value>,
+    setup_url: Option<String>,
+    setup_text: Option<String>,
+    connection_id: Option<Uuid>,
+}
+
+fn proposal_fail(message: impl Into<String>) -> String {
+    format!("{} The action did not run.", message.into())
+}
+
+fn proposal_url_like(text: &str) -> bool {
+    // zod `z.url()`: a parseable absolute URL; the transport's
+    // endpoint validation is the security gate at insert time.
+    url::Url::parse(text).is_ok()
+}
+
+fn proposal_display_name(text: &str) -> bool {
+    // `displayName` = name(80): one line, no leading/trailing
+    // whitespace, no control/format/line-separator characters.
+    if text.is_empty() || pres_utf16_len(text) > 80 || text.trim() != text {
+        return false;
+    }
+    text.chars().all(|ch| {
+        !ch.is_control()
+            && !matches!(
+                ch,
+                '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{200e}' | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+                    | '\u{feff}' | '\u{2028}' | '\u{2029}'
+            )
+    })
+}
+
+fn proposal_cli_source(value: &Value, path: &str) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(proposal_fail(format!(
+            "{path} must describe where the CLI comes from"
+        )));
+    };
+    let keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    let sorted = {
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        sorted
+    };
+    let valid = match sorted.as_slice() {
+        ["npm"] => object["npm"]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty() && pres_utf16_len(text) <= 512),
+        ["pypi"] => object["pypi"]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty() && pres_utf16_len(text) <= 512),
+        ["sha256", "url"] | ["url"] => {
+            let url_ok = object["url"].as_str().is_some_and(|text| {
+                pres_utf16_len(text) <= 2048
+                    && text.to_lowercase().starts_with("https://")
+                    && proposal_url_like(text)
+            });
+            let sha_ok = match object.get("sha256") {
+                Some(Value::String(sha)) => {
+                    sha.len() == 64
+                        && sha
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                }
+                Some(_) => false,
+                None => true,
+            };
+            url_ok && sha_ok
+        }
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(proposal_fail(format!("{path} is not a valid CLI source")))
+    }
+}
+
+fn proposal_env_name(text: &str) -> bool {
+    if pres_utf16_len(text) > 64 || text.is_empty() {
+        return false;
+    }
+    let mut chars = text.chars();
+    if !chars.next().is_some_and(|ch| ch.is_ascii_uppercase()) {
+        return false;
+    }
+    if !text
+        .chars()
+        .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
+    {
+        return false;
+    }
+    [
+        "TOKEN", "KEY", "SECRET", "PASSWORD", "_ID", "_SID", "USERNAME", "USER", "EMAIL", "URL",
+    ]
+    .iter()
+    .any(|suffix| text.ends_with(suffix))
+}
+
+fn proposal_api_key_header(text: &str) -> bool {
+    if text.is_empty() || pres_utf16_len(text) > 100 {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    const CONTROL_HEADERS: &[&str] = &[
+        "host",
+        "cookie",
+        "set-cookie",
+        "connection",
+        "content-",
+        "transfer-encoding",
+        "proxy-",
+        "accept",
+        "user-agent",
+        "upgrade",
+        "te",
+        "trailer",
+    ];
+    if CONTROL_HEADERS
+        .iter()
+        .any(|header| lower.starts_with(header))
+    {
+        return false;
+    }
+    text.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+.^_`|~0-9A-Za-z-".contains(&b) && b != b' ')
+        && !text.contains(' ')
+}
+
+fn proposal_oauth_metadata(value: &Value, path: &str) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(proposal_fail(format!("{path} must be OAuth metadata")));
+    };
+    pres_strict_keys(
+        object,
+        &[
+            "issuer",
+            "authorization_endpoint",
+            "token_endpoint",
+            "registration_endpoint",
+            "response_types_supported",
+            "code_challenge_methods_supported",
+            "token_endpoint_auth_methods_supported",
+            "authorization_response_iss_parameter_supported",
+        ],
+        path,
+    )
+    .map_err(proposal_fail)?;
+    for key in ["issuer", "authorization_endpoint", "token_endpoint"] {
+        let ok = object.get(key).and_then(Value::as_str).is_some_and(|text| {
+            pres_utf16_len(text) <= 2048
+                && text.to_lowercase().starts_with("https://")
+                && proposal_url_like(text)
+        });
+        if !ok {
+            return Err(proposal_fail(format!("{path}.{key} must be an HTTPS url")));
+        }
+    }
+    if let Some(registration) = object.get("registration_endpoint") {
+        let ok = registration.as_str().is_some_and(|text| {
+            pres_utf16_len(text) <= 2048
+                && text.to_lowercase().starts_with("https://")
+                && proposal_url_like(text)
+        });
+        if !ok {
+            return Err(proposal_fail(format!(
+                "{path}.registration_endpoint must be an HTTPS url"
+            )));
+        }
+    }
+    if let Some(types) = object.get("response_types_supported") {
+        let ok = types
+            .as_array()
+            .is_some_and(|items| items.len() == 1 && items[0].as_str() == Some("code"));
+        if !ok {
+            return Err(proposal_fail(format!(
+                "{path}.response_types_supported must be [\"code\"]"
+            )));
+        }
+    }
+    for key in [
+        "code_challenge_methods_supported",
+        "token_endpoint_auth_methods_supported",
+    ] {
+        if let Some(methods) = object.get(key) {
+            let ok = methods
+                .as_array()
+                .is_some_and(|items| items.iter().all(|item| item.is_string()));
+            if !ok {
+                return Err(proposal_fail(format!(
+                    "{path}.{key} must be a list of strings"
+                )));
+            }
+        }
+    }
+    if let Some(flag) = object.get("authorization_response_iss_parameter_supported")
+        && !flag.is_boolean()
+    {
+        return Err(proposal_fail(format!(
+            "{path}.authorization_response_iss_parameter_supported must be true or false"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_proposal(proposal: &Value) -> Result<ParsedProposal, String> {
+    let Some(object) = proposal.as_object() else {
+        return Err(proposal_fail(
+            "manage_apps propose requires a proposal object.",
+        ));
+    };
+    pres_strict_keys(
+        object,
+        &[
+            "service",
+            "name",
+            "paths",
+            "setupUrl",
+            "setupText",
+            "connectionId",
+        ],
+        "proposal",
+    )
+    .map_err(proposal_fail)?;
+    let service_raw = object
+        .get("service")
+        .and_then(Value::as_str)
+        .ok_or_else(|| proposal_fail("proposal.service is required."))?;
+    let service = service_raw.trim().to_lowercase();
+    let service_ok = {
+        let mut chars = service.chars();
+        matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
+            && (2..=40).contains(&service.len())
+            && service
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+    };
+    if !service_ok {
+        return Err(proposal_fail(
+            "proposal.service must be a lowercase slug of 2 to 40 characters.",
+        ));
+    }
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| proposal_display_name(text))
+        .ok_or_else(|| {
+            proposal_fail("proposal.name must be one line of 1 to 80 characters without leading or trailing whitespace.")
+        })?
+        .to_string();
+    let paths = object
+        .get("paths")
+        .and_then(Value::as_array)
+        .filter(|paths| (1..=4).contains(&paths.len()))
+        .ok_or_else(|| proposal_fail("proposal.paths needs 1 to 4 access paths."))?
+        .clone();
+    let setup_url = match object.get("setupUrl") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(url)) if pres_utf16_len(url) <= 2048 && proposal_url_like(url) => {
+            Some(url.clone())
+        }
+        Some(_) => {
+            return Err(proposal_fail(
+                "proposal.setupUrl must be a url of at most 2048 characters.",
+            ));
+        }
+    };
+    let setup_text = match object.get("setupText") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || pres_utf16_len(trimmed) > 500 {
+                return Err(proposal_fail(
+                    "proposal.setupText must be 1 to 500 characters.",
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => {
+            return Err(proposal_fail("proposal.setupText must be a string."));
+        }
+    };
+    let connection_id = match object.get("connectionId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(
+            Uuid::parse_str(text)
+                .map_err(|_| proposal_fail("proposal.connectionId must be an id."))?,
+        ),
+        Some(_) => return Err(proposal_fail("proposal.connectionId must be an id.")),
+    };
+    let mut stored_paths: Vec<Value> = Vec::new();
+    let mut any_oauth = false;
+    let mut cli_multi_env = false;
+    for (index, path_value) in paths.iter().enumerate() {
+        let path_label = format!("proposal.paths[{index}]");
+        let Some(path_object) = path_value.as_object() else {
+            return Err(proposal_fail(format!(
+                "{path_label} must be an access path."
+            )));
+        };
+        let kind = path_object
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| proposal_fail(format!("{path_label}.kind is required.")))?;
+        let mut stored = path_object.clone();
+        match kind {
+            "http" | "mcp" => {
+                let allowed: &[&str] = if kind == "http" {
+                    &[
+                        "kind",
+                        "endpoint",
+                        "auth",
+                        "testPath",
+                        "testMethod",
+                        "testBody",
+                        "apiKeyHeader",
+                        "scope",
+                        "clientIdRequired",
+                        "oauth",
+                    ]
+                } else {
+                    &[
+                        "kind",
+                        "endpoint",
+                        "auth",
+                        "testPath",
+                        "scope",
+                        "clientIdRequired",
+                    ]
+                };
+                pres_strict_keys(path_object, allowed, &path_label).map_err(proposal_fail)?;
+                let endpoint = path_object
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .filter(|url| pres_utf16_len(url) <= 2048 && proposal_url_like(url))
+                    .ok_or_else(|| {
+                        proposal_fail(format!(
+                            "{path_label}.endpoint must be a url of at most 2048 characters."
+                        ))
+                    })?;
+                let _ = endpoint;
+                let auth = match path_object.get("auth") {
+                    None | Some(Value::Null) => "bearer".to_string(),
+                    Some(Value::String(auth))
+                        if matches!(auth.as_str(), "bearer" | "x-api-key" | "oauth") =>
+                    {
+                        auth.clone()
+                    }
+                    Some(_) => {
+                        return Err(proposal_fail(format!(
+                            "{path_label}.auth must be bearer, x-api-key or oauth."
+                        )));
+                    }
+                };
+                if auth == "oauth" {
+                    any_oauth = true;
+                }
+                stored.insert("auth".to_string(), Value::String(auth.clone()));
+                let client_id_required =
+                    path_object.get("clientIdRequired").and_then(Value::as_bool);
+                if path_object.contains_key("clientIdRequired") && client_id_required.is_none() {
+                    return Err(proposal_fail(format!(
+                        "{path_label}.clientIdRequired must be true or false."
+                    )));
+                }
+                if let Some(scope) = path_object.get("scope") {
+                    let scope_ok = scope.as_str().is_some_and(|text| {
+                        !text.trim().is_empty() && pres_utf16_len(text.trim()) <= 500
+                    });
+                    if !scope_ok {
+                        return Err(proposal_fail(format!(
+                            "{path_label}.scope must be 1 to 500 characters."
+                        )));
+                    }
+                }
+                if kind == "http" {
+                    let test_path_ok = path_object
+                        .get("testPath")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.is_empty() && pres_utf16_len(text) <= 2048);
+                    if !test_path_ok {
+                        return Err(proposal_fail(format!(
+                            "{path_label}.testPath is required (1 to 2048 characters)."
+                        )));
+                    }
+                    let test_method = match path_object.get("testMethod") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(method)) if method == "GET" || method == "POST" => {
+                            Some(method.clone())
+                        }
+                        Some(_) => {
+                            return Err(proposal_fail(format!(
+                                "{path_label}.testMethod must be GET or POST."
+                            )));
+                        }
+                    };
+                    let has_body =
+                        path_object.contains_key("testBody") && !path_object["testBody"].is_null();
+                    if has_body && test_method.as_deref() != Some("POST") {
+                        return Err(proposal_fail(format!(
+                            "{path_label}.testBody needs testMethod POST."
+                        )));
+                    }
+                    if test_method.as_deref() == Some("POST") && !has_body {
+                        return Err(proposal_fail(format!(
+                            "{path_label}.testMethod POST needs a testBody."
+                        )));
+                    }
+                    let has_oauth_meta = path_object.contains_key("oauth");
+                    let has_scope = path_object.contains_key("scope");
+                    if auth != "oauth"
+                        && (has_oauth_meta || has_scope || client_id_required == Some(true))
+                    {
+                        return Err(proposal_fail(format!(
+                            "{path_label}: only an OAuth path may carry oauth metadata, a scope or a required client ID."
+                        )));
+                    }
+                    if let Some(header) = path_object.get("apiKeyHeader") {
+                        let header_ok = header.as_str().is_some_and(proposal_api_key_header);
+                        if !header_ok || auth != "x-api-key" {
+                            return Err(proposal_fail(format!(
+                                "{path_label}.apiKeyHeader needs auth x-api-key and a valid header name."
+                            )));
+                        }
+                    }
+                    if let Some(oauth) = path_object.get("oauth") {
+                        proposal_oauth_metadata(oauth, &format!("{path_label}.oauth"))?;
+                    }
+                } else {
+                    if let Some(test_path) = path_object.get("testPath") {
+                        let ok = test_path
+                            .as_str()
+                            .is_some_and(|text| pres_utf16_len(text) <= 500);
+                        if !ok {
+                            return Err(proposal_fail(format!(
+                                "{path_label}.testPath must be at most 500 characters."
+                            )));
+                        }
+                    }
+                }
+                if client_id_required == Some(true) && auth != "oauth" {
+                    return Err(proposal_fail("A client ID needs an OAuth access path."));
+                }
+            }
+            "cli" => {
+                pres_strict_keys(
+                    path_object,
+                    &[
+                        "kind",
+                        "command",
+                        "auth",
+                        "env",
+                        "source",
+                        "testArgv",
+                        "testTimeoutSeconds",
+                        "testFormat",
+                    ],
+                    &path_label,
+                )
+                .map_err(proposal_fail)?;
+                let command = path_object
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| proposal_fail(format!("{path_label}.command is required.")))?;
+                let command_ok = {
+                    let mut chars = command.chars();
+                    matches!(chars.next(), Some(first) if first.is_ascii_uppercase() || first.is_ascii_lowercase())
+                        && command.len() <= 64
+                        && command
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+                };
+                if !command_ok {
+                    return Err(proposal_fail(format!(
+                        "{path_label}.command must start with a letter and contain only letters, digits, _ or - (at most 64 characters)."
+                    )));
+                }
+                if [
+                    "bash", "dash", "env", "fish", "node", "npx", "npm", "sh", "su", "sudo", "zsh",
+                ]
+                .contains(&command.to_lowercase().as_str())
+                    || (command.to_lowercase().starts_with("python")
+                        && command[6..].chars().all(|ch| ch.is_ascii_digit())
+                        && command.len() > 6)
+                {
+                    return Err(proposal_fail(
+                        "Choose a service CLI, not a shell or interpreter.",
+                    ));
+                }
+                match path_object.get("auth") {
+                    None | Some(Value::Null) => {
+                        stored.insert("auth".to_string(), Value::String("env".to_string()));
+                    }
+                    Some(Value::String(auth)) if auth == "env" => {}
+                    Some(_) => {
+                        return Err(proposal_fail(format!("{path_label}.auth must be env.")));
+                    }
+                }
+                let env = path_object
+                    .get("env")
+                    .and_then(Value::as_array)
+                    .filter(|env| (1..=16).contains(&env.len()))
+                    .ok_or_else(|| {
+                        proposal_fail(format!("{path_label}.env needs 1 to 16 names."))
+                    })?;
+                let mut env_names: Vec<String> = Vec::new();
+                for name in env {
+                    let Some(name) = name.as_str().filter(|text| proposal_env_name(text)) else {
+                        return Err(proposal_fail(format!(
+                            "{path_label}.env entries must be environment variable names ending in TOKEN, KEY, SECRET, PASSWORD, _ID, _SID, USERNAME, USER, EMAIL or URL."
+                        )));
+                    };
+                    env_names.push(name.to_string());
+                }
+                if !pres_unique(&env_names) {
+                    return Err(proposal_fail(format!(
+                        "{path_label}.env names must be unique."
+                    )));
+                }
+                if env_names.len() > 1 {
+                    cli_multi_env = true;
+                }
+                match path_object.get("source") {
+                    Some(source) => proposal_cli_source(source, &format!("{path_label}.source"))?,
+                    None => {
+                        return Err(proposal_fail(format!("{path_label}.source is required.")));
+                    }
+                }
+                if let Some(argv) = path_object.get("testArgv") {
+                    let ok = argv.as_array().is_some_and(|items| {
+                        (1..=64).contains(&items.len())
+                            && items.iter().all(|item| {
+                                item.as_str().is_some_and(|text| {
+                                    !text.is_empty()
+                                        && pres_utf16_len(text) <= 2048
+                                        && !text.contains('\0')
+                                })
+                            })
+                    });
+                    if !ok {
+                        return Err(proposal_fail(format!(
+                            "{path_label}.testArgv must be 1 to 64 non-empty strings."
+                        )));
+                    }
+                }
+                if let Some(timeout) = path_object.get("testTimeoutSeconds") {
+                    let ok = timeout.as_f64().is_some_and(|number| {
+                        number.fract() == 0.0 && (1.0..=120.0).contains(&number)
+                    });
+                    if !ok {
+                        return Err(proposal_fail(format!(
+                            "{path_label}.testTimeoutSeconds must be a whole number from 1 to 120."
+                        )));
+                    }
+                }
+                if let Some(format_value) = path_object.get("testFormat")
+                    && !matches!(format_value.as_str(), Some("json" | "text"))
+                {
+                    return Err(proposal_fail(format!(
+                        "{path_label}.testFormat must be json or text."
+                    )));
+                }
+            }
+            other => {
+                return Err(proposal_fail(format!(
+                    "{path_label}.kind '{other}' is not http, mcp or cli."
+                )));
+            }
+        }
+        stored_paths.push(Value::Object(stored));
+    }
+    if any_oauth
+        && (stored_paths.len() != 1 || paths[0].get("kind").and_then(Value::as_str) == Some("cli"))
+    {
+        return Err(proposal_fail("OAuth needs one app access path."));
+    }
+    if stored_paths.len() > 1 && cli_multi_env {
+        return Err(proposal_fail(
+            "A CLI with several settings needs its own connection.",
+        ));
+    }
+    Ok(ParsedProposal {
+        service,
+        name,
+        paths: stored_paths,
+        setup_url,
+        setup_text,
+        connection_id,
+    })
 }
 
 impl ServerToolRegistry {
+    /// Parse the shared `{action, args}` envelope of the `memory`,
+    /// `nod`, and `task` tools. A missing/null `args` reads as `{}`;
+    /// a non-object `args` is a model-visible failure, matching the
+    /// server-side zod shapes upstream validates before dispatch.
+    fn action_args(call: &ToolCall) -> Result<(String, Value), String> {
+        let Some(object) = call.arguments.as_object() else {
+            return Err(format!(
+                "{} arguments must be a JSON object. The action did not run.",
+                call.name
+            ));
+        };
+        let action = object
+            .get("action")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                format!(
+                    "{} requires an action string. The action did not run.",
+                    call.name
+                )
+            })?;
+        let args = match object.get("args") {
+            None | Some(Value::Null) => serde_json::json!({}),
+            Some(value @ Value::Object(_)) => value.clone(),
+            Some(_) => {
+                return Err(format!(
+                    "{} args must be a JSON object. The action did not run.",
+                    call.name
+                ));
+            }
+        };
+        Ok((action, args))
+    }
+
+    /// The owner message that started this turn (`turns.message_id`),
+    /// for `task` source binding and `memory_learn` provenance.
+    /// `None` when the registry carries no pool/owner or the turn
+    /// row has no message (task turns carry their own message id
+    /// through the tasks service instead).
+    async fn turn_message_id(&self, ctx: &ToolDispatchContext) -> Option<Uuid> {
+        let pool = self.pool.as_ref()?;
+        let owner_id = self.owner_id.as_ref()?;
+        sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT message_id FROM turns WHERE id = $1 AND owner_id = $2",
+        )
+        .bind(ctx.turn_id)
+        .bind(owner_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+    }
+
+    /// [`TurnRef`] for the tasks service from the dispatch context.
+    async fn turn_ref_for(&self, ctx: &ToolDispatchContext) -> TurnRef {
+        TurnRef {
+            thread_id: ctx.thread_id,
+            turn_id: ctx.turn_id,
+            task_message_id: self.turn_message_id(ctx).await,
+        }
+    }
+
+    /// `task` (Phase 5 slice 2): merge `{action, args}` into the
+    /// flat action object `Tasks::execute` parses, strip the
+    /// runtime-only `request` field upstream's thread wrapper
+    /// removes before server validation, and run the action under
+    /// the tasks service's own turn lock. Task actions are not
+    /// trust-gated: a task brief grants no permission, and the
+    /// background turn's own committing tools gate themselves.
+    async fn dispatch_task(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
+        let Some(tasks) = &self.tasks else {
+            return ToolDispatch::Failed(
+                "Tool 'task' is unavailable: the tasks service is not wired in this build. \
+                 The action did not run."
+                    .to_string(),
+            );
+        };
+        let (action, mut args) = match Self::action_args(call) {
+            Ok(parsed) => parsed,
+            Err(message) => return ToolDispatch::Failed(message),
+        };
+        if let Some(object) = args.as_object_mut() {
+            object.remove("request");
+            object.insert("action".to_string(), Value::String(action));
+        }
+        let turn_ref = self.turn_ref_for(ctx).await;
+        let source_message_id = turn_ref.task_message_id;
+        match tasks
+            .execute(&turn_ref, &args, source_message_id, None, false, None)
+            .await
+        {
+            Ok(value) => ToolDispatch::Completed(value.to_string()),
+            Err(error) => ToolDispatch::Failed(error.message),
+        }
+    }
+
+    /// `memory` (Phase 5 slice 2): reads (`memory_find`,
+    /// `memory_read`, `history_search`,
+    /// `notification_preferences_get`) and `memory_learn` run
+    /// directly; the destructive/preference writes
+    /// (`memory_forget`, `memory_control`,
+    /// `notification_preferences_update`) route through approvals
+    /// under their `NOD_*` names so trust, confirmation, and
+    /// replay apply exactly like upstream `turn-manage`.
+    async fn dispatch_memory(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
+        let (action, mut args) = match Self::action_args(call) {
+            Ok(parsed) => parsed,
+            Err(message) => return ToolDispatch::Failed(message),
+        };
+        match action.as_str() {
+            "memory_find" | "memory_read" => {
+                let Some(memory) = &self.memory else {
+                    return ToolDispatch::Failed(
+                        "Tool 'memory' is unavailable: the memory service is not wired in \
+                         this build. The action did not run."
+                            .to_string(),
+                    );
+                };
+                let result = if action == "memory_find" {
+                    memory.find(&args).await
+                } else {
+                    memory.read(&args).await
+                };
+                match result {
+                    Ok(value) => ToolDispatch::Completed(value.to_string()),
+                    Err(error) => ToolDispatch::Failed(error.message),
+                }
+            }
+            "history_search" => {
+                let Some(history) = &self.history_search else {
+                    return ToolDispatch::Failed(
+                        "history_search is unavailable: history search is not wired in \
+                         this build. The action did not run."
+                            .to_string(),
+                    );
+                };
+                let uuid_arg = |key: &str| -> Result<Option<Uuid>, String> {
+                    match args.get(key) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(value) => value
+                            .as_str()
+                            .and_then(|text| Uuid::parse_str(text).ok())
+                            .map(Some)
+                            .ok_or_else(|| {
+                                format!(
+                                    "history_search {key} must be a message id. \
+                                     The action did not run."
+                                )
+                            }),
+                    }
+                };
+                let (before, cursor, around) =
+                    match (uuid_arg("before"), uuid_arg("cursor"), uuid_arg("around")) {
+                        (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+                        (Err(message), _, _) | (_, Err(message), _) | (_, _, Err(message)) => {
+                            return ToolDispatch::Failed(message);
+                        }
+                    };
+                let query = crate::history::HistoryQuery {
+                    query: args
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    before,
+                    cursor,
+                    from: args.get("from").and_then(Value::as_str).map(str::to_string),
+                    to: args.get("to").and_then(Value::as_str).map(str::to_string),
+                    around,
+                    order_newest: args.get("order").and_then(Value::as_str) == Some("newest"),
+                };
+                match history.search(&query).await {
+                    Ok(result) => ToolDispatch::Completed(
+                        serde_json::json!({
+                            "messages": result.messages.iter().map(|message| {
+                                serde_json::json!({
+                                    "id": message.id,
+                                    "role": message.role,
+                                    "text": message.text,
+                                    "shortened": message.shortened,
+                                    "created_at": crate::memory::format_iso_ms(message.created_at),
+                                })
+                            }).collect::<Vec<_>>(),
+                            "complete": result.complete,
+                            "totalMatches": result.total_matches,
+                            "nextCursor": result.next_cursor,
+                            "turns": result.turns,
+                        })
+                        .to_string(),
+                    ),
+                    Err(message) => ToolDispatch::Failed(message),
+                }
+            }
+            "notification_preferences_get" => {
+                let (Some(pool), Some(owner_id)) = (&self.pool, &self.owner_id) else {
+                    return ToolDispatch::Failed(
+                        "notification_preferences_get is unavailable: preferences are not \
+                         wired in this build. The action did not run."
+                            .to_string(),
+                    );
+                };
+                match crate::account::read_preferences(pool, owner_id).await {
+                    Ok(prefs) => ToolDispatch::Completed(
+                        serde_json::to_string(&prefs).unwrap_or_else(|_| "{}".to_string()),
+                    ),
+                    Err(error) => ToolDispatch::Failed(format!(
+                        "Reading notification preferences failed: {error}. \
+                         The action did not run."
+                    )),
+                }
+            }
+            "memory_learn" => {
+                let Some(learning) = &self.memory_learning else {
+                    return ToolDispatch::Failed(
+                        "memory_learn is unavailable: the memory learning service is not \
+                         wired in this build. Nothing was saved."
+                            .to_string(),
+                    );
+                };
+                let Some(source) = self.turn_message_id(ctx).await else {
+                    return ToolDispatch::Failed(
+                        "Only a message from the owner can save to memory. Nothing was saved."
+                            .to_string(),
+                    );
+                };
+                let source = source.to_string();
+                let cancel = ctx.cancel.clone();
+                match learning
+                    .remember(&args, Some(&source), &move || cancel.is_cancelled())
+                    .await
+                {
+                    Ok(value) => ToolDispatch::Completed(value.to_string()),
+                    Err(error) => ToolDispatch::Failed(error.message),
+                }
+            }
+            "notification_preferences_update" => {
+                self.dispatch_through_approvals("NOD_notification_preferences_update", args, ctx)
+                    .await
+            }
+            "memory_forget" => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|path| crate::memory_tree::valid_path(path))
+                    .map(str::to_string);
+                let Some(path) = path else {
+                    return ToolDispatch::Failed(
+                        "memory_forget requires the path of a saved note. \
+                         The action did not run."
+                            .to_string(),
+                    );
+                };
+                self.dispatch_through_approvals(
+                    "NOD_memory_forget",
+                    serde_json::json!({ "path": path }),
+                    ctx,
+                )
+                .await
+            }
+            "memory_control" => {
+                // `quote` proves the owner asked for this in their
+                // current message; it is checked here and stripped
+                // before the gated snapshot (upstream reviewMemory).
+                let quote = args
+                    .as_object_mut()
+                    .and_then(|object| object.remove("quote"));
+                if let Some(quote) = quote {
+                    let current = match (self.turn_message_id(ctx).await, &self.pool) {
+                        (Some(message_id), Some(pool)) => sqlx::query_scalar::<_, String>(
+                            "SELECT text FROM messages WHERE id = $1",
+                        )
+                        .bind(message_id)
+                        .fetch_optional(pool)
+                        .await
+                        .ok()
+                        .flatten(),
+                        _ => None,
+                    };
+                    let matches = matches!(&quote, Value::String(text) if current.as_deref() == Some(text.as_str()));
+                    if !matches {
+                        return ToolDispatch::Failed(
+                            "memory_control quote must match the owner's current message. \
+                             The action did not run."
+                                .to_string(),
+                        );
+                    }
+                }
+                self.dispatch_through_approvals("NOD_memory_control", args, ctx)
+                    .await
+            }
+            other => ToolDispatch::Failed(format!(
+                "Unknown memory action '{other}'. The action did not run."
+            )),
+        }
+    }
+
+    /// `nod` (Phase 5 slice 2): the personal NOD management
+    /// family. Reads (`models_get`, `schedule_list`, `usage_get`)
+    /// and the observation record run directly to their services;
+    /// writes (`model_select`, `schedule_create/update/pause`,
+    /// `limits_update`, `bug_report_send`) route through approvals
+    /// under their `NOD_*` names. `docs_search`/`docs_read` run
+    /// over the documentation port slot, `channels_get` reads the
+    /// channel-settings rows pool-direct, and `bug_report_draft`
+    /// inserts the draft (plus its visible bug-report card) when
+    /// the feedback service is configured. `prepared_*` stays
+    /// fail-closed: the upstream proactivity subsystem has no
+    /// Rust port or table yet, so there is nothing honest to list.
+    /// Confirmed-write replay lands in the composition root's
+    /// personal executor.
+    async fn dispatch_nod(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
+        let (action, args) = match Self::action_args(call) {
+            Ok(parsed) => parsed,
+            Err(message) => return ToolDispatch::Failed(message),
+        };
+        match action.as_str() {
+            "models_get" => {
+                let Some(models) = &self.models else {
+                    return ToolDispatch::Failed(
+                        "models_get is unavailable: the models service is not wired in \
+                         this build. The action did not run."
+                            .to_string(),
+                    );
+                };
+                let cache = models.snapshot();
+                ToolDispatch::Completed(
+                    serde_json::json!({
+                        "selection": cache.selection.as_ref().map(|s| s.to_value()),
+                        "light": models.light_selection_now().map(|s| s.to_value()),
+                        "routes": cache.routes,
+                        "backups": cache.backups.iter().map(|s| s.to_value()).collect::<Vec<_>>(),
+                    })
+                    .to_string(),
+                )
+            }
+            "schedule_list" => {
+                let Some(schedules) = &self.schedules else {
+                    return ToolDispatch::Failed(
+                        "schedule_list is unavailable: the schedules service is not wired \
+                         in this build. The action did not run."
+                            .to_string(),
+                    );
+                };
+                match schedules.list(false).await {
+                    Ok(value) => ToolDispatch::Completed(
+                        serde_json::to_string(&value).unwrap_or_else(|_| "[]".to_string()),
+                    ),
+                    Err(error) => ToolDispatch::Failed(error.message),
+                }
+            }
+            "schedule_record_observation" => {
+                let Some(schedules) = &self.schedules else {
+                    return ToolDispatch::Failed(
+                        "schedule_record_observation is unavailable: the schedules service \
+                         is not wired in this build. The action did not run."
+                            .to_string(),
+                    );
+                };
+                // The one ungated `nod` write: validate the
+                // observation shape and answer invalid input with
+                // guidance text, not a throw (upstream bind).
+                let status = args.get("status").and_then(Value::as_str);
+                let valid = matches!(status, Some("verified" | "unavailable"))
+                    && args
+                        .get("sourceUrl")
+                        .and_then(Value::as_str)
+                        .is_some_and(|url| !url.trim().is_empty())
+                    && args
+                        .get("value")
+                        .is_some_and(|value| !value.is_null() || status == Some("unavailable"))
+                    && args
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.trim().is_empty());
+                if !valid {
+                    return ToolDispatch::Completed(
+                        "Record an observation as \
+                         {status:\"verified\", sourceUrl, value:<string>, summary} or \
+                         {status:\"unavailable\", sourceUrl, value:null, summary}. \
+                         Nothing was recorded."
+                            .to_string(),
+                    );
+                }
+                match schedules.record_observation(ctx.turn_id, &args).await {
+                    Ok(value) => ToolDispatch::Completed(value.to_string()),
+                    Err(error) => ToolDispatch::Failed(error.message),
+                }
+            }
+            "usage_get" => {
+                let (Some(pool), Some(owner_id)) = (&self.pool, &self.owner_id) else {
+                    return ToolDispatch::Failed(
+                        "usage_get is unavailable: the ledger is not wired in this build. \
+                         The action did not run."
+                            .to_string(),
+                    );
+                };
+                match crate::ledger::limits_view(pool, owner_id).await {
+                    Ok(value) => ToolDispatch::Completed(value.to_string()),
+                    Err(error) => ToolDispatch::Failed(format!(
+                        "Reading usage failed: {error}. The action did not run."
+                    )),
+                }
+            }
+            "model_select" => {
+                self.dispatch_through_approvals("NOD_model_select", args, ctx)
+                    .await
+            }
+            "schedule_create" => {
+                self.dispatch_through_approvals("NOD_schedule_create", args, ctx)
+                    .await
+            }
+            "schedule_update" => {
+                self.dispatch_through_approvals("NOD_schedule_update", args, ctx)
+                    .await
+            }
+            "schedule_pause" => {
+                self.dispatch_through_approvals("NOD_schedule_pause", args, ctx)
+                    .await
+            }
+            "schedule_cancel" => {
+                self.dispatch_through_approvals("NOD_schedule_cancel", args, ctx)
+                    .await
+            }
+            "limits_update" => {
+                let empty = args.as_object().is_some_and(|object| object.is_empty());
+                if empty {
+                    return ToolDispatch::Failed(
+                        "limits_update needs at least one limit to change. \
+                         The action did not run."
+                            .to_string(),
+                    );
+                }
+                self.dispatch_through_approvals("NOD_limits_update", args, ctx)
+                    .await
+            }
+            "bug_report_send" => {
+                // Upstream bind parity (`tools.ts` bug_report
+                // guard): delegate children never file reports.
+                // The background-no-task half of the upstream
+                // condition has no Rust context equivalent yet.
+                if ctx.is_delegate_child {
+                    return ToolDispatch::Failed(
+                        "Bug reports are only for work the owner follows. \
+                         Describe what went wrong in your answer instead."
+                            .to_string(),
+                    );
+                }
+                self.dispatch_through_approvals("NOD_bug_report_send", args, ctx)
+                    .await
+            }
+            "docs_search" => {
+                let Some(documentation) = &self.documentation else {
+                    return ToolDispatch::Failed(
+                        "Nod documentation is unavailable in this runtime.".to_string(),
+                    );
+                };
+                let query = args.get("query").and_then(Value::as_str);
+                let Some(query) = query.filter(|text| !text.trim().is_empty()) else {
+                    return ToolDispatch::Failed("docs_search needs {query}.".to_string());
+                };
+                let sliced: String = query.chars().take(300).collect();
+                let results = documentation.search(&sliced);
+                ToolDispatch::Completed(untrusted_block(
+                    "Nod documentation",
+                    &serde_json::to_string(&results).unwrap_or_else(|_| "[]".to_string()),
+                ))
+            }
+            "docs_read" => {
+                let Some(documentation) = &self.documentation else {
+                    return ToolDispatch::Failed(
+                        "Nod documentation is unavailable in this runtime.".to_string(),
+                    );
+                };
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty());
+                let Some(id) = id else {
+                    return ToolDispatch::Failed("docs_read needs {id,offset?}.".to_string());
+                };
+                let offset = match args.get("offset") {
+                    None | Some(Value::Null) => 0usize,
+                    Some(value) => match value.as_u64() {
+                        Some(offset) if usize::try_from(offset).is_ok() => offset as usize,
+                        _ => {
+                            return ToolDispatch::Failed(
+                                "docs_read offset must be a whole number of at least 0."
+                                    .to_string(),
+                            );
+                        }
+                    },
+                };
+                match documentation.read(id, offset) {
+                    Ok(window) => ToolDispatch::Completed(untrusted_block(
+                        "Nod documentation",
+                        &serde_json::to_string(&window).unwrap_or_default(),
+                    )),
+                    Err(error) => ToolDispatch::Failed(error),
+                }
+            }
+            "channels_get" => self.dispatch_channels_get().await,
+            "prepared_list" | "prepared_update" => ToolDispatch::Failed(format!(
+                "{action} is unavailable: prepared work (proactivity) is not \
+                 implemented in this build. The action did not run."
+            )),
+            "bug_report_draft" => {
+                if ctx.is_delegate_child {
+                    return ToolDispatch::Failed(
+                        "Bug reports are only for work the owner follows. \
+                         Describe what went wrong in your answer instead."
+                            .to_string(),
+                    );
+                }
+                let configured = self
+                    .feedback
+                    .as_ref()
+                    .is_some_and(|feedback| feedback.configured());
+                if !configured {
+                    return ToolDispatch::Completed(
+                        "Bug reports cannot be sent from this Nod. \
+                         Describe the problem in your reply instead."
+                            .to_string(),
+                    );
+                }
+                let summary = args
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty() && pres_utf16_len(text) <= 4000);
+                let Some(summary) = summary else {
+                    return ToolDispatch::Failed(
+                        "bug_report_draft needs {summary} of 1 to 4000 characters. \
+                         The action did not run."
+                            .to_string(),
+                    );
+                };
+                let (Some(pool), Some(owner_id)) = (&self.pool, &self.owner_id) else {
+                    return ToolDispatch::Failed(
+                        "bug_report_draft is unavailable: message delivery is not wired \
+                         in this build. The action did not run."
+                            .to_string(),
+                    );
+                };
+                let turn_ref = self.turn_ref_for(ctx).await;
+                let draft_id = Uuid::new_v4();
+                let presentation = serde_json::json!({
+                    "version": 1,
+                    "title": "Bug report for the Nod team",
+                    "sources": [],
+                    "type": "bug-report",
+                    "draftId": draft_id.to_string(),
+                    "summary": summary,
+                });
+                let mut tx = match pool.begin().await {
+                    Ok(tx) => tx,
+                    Err(error) => {
+                        return ToolDispatch::Failed(format!(
+                            "Drafting the bug report failed: {error}. The action did not run."
+                        ));
+                    }
+                };
+                let inserted = sqlx::query(
+                    "INSERT INTO feedback_drafts(id,owner_id,thread_id,summary) \
+                     VALUES($1,$2,$3,$4)",
+                )
+                .bind(draft_id)
+                .bind(owner_id)
+                .bind(turn_ref.thread_id)
+                .bind(summary)
+                .execute(tx.as_mut())
+                .await;
+                if let Err(error) = inserted {
+                    return ToolDispatch::Failed(format!(
+                        "Drafting the bug report failed: {error}. The action did not run."
+                    ));
+                }
+                match insert_assistant_message_with_presentation_on_conn(
+                    tx.as_mut(),
+                    owner_id,
+                    &turn_ref,
+                    "",
+                    None,
+                    Some(&presentation),
+                    None,
+                )
+                .await
+                {
+                    Ok(_) => match tx.commit().await {
+                        Ok(()) => ToolDispatch::Completed(
+                            "The owner now sees this bug report with a Send report \
+                             button, or can reply \"send\" in a chat app. \
+                             Do not repeat the summary."
+                                .to_string(),
+                        ),
+                        Err(error) => ToolDispatch::Failed(format!(
+                            "Drafting the bug report failed: {error}. The action did not run."
+                        )),
+                    },
+                    Err(error) => ToolDispatch::Failed(format!(
+                        "Drafting the bug report failed: {error}. The action did not run."
+                    )),
+                }
+            }
+            other => ToolDispatch::Failed(format!(
+                "Unknown nod action '{other}'. The action did not run."
+            )),
+        }
+    }
+
+    /// `nod channels_get` (plan B6): pool-direct read of the
+    /// channel-settings rows plus the latest owner message per
+    /// provider, mapped like upstream `channels.status()` through
+    /// `turn-manage.ts` (`channelConnected` = configured +
+    /// owner-linked + available). Stored-state derivation:
+    /// "configured" reads as the row's `enabled` flag,
+    /// "owner-linked" as a linked sender in the summary
+    /// (`allowedUserId`/`pairedUser`/`pairedUsername`, the
+    /// projections `ChannelSettings` decrypts those from), a
+    /// failed/disconnected/logged-out/expired link state reads
+    /// as not connected, and transport availability has no stored
+    /// equivalent (treated as available). Managed-environment
+    /// channels (no settings row) do not appear — the same
+    /// residue `ChannelSettings::status` merges server-side.
+    /// No pool wired reads as upstream's no-service `[]`.
+    async fn dispatch_channels_get(&self) -> ToolDispatch {
+        let (Some(pool), Some(owner_id)) = (&self.pool, &self.owner_id) else {
+            return ToolDispatch::Completed(untrusted_block("channels", "[]"));
+        };
+        let rows: Vec<(String, bool, Value)> = match sqlx::query_as(
+            "SELECT provider,enabled,summary FROM channel_settings \
+             WHERE owner_id=$1 ORDER BY provider",
+        )
+        .bind(owner_id)
+        .fetch_all(pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                return ToolDispatch::Failed(format!(
+                    "channels_get failed: {error}. The action did not run."
+                ));
+            }
+        };
+        let recent: Vec<(String, Option<OffsetDateTime>)> = match sqlx::query_as(
+            "SELECT provider,max(created_at) FROM channel_inbox \
+             WHERE owner_id=$1 AND channel IS NOT NULL GROUP BY provider",
+        )
+        .bind(owner_id)
+        .fetch_all(pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                return ToolDispatch::Failed(format!(
+                    "channels_get failed: {error}. The action did not run."
+                ));
+            }
+        };
+        let last_by_provider: HashMap<String, Option<OffsetDateTime>> =
+            recent.into_iter().collect();
+        let channels: Vec<Value> = rows
+            .iter()
+            .map(|(provider, enabled, summary)| {
+                let linked_text = |key: &str| {
+                    summary
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .is_some()
+                };
+                let owner_linked = linked_text("allowedUserId")
+                    || linked_text("pairedUser")
+                    || linked_text("pairedUsername");
+                let link_state = summary.get("connectionState").and_then(Value::as_str);
+                let link_failed = matches!(
+                    link_state,
+                    Some("failed" | "disconnected" | "logged_out" | "expired")
+                );
+                let connected = *enabled && owner_linked && !link_failed;
+                let last = last_by_provider
+                    .get(provider)
+                    .and_then(|at| *at)
+                    .map(crate::memory::format_iso_ms);
+                let mut entry = serde_json::json!({
+                    "channel": provider,
+                    "connected": connected,
+                });
+                if let Some(error) = summary
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                {
+                    entry["error"] = Value::String(error.to_string());
+                }
+                entry["lastMessageFromOwner"] = match last {
+                    Some(at) => Value::String(at),
+                    None => Value::Null,
+                };
+                entry
+            })
+            .collect();
+        ToolDispatch::Completed(untrusted_block(
+            "channels",
+            &serde_json::to_string(&channels).unwrap_or_else(|_| "[]".to_string()),
+        ))
+    }
+
+    /// `skills` (Phase 5 slice 2): `list` names the built-in
+    /// guides plus the learned index; `read` serves built-in
+    /// guide bodies from the embedded upstream assets
+    /// (`BUILT_IN_SKILL_BODIES`, owner overlays merged as an
+    /// `ownerOverlays` untrusted block, upstream
+    /// `tools.ts:1500-1522`) and learned skills through
+    /// `LearnedSkills`; `save`/`patch` run the curator-prepared
+    /// learned-skill write directly (preparation is the gate:
+    /// personal data and secrets are stripped, owner-edited
+    /// skills refuse edits).
+    async fn dispatch_skills(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
+        let Some(object) = call.arguments.as_object() else {
+            return ToolDispatch::Failed(
+                "skills arguments must be a JSON object. The action did not run.".to_string(),
+            );
+        };
+        let action = object
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        match action.as_str() {
+            "list" => {
+                let learned = match &self.learned_skills {
+                    Some(skills) => match skills.index().await {
+                        Ok(index) => index,
+                        Err(error) => return ToolDispatch::Failed(error.message),
+                    },
+                    None => Vec::new(),
+                };
+                ToolDispatch::Completed(
+                    serde_json::json!({
+                        "builtIn": crate::learned_skills::BUILT_IN_CATALOG,
+                        "learned": learned,
+                    })
+                    .to_string(),
+                )
+            }
+            "read" => {
+                let name = object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty());
+                let Some(name) = name else {
+                    return ToolDispatch::Failed(
+                        "skills read requires a skill name. The action did not run.".to_string(),
+                    );
+                };
+                let file_arg = object.get("file").filter(|file| !file.is_null());
+                if let Some(namespace) = name.strip_prefix("mcp__")
+                    && let Some(instructions) = self.mcp_guides.get(namespace)
+                {
+                    // MCP namespace guide (upstream
+                    // `tools.ts:1493-1499`): the server's own
+                    // instructions as an untrusted block; a miss
+                    // falls through to builtin/learned resolution.
+                    if file_arg.is_some() {
+                        return ToolDispatch::Failed(
+                            "An MCP server guide has no reference files. \
+                             The action did not run."
+                                .to_string(),
+                        );
+                    }
+                    let body = if instructions.is_empty() {
+                        "This server supplied no guide."
+                    } else {
+                        instructions.as_str()
+                    };
+                    return ToolDispatch::Completed(untrusted_block(
+                        &format!("{namespace} MCP server guide"),
+                        body,
+                    ));
+                }
+                let built_in = crate::learned_skills::BUILT_IN_CATALOG.contains(&name);
+                if built_in {
+                    // Built-in guides resolve before the learned
+                    // lookup (upstream `tools.ts:1500-1522`): the
+                    // embedded body serves even with no learned
+                    // service wired, and owner overlays merge in
+                    // when one is.
+                    if let Some(file_value) = file_arg {
+                        let Some(file) = file_value.as_str() else {
+                            return ToolDispatch::Failed(
+                                "skills read file must be a string. \
+                                 The action did not run."
+                                    .to_string(),
+                            );
+                        };
+                        return match built_in_skill_file(name, file) {
+                            Some(content) => ToolDispatch::Completed(
+                                serde_json::json!({
+                                    "name": name,
+                                    "file": file,
+                                    "content": content.trim(),
+                                })
+                                .to_string(),
+                            ),
+                            None => ToolDispatch::Failed(format!(
+                                "Skill file '{file}' was not found in built-in guide \
+                                 '{name}'. Select a skill from the skill library. \
+                                 The action did not run."
+                            )),
+                        };
+                    }
+                    let Some(body) = built_in_skill_body(name) else {
+                        return ToolDispatch::Failed(format!(
+                            "Built-in guide '{name}' has no body in this build. \
+                             The action did not run."
+                        ));
+                    };
+                    let mut out = serde_json::json!({
+                        "name": name,
+                        "file": "SKILL.md",
+                        "content": body.trim(),
+                    });
+                    if let Some(skills) = &self.learned_skills
+                        && let Ok(overlays) = skills.overlay_for(name).await
+                        && !overlays.is_empty()
+                    {
+                        out["ownerOverlays"] = serde_json::json!(untrusted_block(
+                            "learned skill overlays",
+                            &serde_json::to_string(&overlays).unwrap_or_default(),
+                        ));
+                    }
+                    return ToolDispatch::Completed(out.to_string());
+                }
+                if file_arg.is_some() {
+                    return ToolDispatch::Failed(
+                        "A learned skill has no reference files. \
+                         The action did not run."
+                            .to_string(),
+                    );
+                }
+                let Some(skills) = &self.learned_skills else {
+                    return ToolDispatch::Failed(
+                        "skills is unavailable: the learned skills service is not wired \
+                         in this build. The action did not run."
+                            .to_string(),
+                    );
+                };
+                match skills.read(name).await {
+                    Ok(value) => ToolDispatch::Completed(value.to_string()),
+                    Err(error) => ToolDispatch::Failed(error.message),
+                }
+            }
+            "save" | "patch" => {
+                let Some(skills) = &self.learned_skills else {
+                    return ToolDispatch::Failed(
+                        "skills save/patch is unavailable: the learned skills service is \
+                         not wired in this build. The action did not run."
+                            .to_string(),
+                    );
+                };
+                match skills
+                    .learn(&call.arguments, &ctx.turn_id.to_string())
+                    .await
+                {
+                    Ok(value) => ToolDispatch::Completed(value.to_string()),
+                    Err(error) => ToolDispatch::Failed(error.message),
+                }
+            }
+            other => ToolDispatch::Failed(format!(
+                "Unknown skills action '{other}'. The action did not run."
+            )),
+        }
+    }
+
+    /// `manage_apps` (Phase 5 slice 2): `list`/`discover` read
+    /// the integrations service directly (query = all-words
+    /// match over slug, name, and description, upstream parity);
+    /// `connect` starts private sign-in and pauses as a question
+    /// carrying the setup link, so no key is ever requested in
+    /// chat. `propose` validates the proposal, checks every
+    /// endpoint through the discovered transport, stores a
+    /// discovered-connection proposal row, and pauses as a
+    /// question carrying the `/apps?connect=` link (upstream
+    /// `discovered.propose`; the reviewed-definition equality
+    /// check upstream performs is not replicated here).
+    async fn dispatch_manage_apps(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        let Some(object) = call.arguments.as_object() else {
+            return ToolDispatch::Failed(
+                "manage_apps arguments must be a JSON object. The action did not run.".to_string(),
+            );
+        };
+        let action = object
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let Some(integrations) = &self.integrations else {
+            return ToolDispatch::Failed(
+                "Tool 'manage_apps' is unavailable: the integrations service is not \
+                 wired in this build. The action did not run."
+                    .to_string(),
+            );
+        };
+        let query = object
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        let matches_query = |connection: &crate::integrations::Connection| {
+            if query.is_empty() {
+                return true;
+            }
+            let haystack = format!(
+                "{} {} {}",
+                connection.slug, connection.name, connection.description
+            )
+            .to_lowercase();
+            query.split_whitespace().all(|word| haystack.contains(word))
+        };
+        match action.as_str() {
+            "list" => match integrations.list(false).await {
+                Ok(connections) => {
+                    let filtered: Vec<_> = connections
+                        .iter()
+                        .filter(|connection| matches_query(connection))
+                        .take(20)
+                        .collect();
+                    ToolDispatch::Completed(
+                        serde_json::to_string(&filtered).unwrap_or_else(|_| "[]".to_string()),
+                    )
+                }
+                Err(error) => ToolDispatch::Failed(error.message),
+            },
+            "discover" => match integrations.catalog().await {
+                Ok(connections) => {
+                    let filtered: Vec<_> = connections
+                        .iter()
+                        .filter(|connection| matches_query(connection))
+                        .take(30)
+                        .collect();
+                    let total = filtered.len();
+                    ToolDispatch::Completed(
+                        serde_json::json!({
+                            "services": filtered,
+                            "total": total,
+                            "hasMore": false,
+                        })
+                        .to_string(),
+                    )
+                }
+                Err(error) => ToolDispatch::Failed(error.message),
+            },
+            "connect" => {
+                let service = object
+                    .get("service")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
+                let Some(service) = service else {
+                    return ToolDispatch::Failed(
+                        "manage_apps connect requires a service slug. \
+                         The action did not run."
+                            .to_string(),
+                    );
+                };
+                let connection_id = object
+                    .get("connectionId")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty());
+                let new_account = object
+                    .get("newAccount")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if connection_id.is_some() && new_account {
+                    return ToolDispatch::Failed(
+                        "Pass either connectionId or newAccount to connect, not both. \
+                         The action did not run."
+                            .to_string(),
+                    );
+                }
+                let link = if let Some(connection_id) = connection_id {
+                    match integrations
+                        .reconnect(service, connection_id, "", Some(ctx.turn_id))
+                        .await
+                    {
+                        Ok(outcome) => outcome.url,
+                        Err(error) => return ToolDispatch::Failed(error.message),
+                    }
+                } else {
+                    match integrations
+                        .connect(service, "", Some(ctx.turn_id), None)
+                        .await
+                    {
+                        Ok((link, _attempt)) => link,
+                        Err(error) => return ToolDispatch::Failed(error.message),
+                    }
+                };
+                if link.trim().is_empty() {
+                    return ToolDispatch::Failed(
+                        "The app did not provide a sign-in link.".to_string(),
+                    );
+                }
+                ToolDispatch::Waiting {
+                    reason: WaitingReason::Question,
+                    message: Some(link),
+                    browser_handoff: false,
+                }
+            }
+            "propose" => match object.get("proposal") {
+                Some(proposal) => self.dispatch_propose(proposal, ctx).await,
+                None => ToolDispatch::Failed(
+                    "manage_apps propose requires a proposal object. \
+                     The action did not run."
+                        .to_string(),
+                ),
+            },
+            other => ToolDispatch::Failed(format!(
+                "Unknown manage_apps action '{other}'. The action did not run."
+            )),
+        }
+    }
+
+    /// `manage_apps propose` (plan B3): port of upstream
+    /// `discovered.create()` input validation + proposal-row
+    /// insert. Endpoints are checked through the discovered
+    /// transport before anything is stored; without one the arm
+    /// fails closed with upstream's 503 text. CLI paths are
+    /// shape-validated (shell/interpreter commands refused) and
+    /// stored; execution of a stored CLI connection still gates
+    /// on the integrations runner at sign-in time.
+    async fn dispatch_propose(&self, proposal: &Value, ctx: &ToolDispatchContext) -> ToolDispatch {
+        let Some(transport) = &self.discovered_transport else {
+            return ToolDispatch::Failed("Discovered connections are unavailable.".to_string());
+        };
+        let (Some(pool), Some(owner_id)) = (&self.pool, &self.owner_id) else {
+            return ToolDispatch::Failed("Discovered connections are unavailable.".to_string());
+        };
+        let parsed = match validate_proposal(proposal) {
+            Ok(parsed) => parsed,
+            Err(message) => return ToolDispatch::Failed(message),
+        };
+        let mut name = parsed.name.clone();
+        if let Some(connection_id) = parsed.connection_id {
+            let existing: Option<(String, String)> = match sqlx::query_as(
+                "SELECT service,name FROM discovered_connections WHERE owner_id=$1 AND id=$2",
+            )
+            .bind(owner_id)
+            .bind(connection_id)
+            .fetch_optional(pool)
+            .await
+            {
+                Ok(row) => row,
+                Err(error) => {
+                    return ToolDispatch::Failed(format!(
+                        "Proposing the connection failed: {error}. The action did not run."
+                    ));
+                }
+            };
+            match existing {
+                Some((service, existing_name)) => {
+                    if service != parsed.service {
+                        return ToolDispatch::Failed("The selected service changed.".to_string());
+                    }
+                    name = existing_name;
+                }
+                None => {
+                    return ToolDispatch::Failed(
+                        "This connected account is unavailable.".to_string(),
+                    );
+                }
+            }
+        }
+        let setup_url = match &parsed.setup_url {
+            Some(url) => match transport.validate_endpoint(url).await {
+                Ok(validated) => Some(
+                    validated
+                        .strip_suffix('/')
+                        .map(str::to_string)
+                        .unwrap_or(validated),
+                ),
+                Err(error) => return ToolDispatch::Failed(error.message),
+            },
+            None => None,
+        };
+        let proposal_id = Uuid::new_v4();
+        let mut stored_paths: Vec<Value> = Vec::new();
+        for (index, path) in parsed.paths.iter().enumerate() {
+            let mut stored = path.clone();
+            if let Some(object) = stored.as_object_mut() {
+                let path_id = if index == 0 {
+                    proposal_id
+                } else {
+                    Uuid::new_v4()
+                };
+                object.insert("id".to_string(), Value::String(path_id.to_string()));
+                if let Some(endpoint) = object.get("endpoint").and_then(Value::as_str) {
+                    let endpoint = endpoint.to_string();
+                    match transport.validate_endpoint(&endpoint).await {
+                        Ok(validated) => {
+                            object.insert("endpoint".to_string(), Value::String(validated));
+                        }
+                        Err(error) => return ToolDispatch::Failed(error.message),
+                    }
+                }
+            }
+            stored_paths.push(stored);
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO discovered_connection_proposals \
+             (id,owner_id,service,name,paths,connection_id,turn_id,setup_url,setup_text) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+        )
+        .bind(proposal_id)
+        .bind(owner_id)
+        .bind(&parsed.service)
+        .bind(&name)
+        .bind(Value::Array(stored_paths))
+        .bind(parsed.connection_id)
+        .bind(ctx.turn_id)
+        .bind(setup_url.as_deref())
+        .bind(parsed.setup_text.as_deref())
+        .execute(pool)
+        .await;
+        if let Err(error) = inserted {
+            return ToolDispatch::Failed(format!(
+                "Proposing the connection failed: {error}. The action did not run."
+            ));
+        }
+        if name.trim().is_empty() {
+            return ToolDispatch::Failed("The app did not provide a sign-in link.".to_string());
+        }
+        ToolDispatch::Waiting {
+            reason: WaitingReason::Question,
+            message: Some(format!("/apps?connect={proposal_id}")),
+            browser_handoff: false,
+        }
+    }
+
+    /// `send_message` (Phase 5 slice 2): `update`/`handoff`
+    /// insert the assistant message mid-turn under the turn fence
+    /// (`insert_assistant_message_on_conn`; channel delivery then
+    /// rides the existing outbox) and acknowledge delivery.
+    /// `final` returns `ToolDispatch::Final` (upstream
+    /// `finalDelivered`): the executor stops the loop and the
+    /// normal settle path inserts the single terminal assistant
+    /// row (`settle_turn`), so channel turns ride the slice-7
+    /// outbox discovery on that row exactly like a plain-text
+    /// settle — inserting here as well would double-post. The
+    /// presentation and reply-to ride the `Final` payload onto
+    /// the settle plan (plan B2 half 2) and persist on that
+    /// terminal row, including presentation-only finals.
+    /// Presentations are normalized and schema-validated
+    /// (`validate_presentation_input`); `update`/`handoff`
+    /// persist the normalized presentation on the inserted row
+    /// (`messages.presentation`), including presentation-only
+    /// messages with empty text.
+    async fn dispatch_send_message(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        if ctx.is_delegate_child {
+            return ToolDispatch::Failed(
+                "A subagent cannot message the owner. Return the finding to the parent."
+                    .to_string(),
+            );
+        }
+        let Some(object) = call.arguments.as_object() else {
+            return ToolDispatch::Failed(
+                "send_message arguments must be a JSON object. The message was not sent."
+                    .to_string(),
+            );
+        };
+        let Some(text) = object.get("text").and_then(Value::as_str) else {
+            return ToolDispatch::Failed(
+                "send_message requires text. The message was not sent.".to_string(),
+            );
+        };
+        let presentation = match object.get("presentation").filter(|value| !value.is_null()) {
+            None => None,
+            Some(raw) => match validate_presentation_input(raw) {
+                Ok(normalized) => Some(normalized),
+                Err(detail) => {
+                    return ToolDispatch::Failed(format!("invalid_presentation: {detail}"));
+                }
+            },
+        };
+        let presentation_kind = if presentation.is_some() {
+            "original"
+        } else {
+            "none"
+        };
+        let intent = object
+            .get("intent")
+            .and_then(Value::as_str)
+            .unwrap_or("update");
+        if !matches!(intent, "update" | "final" | "handoff") {
+            return ToolDispatch::Failed(format!(
+                "Unknown send_message intent '{intent}'. The message was not sent."
+            ));
+        }
+        let schedule_completed = object
+            .get("scheduleCompleted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if schedule_completed && text.trim().is_empty() && presentation.is_none() {
+            return ToolDispatch::Completed(
+                serde_json::json!({
+                    "delivered": true,
+                    "presentation": "none",
+                    "message": "Recorded that the scheduled work is complete.",
+                })
+                .to_string(),
+            );
+        }
+        if text.trim().is_empty() && presentation.is_none() {
+            return ToolDispatch::Failed("A text answer or visual is required.".to_string());
+        }
+        let reply_to = match object.get("replyToMessageId") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_str().and_then(|text| Uuid::parse_str(text).ok()) {
+                Some(id) => Some(id),
+                None => {
+                    return ToolDispatch::Failed(
+                        "send_message replyToMessageId must be a message id. \
+                         The message was not sent."
+                            .to_string(),
+                    );
+                }
+            },
+        };
+        if intent == "final" {
+            // Terminal final (plan B1 + B2 half 2): the executor
+            // stops the loop and its settle plan carries the
+            // normalized presentation and reply target onto the
+            // single terminal row `settle_turn` inserts, so a
+            // presentation-only final settles an empty-text row
+            // with its visual instead of dropping it.
+            return ToolDispatch::final_answer(
+                text,
+                presentation.clone(),
+                reply_to,
+                schedule_completed,
+            );
+        }
+        let (Some(pool), Some(owner_id)) = (&self.pool, &self.owner_id) else {
+            return ToolDispatch::Failed(
+                "send_message is unavailable: message delivery is not wired in this \
+                 build. The message was not sent."
+                    .to_string(),
+            );
+        };
+        let turn_ref = self.turn_ref_for(ctx).await;
+        let mut conn = match pool.acquire().await {
+            Ok(conn) => conn,
+            Err(error) => {
+                return ToolDispatch::Failed(format!(
+                    "Sending the message failed: {error}. The message was not sent."
+                ));
+            }
+        };
+        match insert_assistant_message_with_presentation_on_conn(
+            &mut conn,
+            owner_id,
+            &turn_ref,
+            text,
+            reply_to,
+            presentation.as_ref(),
+            None,
+        )
+        .await
+        {
+            Ok(_) => ToolDispatch::Completed(
+                serde_json::json!({
+                    "delivered": true,
+                    "presentation": presentation_kind,
+                    "message": if presentation.is_some() {
+                        "The visual and accompanying text are already visible to \
+                         the owner."
+                    } else {
+                        "The text answer is already visible to the owner."
+                    },
+                })
+                .to_string(),
+            ),
+            Err(error) => ToolDispatch::Failed(format!(
+                "Sending the message failed: {error}. The message was not sent."
+            )),
+        }
+    }
+
     async fn dispatch_through_approvals(
         &self,
         action: &str,
@@ -4578,16 +8580,33 @@ impl ToolRegistry for ServerToolRegistry {
             "browser" => self.dispatch_browser_committing(call, ctx).await,
             "pay" => self.dispatch_pay(call, ctx).await,
             "ask_user" => self.dispatch_ask_user(call),
-            // Files/computer substrates and runtime-owned tools
-            // (send_message, delegate, task, memory, nod,
-            // skills, share_file, create_audio, flights,
-            // react_to_message, manage_apps, …) are documented
-            // seams — dispatched by later slices, never executed
-            // here; fail closed unavailable.
+            // Phase 5 slice 2 runtime-owned tools. `delegate` is
+            // intercepted by `DelegateToolRegistry` around this
+            // registry in production composition; a bare
+            // `ServerToolRegistry` (tests) leaves it unavailable
+            // through the fallthrough below.
+            "task" => self.dispatch_task(call, ctx).await,
+            "memory" => self.dispatch_memory(call, ctx).await,
+            "nod" => self.dispatch_nod(call, ctx).await,
+            "skills" => self.dispatch_skills(call, ctx).await,
+            "manage_apps" => self.dispatch_manage_apps(call, ctx).await,
+            "send_message" => self.dispatch_send_message(call, ctx).await,
+            // Remaining documented seams (files/computer
+            // substrates, share_file, create_audio, flights,
+            // react_to_message, sign_in, read_source,
+            // proactive_issue, browser_run) are dispatched by
+            // later slices, never executed here; fail closed
+            // unavailable.
             other => ToolDispatch::unavailable(other),
         }
     }
 }
+
+// `delegate` dispatch itself lives in the runtime decorator
+// (`nod_runtime::executor::DelegateToolRegistry` over an
+// `ExecutorDelegateSpawner`); the builder below composes it
+// around the browser/workspace/server chain with the
+// child-bound definitions computed there.
 
 /// Built tool registry: the dispatch executor plus the model-facing
 /// definitions bound for this owner (builtins via the runtime
@@ -4642,7 +8661,9 @@ pub async fn build_tool_registry(
 
 /// [`build_tool_registry`] plus the payments service behind the
 /// `pay` arm. The composition root passes its `Payments` handle
-/// here; `None` keeps `pay` fail-closed unavailable.
+/// here; `None` keeps `pay` fail-closed unavailable. Runtime-owned
+/// tool services default to unwired: use
+/// [`build_tool_registry_with_services`] to wire them.
 #[allow(clippy::too_many_arguments)]
 pub async fn build_tool_registry_with_payments(
     pool: &PgPool,
@@ -4656,6 +8677,43 @@ pub async fn build_tool_registry_with_payments(
     workspace: Option<Arc<dyn nod_ports::Workspace>>,
     workspace_root: std::path::PathBuf,
     payments: Option<Arc<crate::payments::Payments>>,
+) -> Result<BuiltToolRegistry, sqlx::Error> {
+    build_tool_registry_with_services(
+        pool,
+        owner_id,
+        approvals,
+        trust,
+        transport,
+        memory,
+        learned_skills,
+        browser,
+        workspace,
+        workspace_root,
+        payments,
+        RuntimeToolServices::default(),
+    )
+    .await
+}
+
+/// [`build_tool_registry_with_payments`] plus the Phase 5 slice 2
+/// runtime-owned tool services (`task`, `memory_learn`/
+/// `history_search`, `manage_apps`, `nod` reads, and the
+/// `delegate` child-turn factory). Unwired slots stay
+/// fail-closed per arm.
+#[allow(clippy::too_many_arguments)]
+pub async fn build_tool_registry_with_services(
+    pool: &PgPool,
+    owner_id: &str,
+    approvals: Option<Arc<crate::approvals::Approvals>>,
+    trust: Option<Arc<crate::trust::Trust>>,
+    transport: Option<Arc<dyn nod_ports::DiscoveredTransport>>,
+    memory: Option<Arc<crate::memory::MemoryService>>,
+    learned_skills: Option<Arc<crate::learned_skills::LearnedSkills>>,
+    browser: Option<Arc<dyn nod_ports::Computer>>,
+    workspace: Option<Arc<dyn nod_ports::Workspace>>,
+    workspace_root: std::path::PathBuf,
+    payments: Option<Arc<crate::payments::Payments>>,
+    services: RuntimeToolServices,
 ) -> Result<BuiltToolRegistry, sqlx::Error> {
     let rows: Vec<(Uuid, String, String, Value)> = sqlx::query_as(
         "SELECT id, service, name, paths FROM discovered_connections \
@@ -4740,6 +8798,16 @@ pub async fn build_tool_registry_with_payments(
     }
 
     let namespaces = mcp_namespaces(&servers);
+    let mcp_guides: HashMap<String, String> = namespaces
+        .iter()
+        .zip(servers.iter())
+        .map(|(namespace, server)| {
+            (
+                namespace.clone(),
+                server.instructions.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
     let mut mcp_targets: HashMap<String, McpTarget> = HashMap::new();
     for ((server, namespace), (connection_id, path_id)) in servers
         .iter()
@@ -4769,6 +8837,20 @@ pub async fn build_tool_registry_with_payments(
     let mut defs = bind_tool_defs(&options, &mcp_defs);
     defs.push(fetch_content_definition());
     defs.extend(sandbox_tool_defs());
+    // Delegate child definitions: parent-only tools and
+    // `delegate` itself drop out; files/flights/computer stay
+    // available to the subagent like upstream's child tool set.
+    let child_defs = bind_tool_defs(
+        &ToolBindOptions {
+            is_delegate_child: true,
+            coordinator_plain_chat: true,
+            include_files: true,
+            include_flights: true,
+            include_computer: true,
+            ..ToolBindOptions::default()
+        },
+        &mcp_defs,
+    );
 
     let server: Arc<ServerToolRegistry> = Arc::new(ServerToolRegistry {
         approvals,
@@ -4778,6 +8860,18 @@ pub async fn build_tool_registry_with_payments(
         learned_skills: learned_skills.clone(),
         computer: browser.clone(),
         payments,
+        pool: Some(pool.clone()),
+        owner_id: Some(owner_id.to_string()),
+        tasks: services.tasks,
+        integrations: services.integrations,
+        discovered_transport: transport.clone(),
+        mcp_guides,
+        memory_learning: services.memory_learning,
+        history_search: services.history_search,
+        schedules: services.schedules,
+        models: services.models,
+        documentation: services.documentation,
+        feedback: services.feedback,
     });
     // Compose the browser/workspace decorators over the server
     // registry (Slice 10): preparation-phase browser actions and
@@ -4790,8 +8884,30 @@ pub async fn build_tool_registry_with_payments(
         workspace,
         workspace_root,
     ));
+    // `delegate` wraps the whole composition so child turns run
+    // over the same browser/workspace/server chain as the parent.
+    // The runtime spawner holds one concrete agent, resolved from
+    // the factory once at build time; no agent at build means
+    // `delegate` stays fail-closed unavailable.
+    let routed: Arc<dyn ToolRegistry> = {
+        let agent = services
+            .agent_factory
+            .as_ref()
+            .and_then(|factory| factory());
+        match agent {
+            Some(agent) => Arc::new(DelegateToolRegistry::with_spawner(
+                composed.clone(),
+                Arc::new(ExecutorDelegateSpawner::new(
+                    agent,
+                    composed.clone(),
+                    child_defs,
+                )),
+            )),
+            None => Arc::new(DelegateToolRegistry::new(composed)),
+        }
+    };
     Ok(BuiltToolRegistry {
-        registry: composed,
+        registry: routed,
         defs,
         memory,
         learned_skills,
@@ -4804,7 +8920,10 @@ pub async fn build_tool_registry_with_payments(
 /// (`final`/`cancelled`), and inserts at most one assistant row under
 /// a deterministic stream id (`assistant:{turn_id}` on success,
 /// `failure:{turn_id}` on failure — the only prior local convention;
-/// plan pin 9). Returns `false` with no writes when fenced out.
+/// plan pin 9). A terminal-final presentation and reply target
+/// (plan B2 half 2) persist on that row when supplied. Returns
+/// `false` with no writes when fenced out.
+#[allow(clippy::too_many_arguments)]
 pub async fn settle_turn(
     pool: &PgPool,
     owner_id: &str,
@@ -4812,6 +8931,8 @@ pub async fn settle_turn(
     status: &str,
     error_text: Option<&str>,
     assistant_text: Option<&str>,
+    assistant_presentation: Option<&Value>,
+    assistant_reply_to: Option<Uuid>,
 ) -> Result<bool, sqlx::Error> {
     let settle_status = match status {
         "succeeded" => SettleStatus::Succeeded,
@@ -4864,14 +8985,17 @@ pub async fn settle_turn(
             .await?;
             if !exists.0 {
                 sqlx::query(
-                    "INSERT INTO messages(id, owner_id, role, text, thread_id, turn_id, stream_id) \
-                     VALUES($1, $2, 'assistant', $3, $4, $5, $6)",
+                    "INSERT INTO messages(id, owner_id, role, text, thread_id, turn_id, \
+                     reply_to_message_id, presentation, stream_id) \
+                     VALUES($1, $2, 'assistant', $3, $4, $5, $6, $7, $8)",
                 )
                 .bind(Uuid::new_v4())
                 .bind(owner_id)
                 .bind(text)
                 .bind(claimed.thread_id)
                 .bind(claimed.id)
+                .bind(assistant_reply_to)
+                .bind(assistant_presentation.cloned())
                 .bind(&stream_id)
                 .execute(tx.as_mut())
                 .await?;
@@ -5346,6 +9470,8 @@ async fn execute_claimed_registered(
             "failed",
             Some(MODEL_UNCONFIGURED_TEXT),
             Some(MODEL_UNCONFIGURED_TEXT),
+            None,
+            None,
         )
         .await?;
         if settled {
@@ -5518,11 +9644,14 @@ async fn execute_claimed_registered(
                 "succeeded",
                 None,
                 Some(text.as_str()),
+                plan.assistant_presentation.as_ref(),
+                plan.assistant_reply_to,
             )
             .await?;
         }
         SettleStatus::Cancelled => {
-            outcome.settled = settle_turn(pool, owner_id, claimed, "cancelled", None, None).await?;
+            outcome.settled =
+                settle_turn(pool, owner_id, claimed, "cancelled", None, None, None, None).await?;
         }
         SettleStatus::Interrupted => {
             outcome.settled = settle_turn(
@@ -5532,6 +9661,8 @@ async fn execute_claimed_registered(
                 "failed",
                 Some(INTERRUPTED_TEXT),
                 Some(interruption_text(false, false)),
+                None,
+                None,
             )
             .await?;
         }
@@ -5544,6 +9675,8 @@ async fn execute_claimed_registered(
                 "failed",
                 Some(error_text.as_str()),
                 Some(MODEL_FAILURE_TEXT),
+                None,
+                None,
             )
             .await?;
         }
@@ -5563,6 +9696,8 @@ async fn execute_claimed_registered(
                     "failed",
                     Some(ModelFailureKind::Unknown.as_str()),
                     Some(MODEL_FAILURE_TEXT),
+                    None,
+                    None,
                 )
                 .await?;
             }
@@ -5611,6 +9746,8 @@ async fn execute_claimed_registered(
                         "failed",
                         Some(error_text.as_str()),
                         Some(MODEL_FAILURE_TEXT),
+                        None,
+                        None,
                     )
                     .await?;
                 }
@@ -6410,6 +10547,18 @@ mod tests {
             learned_skills: None,
             computer: None,
             payments: None,
+            pool: None,
+            owner_id: None,
+            tasks: None,
+            integrations: None,
+            discovered_transport: None,
+            mcp_guides: HashMap::new(),
+            documentation: None,
+            feedback: None,
+            memory_learning: None,
+            history_search: None,
+            schedules: None,
+            models: None,
         };
         let ctx = ToolDispatchContext {
             turn_id: Uuid::new_v4(),
@@ -6468,6 +10617,18 @@ mod tests {
             learned_skills: None,
             computer: None,
             payments: None,
+            pool: None,
+            owner_id: None,
+            tasks: None,
+            integrations: None,
+            discovered_transport: None,
+            mcp_guides: HashMap::new(),
+            documentation: None,
+            feedback: None,
+            memory_learning: None,
+            history_search: None,
+            schedules: None,
+            models: None,
         }
     }
 
@@ -6479,6 +10640,72 @@ mod tests {
             fence_token: 1,
             cancel: CancellationToken::new(),
             is_delegate_child: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn slice2_tools_fail_closed_when_unwired() {
+        let registry = bare_registry();
+        let ctx = dispatch_ctx();
+        for (name, arguments) in [
+            ("task", serde_json::json!({ "action": "list", "args": {} })),
+            (
+                "memory",
+                serde_json::json!({ "action": "memory_find", "args": { "query": "tea" } }),
+            ),
+            (
+                "nod",
+                serde_json::json!({ "action": "schedule_list", "args": {} }),
+            ),
+            (
+                "skills",
+                serde_json::json!({ "action": "save", "name": "x", "description": "d", "body": "b" }),
+            ),
+            ("manage_apps", serde_json::json!({ "action": "list" })),
+            (
+                "send_message",
+                serde_json::json!({ "text": "hello", "intent": "update" }),
+            ),
+            (
+                "delegate",
+                serde_json::json!({ "title": "t", "instruction": "i" }),
+            ),
+        ] {
+            let call = tool_call(name, arguments);
+            match registry.dispatch(&call, &ctx).await {
+                ToolDispatch::Failed(text) => {
+                    assert!(
+                        text.contains("did not run")
+                            || text.contains("not sent")
+                            || text.contains("unavailable"),
+                        "{name}: {text}"
+                    )
+                }
+                other => panic!("expected fail-closed for {name}, got {other:?}"),
+            }
+        }
+        // The delegate decorator refuses recursion and an unwired
+        // factory without running anything.
+        let decorator = DelegateToolRegistry::new(Arc::new(bare_registry()));
+        let child_ctx = ToolDispatchContext {
+            is_delegate_child: true,
+            ..dispatch_ctx()
+        };
+        let call = tool_call(
+            "delegate",
+            serde_json::json!({ "title": "t", "instruction": "i" }),
+        );
+        match decorator.dispatch(&call, &child_ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(text.contains("cannot delegate"), "{text}")
+            }
+            other => panic!("expected recursion refusal, got {other:?}"),
+        }
+        match decorator.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(text.contains("unavailable"), "{text}")
+            }
+            other => panic!("expected unwired delegate failure, got {other:?}"),
         }
     }
 
@@ -6538,6 +10765,388 @@ mod tests {
             registry.dispatch(&bad_card, &ctx).await,
             ToolDispatch::Failed(_)
         ));
+    }
+
+    #[test]
+    fn presentation_normalize_and_validate() {
+        // Valid items: status coercion, tag cleanup, insecure
+        // item url pruning, sources defaulting (upstream
+        // `normalizePresentationInput`).
+        let items = serde_json::json!({
+            "version": 1,
+            "type": "items",
+            "title": "Places",
+            "items": [{
+                "title": "Cafe A",
+                "status": "Confirmed paid",
+                "tags": [" Cafe ", "", "Tea"],
+                "url": "http://insecure.example.com/x",
+            }],
+        });
+        let normalized = validate_presentation_input(&items).expect("valid items");
+        assert_eq!(normalized["items"][0]["status"]["tone"], "done");
+        assert_eq!(normalized["items"][0]["status"]["label"], "Confirmed paid");
+        assert_eq!(
+            normalized["items"][0]["tags"],
+            serde_json::json!(["Cafe", "Tea"])
+        );
+        assert!(normalized["items"][0].get("url").is_none());
+        assert_eq!(normalized["sources"], serde_json::json!([]));
+
+        // Valid compare.
+        let compare = serde_json::json!({
+            "version": 1,
+            "type": "compare",
+            "title": "Pick",
+            "columns": ["A", "B"],
+            "rows": [{ "label": "Price", "values": ["1", "2"] }],
+        });
+        assert!(validate_presentation_input(&compare).is_ok());
+
+        // Valid facts: the item duplicating the reference value
+        // is filtered out by normalization.
+        let facts = serde_json::json!({
+            "version": 1,
+            "type": "facts",
+            "title": "Order",
+            "reference": { "label": "Order", "value": "A1" },
+            "items": [
+                { "label": "Total", "value": "EUR 10" },
+                { "label": "Again", "value": "A1" },
+            ],
+        });
+        let normalized = validate_presentation_input(&facts).expect("valid facts");
+        assert_eq!(normalized["items"].as_array().map(Vec::len), Some(1));
+
+        // Oversized sources are clipped to eight by normalization
+        // (upstream slices before the max-8 schema check).
+        let many_sources: Vec<Value> = (0..10)
+            .map(|index| {
+                serde_json::json!({
+                    "label": format!("S{index}"),
+                    "url": format!("https://example.com/{index}"),
+                })
+            })
+            .collect();
+        let oversized = serde_json::json!({
+            "version": 1, "type": "items", "title": "T",
+            "sources": many_sources,
+            "items": [{ "title": "One" }],
+        });
+        let normalized = validate_presentation_input(&oversized).expect("sources clipped");
+        assert_eq!(normalized["sources"].as_array().map(Vec::len), Some(8));
+
+        // Non-HTTPS source entries are dropped by normalization.
+        let bad_source = serde_json::json!({
+            "version": 1, "type": "items", "title": "T",
+            "sources": [{ "label": "Bad", "url": "http://example.com/x" }],
+            "items": [{ "title": "One" }],
+        });
+        let normalized = validate_presentation_input(&bad_source).expect("bad source dropped");
+        assert_eq!(normalized["sources"], serde_json::json!([]));
+
+        // Long titles clip to 120 UTF-16 units with an ellipsis.
+        let long_title = "x".repeat(200);
+        let clipped = serde_json::json!({
+            "version": 1, "type": "items", "title": long_title,
+            "items": [{ "title": "One" }],
+        });
+        let normalized = validate_presentation_input(&clipped).expect("title clipped");
+        let title = normalized["title"].as_str().expect("title");
+        assert_eq!(pres_utf16_len(title), 120);
+        assert!(title.ends_with('…'));
+
+        // Rejections.
+        for invalid in [
+            serde_json::json!({ "version": 1, "type": "quote", "title": "T" }),
+            serde_json::json!({ "version": 1, "type": "items", "title": "T", "items": [] }),
+            serde_json::json!({ "version": 1, "type": "facts", "title": "T" }),
+            serde_json::json!({
+                "version": 1, "type": "items", "title": "  ",
+                "items": [{ "title": "One" }],
+            }),
+            serde_json::json!({
+                "version": 1, "type": "draft", "title": "T",
+                "status": "draft", "to": ["a@example.com"],
+            }),
+            serde_json::json!({ "version": 2, "type": "items", "title": "T", "items": [{ "title": "One" }] }),
+            serde_json::json!("not an object"),
+        ] {
+            assert!(
+                validate_presentation_input(&invalid).is_err(),
+                "expected rejection: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn proposal_validation_mirrors_upstream() {
+        let valid = serde_json::json!({
+            "service": "acme-mail",
+            "name": "Acme Mail",
+            "paths": [{
+                "kind": "http",
+                "endpoint": "https://api.acme.example/v1",
+                "testPath": "/health",
+            }],
+        });
+        let parsed = validate_proposal(&valid).expect("valid http proposal");
+        assert_eq!(parsed.service, "acme-mail");
+        assert_eq!(parsed.paths[0]["auth"], "bearer");
+
+        let oauth_two = serde_json::json!({
+            "service": "acme-mail",
+            "name": "Acme Mail",
+            "paths": [
+                { "kind": "http", "endpoint": "https://a.example.com", "auth": "oauth", "testPath": "/h" },
+                { "kind": "http", "endpoint": "https://b.example.com", "auth": "oauth", "testPath": "/h" },
+            ],
+        });
+        let error = validate_proposal(&oauth_two).expect_err("oauth needs one path");
+        assert!(
+            error.contains("OAuth needs one app access path."),
+            "{error}"
+        );
+
+        let shell = serde_json::json!({
+            "service": "acme-cli",
+            "name": "Acme CLI",
+            "paths": [{
+                "kind": "cli",
+                "command": "bash",
+                "env": ["ACME_TOKEN"],
+                "source": { "npm": "acme-cli" },
+            }],
+        });
+        let error = validate_proposal(&shell).expect_err("shell refused");
+        assert!(error.contains("not a shell or interpreter"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn mcp_namespace_guides_read() {
+        let mut registry = bare_registry();
+        registry.mcp_guides.insert(
+            "mail".to_string(),
+            "Use the mail tools carefully.".to_string(),
+        );
+        registry
+            .mcp_guides
+            .insert("quiet".to_string(), String::new());
+        let ctx = dispatch_ctx();
+
+        let call = tool_call(
+            "skills",
+            serde_json::json!({ "action": "read", "name": "mcp__mail" }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Completed(text) => {
+                assert!(text.contains("mail MCP server guide"), "{text}");
+                assert!(text.contains("Use the mail tools carefully."), "{text}");
+            }
+            other => panic!("expected guide block, got {other:?}"),
+        }
+
+        let call = tool_call(
+            "skills",
+            serde_json::json!({ "action": "read", "name": "mcp__quiet" }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Completed(text) => {
+                assert!(text.contains("This server supplied no guide."), "{text}");
+            }
+            other => panic!("expected default guide, got {other:?}"),
+        }
+
+        let call = tool_call(
+            "skills",
+            serde_json::json!({
+                "action": "read",
+                "name": "mcp__mail",
+                "file": "references/x.md",
+            }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(text.contains("no reference files"), "{text}");
+            }
+            other => panic!("expected no-files failure, got {other:?}"),
+        }
+
+        // Unknown namespaces fall through to learned resolution.
+        let call = tool_call(
+            "skills",
+            serde_json::json!({ "action": "read", "name": "mcp__nope" }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(
+                    text.contains("learned skills service is not wired"),
+                    "{text}"
+                );
+            }
+            other => panic!("expected learned fall-through failure, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn docs_port_search_read_and_guidance() {
+        let ctx = dispatch_ctx();
+        let bare = bare_registry();
+        let call = tool_call(
+            "nod",
+            serde_json::json!({ "action": "docs_search", "args": { "query": "tea" } }),
+        );
+        match bare.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert_eq!(text, "Nod documentation is unavailable in this runtime.");
+            }
+            other => panic!("expected unavailable failure, got {other:?}"),
+        }
+
+        let root = std::env::temp_dir().join(format!("nod-docs-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("fixture dir");
+        std::fs::write(
+            root.join("tea.md"),
+            "---\ntitle: Tea Guide\n---\n# Brewing\n\nBrew green tea gently.\n\n## Serving\n\nServe warm tea.\n",
+        )
+        .expect("fixture tea");
+        std::fs::write(
+            root.join("coffee.md"),
+            "---\ntitle: Coffee Notes\n---\n# Roasting\n\nRoast coffee beans darkly.\n",
+        )
+        .expect("fixture coffee");
+        std::fs::write(
+            root.join("long.md"),
+            format!("---\ntitle: Long Page\n---\n# Long\n\n{}", "x".repeat(9000)),
+        )
+        .expect("fixture long");
+        let documentation = Arc::new(Documentation::load(&root).expect("documentation loads"));
+
+        let hits = documentation.search("green tea");
+        let hits = hits.as_array().expect("search array");
+        assert!(!hits.is_empty());
+        assert!(
+            hits[0]["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("tea")),
+            "phrase-adjacent tea section ranks first: {hits:?}"
+        );
+        assert!(
+            documentation
+                .search("the and of")
+                .as_array()
+                .is_some_and(|hits| hits.is_empty())
+        );
+
+        let window = documentation.read("tea#brewing", 0).expect("read window");
+        assert!(
+            window["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("Brew green tea"))
+        );
+        let first = documentation.read("long#long", 0).expect("long window");
+        assert_eq!(
+            first["content"].as_str().expect("content").chars().count(),
+            8000
+        );
+        assert_eq!(first["nextOffset"], serde_json::json!(8000));
+        let rest = documentation.read("long#long", 8000).expect("rest window");
+        assert!(rest.get("nextOffset").is_none());
+        let missing = documentation.read("nope", 0).expect_err("unknown id");
+        assert!(missing.contains("was not found"), "{missing}");
+
+        let mut registry = bare_registry();
+        registry.documentation = Some(documentation);
+        let call = tool_call(
+            "nod",
+            serde_json::json!({ "action": "docs_search", "args": {} }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => assert_eq!(text, "docs_search needs {query}."),
+            other => panic!("expected guidance failure, got {other:?}"),
+        }
+        let call = tool_call(
+            "nod",
+            serde_json::json!({ "action": "docs_read", "args": { "id": "tea", "offset": -1 } }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert_eq!(
+                    text,
+                    "docs_read offset must be a whole number of at least 0."
+                );
+            }
+            other => panic!("expected offset failure, got {other:?}"),
+        }
+        let call = tool_call(
+            "nod",
+            serde_json::json!({ "action": "docs_read", "args": {} }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => assert_eq!(text, "docs_read needs {id,offset?}."),
+            other => panic!("expected guidance failure, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn prepared_stays_unavailable_and_bug_report_guards() {
+        let registry = bare_registry();
+        let ctx = dispatch_ctx();
+        for action in ["prepared_list", "prepared_update"] {
+            let call = tool_call("nod", serde_json::json!({ "action": action, "args": {} }));
+            match registry.dispatch(&call, &ctx).await {
+                ToolDispatch::Failed(text) => {
+                    assert!(
+                        text.contains("prepared work (proactivity) is not implemented"),
+                        "{text}"
+                    );
+                }
+                other => panic!("expected prepared failure, got {other:?}"),
+            }
+        }
+
+        // Unconfigured feedback reads as upstream's Completed
+        // guidance, never a failure.
+        let call = tool_call(
+            "nod",
+            serde_json::json!({
+                "action": "bug_report_draft",
+                "args": { "summary": "it broke" },
+            }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Completed(text) => {
+                assert_eq!(
+                    text,
+                    "Bug reports cannot be sent from this Nod. \
+                     Describe the problem in your reply instead."
+                );
+            }
+            other => panic!("expected unconfigured guidance, got {other:?}"),
+        }
+
+        // Delegate children are refused for both bug-report
+        // actions before anything else runs.
+        let child_ctx = ToolDispatchContext {
+            is_delegate_child: true,
+            ..dispatch_ctx()
+        };
+        for action in ["bug_report_draft", "bug_report_send"] {
+            let call = tool_call(
+                "nod",
+                serde_json::json!({
+                    "action": action,
+                    "args": { "summary": "it broke" },
+                }),
+            );
+            match registry.dispatch(&call, &child_ctx).await {
+                ToolDispatch::Failed(text) => {
+                    assert!(text.contains("only for work the owner follows"), "{text}");
+                }
+                other => panic!("expected child refusal, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

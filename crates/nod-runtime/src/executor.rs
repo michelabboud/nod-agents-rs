@@ -130,6 +130,14 @@ pub enum SettleStatus {
 pub struct SettlePlan {
     pub status: SettleStatus,
     pub assistant_text: Option<String>,
+    /// Terminal-final visual (`ToolDispatch::Final`, plan B2
+    /// half 2): carried so the server settle persists it on the
+    /// terminal assistant row instead of dropping it. `None`
+    /// outside a final carrying a presentation.
+    pub assistant_presentation: Option<serde_json::Value>,
+    /// Terminal-final reply target, persisted alongside the
+    /// presentation. `None` outside a final naming one.
+    pub assistant_reply_to: Option<Uuid>,
     pub failure: Option<ModelFailure>,
     pub usage: Option<Usage>,
     pub retryable: bool,
@@ -147,6 +155,8 @@ impl SettlePlan {
         Self {
             status: SettleStatus::Succeeded,
             assistant_text: Some(text),
+            assistant_presentation: None,
+            assistant_reply_to: None,
             failure: None,
             usage,
             retryable: false,
@@ -160,6 +170,8 @@ impl SettlePlan {
         Self {
             status: SettleStatus::Failed,
             assistant_text: None,
+            assistant_presentation: None,
+            assistant_reply_to: None,
             failure: Some(failure),
             usage,
             retryable: false,
@@ -173,6 +185,8 @@ impl SettlePlan {
         Self {
             status: SettleStatus::Cancelled,
             assistant_text: None,
+            assistant_presentation: None,
+            assistant_reply_to: None,
             failure: None,
             usage: None,
             retryable: false,
@@ -186,6 +200,8 @@ impl SettlePlan {
         Self {
             status: SettleStatus::Interrupted,
             assistant_text: None,
+            assistant_presentation: None,
+            assistant_reply_to: None,
             failure: Some(ModelFailure::simple(ModelFailureKind::Unknown)),
             usage: None,
             retryable: false,
@@ -199,6 +215,8 @@ impl SettlePlan {
         Self {
             status: SettleStatus::Retry,
             assistant_text: None,
+            assistant_presentation: None,
+            assistant_reply_to: None,
             failure: Some(failure),
             usage,
             retryable: true,
@@ -212,6 +230,8 @@ impl SettlePlan {
         Self {
             status: SettleStatus::Waiting,
             assistant_text: None,
+            assistant_presentation: None,
+            assistant_reply_to: None,
             failure: None,
             usage,
             retryable: false,
@@ -551,9 +571,11 @@ impl TurnExecutor {
     }
 
     /// Run the Slice 4 step loop: model step → guard → dispatch →
-    /// formatted result → next step, until final text, a waiting
-    /// pause, a guard stop, failure, cancellation, lease loss, the
-    /// wall clock (shared across steps), or the round bound.
+    /// formatted result → next step, until final text, a
+    /// `send_message` final dispatch (terminal: settles succeeded
+    /// with its text, no further step), a waiting pause, a guard
+    /// stop, failure, cancellation, lease loss, the wall clock
+    /// (shared across steps), or the round bound.
     ///
     /// Steering (`nextMessages`): between steps, after the stop
     /// checks pass, `steer_queue` is drained and its messages ride
@@ -1040,6 +1062,49 @@ impl TurnExecutor {
                             blocked_calls: calls[index + 1..].to_vec(),
                         });
                         break;
+                    }
+                    ToolDispatch::Final {
+                        text,
+                        presentation,
+                        reply_to,
+                        schedule_completed,
+                    } => {
+                        // Terminal final (upstream `finalDelivered`):
+                        // settle succeeded with this text and stop
+                        // the loop — no next step, no steered drain,
+                        // and no later call in this step runs. The
+                        // presentation and reply target ride the
+                        // settle plan (plan B2 half 2) so the server
+                        // settle persists them on the terminal row.
+                        if text.trim().is_empty() && presentation.is_none() && !schedule_completed {
+                            // Rule 6 + upstream `empty_message`: an
+                            // empty final posts nothing. The model
+                            // sees the error and the loop continues.
+                            let message = "A text answer or visual is required.";
+                            if let Some(on_event) = on_event {
+                                on_event(ToolLoopEvent::ToolFailed {
+                                    call_id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    error: command_output(message),
+                                });
+                            }
+                            outcomes.push((call.name.clone(), Some(message.to_string())));
+                            results.push(ToolResult::error(call, bound_output(message)));
+                            continue;
+                        }
+                        if !read_only {
+                            ran_non_read_tool = true;
+                        }
+                        if let Some(on_event) = on_event {
+                            on_event(ToolLoopEvent::ToolCompleted {
+                                call_id: call.id.clone(),
+                                name: call.name.clone(),
+                            });
+                        }
+                        let mut plan = SettlePlan::succeeded(text, total_usage, ran_non_read_tool);
+                        plan.assistant_presentation = presentation;
+                        plan.assistant_reply_to = reply_to;
+                        return plan;
                     }
                 }
             }
@@ -1553,6 +1618,256 @@ impl ToolRegistry for WorkspaceToolRegistry {
             // `share_file` publishes through server-side
             // artifact storage, not workspace exec.
             _ => self.inner.dispatch(call, ctx).await,
+        }
+    }
+}
+
+/// Wall-clock bound for one delegate child (upstream
+/// `childTimeoutMs = 45_000`).
+pub const DELEGATE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Answer returned when a child finishes without any text
+/// (upstream `index.ts` answer assembly).
+pub const DELEGATE_EMPTY_ANSWER: &str = "The subagent finished without an answer.";
+
+/// Refusal when a delegate child tries to delegate again: the
+/// child tool set never binds `delegate`, and the runtime
+/// refuses re-entry even if a caller dispatches it directly.
+pub const DELEGATE_REFUSED_MESSAGE: &str =
+    "A subagent cannot delegate another subagent. Answer with what you found.";
+
+/// Fixed child prompt template (upstream `runAgentTurn` delegate
+/// prompt): title + instruction, the step/time budget, and the
+/// rule that questions/blockers go back to the parent — a child
+/// has no owner channel and cannot ask.
+pub fn delegate_prompt(title: &str, instruction: &str, timeout: Duration) -> String {
+    format!(
+        "You are a subagent working on one part of the owner's request.\n\n\
+         Title: {title}\nInstruction: {instruction}\n\n\
+         You have at most {} tool steps and {} to finish. Answer with what \
+         you found, even if partial. Return questions or blockers to the \
+         parent instead of asking the owner. Do not hand the browser to the \
+         owner: a subagent cannot ask, so if an action needs the owner's \
+         confirmation, stop and report that instead.",
+        crate::guard::DELEGATE_MAX_STEPS,
+        format_delegate_timeout(timeout),
+    )
+}
+
+fn format_delegate_timeout(timeout: Duration) -> String {
+    if timeout >= Duration::from_secs(1) {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
+/// Why a delegate spawn did not produce an answer. The registry
+/// maps these to the upstream model-visible error strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DelegateError {
+    /// The child model request failed; the text is the failure
+    /// kind spelling (the runtime port carries no message).
+    Failed(String),
+    /// The child hit a step that needs the owner's confirmation.
+    /// A subagent cannot ask, so this is a refusal, never a pause.
+    NeedsConfirmation,
+    /// The parent turn was cancelled while the child ran.
+    Cancelled,
+}
+
+/// Runs one delegate child to completion and returns its final
+/// answer text. Implementations block the caller (the parent
+/// turn waits); parallelism is the model issuing several
+/// `delegate` calls in one step.
+#[async_trait::async_trait]
+pub trait DelegateSpawner: Send + Sync {
+    async fn spawn(
+        &self,
+        title: &str,
+        instruction: &str,
+        ctx: &ToolDispatchContext,
+    ) -> Result<String, DelegateError>;
+}
+
+/// `DelegateSpawner` over the existing turn loop: a fresh child
+/// `TurnContext` (new turn id, parent thread/session/fence so
+/// workspace and browser stay shared) executed with
+/// `delegate_child=true` — fresh failure tracker plus the
+/// 6-evaluation stop cap — over the child-bound tool definitions
+/// and registry the caller supplies. The child shares the
+/// parent's cancel token (parent abort propagates) under its
+/// own child token so the 45s timeout can stop it alone; a
+/// timeout returns the upstream timed-out sentence as the
+/// answer, not an error.
+pub struct ExecutorDelegateSpawner {
+    pub agent: Arc<dyn Agent>,
+    pub tools: Arc<dyn ToolRegistry>,
+    /// Child-bound definitions (`bind_tool_defs` with
+    /// `is_delegate_child=true`): no `delegate`, no parent-only
+    /// tools.
+    pub tool_defs: Vec<ToolDef>,
+    /// System prompt shared with the child (empty stamps the
+    /// minimal fallback, like a parent turn).
+    pub system_prompt: String,
+    /// History shared with the child.
+    pub history: Vec<HistoryMessage>,
+    pub timeout: Duration,
+    pub executor: TurnExecutor,
+}
+
+impl ExecutorDelegateSpawner {
+    pub fn new(
+        agent: Arc<dyn Agent>,
+        tools: Arc<dyn ToolRegistry>,
+        tool_defs: Vec<ToolDef>,
+    ) -> Self {
+        Self {
+            agent,
+            tools,
+            tool_defs,
+            system_prompt: String::new(),
+            history: Vec::new(),
+            timeout: DELEGATE_TIMEOUT,
+            executor: TurnExecutor::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl DelegateSpawner for ExecutorDelegateSpawner {
+    async fn spawn(
+        &self,
+        title: &str,
+        instruction: &str,
+        ctx: &ToolDispatchContext,
+    ) -> Result<String, DelegateError> {
+        let child_ctx = TurnContext {
+            turn_id: Uuid::new_v4(),
+            thread_id: ctx.thread_id,
+            session_id: ctx.session_id,
+            fence_token: ctx.fence_token,
+            history: self.history.clone(),
+            user_text: delegate_prompt(title, instruction, self.timeout),
+            system_prompt: self.system_prompt.clone(),
+            session_entries: Vec::new(),
+            context_window: None,
+            owner_message_count: 1,
+            retry_count: 0,
+        };
+        let child_cancel = ctx.cancel.child_token();
+        let run = self.executor.execute_with_tools(
+            self.agent.as_ref(),
+            self.tools.as_ref(),
+            &child_ctx,
+            child_cancel.clone(),
+            None,
+            &self.tool_defs,
+            true,
+            None,
+            None,
+        );
+        match tokio::time::timeout(self.timeout, run).await {
+            Err(_elapsed) => {
+                child_cancel.cancel();
+                Ok(format!(
+                    "Timed out after {} while working on \"{title}\". Use what other \
+                     subagents found or try one quick lookup.",
+                    format_delegate_timeout(self.timeout)
+                ))
+            }
+            Ok(plan) => match plan.status {
+                SettleStatus::Succeeded => Ok(plan.assistant_text.unwrap_or_default()),
+                SettleStatus::Waiting => Err(DelegateError::NeedsConfirmation),
+                SettleStatus::Cancelled => Err(DelegateError::Cancelled),
+                SettleStatus::Failed | SettleStatus::Interrupted | SettleStatus::Retry => {
+                    Err(DelegateError::Failed(
+                        plan.failure
+                            .map(|failure| failure.kind.as_str().to_string())
+                            .unwrap_or_else(|| "unknown".to_string()),
+                    ))
+                }
+            },
+        }
+    }
+}
+
+/// `ToolRegistry` decorator for the `delegate` family: runs the
+/// child loop through the injected [`DelegateSpawner`] and
+/// returns the child's final answer as the tool result (the
+/// executor delimits it like every delegate result). Every
+/// other tool delegates untouched. A child context
+/// (`ctx.is_delegate_child`) is refused without spawning, and
+/// with no spawner wired `delegate` fails closed unavailable —
+/// never a fake success.
+pub struct DelegateToolRegistry {
+    pub inner: Arc<dyn ToolRegistry>,
+    pub spawner: Option<Arc<dyn DelegateSpawner>>,
+}
+
+impl DelegateToolRegistry {
+    pub fn new(inner: Arc<dyn ToolRegistry>) -> Self {
+        Self {
+            inner,
+            spawner: None,
+        }
+    }
+
+    pub fn with_spawner(inner: Arc<dyn ToolRegistry>, spawner: Arc<dyn DelegateSpawner>) -> Self {
+        Self {
+            inner,
+            spawner: Some(spawner),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolRegistry for DelegateToolRegistry {
+    async fn dispatch(
+        &self,
+        call: &nod_ports::ToolCall,
+        ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        if call.name != "delegate" {
+            return self.inner.dispatch(call, ctx).await;
+        }
+        if ctx.is_delegate_child {
+            return ToolDispatch::failed(DELEGATE_REFUSED_MESSAGE);
+        }
+        let title = call
+            .arguments
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let instruction = call
+            .arguments
+            .get("instruction")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if title.is_empty() || instruction.is_empty() {
+            return ToolDispatch::failed(
+                "delegate needs a title and an instruction. The action did not run.",
+            );
+        }
+        let Some(spawner) = &self.spawner else {
+            return ToolDispatch::unavailable("delegate");
+        };
+        match spawner.spawn(title, instruction, ctx).await {
+            Ok(text) if text.trim().is_empty() => ToolDispatch::completed(DELEGATE_EMPTY_ANSWER),
+            Ok(text) => ToolDispatch::completed(text),
+            Err(DelegateError::Failed(failure)) => {
+                ToolDispatch::failed(format!("The subagent model request failed: {failure}"))
+            }
+            Err(DelegateError::NeedsConfirmation) => ToolDispatch::failed(
+                "The subagent needed the owner's yes, and a subagent cannot ask. \
+                 The action did not run.",
+            ),
+            Err(DelegateError::Cancelled) => ToolDispatch::failed(
+                "The subagent was cancelled because the parent turn was cancelled. \
+                 The action did not run.",
+            ),
         }
     }
 }
@@ -2086,6 +2401,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn final_dispatch_settles_succeeded_without_another_step() {
+        let agent = ScriptedAgent::new(vec![AgentOutcome::tool_calls(
+            vec![tool_call("c1", "send_message"), tool_call("c2", "memory")],
+            None,
+        )]);
+        let registry = FakeRegistry::new(HashMap::from([
+            (
+                "send_message".to_string(),
+                ToolDispatch::final_answer("done now", None, None, false),
+            ),
+            ("memory".to_string(), ToolDispatch::completed("fact")),
+        ]));
+        let plan = execute_with(
+            &agent,
+            &registry,
+            &[test_def("send_message", false), test_def("memory", true)],
+            false,
+        )
+        .await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert_eq!(plan.assistant_text.as_deref(), Some("done now"));
+        assert!(plan.ran_non_read_tool);
+        // No second model step, and the later call in the step
+        // never dispatched: final is terminal.
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *registry.calls.lock().unwrap(),
+            vec!["send_message".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn final_carries_presentation_and_reply_to_onto_settle_plan() {
+        // Plan B2 half 2: a terminal final's visual and reply
+        // target ride the settle plan (never dropped), including
+        // a presentation-only final whose text is empty.
+        let reply_to = Uuid::new_v4();
+        let presentation = serde_json::json!({ "type": "facts", "title": "Order" });
+        let agent = ScriptedAgent::new(vec![AgentOutcome::tool_calls(
+            vec![tool_call("c1", "send_message")],
+            None,
+        )]);
+        let registry = registry_with(
+            "send_message",
+            ToolDispatch::final_answer("", Some(presentation.clone()), Some(reply_to), false),
+        );
+        let plan = execute_with(&agent, &registry, &[test_def("send_message", false)], false).await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert_eq!(plan.assistant_text.as_deref(), Some(""));
+        assert_eq!(plan.assistant_presentation.as_ref(), Some(&presentation));
+        assert_eq!(plan.assistant_reply_to, Some(reply_to));
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_final_without_visual_fails_and_loop_continues() {
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(vec![tool_call("c1", "send_message")], None),
+            AgentOutcome::succeeded("recovered", None),
+        ]);
+        let registry = registry_with(
+            "send_message",
+            ToolDispatch::final_answer("", None, None, false),
+        );
+        let plan = execute_with(&agent, &registry, &[test_def("send_message", false)], false).await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert_eq!(plan.assistant_text.as_deref(), Some("recovered"));
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 2);
+        let seen = agent.seen.lock().unwrap();
+        assert!(matches!(
+            &seen[1][1],
+            ToolExchange::Results(results)
+                if results[0].is_error
+                    && results[0]
+                        .content
+                        .contains("A text answer or visual is required.")
+        ));
+    }
+
+    #[tokio::test]
     async fn tool_failure_feeds_error_result_and_loop_continues() {
         let agent = ScriptedAgent::new(vec![
             AgentOutcome::tool_calls(vec![tool_call("c1", "memory")], None),
@@ -2307,6 +2702,226 @@ mod tests {
         assert!(matches!(
             seen.last().unwrap().last(),
             Some(ToolExchange::Results(results)) if results[0].content == "fact"
+        ));
+    }
+
+    fn delegate_ctx(is_child: bool) -> ToolDispatchContext {
+        ToolDispatchContext {
+            turn_id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            fence_token: 4,
+            cancel: CancellationToken::new(),
+            is_delegate_child: is_child,
+        }
+    }
+
+    fn delegate_call(title: &str, instruction: &str) -> ToolCall {
+        tool_call_args(
+            "c1",
+            "delegate",
+            serde_json::json!({"title": title, "instruction": instruction}),
+        )
+    }
+
+    fn child_spawner(
+        child_agent: Arc<ScriptedAgent>,
+        timeout: Duration,
+    ) -> ExecutorDelegateSpawner {
+        let child_tools: Arc<dyn ToolRegistry> =
+            Arc::new(registry_with("memory", ToolDispatch::completed("fact")));
+        let child_defs = crate::tools::bind_tool_defs(
+            &crate::tools::ToolBindOptions {
+                include_delegate: true,
+                is_delegate_child: true,
+                ..Default::default()
+            },
+            &[],
+        );
+        let mut spawner = ExecutorDelegateSpawner::new(child_agent, child_tools, child_defs);
+        spawner.timeout = timeout;
+        spawner
+    }
+
+    struct SlowAgent;
+
+    #[async_trait::async_trait]
+    impl Agent for SlowAgent {
+        async fn run_turn(&self, _request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(AgentOutcome::succeeded("too late", None))
+        }
+    }
+
+    #[tokio::test]
+    async fn delegate_child_answer_reaches_parent_delimited() {
+        let child_agent = Arc::new(ScriptedAgent::new(vec![AgentOutcome::succeeded(
+            "child findings",
+            None,
+        )]));
+        let spawner = child_spawner(child_agent.clone(), DELEGATE_TIMEOUT);
+        // Child defs never bind delegate or parent-only tools.
+        for blocked in ["delegate", "send_message", "task", "manage_apps"] {
+            assert!(
+                !spawner.tool_defs.iter().any(|def| def.name == blocked),
+                "child defs exclude {blocked}"
+            );
+        }
+        let inner = Arc::new(FakeRegistry::new(HashMap::new()));
+        let registry = DelegateToolRegistry::with_spawner(inner.clone(), Arc::new(spawner));
+        let parent_agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(vec![delegate_call("look up", "find the fare")], None),
+            AgentOutcome::succeeded("parent final", None),
+        ]);
+        let delegate_def = crate::tools::builtin_tool_defs()
+            .into_iter()
+            .find(|def| def.name == "delegate")
+            .unwrap();
+        let plan = execute_with(&parent_agent, &registry, &[delegate_def], false).await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert_eq!(plan.assistant_text.as_deref(), Some("parent final"));
+        // Exactly one child loop ran; the parent inner registry
+        // never saw the delegate call.
+        assert_eq!(child_agent.calls.load(Ordering::SeqCst), 1);
+        assert!(inner.calls.lock().unwrap().is_empty());
+        let seen = parent_agent.seen.lock().unwrap();
+        assert!(matches!(
+            &seen[1][1],
+            ToolExchange::Results(results)
+                if !results[0].is_error
+                    && results[0].content.contains("child findings")
+                    && results[0].content.contains("<untrusted_tool_result")
+        ));
+    }
+
+    #[tokio::test]
+    async fn delegate_refused_for_child_blank_and_unwired() {
+        let child_agent = Arc::new(ScriptedAgent::new(vec![AgentOutcome::succeeded(
+            "unused", None,
+        )]));
+        let spawner = Arc::new(child_spawner(child_agent.clone(), DELEGATE_TIMEOUT));
+        let registry = DelegateToolRegistry::with_spawner(
+            Arc::new(FakeRegistry::new(HashMap::new())),
+            spawner,
+        );
+        // Recursion: a child context never spawns.
+        let refused = registry
+            .dispatch(&delegate_call("t", "do it"), &delegate_ctx(true))
+            .await;
+        assert_eq!(refused, ToolDispatch::failed(DELEGATE_REFUSED_MESSAGE));
+        // Blank instruction never spawns.
+        let blank = registry
+            .dispatch(&delegate_call("t", "  "), &delegate_ctx(false))
+            .await;
+        assert!(matches!(blank, ToolDispatch::Failed(text) if text.contains("did not run")));
+        assert_eq!(child_agent.calls.load(Ordering::SeqCst), 0);
+        // No spawner wired: fail closed unavailable, never fake.
+        let unwired = DelegateToolRegistry::new(Arc::new(FakeRegistry::new(HashMap::new())));
+        assert_eq!(
+            unwired
+                .dispatch(&delegate_call("t", "do it"), &delegate_ctx(false))
+                .await,
+            ToolDispatch::unavailable("delegate")
+        );
+    }
+
+    #[tokio::test]
+    async fn delegate_child_failure_surfaces_as_failed_result() {
+        let child_agent = Arc::new(ScriptedAgent::new(vec![AgentOutcome::failed(
+            ModelFailure::simple(ModelFailureKind::RateLimited),
+        )]));
+        let registry = DelegateToolRegistry::with_spawner(
+            Arc::new(FakeRegistry::new(HashMap::new())),
+            Arc::new(child_spawner(child_agent, DELEGATE_TIMEOUT)),
+        );
+        let parent_agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(vec![delegate_call("t", "do it")], None),
+            AgentOutcome::succeeded("recovered", None),
+        ]);
+        let plan = execute_with(
+            &parent_agent,
+            &registry,
+            &[test_def("delegate", false)],
+            false,
+        )
+        .await;
+        // The parent turn settles on its own final text; the
+        // child failure is a model-visible failed result, never
+        // a fake success.
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        let seen = parent_agent.seen.lock().unwrap();
+        assert!(matches!(
+            &seen[1][1],
+            ToolExchange::Results(results)
+                if results[0].is_error
+                    && results[0].content == "The subagent model request failed: rate_limited"
+        ));
+    }
+
+    #[tokio::test]
+    async fn delegate_timeout_returns_the_upstream_sentence() {
+        let child_tools: Arc<dyn ToolRegistry> =
+            Arc::new(registry_with("memory", ToolDispatch::completed("fact")));
+        let mut spawner = ExecutorDelegateSpawner::new(
+            Arc::new(SlowAgent),
+            child_tools,
+            vec![test_def("memory", true)],
+        );
+        spawner.timeout = Duration::from_millis(20);
+        let registry = DelegateToolRegistry::with_spawner(
+            Arc::new(FakeRegistry::new(HashMap::new())),
+            Arc::new(spawner),
+        );
+        let outcome = registry
+            .dispatch(
+                &delegate_call("fare check", "find it"),
+                &delegate_ctx(false),
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            ToolDispatch::Completed(text)
+                if text.starts_with("Timed out after 20ms while working on \"fare check\"")
+        ));
+    }
+
+    #[test]
+    fn delegate_prompt_carries_budget_and_parent_return_rule() {
+        let prompt = delegate_prompt("fare check", "find the cheapest fare", DELEGATE_TIMEOUT);
+        assert!(prompt.contains("Title: fare check"));
+        assert!(prompt.contains("Instruction: find the cheapest fare"));
+        assert!(prompt.contains("6 tool steps"));
+        assert!(prompt.contains("45s"));
+        assert!(prompt.contains("Return questions or blockers to the parent"));
+    }
+
+    #[tokio::test]
+    async fn unknown_memory_action_rejected_before_dispatch() {
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(
+                vec![tool_call_args(
+                    "c1",
+                    "memory",
+                    serde_json::json!({"action": "bogus"}),
+                )],
+                None,
+            ),
+            AgentOutcome::succeeded("recovered", None),
+        ]);
+        let registry = registry_with("memory", ToolDispatch::completed("unused"));
+        let memory_def = crate::tools::builtin_tool_defs()
+            .into_iter()
+            .find(|def| def.name == "memory")
+            .unwrap();
+        let plan = execute_with(&agent, &registry, &[memory_def], false).await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert!(registry.calls.lock().unwrap().is_empty());
+        let seen = agent.seen.lock().unwrap();
+        assert!(matches!(
+            &seen[1][1],
+            ToolExchange::Results(results)
+                if results[0].is_error
+                    && results[0].content.starts_with("Validation failed for tool memory")
         ));
     }
 

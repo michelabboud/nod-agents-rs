@@ -57,6 +57,22 @@ pub enum ToolDispatch {
         message: Option<String>,
         browser_handoff: bool,
     },
+    /// `send_message` with `intent: "final"` (upstream
+    /// `finalDelivered`, `runtime/index.ts:814-820`): `text` is
+    /// the turn's final answer. The executor stops the loop and
+    /// settles `Succeeded` with `text` — it never re-prompts the
+    /// model to repeat it as a plain final message.
+    /// `presentation`, `reply_to`, and `schedule_completed` ride
+    /// on the outcome for the composing layer; the executor
+    /// carries the presentation and reply target on its settle
+    /// plan so the server settle persists them on the terminal
+    /// assistant row (plan B2 half 2).
+    Final {
+        text: String,
+        presentation: Option<Value>,
+        reply_to: Option<Uuid>,
+        schedule_completed: bool,
+    },
     /// Tool failed or has no wired substrate. The text is
     /// model-visible and the loop continues to the next step.
     Failed(String),
@@ -65,6 +81,22 @@ pub enum ToolDispatch {
 impl ToolDispatch {
     pub fn completed(text: impl Into<String>) -> Self {
         Self::Completed(text.into())
+    }
+
+    /// Terminal `send_message` final: `text` settles the turn
+    /// (see [`ToolDispatch::Final`]).
+    pub fn final_answer(
+        text: impl Into<String>,
+        presentation: Option<Value>,
+        reply_to: Option<Uuid>,
+        schedule_completed: bool,
+    ) -> Self {
+        Self::Final {
+            text: text.into(),
+            presentation,
+            reply_to,
+            schedule_completed,
+        }
     }
 
     pub fn failed(text: impl Into<String>) -> Self {
@@ -155,6 +187,21 @@ pub const PROACTIVITY_MEMORY_ACTIONS: &[&str] = &[
     "notification_preferences_get",
 ];
 
+/// Every `memory` action (upstream `memoryActions`).
+pub const MEMORY_ACTIONS: &[&str] = &[
+    "memory_find",
+    "memory_read",
+    "memory_learn",
+    "memory_control",
+    "memory_forget",
+    "history_search",
+    "notification_preferences_get",
+    "notification_preferences_update",
+];
+
+/// Every `task` action (upstream discriminated union on `action`).
+pub const TASK_ACTIONS: &[&str] = &["list", "reply", "stop", "start", "update", "finish"];
+
 /// Conditions for binding the catalog, mirroring upstream
 /// `nodTools` + runtime `bind` inclusion rules.
 #[derive(Debug, Clone, Copy, Default)]
@@ -184,6 +231,49 @@ fn action_args_schema() -> Value {
         },
         "required": ["action"]
     })
+}
+
+fn action_enum_schema(actions: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": { "type": "string", "enum": actions },
+            "args": { "type": "object" }
+        },
+        "required": ["action"]
+    })
+}
+
+/// Flatten a `{action, args}` union call into the flat action
+/// object the server services consume (`{action, ...args}`):
+/// upstream keeps this shape in the model schema and merges it
+/// server-side before zod validation. Absent `args` yields just
+/// `{action}`; non-object `args` (or a non-object call, or a
+/// missing/non-string `action`) is a model-visible error string,
+/// never a panic and never a guessed merge.
+pub fn flatten_action_args(arguments: &Value) -> Result<Value, String> {
+    let Some(call) = arguments.as_object() else {
+        return Err("Invalid tool arguments: expected an object with an action.".to_string());
+    };
+    let Some(action) = call.get("action").and_then(Value::as_str) else {
+        return Err("Invalid tool arguments: 'action' must be a string.".to_string());
+    };
+    let mut flat = serde_json::Map::new();
+    flat.insert("action".to_string(), Value::String(action.to_string()));
+    match call.get("args") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(args)) => {
+            for (key, value) in args {
+                if key != "action" {
+                    flat.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        Some(_) => {
+            return Err("Invalid tool arguments: 'args' must be an object.".to_string());
+        }
+    }
+    Ok(Value::Object(flat))
 }
 
 fn def(name: &str, description: &str, parameters: Value, eager: bool, read_only: bool) -> ToolDef {
@@ -338,7 +428,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         def(
             "memory",
             "Owner memory, chat history, notification preferences and standing rules. Actions: memory_find/memory_read/memory_learn/memory_control/memory_forget/history_search/notification_preferences_get/notification_preferences_update. Do not guess missing facts.",
-            action_args_schema(),
+            action_enum_schema(MEMORY_ACTIONS),
             true,
             false,
         ),
@@ -352,7 +442,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         def(
             "task",
             "Start or control saved work so chat stays fast and free. Actions: start/update/finish/list/reply/stop. A task brief grants no permission.",
-            action_args_schema(),
+            action_enum_schema(TASK_ACTIONS),
             true,
             false,
         ),
@@ -1269,6 +1359,23 @@ mod tests {
         assert!(ToolDispatch::AppConfirmation.is_waiting());
     }
 
+    #[test]
+    fn final_answer_is_terminal_not_waiting() {
+        let reply_to = Uuid::new_v4();
+        let outcome =
+            ToolDispatch::final_answer("done", Some(json!({"items": []})), Some(reply_to), true);
+        assert!(!outcome.is_waiting());
+        assert_eq!(
+            outcome,
+            ToolDispatch::Final {
+                text: "done".to_string(),
+                presentation: Some(json!({"items": []})),
+                reply_to: Some(reply_to),
+                schedule_completed: true,
+            }
+        );
+    }
+
     fn def_named<'a>(defs: &'a [ToolDef], name: &str) -> &'a ToolDef {
         defs.iter()
             .find(|tool| tool.name == name)
@@ -1453,6 +1560,75 @@ mod tests {
             "required": ["count"]
         });
         assert!(validate_tool_arguments(&def, &json!({"count": 2, "surprise": true})).is_ok());
+    }
+
+    #[test]
+    fn memory_and_task_defs_carry_the_upstream_action_enums() {
+        let defs = builtin_tool_defs();
+        let memory_enum = def_named(&defs, "memory").parameters["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(memory_enum, MEMORY_ACTIONS.to_vec());
+        let task_enum = def_named(&defs, "task").parameters["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(task_enum, TASK_ACTIONS.to_vec());
+        // Minimal upstream calls still validate; unknown actions do not.
+        assert!(
+            validate_tool_arguments(
+                def_named(&defs, "memory"),
+                &json!({"action": "memory_read", "args": {"path": "about"}})
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_tool_arguments(
+                def_named(&defs, "task"),
+                &json!({"action": "start", "args": {"title": "t", "doneWhen": "d"}})
+            )
+            .is_ok()
+        );
+        for (tool, bad) in [("memory", "bogus"), ("task", "pause")] {
+            let message = validation_message(def_named(&defs, tool), &json!({"action": bad}));
+            assert!(message.contains("must be one of:"), "{tool}: {message}");
+            assert!(crate::guard::is_invalid_tool_call_error(&message));
+        }
+    }
+
+    #[test]
+    fn flatten_action_args_merges_and_rejects_non_objects() {
+        assert_eq!(
+            flatten_action_args(&json!({"action": "list"})).unwrap(),
+            json!({"action": "list"})
+        );
+        assert_eq!(
+            flatten_action_args(&json!({"action": "memory_read", "args": {"path": "about"}}))
+                .unwrap(),
+            json!({"action": "memory_read", "path": "about"})
+        );
+        // An `action` inside args never overrides the outer action.
+        assert_eq!(
+            flatten_action_args(
+                &json!({"action": "start", "args": {"action": "list", "title": "t"}})
+            )
+            .unwrap(),
+            json!({"action": "start", "title": "t"})
+        );
+        for bad in [
+            json!({"action": "list", "args": "nope"}),
+            json!({"action": "list", "args": [1]}),
+            json!({"args": {}}),
+            json!({"action": 3}),
+            json!(["list"]),
+        ] {
+            assert!(flatten_action_args(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

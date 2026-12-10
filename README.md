@@ -234,6 +234,33 @@ the shell (hard fail in desktop mode, warn-and-serve-API otherwise).
 No desktop shell code ships here — the Electron-first vs Tauri
 decision is recorded in `docs/desktop-decision.md` and remains
 pending owner decision before any desktop slice starts.
+Phase 5 slice 2 (checkpoint/1.31.0) completes the runtime-owned
+tool families in production composition: `delegate` (spawner over
+the composed registry), `task`, `manage_apps`
+(list/discover/connect/propose), `memory_learn`, `history_search`,
+`models_get`, `schedule_list`/`schedule_record_observation`,
+`skills` (embedded builtin guides, learned read/save/patch, MCP
+namespace guides), and the personal `NOD_*` writes through
+`PersonalApprovalExecutor`. `send_message` finals now settle
+terminally through `ToolDispatch::Final` (text, presentation, and
+reply target persist on the single settle row), and
+update/handoff presentations are normalized, schema-validated,
+and persisted. `nod` `docs_search`/`docs_read` run over an
+operator-configured corpus (`NOD_DOCS_ROOT`; no corpus is
+vendored, so both fail closed unavailable until configured),
+`channels_get` reads stored channel settings pool-direct, and
+`bug_report_draft` inserts the draft and its card when feedback
+is configured (delegate children are refused for both bug-report
+actions). Recorded seams carried forward:
+`prepared_list`/`prepared_update` stay fail-closed until the
+proactivity subsystem is ported (pinned by test); fidelity
+residues remain in `task` prior-ack dedupe/burst source,
+`manage_apps discover` totals, the `memory_learn` origin proxy,
+`models_get` and skills-list response shapes, thin personal
+approval snapshots (no optimistic-concurrency revision checks),
+and managed-environment channels without a settings row. The
+Phase 4 seams recorded above for the families listed here are
+superseded.
 [EVAL LINE — integrator fills from the recorded report before applying:
 manual live-model eval subset run on <date>, scenarios <list/link>,
 result <pass/fail per scenario>, recorded at <link>; trust corpus

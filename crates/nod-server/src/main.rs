@@ -123,9 +123,9 @@ async fn build_workspace_engine(
 /// routing executor's `apps` handler, the Slice 8 browser
 /// replay handler when an engine is configured, the
 /// Slice 9 vault-allow handler (pure validation, always
-/// wired) and workspace-command replay handler when a
-/// workspace is configured (other `NOD_*` management
-/// families keep failing closed `NotRun`), the
+/// wired), the personal-management executor (workspace
+/// replay inside it when an engine is configured; other
+/// `NOD_*` writes dispatch to their services), the
 /// deterministic presenter, and the trust-backed answer
 /// interpreter + repeat classifier over the configured
 /// review model.
@@ -157,8 +157,7 @@ fn build_approvals(
     owner_id: String,
     integrations: std::sync::Arc<nod_server::integrations::Integrations>,
     browser_engine: Option<std::sync::Arc<dyn nod_ports::Computer>>,
-    workspace_engine: Option<std::sync::Arc<dyn nod_ports::Workspace>>,
-    workspace_root: std::path::PathBuf,
+    personal: std::sync::Arc<PersonalApprovalExecutor>,
 ) -> nod_server::approvals::Approvals {
     let trust = build_trust(state, pool.clone(), owner_id.clone());
     let mut service = nod_server::approvals::Approvals::new(pool, owner_id);
@@ -178,17 +177,13 @@ fn build_approvals(
             vault: Some(std::sync::Arc::new(
                 nod_server::approvals::VaultApprovalExecutor,
             )),
-            // Slice 9 Part B: confirmed `NOD_workspace_command`
-            // replays land in the `personal` slot; every other
-            // `NOD_*` management action still fails closed
-            // `NotRun` inside the handler until the personal
-            // service slice wires `manage`.
-            personal: workspace_engine.map(|engine| {
-                std::sync::Arc::new(nod_server::approvals::WorkspaceApprovalExecutor {
-                    workspace: engine,
-                    workspace_root: workspace_root.clone(),
-                }) as std::sync::Arc<dyn nod_server::approvals::ActionExecutor>
-            }),
+            // Phase 5 slice 2 closeout: the personal-management
+            // executor is always wired. Confirmed
+            // `NOD_workspace_command` replays compose its inner
+            // Slice 9 workspace handler when an engine exists;
+            // the other `NOD_*` writes dispatch to their real
+            // services (`PersonalApprovalExecutor` below).
+            personal: Some(personal as std::sync::Arc<dyn nod_server::approvals::ActionExecutor>),
             ..Default::default()
         },
     ));
@@ -356,6 +351,12 @@ async fn run() -> anyhow::Result<()> {
     // decorators in the later worker block.
     let mut tool_browser_engine: Option<std::sync::Arc<dyn nod_ports::Computer>> = None;
     let mut tool_workspace_engine: Option<std::sync::Arc<dyn nod_ports::Workspace>> = None;
+    // Same pattern for the personal approval executor: built in
+    // the first composition block and wired into approvals
+    // there; its schedules/tasks/memory slots are filled in the
+    // second block below once those services are hoisted above
+    // the tool-registry build.
+    let mut personal_executor: Option<std::sync::Arc<PersonalApprovalExecutor>> = None;
 
     if let Some(pool) = &pool {
         let inner: std::sync::Arc<dyn nod_ports::CredentialKeyStore> =
@@ -659,7 +660,7 @@ async fn run() -> anyhow::Result<()> {
         // engine (same fail-closed `None` default). The engines
         // flow into the approvals slots here and, cloned below,
         // into the browser/sandbox tool decorators composed by
-        // `build_tool_registry_with_payments` (see that site).
+        // `build_tool_registry_with_services` (see that site).
         let workspace_engine = build_workspace_engine(config.data_root.clone()).await;
         tool_browser_engine = browser_engine.clone();
         tool_workspace_engine = workspace_engine.clone();
@@ -670,14 +671,35 @@ async fn run() -> anyhow::Result<()> {
             integrations_service
                 .with_connected_cli(workspace.clone(), config.data_root.join("workspaces"));
         }
+        // Phase 5 slice 2 closeout: the personal-management
+        // executor behind the approvals `personal` slot. The
+        // models/feedback/pool handles exist here; the
+        // schedules/tasks/memory slots are filled below once
+        // those services are hoisted above the tool-registry
+        // build (and before the worker spawns or routes
+        // serve, so no confirmed replay can race an unset
+        // slot).
+        personal_executor = Some(std::sync::Arc::new(PersonalApprovalExecutor::new(
+            pool.clone(),
+            config.owner_id.clone(),
+            state.models.clone(),
+            state.feedback.clone(),
+            workspace_engine.clone().map(|engine| {
+                nod_server::approvals::WorkspaceApprovalExecutor {
+                    workspace: engine,
+                    workspace_root: config.data_root.join("workspaces"),
+                }
+            }),
+        )));
         let approvals_service = build_approvals(
             &state,
             pool.clone(),
             config.owner_id.clone(),
             integrations_service.clone(),
             browser_engine.clone(),
-            workspace_engine.clone(),
-            config.data_root.join("workspaces"),
+            personal_executor
+                .clone()
+                .expect("personal executor built above"),
         );
         if let Err(error) = approvals_service.sweep_executing().await {
             anyhow::bail!("sweep interrupted approvals: {error}");
@@ -793,73 +815,15 @@ async fn run() -> anyhow::Result<()> {
         let registry = std::sync::Arc::new(nod_runtime::registry::TurnRegistry::new());
         state.turn_registry = Some(registry.clone());
         turn_registry = Some(registry.clone());
-        let agent_factory = nod_server::thread::production_agent_factory(state.models.clone());
-        // Phase 4 Slice 4 tool registry: apps/MCP dispatch through
-        // the approvals producer onto the integrations execute
-        // surface, discovered catalogs expanded over the shared
-        // `DiscoveredTransport`, web fetch over `public_web`. A
-        // catalog build failure logs and leaves tools unwired
-        // (fail-closed unavailable results) instead of blocking
-        // startup; the text loop keeps serving.
-        let built_tools = match nod_server::thread::build_tool_registry_with_payments(
-            pool,
-            &config.owner_id,
-            state.approvals.clone(),
-            Some(build_trust(&state, pool.clone(), config.owner_id.clone())),
-            discovered_transport_for_tools.clone(),
-            state.memory.clone(),
-            state.learned_skills.clone(),
-            tool_browser_engine,
-            tool_workspace_engine,
-            config.data_root.join("workspaces"),
-            state.payments.clone(),
-        )
-        .await
-        {
-            Ok(built) => Some(built),
-            Err(error) => {
-                tracing::error!(
-                    event = "tool_registry_build_failed",
-                    error = %error,
-                    "tool registry build failed; model tools stay unavailable"
-                );
-                None
-            }
-        };
-        // Phase 4 Slice 5 session runtime: model summarizer plus
-        // the primary selection's context window over the same
-        // Models handle. Session logs persist as `private_objects`
-        // blobs (one per session_id) — no filesystem session dir
-        // under data_root, per the Slice 5 store decision.
-        let session_runtime = nod_server::thread::production_session_runtime(state.models.clone());
-        let worker_shutdown = shutdown.clone();
-        tokio::spawn(nod_server::thread::run_worker_with_sessions(
-            pool.clone(),
-            config.owner_id.clone(),
-            state.events.clone(),
-            state.wake.clone(),
-            worker_shutdown,
-            registry.clone(),
-            agent_factory,
-            state.approvals.clone(),
-            built_tools,
-            session_runtime,
-        ));
-        let sweep_shutdown = shutdown.clone();
-        tokio::spawn(nod_server::thread::run_sweep_loop(
-            pool.clone(),
-            config.owner_id.clone(),
-            config.desktop,
-            state.events.clone(),
-            state.wake.clone(),
-            sweep_shutdown,
-            registry,
-        ));
         // Phase 4 Slice 2: tasks/schedules over the in-schema job
         // store, backed by the real thread-layer runtime on the
         // caller's connection (transactional enqueue with
         // `(owner_id, source_id)` dedupe, registry-backed cancel).
         // One shared `Arc` serves both services, as before.
+        // Phase 5 slice 2 closeout hoist: construction moves above
+        // the tool-registry build so the same handles wire the
+        // runtime-owned `task` / `schedule_list` / delegate arms
+        // (the worker spawn stays below the registry build).
         let runtime_registry = turn_registry.clone().expect("turn registry created above");
         let runtime: std::sync::Arc<dyn nod_server::tasks::TaskRuntime> =
             std::sync::Arc::new(nod_server::tasks::ThreadTaskRuntime::new(
@@ -944,6 +908,150 @@ async fn run() -> anyhow::Result<()> {
             .initialize()
             .await
             .context("initialize schedules")?;
+        // Phase 5 slice 2 closeout: fill the personal executor's
+        // late slots now that tasks/schedules/memory exist (the
+        // executor itself was wired at `build_approvals` above;
+        // the worker has not spawned yet, so no replay can race
+        // an unset slot).
+        if let Some(personal_executor) = &personal_executor {
+            personal_executor.set_schedules(schedules_service.clone());
+            personal_executor.set_tasks(tasks_service.clone());
+            if let Some(memory_service) = &state.memory {
+                personal_executor.set_memory(memory_service.clone());
+            }
+        }
+        let agent_factory = nod_server::thread::production_agent_factory(state.models.clone());
+        // Phase 5 slice 2 closeout: the memory-learning service
+        // is shared between the `memory_learn` tool arm and the
+        // hourly memory-maintenance job below (one `Arc`, hoisted
+        // per the closeout plan instead of a second instance).
+        let memory_learning_service = state.memory.as_ref().map(|memory_service| {
+            std::sync::Arc::new(nod_server::memory_learning::MemoryLearning::new(
+                pool.clone(),
+                config.owner_id.clone(),
+                memory_service.clone(),
+                build_memory_curator(&state, pool.clone(), config.owner_id.clone()),
+            ))
+        });
+        // History search behind the `history_search` memory arm
+        // (upstream `createHistorySearch({pool, ownerId})` defaults:
+        // `standing=false`, `includeTurns=true`).
+        let history_search_service = std::sync::Arc::new(nod_server::history::HistorySearch::new(
+            pool.clone(),
+            config.owner_id.clone(),
+            false,
+            true,
+        ));
+        // Documentation corpus behind `nod` `docs_search` /
+        // `docs_read` (upstream `createDocumentation` over the
+        // user-docs tree). No corpus is vendored in this repo, so
+        // the root is operator-configured via `NOD_DOCS_ROOT`
+        // (the `NOD_WEB_ROOT` pattern); unset or unloadable keeps
+        // both actions fail-closed unavailable instead of serving
+        // an empty or wrong-corpus index.
+        let documentation_service = match std::env::var("NOD_DOCS_ROOT") {
+            Ok(root) if !root.trim().is_empty() => {
+                match nod_server::thread::Documentation::load(std::path::Path::new(&root)) {
+                    Ok(documentation) => Some(std::sync::Arc::new(documentation)),
+                    Err(error) => {
+                        tracing::error!(
+                            event = "documentation_load_failed",
+                            error = %error,
+                            "documentation corpus failed to load; docs_search/docs_read stay unavailable"
+                        );
+                        None
+                    }
+                }
+            }
+            _ => {
+                tracing::warn!(
+                    event = "documentation_not_configured",
+                    "no documentation corpus configured (NOD_DOCS_ROOT unset); docs_search/docs_read fail closed"
+                );
+                None
+            }
+        };
+        // Phase 4 Slice 4 tool registry: apps/MCP dispatch through
+        // the approvals producer onto the integrations execute
+        // surface, discovered catalogs expanded over the shared
+        // `DiscoveredTransport`, web fetch over `public_web`. A
+        // catalog build failure logs and leaves tools unwired
+        // (fail-closed unavailable results) instead of blocking
+        // startup; the text loop keeps serving.
+        // Phase 5 slice 2 closeout: production composition now
+        // passes every runtime-owned service (tasks, integrations,
+        // memory learning, history search, schedules, models) and
+        // the delegate agent factory, so no bound tool definition
+        // resolves fail-closed for an unwired slot.
+        let built_tools = match nod_server::thread::build_tool_registry_with_services(
+            pool,
+            &config.owner_id,
+            state.approvals.clone(),
+            Some(build_trust(&state, pool.clone(), config.owner_id.clone())),
+            discovered_transport_for_tools.clone(),
+            state.memory.clone(),
+            state.learned_skills.clone(),
+            tool_browser_engine,
+            tool_workspace_engine,
+            config.data_root.join("workspaces"),
+            state.payments.clone(),
+            nod_server::thread::RuntimeToolServices {
+                tasks: Some(tasks_service.clone()),
+                integrations: state.integrations.clone(),
+                memory_learning: memory_learning_service.clone(),
+                history_search: Some(history_search_service),
+                schedules: Some(schedules_service.clone()),
+                models: state.models.clone(),
+                agent_factory: Some(agent_factory.clone()),
+                documentation: documentation_service,
+                feedback: state.feedback.clone(),
+            },
+        )
+        .await
+        {
+            Ok(built) => Some(built),
+            Err(error) => {
+                tracing::error!(
+                    event = "tool_registry_build_failed",
+                    error = %error,
+                    "tool registry build failed; model tools stay unavailable"
+                );
+                None
+            }
+        };
+        // Phase 4 Slice 5 session runtime: model summarizer plus
+        // the primary selection's context window over the same
+        // Models handle. Session logs persist as `private_objects`
+        // blobs (one per session_id) — no filesystem session dir
+        // under data_root, per the Slice 5 store decision.
+        let session_runtime = nod_server::thread::production_session_runtime(state.models.clone());
+        let worker_shutdown = shutdown.clone();
+        tokio::spawn(nod_server::thread::run_worker_with_sessions(
+            pool.clone(),
+            config.owner_id.clone(),
+            state.events.clone(),
+            state.wake.clone(),
+            worker_shutdown,
+            registry.clone(),
+            agent_factory,
+            state.approvals.clone(),
+            built_tools,
+            session_runtime,
+        ));
+        let sweep_shutdown = shutdown.clone();
+        tokio::spawn(nod_server::thread::run_sweep_loop(
+            pool.clone(),
+            config.owner_id.clone(),
+            config.desktop,
+            state.events.clone(),
+            state.wake.clone(),
+            sweep_shutdown,
+            registry,
+        ));
+        // Tasks/schedules construction is hoisted above the
+        // tool-registry build (Phase 5 slice 2 closeout); the
+        // `tasks_service` / `schedules_service` handles remain in
+        // scope for the job workers below.
         // Schedule ideas + task classification services (curator and
         // analytics consent ports land with Phases 3-4; both fail
         // closed until then).
@@ -1048,15 +1156,14 @@ async fn run() -> anyhow::Result<()> {
         )
         .await
         .context("schedule heartbeat")?;
-        if let Some(memory_service) = &state.memory {
-            let learning = std::sync::Arc::new(nod_server::memory_learning::MemoryLearning::new(
-                pool.clone(),
-                config.owner_id.clone(),
-                memory_service.clone(),
-                build_memory_curator(&state, pool.clone(), config.owner_id.clone()),
-            ));
+        // Phase 5 slice 2 closeout: reuse the hoisted
+        // memory-learning `Arc` (shared with the `memory_learn`
+        // tool arm) instead of constructing a second instance.
+        if let Some(learning) = &memory_learning_service {
             let handler: std::sync::Arc<dyn nod_server::jobs::JobHandler> =
-                std::sync::Arc::new(MemoryLearningJobHandler { learning });
+                std::sync::Arc::new(MemoryLearningJobHandler {
+                    learning: learning.clone(),
+                });
             tokio::spawn(nod_server::jobs::run_worker(
                 pool.clone(),
                 "memory-maintenance".to_string(),
@@ -1887,4 +1994,484 @@ fn heartbeat_minute_for(owner_id: &str) -> u8 {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(owner_id.as_bytes());
     digest[0] % 5
+}
+
+/// Phase 5 slice 2 closeout: confirmed personal-management
+/// replay (upstream `composition.ts` executor head +
+/// `personal.manage`, plan §9). Wired into the approvals
+/// routing executor's `personal` slot by `build_approvals`
+/// for every `NOD_*` action: `NOD_workspace_command`
+/// composes the inner Slice 9 workspace handler when an
+/// engine exists; the gated writes dispatch to their real
+/// services (`Models::select`/`set_route`,
+/// `Schedules::create`/`update`/`set_model`,
+/// `Tasks::set_model_on`, `ledger::set_limits`,
+/// `MemoryService::forget`/`control`, preferences
+/// read-patch-upsert, `FeedbackService::send_draft`).
+/// Service/validation failures map to `Failed` (the action
+/// ran far enough to refuse); only an unwired service or
+/// an unknown action maps to `NotRun`, preserving the
+/// prior fail-closed settlement for those cases.
+/// Schedules/tasks/memory arrive through setters during
+/// startup (they are constructed after `build_approvals`
+/// in the composition root) and are always set before the
+/// worker spawns or routes serve.
+struct PersonalApprovalExecutor {
+    pool: sqlx::PgPool,
+    owner_id: String,
+    models: Option<std::sync::Arc<nod_server::models::Models>>,
+    feedback: Option<std::sync::Arc<nod_server::feedback::FeedbackService>>,
+    workspace: Option<nod_server::approvals::WorkspaceApprovalExecutor>,
+    tasks: std::sync::Mutex<Option<std::sync::Arc<nod_server::tasks::Tasks>>>,
+    schedules: std::sync::Mutex<Option<std::sync::Arc<nod_server::schedules::Schedules>>>,
+    memory: std::sync::Mutex<Option<std::sync::Arc<nod_server::memory::MemoryService>>>,
+}
+
+fn personal_not_wired(action: &str) -> nod_server::approvals::ExecFailure {
+    nod_server::approvals::ExecFailure::NotRun(format!(
+        "No executor is wired for Nod management actions ({action}). The action did not run."
+    ))
+}
+
+fn personal_service_failed(
+    error: nod_server::schedules::ServiceError,
+) -> nod_server::approvals::ExecFailure {
+    nod_server::approvals::ExecFailure::Failed(error.message)
+}
+
+fn personal_provenance(
+    context: &nod_server::approvals::ExecContext,
+) -> nod_server::schedules::ScheduleProvenance {
+    nod_server::schedules::ScheduleProvenance {
+        turn_id: Some(context.turn_id),
+        source_message_id: context.source_message_id,
+        expected_revision: context.expected_revision,
+        instruction_change: context.instruction_change.clone(),
+    }
+}
+
+impl PersonalApprovalExecutor {
+    fn new(
+        pool: sqlx::PgPool,
+        owner_id: String,
+        models: Option<std::sync::Arc<nod_server::models::Models>>,
+        feedback: Option<std::sync::Arc<nod_server::feedback::FeedbackService>>,
+        workspace: Option<nod_server::approvals::WorkspaceApprovalExecutor>,
+    ) -> Self {
+        Self {
+            pool,
+            owner_id,
+            models,
+            feedback,
+            workspace,
+            tasks: std::sync::Mutex::new(None),
+            schedules: std::sync::Mutex::new(None),
+            memory: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn set_schedules(&self, schedules: std::sync::Arc<nod_server::schedules::Schedules>) {
+        *self.schedules.lock().expect("schedules slot lock") = Some(schedules);
+    }
+
+    fn set_tasks(&self, tasks: std::sync::Arc<nod_server::tasks::Tasks>) {
+        *self.tasks.lock().expect("tasks slot lock") = Some(tasks);
+    }
+
+    fn set_memory(&self, memory: std::sync::Arc<nod_server::memory::MemoryService>) {
+        *self.memory.lock().expect("memory slot lock") = Some(memory);
+    }
+
+    fn schedules(&self) -> Option<std::sync::Arc<nod_server::schedules::Schedules>> {
+        self.schedules.lock().expect("schedules slot lock").clone()
+    }
+
+    fn tasks(&self) -> Option<std::sync::Arc<nod_server::tasks::Tasks>> {
+        self.tasks.lock().expect("tasks slot lock").clone()
+    }
+
+    fn memory(&self) -> Option<std::sync::Arc<nod_server::memory::MemoryService>> {
+        self.memory.lock().expect("memory slot lock").clone()
+    }
+
+    /// `NOD_model_select` replay (upstream `personal.manage`
+    /// model_select): scoped chat/schedules/background/schedule/
+    /// task selection with `use: light|same` lane values and a
+    /// default-effort resolution from the cached catalog.
+    async fn exec_model_select(
+        &self,
+        action: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, nod_server::approvals::ExecFailure> {
+        use nod_server::approvals::ExecFailure;
+        let failed = |message: &str| ExecFailure::Failed(message.to_string());
+        let Some(object) = args.as_object() else {
+            return Err(failed(
+                "model_select arguments must be a JSON object. The action did not run.",
+            ));
+        };
+        let scope = object
+            .get("scope")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("chat");
+        if !matches!(
+            scope,
+            "chat" | "schedules" | "background" | "schedule" | "task"
+        ) {
+            return Err(ExecFailure::Failed(format!(
+                "Unknown model scope '{scope}'. Choose chat, schedules, background, \
+                 schedule or task. The action did not run."
+            )));
+        }
+        let id_text = object
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.trim().is_empty());
+        let item = matches!(scope, "schedule" | "task");
+        if item != id_text.is_some() {
+            return Err(failed(if item {
+                "Name the schedule or task with id. The action did not run."
+            } else {
+                "Only a schedule or task takes an id. The action did not run."
+            }));
+        }
+        let use_arg = object
+            .get("use")
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty());
+        let named = ["connectionId", "modelId", "effort"]
+            .iter()
+            .any(|key| object.get(*key).is_some_and(|value| !value.is_null()));
+        if named == use_arg.is_some() {
+            return Err(failed(
+                "Choose a model with connectionId and modelId, or use light or same. \
+                 The action did not run.",
+            ));
+        }
+        if use_arg == Some("light") && !matches!(scope, "schedules" | "background") {
+            return Err(failed(
+                "The light model is a choice for schedules or background work. \
+                 The action did not run.",
+            ));
+        }
+        if use_arg == Some("same") && scope == "chat" {
+            return Err(failed(
+                "Choose a model for chat with connectionId and modelId. \
+                 The action did not run.",
+            ));
+        }
+        let Some(models) = &self.models else {
+            return Err(personal_not_wired(action));
+        };
+        // Lane model value: `use` maps to the route spelling,
+        // a named choice carries its resolved effort.
+        let (model_value, model_opt): (serde_json::Value, Option<serde_json::Value>) =
+            if let Some(use_value) = use_arg {
+                match use_value {
+                    "light" => (serde_json::Value::String("light".to_string()), None),
+                    "same" => (serde_json::Value::Null, None),
+                    _ => {
+                        return Err(failed("use must be light or same. The action did not run."));
+                    }
+                }
+            } else {
+                let unavailable = || {
+                    failed(
+                        "Choose an available model and effort from models_get. \
+                            The action did not run.",
+                    )
+                };
+                let connection_id = object
+                    .get("connectionId")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|text| uuid::Uuid::parse_str(text).ok())
+                    .ok_or_else(unavailable)?;
+                let model_id = object
+                    .get("modelId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .ok_or_else(unavailable)?;
+                let cache = models.snapshot();
+                let row = cache
+                    .rows
+                    .iter()
+                    .find(|row| row.record.id == connection_id && row.record.status == "connected")
+                    .ok_or_else(unavailable)?;
+                let definition = row
+                    .record
+                    .models
+                    .iter()
+                    .find(|model| model.id() == model_id)
+                    .ok_or_else(unavailable)?;
+                let effort = object
+                    .get("effort")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| nod_server::models::default_effort(definition));
+                if !definition.efforts().iter().any(|level| level == &effort) {
+                    return Err(unavailable());
+                }
+                let selection = serde_json::json!({
+                    "connectionId": connection_id.to_string(),
+                    "modelId": model_id,
+                    "effort": effort,
+                });
+                (selection.clone(), Some(selection))
+            };
+        let mut out = serde_json::json!({ "scope": scope });
+        if let Some(id) = id_text {
+            out["id"] = serde_json::json!(id);
+        }
+        out["model"] = if use_arg == Some("same") {
+            serde_json::json!("same")
+        } else {
+            model_value.clone()
+        };
+        match scope {
+            "chat" => {
+                models
+                    .select(&model_value)
+                    .await
+                    .map_err(personal_service_failed)?;
+            }
+            "schedules" | "background" => {
+                let lane = if scope == "schedules" {
+                    "schedule"
+                } else {
+                    "background"
+                };
+                models
+                    .set_route(lane, &model_value)
+                    .await
+                    .map_err(personal_service_failed)?;
+            }
+            "schedule" => {
+                let Some(schedules) = self.schedules() else {
+                    return Err(personal_not_wired(action));
+                };
+                let id = id_text
+                    .and_then(|text| uuid::Uuid::parse_str(text).ok())
+                    .ok_or_else(|| {
+                        failed("Name the schedule with its id. The action did not run.")
+                    })?;
+                let value = schedules
+                    .set_model(id, model_opt.as_ref(), "agent")
+                    .await
+                    .map_err(personal_service_failed)?;
+                for key in ["monthlyUsd", "runUsd"] {
+                    if let Some(cost) = value.get(key) {
+                        out[key] = cost.clone();
+                    }
+                }
+            }
+            _ => {
+                let Some(tasks) = self.tasks() else {
+                    return Err(personal_not_wired(action));
+                };
+                let id = id_text
+                    .and_then(|text| uuid::Uuid::parse_str(text).ok())
+                    .ok_or_else(|| failed("Name the task with its id. The action did not run."))?;
+                let mut tx = self
+                    .pool
+                    .begin()
+                    .await
+                    .map_err(|error| ExecFailure::Failed(error.to_string()))?;
+                tasks
+                    .set_model_on(tx.as_mut(), id, model_opt.as_ref(), "agent")
+                    .await
+                    .map_err(personal_service_failed)?;
+                tx.commit()
+                    .await
+                    .map_err(|error| ExecFailure::Failed(error.to_string()))?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[async_trait::async_trait]
+impl nod_server::approvals::ActionExecutor for PersonalApprovalExecutor {
+    async fn execute(
+        &self,
+        action: &str,
+        args: &serde_json::Value,
+        context: &nod_server::approvals::ExecContext,
+    ) -> Result<serde_json::Value, nod_server::approvals::ExecFailure> {
+        use nod_server::approvals::ExecFailure;
+        let failed = |message: String| ExecFailure::Failed(message);
+        match action {
+            "NOD_workspace_command" => match &self.workspace {
+                Some(workspace) => workspace.execute(action, args, context).await,
+                None => Err(personal_not_wired(action)),
+            },
+            "NOD_model_select" => self.exec_model_select(action, args).await,
+            "NOD_schedule_create" => {
+                let Some(schedules) = self.schedules() else {
+                    return Err(personal_not_wired(action));
+                };
+                schedules
+                    .create(args, Some(&personal_provenance(context)))
+                    .await
+                    .map_err(personal_service_failed)
+            }
+            "NOD_schedule_update" => {
+                let Some(schedules) = self.schedules() else {
+                    return Err(personal_not_wired(action));
+                };
+                let Some(id) = args
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|text| uuid::Uuid::parse_str(text).ok())
+                else {
+                    return Err(failed(
+                        "schedule_update needs the schedule id. The action did not run."
+                            .to_string(),
+                    ));
+                };
+                let mut raw = args.clone();
+                if let Some(object) = raw.as_object_mut() {
+                    object.remove("id");
+                }
+                schedules
+                    .update(
+                        id,
+                        &raw,
+                        Some(&personal_provenance(context)),
+                        context.expected_revision,
+                    )
+                    .await
+                    .map_err(personal_service_failed)
+            }
+            "NOD_schedule_pause" | "NOD_schedule_cancel" => {
+                let Some(schedules) = self.schedules() else {
+                    return Err(personal_not_wired(action));
+                };
+                // Upstream legacy: `schedule_cancel` is a pause
+                // (`personal.ts`); pausing disables without
+                // deleting the schedule row.
+                let Some(id) = args
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|text| uuid::Uuid::parse_str(text).ok())
+                else {
+                    return Err(failed(
+                        "schedule_pause needs the schedule id. The action did not run.".to_string(),
+                    ));
+                };
+                schedules
+                    .update(
+                        id,
+                        &serde_json::json!({ "enabled": false }),
+                        Some(&personal_provenance(context)),
+                        context.expected_revision,
+                    )
+                    .await
+                    .map_err(personal_service_failed)
+            }
+            "NOD_limits_update" => nod_server::ledger::set_limits(&self.pool, &self.owner_id, args)
+                .await
+                .map_err(failed),
+            "NOD_memory_forget" => {
+                let Some(memory) = self.memory() else {
+                    return Err(personal_not_wired(action));
+                };
+                let Some(path) = args
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|path| nod_server::memory_tree::valid_path(path))
+                    .map(str::to_string)
+                else {
+                    return Err(failed(
+                        "memory_forget needs the path of a saved note. \
+                         The action did not run."
+                            .to_string(),
+                    ));
+                };
+                // The review-snapshot note text rides along when
+                // the snapshot carries it; the thread dispatch
+                // currently snapshots only the path.
+                let expected = args
+                    .get("note")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                memory
+                    .forget(&serde_json::Value::String(path), expected.as_deref())
+                    .await
+                    .map_err(|error| failed(error.message))
+            }
+            "NOD_memory_control" => {
+                let Some(memory) = self.memory() else {
+                    return Err(personal_not_wired(action));
+                };
+                memory
+                    .control(args)
+                    .await
+                    .map_err(|error| failed(error.message))
+            }
+            "NOD_notification_preferences_update" => {
+                let current = nod_server::account::read_preferences(&self.pool, &self.owner_id)
+                    .await
+                    .map_err(|error| failed(error.to_string()))?;
+                let next =
+                    nod_server::account::apply_preferences_patch(&current, args).map_err(failed)?;
+                nod_server::account::upsert_preferences(&self.pool, &self.owner_id, &next)
+                    .await
+                    .map_err(|error| failed(error.to_string()))?;
+                Ok(serde_json::to_value(&next).unwrap_or(serde_json::Value::Null))
+            }
+            "NOD_bug_report_send" => {
+                let Some(feedback) = &self.feedback else {
+                    return Err(personal_not_wired(action));
+                };
+                let no_draft = || {
+                    failed(
+                        "No unsent bug report is waiting in this conversation. \
+                         Draft one with bug_report_draft first."
+                            .to_string(),
+                    )
+                };
+                // Upstream resolves the draft the owner replied
+                // to (or the latest unsent one) at request time;
+                // the snapshot may also carry an explicit id.
+                let draft_id = match args
+                    .get("draftId")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    Some(id) => id.to_string(),
+                    None => {
+                        let source = context.source_message_id.map(|id| id.to_string());
+                        let draft = feedback
+                            .draft_for(&context.thread_id.to_string(), source.as_deref())
+                            .await
+                            .map_err(personal_service_failed)?;
+                        let Some(draft) = draft else {
+                            return Err(no_draft());
+                        };
+                        if let Some(sent) = draft.get("sent").filter(|value| !value.is_null()) {
+                            return Ok(serde_json::json!({
+                                "status": "already_sent",
+                                "receipt": sent,
+                            }));
+                        }
+                        draft
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string()
+                    }
+                };
+                if draft_id.trim().is_empty() {
+                    return Err(no_draft());
+                }
+                feedback
+                    .send_draft(&draft_id, None, std::time::Instant::now())
+                    .await
+                    .map_err(personal_service_failed)
+            }
+            other => Err(personal_not_wired(other)),
+        }
+    }
 }

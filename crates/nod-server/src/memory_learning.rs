@@ -349,7 +349,7 @@ impl MemoryLearning {
         &self,
         raw: &Value,
         source_message_id: Option<&str>,
-        cancelled: &dyn Fn() -> bool,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
     ) -> MemoryResult<Value> {
         if cancelled() {
             return Err(MemoryError::plain("aborted"));
