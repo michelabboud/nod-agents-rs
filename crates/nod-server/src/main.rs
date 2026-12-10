@@ -210,6 +210,47 @@ fn build_env_redactor() -> std::sync::Arc<dyn Fn(&str) -> String + Send + Sync> 
     )
 }
 
+/// Phase 5 slice 1 Part B (bootstrap): verify the web-client
+/// root before serving. The directory comes from `NOD_WEB_ROOT`
+/// (default `dist/web` relative to the process cwd, matching
+/// upstream `webRoot` in `src/server/config.ts`); the SPA shell
+/// is `index.html` inside it, served by the static fallback
+/// `nod_server::router` mounts last. A missing shell used to
+/// fail silently as a blank page for every non-API path, so
+/// name the resolved absolute path and the fix here: in
+/// desktop mode (the shell passes absolute `NOD_WEB_ROOT` /
+/// `NOD_DATA_ROOT` by contract) startup fails hard; otherwise
+/// warn and keep serving — the API, `/api/health` included,
+/// must work with no client build present.
+fn check_web_root(web_root: &std::path::Path, desktop: bool) -> anyhow::Result<()> {
+    let index = web_root.join("index.html");
+    if index.is_file() {
+        tracing::info!(web_root = %index.display(), "web client shell found");
+        return Ok(());
+    }
+    let resolved = if web_root.is_absolute() {
+        web_root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| web_root.to_path_buf())
+            .join(web_root)
+    };
+    let guidance = format!(
+        "no index.html under {} — build the web client (Vite build outputs dist/web) \
+         and point NOD_WEB_ROOT at its output directory",
+        resolved.join("index.html").display()
+    );
+    if desktop {
+        anyhow::bail!("{guidance}");
+    }
+    tracing::warn!(
+        event = "web_root_missing",
+        web_root = %resolved.display(),
+        "web client shell missing; API still serves, browser pages will not load"
+    );
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -228,6 +269,11 @@ async fn main() {
 
 async fn run() -> anyhow::Result<()> {
     let config = Config::from_env().context("load server configuration")?;
+
+    // Phase 5 slice 1 Part B: the static mount below serves
+    // `config.web_root` (`NOD_WEB_ROOT`, default `dist/web`);
+    // fail loudly here instead of serving a blank shell.
+    check_web_root(&config.web_root, config.desktop).context("check web root")?;
 
     // Select the credential key store in the composition root only,
     // mirroring upstream composition.ts: env NOD_VAULT_KEY wins, then
@@ -1122,6 +1168,14 @@ async fn run() -> anyhow::Result<()> {
     // Slice 7 audio pause(): keep a handle for shutdown, after
     // `state` moves into the router.
     let speech_service = state.speech.clone();
+    // Phase 5 slice 1 Part B mount: static serving is mounted
+    // inside `router()` as its fallback service, last, over
+    // `state.web_root` (from `NOD_WEB_ROOT` above) with
+    // `index.html` as the SPA fallback. Route matching prefers
+    // every `/api/*` handler, and `/api/*` misses answer the
+    // JSON 404 inside the router — the fallback only ever
+    // serves the shell to non-API paths, unauthenticated, as
+    // upstream (shell first, cookie exchange at `/api/access`).
     let app = nod_server::router(state);
 
     let listener = tokio::net::TcpListener::bind((config.host.as_str(), config.port))

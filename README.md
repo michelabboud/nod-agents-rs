@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.29.0): core PostgreSQL schema, local access (file
+(checkpoint/1.30.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -224,6 +224,16 @@ supervisor and no Bollard (Slice 9). No Pi sidecar runtime exists in
 spawns, and no JS/Pi crate dependencies — the agent path is the
 native `ChatClientAgent` over the `reqwest` `ChatClient`. WhatsApp-
 linked and local-speech sidecars are unaffected, as planned.
+Phase 5 slice 1 (checkpoint/1.30.0) lands production web serving:
+the `web` module serves real files from `NOD_WEB_ROOT` (default
+`dist/web`) with upstream security headers, falls back to
+`index.html` for extension-less document paths, returns plain 404
+for missing assets and traversal attempts, and keeps unknown
+`/api/*` paths on the JSON 404 for every method; startup verifies
+the shell (hard fail in desktop mode, warn-and-serve-API otherwise).
+No desktop shell code ships here — the Electron-first vs Tauri
+decision is recorded in `docs/desktop-decision.md` and remains
+pending owner decision before any desktop slice starts.
 [EVAL LINE — integrator fills from the recorded report before applying:
 manual live-model eval subset run on <date>, scenarios <list/link>,
 result <pass/fail per scenario>, recorded at <link>; trust corpus
@@ -271,7 +281,8 @@ Recorded seams carried forward from Phase 4:
 
 Remaining work: Phase 3e-3g provider
 edges (discovered/direct apps service),
-Phase 5 web serving and desktop,
+Phase 5 desktop (web serving landed in slice 1; shell choice
+pending owner decision),
 and Phase 6 evals plus self-host release. The recorded seams above
 carry forward into those phases. The plan is in
 [docs/05-migration-plan.md](docs/05-migration-plan.md).

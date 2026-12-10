@@ -3,8 +3,9 @@
 //! Phase 0 shipped health/configuration. Phase 1a adds local access
 //! control, chat state/messages, transactional intake, the bounded
 //! claim worker and the SSE event stream. Unknown `/api/*` paths stay
-//! a JSON 404 and unknown non-API paths serve the web client shell, as
-//! upstream. Route order matters (specific before parameterized),
+//! a JSON 404 for every method and unknown non-API document paths
+//! serve the web client shell (see the `web` module). Route order
+//! matters (specific before parameterized),
 //! mirroring upstream registration order.
 
 pub mod access;
@@ -52,6 +53,7 @@ pub mod trust;
 pub mod trust_jev;
 pub mod vault;
 pub mod vault_use;
+pub mod web;
 
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -74,7 +76,6 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use time::OffsetDateTime;
 use tokio::sync::Notify;
-use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
 pub use access::{AccessError, AuthConfig};
@@ -762,7 +763,6 @@ async fn api_not_found() -> (StatusCode, Json<Value>) {
 }
 
 pub fn router(state: AppState) -> Router {
-    let index = state.web_root.join("index.html");
     let protected = Router::new()
         .route("/api/configuration", get(configuration))
         .route("/api/access", axum::routing::post(access_exchange))
@@ -833,7 +833,7 @@ pub fn router(state: AppState) -> Router {
             "/api/trust/limit",
             axum::routing::put(ledger::set_limit_handler),
         )
-        .route("/api/{*path}", get(api_not_found).post(api_not_found))
+        .route("/api/{*path}", axum::routing::any(api_not_found))
         .merge(schedules::routes())
         .merge(tasks::routes())
         .merge(schedule_ideas::routes())
@@ -908,6 +908,6 @@ pub fn router(state: AppState) -> Router {
         .merge(integrations::webhook_routes(&state))
         .merge(channels::webhook_routes())
         .merge(protected)
-        .fallback_service(ServeDir::new(state.web_root.clone()).fallback(ServeFile::new(index)))
+        .fallback_service(web::web_router(state.web_root.clone()))
         .with_state(state)
 }
