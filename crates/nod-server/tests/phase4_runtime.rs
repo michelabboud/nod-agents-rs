@@ -2437,6 +2437,16 @@ fn built_registry(
             history_search: None,
             schedules: None,
             models: None,
+            speech: None,
+            flights: None,
+            observation_reader: None,
+            data_root: None,
+            workspace_root: None,
+            staged_artifacts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            flight_offers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            flight_firsts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            issued_reads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            failed_reads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }),
         defs: vec![apps, web_search],
         memory: None,
@@ -5480,6 +5490,16 @@ fn server_registry_with(pool: &PgPool, owner: &str) -> thread::ServerToolRegistr
         history_search: None,
         schedules: None,
         models: None,
+        speech: None,
+        flights: None,
+        observation_reader: None,
+        data_root: None,
+        workspace_root: None,
+        staged_artifacts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        flight_offers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        flight_firsts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        issued_reads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        failed_reads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     }
 }
 
@@ -6664,4 +6684,209 @@ async fn personal_manage_write_is_approval_gated() {
         found.to_string().contains("jasmine tea"),
         "note still present while approval is pending: {found}"
     );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn gap_share_file_versions_and_prepared_round_trip() {
+    let (pool, owner) = setup("gap-tools").await;
+    let (thread_id, claimed) = submit_and_claim(&pool, &owner, "publish this").await;
+    let data_root = std::env::temp_dir().join(format!("nod-gap-test-{}", Uuid::new_v4()));
+    let workspace_root = data_root.join("workspaces");
+    let ws_dir = workspace_root.join(thread_id.to_string());
+    std::fs::create_dir_all(&ws_dir).expect("workspace dir");
+    std::fs::write(ws_dir.join("report.pdf"), b"%PDF-one").expect("seed pdf");
+
+    let mut reg = server_registry_with(&pool, &owner);
+    reg.data_root = Some(data_root.clone());
+    reg.workspace_root = Some(workspace_root);
+    let ctx = nod_runtime::tools::ToolDispatchContext {
+        turn_id: claimed.id,
+        thread_id,
+        session_id: claimed.session_id,
+        fence_token: claimed.fence_token,
+        cancel: CancellationToken::new(),
+        is_delegate_child: false,
+    };
+    let first = reg
+        .dispatch(
+            &tool_call("s1", "share_file", json!({ "path": "report.pdf" })),
+            &ctx,
+        )
+        .await;
+    let nod_runtime::tools::ToolDispatch::Completed(first_text) = first else {
+        panic!("first publish must complete, got {first:?}");
+    };
+    let first_view: serde_json::Value =
+        serde_json::from_str(&first_text).expect("artifact view json");
+    assert_eq!(first_view["version"]["version"], json!(1), "{first_text}");
+    let group = first_view["version"]["id"].clone();
+
+    // Same bytes again: existing artifact, still version 1.
+    let second = reg
+        .dispatch(
+            &tool_call("s2", "share_file", json!({ "path": "report.pdf" })),
+            &ctx,
+        )
+        .await;
+    let nod_runtime::tools::ToolDispatch::Completed(second_text) = second else {
+        panic!("republish must complete, got {second:?}");
+    };
+    let second_view: serde_json::Value =
+        serde_json::from_str(&second_text).expect("artifact view json");
+    assert_eq!(second_view["id"], first_view["id"], "{second_text}");
+
+    // Changed bytes: version 2 of the same group.
+    std::fs::write(ws_dir.join("report.pdf"), b"%PDF-two-changed").expect("rewrite pdf");
+    let third = reg
+        .dispatch(
+            &tool_call("s3", "share_file", json!({ "path": "report.pdf" })),
+            &ctx,
+        )
+        .await;
+    let nod_runtime::tools::ToolDispatch::Completed(third_text) = third else {
+        panic!("changed publish must complete, got {third:?}");
+    };
+    let third_view: serde_json::Value =
+        serde_json::from_str(&third_text).expect("artifact view json");
+    assert_eq!(third_view["version"]["version"], json!(2), "{third_text}");
+    assert_eq!(third_view["version"]["id"], group, "{third_text}");
+
+    // send_message drains the staged artifacts onto its row.
+    let sent = reg
+        .dispatch(
+            &tool_call(
+                "s4",
+                "send_message",
+                json!({ "text": "here is the report", "intent": "update" }),
+            ),
+            &ctx,
+        )
+        .await;
+    assert!(
+        matches!(sent, nod_runtime::tools::ToolDispatch::Completed(_)),
+        "send_message must complete, got {sent:?}"
+    );
+    let (attachments,): (serde_json::Value,) = sqlx::query_as(
+        "SELECT attachments FROM messages WHERE turn_id=$1 AND role='assistant' \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(claimed.id)
+    .fetch_one(&pool)
+    .await
+    .expect("assistant row exists");
+    let attached = attachments.as_array().expect("attachments array");
+    assert_eq!(
+        attached.len(),
+        3,
+        "three staged publishes attach once: {attachments}"
+    );
+    assert!(
+        attached
+            .iter()
+            .any(|view| view["version"]["version"] == json!(2)),
+        "version 2 attached: {attachments}"
+    );
+
+    // Prepared work: seed a source + issue, list, then snooze
+    // through the owner-started control (Gap §12).
+    sqlx::query(
+        "INSERT INTO proactive_sources(owner_id,source_id,label,status,revision) \
+         VALUES($1,'test-src','Test source','ready','r1') \
+         ON CONFLICT(owner_id,source_id) DO NOTHING",
+    )
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .expect("seed source");
+    let issue_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO proactive_issues(id,owner_id,identity,proposal,sources,state,policy) \
+         VALUES($1,$2,'gap-test-identity',$3::jsonb,$4::jsonb,'open','gap-test')",
+    )
+    .bind(issue_id)
+    .bind(&owner)
+    .bind(
+        json!({
+            "action": "save",
+            "matterKey": "gap-matter",
+            "primary": {"sourceId": "test-src", "id": "rec1"},
+            "category": "test",
+            "title": "Gap title",
+            "summary": "Gap summary",
+            "benefit": "benefit",
+            "delayCost": "delay",
+            "draft": "draft",
+            "unknowns": [],
+            "sources": [{"sourceId": "test-src", "id": "rec1", "version": "v1"}],
+            "impact": "medium",
+            "delivery": "private",
+            "evidence": "strong",
+            "deadline": null,
+            "nextCheck": null,
+            "materialChange": "none",
+        })
+        .to_string(),
+    )
+    .bind(
+        json!([{
+            "sourceId": "test-src",
+            "id": "rec1",
+            "version": "v1",
+            "label": "Test source",
+            "revision": "r1",
+            "checkedAt": "2026-01-01T00:00:00.000Z",
+        }])
+        .to_string(),
+    )
+    .execute(&pool)
+    .await
+    .expect("seed issue");
+
+    let listed = reg
+        .dispatch(
+            &tool_call(
+                "p1",
+                "nod",
+                json!({ "action": "prepared_list", "args": {} }),
+            ),
+            &ctx,
+        )
+        .await;
+    let nod_runtime::tools::ToolDispatch::Completed(list_text) = listed else {
+        panic!("prepared_list must complete, got {listed:?}");
+    };
+    assert!(list_text.contains("Gap title"), "{list_text}");
+    assert!(list_text.contains("prepared work"), "{list_text}");
+
+    let updated = reg
+        .dispatch(
+            &tool_call(
+                "p2",
+                "nod",
+                json!({
+                    "action": "prepared_update",
+                    "args": {"id": issue_id, "action": "snooze", "minutes": 60},
+                }),
+            ),
+            &ctx,
+        )
+        .await;
+    let nod_runtime::tools::ToolDispatch::Completed(update_text) = updated else {
+        panic!("prepared_update must complete, got {updated:?}");
+    };
+    let update_view: serde_json::Value = serde_json::from_str(&update_text).expect("control json");
+    assert!(
+        !update_view["snoozedUntil"].is_null(),
+        "snooze sets snoozedUntil: {update_text}"
+    );
+    let (snoozed,): (Option<time::OffsetDateTime>,) =
+        sqlx::query_as("SELECT snoozed_until FROM proactive_issues WHERE id=$1")
+            .bind(issue_id)
+            .fetch_one(&pool)
+            .await
+            .expect("issue row");
+    assert!(snoozed.is_some(), "snoozed_until persisted");
+
+    let _ = std::fs::remove_dir_all(&data_root);
 }

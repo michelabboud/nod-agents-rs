@@ -25,6 +25,7 @@ pub mod evals;
 pub mod events;
 pub mod feedback;
 pub mod history;
+pub mod integration_browser;
 pub mod integration_connection;
 pub mod integration_identity;
 pub mod integrations;
@@ -40,6 +41,7 @@ pub mod memory_recall;
 pub mod memory_tree;
 pub mod models;
 pub mod objects;
+pub mod onboarding_suggestions;
 pub mod payments;
 pub mod personal_data;
 pub mod redaction;
@@ -131,6 +133,15 @@ pub struct AppState {
     /// (upstream `browserFrameAcks`): the stream endpoint registers
     /// each frame it writes and pauses until `frame-ack` signals.
     pub browser_frame_acks: browser_handoff::FrameAcks,
+    /// Onboarding first-task suggestions service (upstream
+    /// `createOnboardingSuggestions`); `None` makes the
+    /// suggestions route build an ephemeral fallback service.
+    pub onboarding_suggestions: Option<Arc<onboarding_suggestions::OnboardingSuggestions>>,
+    /// Hosted integration connection browser (upstream
+    /// `createHostedIntegrationBrowser`); wired into the
+    /// Composio proxy in hosted mode only. `None` in desktop
+    /// mode, where the connect routes do not register.
+    pub integration_browser: Option<Arc<integration_browser::HostedIntegrationBrowser>>,
 }
 
 impl AppState {
@@ -169,6 +180,8 @@ impl AppState {
             integrations: None,
             turn_registry: None,
             browser_frame_acks: Default::default(),
+            onboarding_suggestions: None,
+            integration_browser: None,
         }
     }
 
@@ -455,6 +468,92 @@ async fn search_messages(
         .await
         .map_err(|e| ApiError::internal("search_messages", e))?;
     Ok(Json(rows))
+}
+
+/// `GET /api/prepared/{id}` (upstream proactivity.ts
+/// `registerRoutes`): one prepared issue in `publicIssue`
+/// shape. The freshness predicate excludes rows whose
+/// recorded sources no longer match the live
+/// `proactive_sources` catalog revisions; the producer
+/// that writes issues is the separate tools-area slice,
+/// so until it lands every id answers the upstream 404.
+async fn prepared_issue(
+    State(state): State<AppState>,
+    axum::extract::Path(raw_id): axum::extract::Path<String>,
+) -> ApiResult<Value> {
+    let id = Uuid::parse_str(&raw_id)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid prepared work id."))?;
+    let pool = state.require_pool()?;
+    let catalog: (Value,) = sqlx::query_as(
+        "SELECT COALESCE(jsonb_agg(jsonb_build_object('id',source_id,'revision',revision)),'[]'::jsonb) \
+         FROM proactive_sources WHERE owner_id=$1",
+    )
+    .bind(&state.owner_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("prepared_catalog", e))?;
+    let row = sqlx::query(
+        "SELECT * FROM proactive_issues WHERE owner_id=$1 AND id=$2 \
+         AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(sources) s WHERE NOT EXISTS( \
+           SELECT 1 FROM jsonb_array_elements($3::jsonb) a WHERE a->>'id'=s->>'sourceId' AND a->>'revision'=s->>'revision'))",
+    )
+    .bind(&state.owner_id)
+    .bind(id)
+    .bind(catalog.0)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::internal("prepared_issue", e))?;
+    let Some(row) = row else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "This prepared work is unavailable.",
+        ));
+    };
+    use sqlx::Row as _;
+    let proposal: Value = row.get("proposal");
+    let sources: Value = row.get("sources");
+    let field = |key: &str| proposal.get(key).cloned().unwrap_or(Value::Null);
+    let public_sources: Vec<Value> = sources
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|source| match source.as_object() {
+            Some(object) => {
+                let mut stripped = object.clone();
+                stripped.remove("revision");
+                Value::Object(stripped)
+            }
+            None => source,
+        })
+        .collect();
+    let stamp = |column: &str| -> Option<String> {
+        row.try_get::<Option<OffsetDateTime>, _>(column)
+            .unwrap_or(None)
+            .map(vault::iso_millis)
+    };
+    Ok(Json(json!({
+        "id": id,
+        "url": format!("/prepared/{id}"),
+        "matterKey": field("matterKey"),
+        "primary": field("primary"),
+        "category": field("category"),
+        "title": field("title"),
+        "summary": field("summary"),
+        "benefit": field("benefit"),
+        "delayCost": field("delayCost"),
+        "draft": field("draft"),
+        "unknowns": field("unknowns"),
+        "impact": field("impact"),
+        "sources": public_sources,
+        "state": row.try_get::<String, _>("state").unwrap_or_default(),
+        "deadline": field("deadline"),
+        "nextCheck": stamp("next_check"),
+        "snoozedUntil": stamp("snoozed_until"),
+        "notifiedAt": stamp("notified_at"),
+        "feedback": row.try_get::<Option<String>, _>("feedback").unwrap_or(None),
+        "updatedAt": vault::iso_millis(row.get::<OffsetDateTime, _>("updated_at")),
+    })))
 }
 
 /// `GET /api/messages/around/{id}` (upstream app.ts): the ±1 day
@@ -1354,6 +1453,11 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(account::onboarding_profile),
         )
         .route(
+            "/api/onboarding/suggestions",
+            axum::routing::post(onboarding_suggestions::suggestions_handler),
+        )
+        .route("/api/channels", get(channels::channels_handler))
+        .route(
             "/api/phone-offer",
             axum::routing::post(account::phone_offer),
         )
@@ -1390,6 +1494,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/messages", get(list_messages))
         .route("/api/messages/search", get(search_messages))
         .route("/api/messages/around/{id}", get(around_message))
+        .route("/api/prepared/{id}", get(prepared_issue))
         .route(
             "/api/messages/{id}/reaction",
             axum::routing::post(react_to_message),
@@ -1441,6 +1546,8 @@ pub fn router(state: AppState) -> Router {
             "/api/trust/limit",
             axum::routing::put(ledger::set_limit_handler),
         )
+        .route("/api/trust/export", get(ledger::export_handler))
+        .route("/api/usage/work", get(ledger::work_usage_handler))
         .route("/api/{*path}", axum::routing::any(api_not_found))
         .merge(schedules::routes())
         .merge(tasks::routes())
@@ -1517,6 +1624,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/health", get(health))
         .merge(integrations::webhook_routes(&state))
         .merge(channels::webhook_routes())
+        .merge(if state.integration_browser.is_some() {
+            integration_browser::routes()
+        } else {
+            Router::new()
+        })
         .merge(protected)
         .fallback_service(web::web_router(state.web_root.clone()))
         .with_state(state)

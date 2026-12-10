@@ -816,6 +816,8 @@ async fn select_entries(
     before: Option<(String, Uuid)>,
     session: Option<Uuid>,
     limit: i64,
+    start: Option<OffsetDateTime>,
+    end: Option<OffsetDateTime>,
 ) -> Result<(Vec<Value>, Vec<(String, Uuid)>), sqlx::Error> {
     let (before_at, before_id) = match &before {
         Some((at, id)) => (
@@ -842,8 +844,8 @@ async fn select_entries(
         .bind(before_at)
         .bind(before_id)
         .bind(session)
-        .bind(None::<OffsetDateTime>)
-        .bind(None::<OffsetDateTime>)
+        .bind(start)
+        .bind(end)
         .bind(limit)
         .bind(None::<OffsetDateTime>)
         .bind(None::<Uuid>)
@@ -957,7 +959,7 @@ pub async fn entries_page(
     before: Option<(String, Uuid)>,
     session: Option<Uuid>,
 ) -> Result<Value, sqlx::Error> {
-    let (rows, cursors) = select_entries(pool, owner_id, before, session, 31).await?;
+    let (rows, cursors) = select_entries(pool, owner_id, before, session, 31, None, None).await?;
     let page: Vec<Value> = rows.into_iter().take(30).collect();
     let next = if cursors.len() > 30 {
         let (at, id) = cursors[29].clone();
@@ -1489,6 +1491,917 @@ pub async fn recent_turn_usage(
         .collect())
 }
 
+// ---- work usage (ledger.ts workUsage) --------------------------------------
+
+fn empty_work_usage() -> crate::schedules::WorkUsage {
+    crate::schedules::WorkUsage {
+        input: 0.0,
+        output: 0.0,
+        cache_read: 0.0,
+        cache_write: 0.0,
+        cache_write_1h: Some(0.0),
+        agent_usd: 0.0,
+        other_usd: 0.0,
+        models: Vec::new(),
+        pricing_signatures: Some(Vec::new()),
+        tokens_above: Some(Vec::new()),
+        unpriced: false,
+        recorded_usd: None,
+        work: None,
+    }
+}
+
+fn add_work_usage(target: &mut crate::schedules::WorkUsage, usage: &crate::schedules::WorkUsage) {
+    target.input += usage.input;
+    target.output += usage.output;
+    target.cache_read += usage.cache_read;
+    target.cache_write += usage.cache_write;
+    target.agent_usd += usage.agent_usd;
+    target.other_usd += usage.other_usd;
+    target.cache_write_1h =
+        Some(target.cache_write_1h.unwrap_or(0.0) + usage.cache_write_1h.unwrap_or(0.0));
+    for model in &usage.models {
+        if !target.models.contains(model) {
+            target.models.push(model.clone());
+        }
+    }
+    target.models.sort();
+    let target_sigs = target.pricing_signatures.get_or_insert_with(Vec::new);
+    if let Some(sigs) = &usage.pricing_signatures {
+        for sig in sigs {
+            if !target_sigs.contains(sig) {
+                target_sigs.push(sig.clone());
+            }
+        }
+    }
+    let bands = target.tokens_above.get_or_insert_with(Vec::new);
+    if let Some(usage_bands) = &usage.tokens_above {
+        for (index, band) in usage_bands.iter().enumerate() {
+            if let Some(previous) = bands.get_mut(index) {
+                for (slot, value) in previous.1.iter_mut().zip(band.1.iter()) {
+                    *slot += *value;
+                }
+            } else {
+                bands.push(band.clone());
+            }
+        }
+    }
+}
+
+/// Emit integral floats as integers, matching upstream's JS number
+/// serialization (`100`, not `100.0`) for token counts and whole-dollar
+/// amounts.
+fn usage_number(value: f64) -> Value {
+    if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+        json!(value as i64)
+    } else {
+        json!(value)
+    }
+}
+
+fn work_usage_json(usage: &crate::schedules::WorkUsage) -> Value {
+    let tokens_above: Vec<Value> = usage
+        .tokens_above
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(threshold, band)| {
+            let mut row = vec![usage_number(threshold)];
+            row.extend(band.into_iter().map(usage_number));
+            Value::Array(row)
+        })
+        .collect();
+    json!({
+        "input": usage_number(usage.input),
+        "output": usage_number(usage.output),
+        "cacheRead": usage_number(usage.cache_read),
+        "cacheWrite": usage_number(usage.cache_write),
+        "cacheWrite1h": usage_number(usage.cache_write_1h.unwrap_or(0.0)),
+        "agentUsd": usage_number(usage.agent_usd),
+        "otherUsd": usage_number(usage.other_usd),
+        "models": usage.models,
+        "pricingSignatures": usage.pricing_signatures.clone().unwrap_or_default(),
+        "tokensAbove": tokens_above,
+    })
+}
+
+fn model_choice_key_part(selection: &Option<Value>) -> Value {
+    match selection {
+        None => Value::Null,
+        Some(selection) => json!([
+            selection
+                .get("connectionId")
+                .cloned()
+                .unwrap_or(Value::Null),
+            selection.get("modelId").cloned().unwrap_or(Value::Null),
+            selection.get("effort").cloned().unwrap_or(Value::Null),
+        ]),
+    }
+}
+
+/// ledger.ts `workUsage`: last-30-days usage grouped into
+/// chat/schedule/background lanes plus per-schedule,
+/// per-task, and own-model-selection buckets.
+pub async fn work_usage(
+    pool: &PgPool,
+    owner_id: &str,
+    thresholds: &[f64],
+) -> Result<Value, sqlx::Error> {
+    let columns = usage_forecast_columns(2, true, thresholds.len());
+    let kind_sql = crate::tasks::work_kind_sql("x", "x.thread_id");
+    let origin_sql = crate::tasks::work_origin_sql("x");
+    type WorkUsageRow = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<Value>,
+        Option<Value>,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        Vec<String>,
+        Vec<Option<String>>,
+        Value,
+    );
+    let rows: Vec<WorkUsageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "WITH recent AS ( \
+           SELECT m.owner_id,m.cost_usd,m.details,u.session_id,u.thread_id \
+           FROM model_usage m JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id \
+           WHERE m.owner_id=$1 AND m.created_at>=now()-interval '30 days' \
+         ), origins AS ( \
+           SELECT x.session_id,{kind_sql} AS kind,work_schedule.id::text AS schedule_id, \
+             work_task.id::text AS task_id,work_task.model AS task_model,work_schedule.model AS schedule_model \
+           FROM (SELECT DISTINCT owner_id,session_id,thread_id FROM recent) x {origin_sql} \
+         ), sessions AS ( \
+           SELECT session_id,kind,schedule_id,task_id,task_model, \
+             CASE WHEN kind='schedule' THEN schedule_model END AS schedule_model \
+           FROM origins \
+         ) \
+         SELECT x.kind,x.schedule_id AS \"scheduleId\",x.task_id AS \"taskId\", \
+           x.task_model AS \"taskModel\",x.schedule_model AS \"scheduleModel\",{columns} \
+         FROM recent m JOIN sessions x ON x.session_id=m.session_id \
+         GROUP BY x.kind,x.schedule_id,x.task_id,x.task_model,x.schedule_model"
+    )))
+    .bind(owner_id)
+    .bind(thresholds)
+    .fetch_all(pool)
+    .await?;
+    let mut lanes: std::collections::HashMap<String, crate::schedules::WorkUsage> = [
+        ("chat", empty_work_usage()),
+        ("schedule", empty_work_usage()),
+        ("background", empty_work_usage()),
+    ]
+    .into_iter()
+    .map(|(kind, usage)| (kind.to_string(), usage))
+    .collect();
+    let mut schedules: std::collections::HashMap<String, crate::schedules::WorkUsage> =
+        std::collections::HashMap::new();
+    let mut tasks: std::collections::HashMap<String, crate::schedules::WorkUsage> =
+        std::collections::HashMap::new();
+    type OwnEntry = (
+        String,
+        String,
+        Option<Value>,
+        Option<Value>,
+        crate::schedules::WorkUsage,
+    );
+    let mut own_entries: Vec<OwnEntry> = Vec::new();
+    for (
+        kind,
+        schedule_id,
+        task_id,
+        task_model,
+        schedule_model,
+        i,
+        o,
+        cr,
+        cw,
+        cw1,
+        agent,
+        other,
+        models,
+        sigs,
+        above,
+    ) in rows
+    {
+        let usage_row: UsageRow = (i, o, cr, cw, cw1, agent, other, models, sigs, above);
+        let usage = usage_from_row(&usage_row, false);
+        if task_model.is_some() || schedule_model.is_some() {
+            let key = serde_json::to_string(&json!([
+                kind,
+                model_choice_key_part(&task_model),
+                model_choice_key_part(&schedule_model),
+            ]))
+            .unwrap_or_default();
+            let entry = own_entries
+                .iter_mut()
+                .find(|(existing_key, _, _, _, _)| *existing_key == key);
+            match entry {
+                Some((_, _, _, _, totals)) => add_work_usage(totals, &usage),
+                None => own_entries.push((
+                    key,
+                    kind.clone(),
+                    task_model.clone(),
+                    schedule_model.clone(),
+                    usage.clone(),
+                )),
+            }
+        } else if let Some(lane) = lanes.get_mut(&kind) {
+            add_work_usage(lane, &usage);
+        }
+        if let Some(schedule_id) = &schedule_id {
+            add_work_usage(
+                schedules
+                    .entry(schedule_id.clone())
+                    .or_insert_with(empty_work_usage),
+                &usage,
+            );
+        }
+        if let Some(task_id) = &task_id {
+            add_work_usage(
+                tasks
+                    .entry(task_id.clone())
+                    .or_insert_with(empty_work_usage),
+                &usage,
+            );
+        }
+    }
+    let own: Vec<Value> = own_entries
+        .into_iter()
+        .map(|(_, kind, task_model, schedule_model, totals)| {
+            let mut entry = work_usage_json(&totals);
+            entry["kind"] = json!(kind);
+            entry["task"] = task_model.unwrap_or(Value::Null);
+            entry["schedule"] = schedule_model.unwrap_or(Value::Null);
+            entry
+        })
+        .collect();
+    let to_map = |map: std::collections::HashMap<String, crate::schedules::WorkUsage>| {
+        let mut out = serde_json::Map::new();
+        for (key, usage) in map {
+            out.insert(key, work_usage_json(&usage));
+        }
+        Value::Object(out)
+    };
+    Ok(json!({
+        "lanes": {
+            "chat": work_usage_json(&lanes["chat"]),
+            "schedule": work_usage_json(&lanes["schedule"]),
+            "background": work_usage_json(&lanes["background"]),
+        },
+        "schedules": to_map(schedules),
+        "tasks": to_map(tasks),
+        "own": own,
+    }))
+}
+
+// ---- trust export (activity-log.ts) -----------------------------------------
+
+/// Upstream `cell()`: formula-injection guard plus quoting.
+fn csv_cell(text: &str) -> String {
+    let safe = if text
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r' | '\n'))
+    {
+        format!("'{text}")
+    } else {
+        text.to_string()
+    };
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
+    }
+}
+
+fn csv_line(fields: &[String]) -> String {
+    let mut line = fields
+        .iter()
+        .map(|field| csv_cell(field))
+        .collect::<Vec<_>>()
+        .join(",");
+    line.push_str("\r\n");
+    line
+}
+
+fn cost_text(cost: Option<f64>) -> String {
+    cost.map(|value| format!("{value:.6}")).unwrap_or_default()
+}
+
+/// shared/trust.ts `becauseText`.
+fn because_text(because: &Value) -> String {
+    let kind = because.get("kind").and_then(Value::as_str).unwrap_or("");
+    if kind == "approved" {
+        return "You approved it".to_string();
+    }
+    if kind == "scheduleApproval" {
+        return "You approved this schedule".to_string();
+    }
+    if kind == "message" && because.get("whole").and_then(Value::as_bool) == Some(true) {
+        return "You asked for it".to_string();
+    }
+    let quote = format!(
+        "“{}”",
+        because.get("text").and_then(Value::as_str).unwrap_or("")
+    );
+    match kind {
+        "message" => format!("You said {quote}"),
+        "schedule" => format!("Your schedule says {quote}"),
+        "standing" => format!("Your standing instruction says {quote}"),
+        _ => format!("Your rule says {quote}"),
+    }
+}
+
+fn vault_reason_text(reason: &str) -> String {
+    // shared/vault-activity.ts `vaultReasons`.
+    match reason {
+        "owner" => "You requested it",
+        "asked" => "You asked",
+        "schedule" => "Schedule",
+        "always" => "Always for this site",
+        "allowed" => "You allowed it",
+        "revoked" => "You removed access",
+        "entered" => "You entered it",
+        "picked" => "You chose it",
+        "mailbox" => "From your email",
+        "readonly" => "Read-only work",
+        "background" => "Background work",
+        "injection" => "A page had instructions",
+        "unrequested" => "You didn’t mention it",
+        "rule" => "Your rule",
+        "payment" | "code_typed" | "said_yes" => "You approved",
+        _ => "",
+    }
+    .to_string()
+}
+
+fn vault_site(origin: &str) -> String {
+    let after_scheme = origin
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(origin);
+    let host = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    if host.is_empty() {
+        "Website".to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+fn vault_amount_text(amount_minor: Option<i64>, currency: Option<&str>) -> String {
+    // Narrowing vs upstream Intl currency formatting: Rust has
+    // no ICU, so amounts render as `{major}.{minor:02} {CODE}`.
+    match (amount_minor, currency) {
+        (Some(minor), Some(currency)) if !currency.is_empty() => {
+            let sign = if minor < 0 { "-" } else { "" };
+            let absolute = minor.unsigned_abs();
+            format!("{sign}{}.{:02} {currency}", absolute / 100, absolute % 100)
+        }
+        _ => String::new(),
+    }
+}
+
+/// shared/vault-activity.ts `vaultActivityTitle` (locale-free
+/// money rendering; see `vault_amount_text`).
+fn vault_activity_title(
+    action: &str,
+    origin: &str,
+    item_kind: Option<&str>,
+    amount_minor: Option<i64>,
+    currency: Option<&str>,
+) -> String {
+    let where_site = vault_site(origin);
+    let amount = vault_amount_text(amount_minor, currency);
+    let amount_prefix = if amount.is_empty() {
+        String::new()
+    } else {
+        format!("{amount} ")
+    };
+    let card = item_kind == Some("card");
+    match action {
+        "card" => format!("Submitted card for {amount_prefix}at {where_site}"),
+        "uncertain" => format!("Result unknown at {where_site}"),
+        "permission" => {
+            if card {
+                "Changed payment permission".to_string()
+            } else {
+                format!("Changed access to {where_site}")
+            }
+        }
+        "reveal" => {
+            if card {
+                "Revealed a saved card value".to_string()
+            } else {
+                format!("Revealed a saved value for {where_site}")
+            }
+        }
+        "session" => format!("Opened a saved session on {where_site}"),
+        "code" => format!("Entered a code on {where_site}"),
+        "held" => {
+            if card {
+                format!("Didn’t pay at {where_site}")
+            } else {
+                format!("Didn’t sign in to {where_site}")
+            }
+        }
+        "asked" => {
+            if card {
+                format!("Asked to pay {amount_prefix}at {where_site}")
+            } else {
+                format!("Asked to sign in to {where_site}")
+            }
+        }
+        _ => format!("Submitted a login to {where_site}"),
+    }
+}
+
+fn source_label(source: &str) -> &'static str {
+    // activity-log.ts `sources`.
+    match source {
+        "chat" => "Chat",
+        "task" => "Task",
+        "started" => "Task Nod started",
+        "schedule" => "Schedule",
+        "event" => "App event",
+        "check" => "Activity check",
+        "resume" => "Continued work",
+        _ => "",
+    }
+}
+
+fn step_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "model" => "Model",
+        "action" => "Action",
+        "tool" => "Tool",
+        "note" => "Note",
+        "reply" => "Reply",
+        _ => "",
+    }
+}
+
+/// Multi-turn steps for the export (generalizes `steps_page`
+/// to `turn_ids[]` with command output included). Returns
+/// `(step value, zone-formatted time)` grouped in the order
+/// `turn_ids` were given.
+async fn steps_for_turns(
+    pool: &PgPool,
+    owner_id: &str,
+    turn_ids: &[Uuid],
+    output: bool,
+    zone: &str,
+) -> Result<std::collections::HashMap<Uuid, Vec<(Value, String)>>, sqlx::Error> {
+    let mut grouped: std::collections::HashMap<Uuid, Vec<(Value, String)>> =
+        std::collections::HashMap::new();
+    if turn_ids.is_empty() {
+        return Ok(grouped);
+    }
+    let sql = format!(
+        "SELECT s.*, to_char(s.at AT TIME ZONE $4, 'YYYY-MM-DD HH24:MI:SS') AS formatted_at \
+         FROM ({}) s ORDER BY array_position($2::uuid[],s.turn_id),s.at,s.id LIMIT $5",
+        step_union_sql()
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(owner_id)
+        .bind(turn_ids)
+        .bind(output)
+        .bind(zone)
+        .bind(200_000_i64)
+        .fetch_all(pool)
+        .await?;
+    for row in &rows {
+        let turn_id: Uuid = row.get("turn_id");
+        let formatted: String = row.try_get("formatted_at").unwrap_or_default();
+        grouped
+            .entry(turn_id)
+            .or_default()
+            .push((present_step(row), formatted));
+    }
+    Ok(grouped)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExportQuery {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub session: Option<String>,
+}
+
+fn parse_iso_date(raw: &str) -> bool {
+    raw.len() == 10
+        && time::Date::parse(
+            raw,
+            &time::macros::format_description!("[year]-[month]-[day]"),
+        )
+        .is_ok()
+}
+
+/// `GET /api/trust/export` (activity-log.ts `registerRoutes`):
+/// CSV of trust entries with steps and vault activity in the
+/// requested range, streamed upstream; built whole here with
+/// identical bytes.
+pub async fn export_handler(
+    State(state): State<AppState>,
+    Query(query): Query<ExportQuery>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let bad =
+        || ApiError::new(StatusCode::BAD_REQUEST, "Check the activity range.").into_response();
+    if query
+        .from
+        .as_deref()
+        .is_some_and(|from| !parse_iso_date(from))
+        || query.to.as_deref().is_some_and(|to| !parse_iso_date(to))
+    {
+        return bad();
+    }
+    let session = match &query.session {
+        Some(raw) => match Uuid::parse_str(raw) {
+            Ok(id) => Some(id),
+            Err(_) => return bad(),
+        },
+        None => None,
+    };
+    let pool = match state.require_pool() {
+        Ok(pool) => pool.clone(),
+        Err(error) => return error.into_response(),
+    };
+    let to_effective = query.to.clone().or_else(|| query.from.clone());
+    let bounds: Result<(String, Option<OffsetDateTime>, Option<OffsetDateTime>, String), sqlx::Error> =
+        sqlx::query_as(
+            "WITH z AS (SELECT COALESCE((SELECT time_zone FROM preferences WHERE owner_id=$1),'UTC') AS zone) \
+             SELECT zone, ($2::date::timestamp AT TIME ZONE zone) AS start_at, \
+               (($3::date+1)::timestamp AT TIME ZONE zone) AS end_at, \
+               to_char(now() AT TIME ZONE zone,'YYYY-MM-DD') AS today FROM z",
+        )
+        .bind(&state.owner_id)
+        .bind(query.from.clone())
+        .bind(to_effective)
+        .fetch_one(&pool)
+        .await;
+    let (zone, start, end, today) = match bounds {
+        Ok(bounds) => bounds,
+        Err(error) => return ApiError::internal("trust_export_bounds", error).into_response(),
+    };
+    // Entries in the range, newest first (200-row pages).
+    let mut entries: Vec<Value> = Vec::new();
+    let mut before: Option<(String, Uuid)> = None;
+    loop {
+        let (rows, cursors) = match select_entries(
+            &pool,
+            &state.owner_id,
+            before.clone(),
+            session,
+            200,
+            start,
+            end,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(error) => return ApiError::internal("trust_export_entries", error).into_response(),
+        };
+        let count = rows.len();
+        entries.extend(rows);
+        if count < 200 {
+            break;
+        }
+        before = cursors.last().cloned();
+        if before.is_none() {
+            break;
+        }
+    }
+    // Zone-formatted entry times in one query.
+    let entry_ids: Vec<Uuid> = entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|raw| Uuid::parse_str(raw).ok())
+        })
+        .collect();
+    let mut entry_times: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if !entry_ids.is_empty() {
+        let rows: Vec<(Uuid, String)> = match sqlx::query_as(
+            "SELECT id, to_char(created_at AT TIME ZONE $2,'YYYY-MM-DD HH24:MI:SS') AS formatted \
+             FROM turns WHERE owner_id=$1 AND id=ANY($3::uuid[])",
+        )
+        .bind(&state.owner_id)
+        .bind(&zone)
+        .bind(&entry_ids)
+        .fetch_all(&pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => return ApiError::internal("trust_export_times", error).into_response(),
+        };
+        for (id, formatted) in rows {
+            entry_times.insert(id.to_string(), formatted);
+        }
+    }
+    let steps = match steps_for_turns(&pool, &state.owner_id, &entry_ids, true, &zone).await {
+        Ok(steps) => steps,
+        Err(error) => return ApiError::internal("trust_export_steps", error).into_response(),
+    };
+    // Vault activity in range, ascending; suppressed with a
+    // session range (upstream activity-log.ts).
+    struct VaultRow {
+        at: OffsetDateTime,
+        formatted: String,
+        action: String,
+        origin: String,
+        item_kind: Option<String>,
+        task: String,
+        reason: String,
+        amount_minor: Option<i64>,
+        currency: Option<String>,
+        basis: Option<Value>,
+        said: bool,
+    }
+    let mut vault_rows: Vec<VaultRow> = Vec::new();
+    if session.is_none() {
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            OffsetDateTime,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<Value>,
+            bool,
+        )> = match sqlx::query_as(
+            "SELECT at, to_char(at AT TIME ZONE $4,'YYYY-MM-DD HH24:MI:SS') AS formatted, \
+                 action, origin, item_kind, task, reason, amount_minor, currency, basis, \
+                 EXISTS(SELECT 1 FROM messages m WHERE a.basis->>'kind' IN ('message','schedule') \
+                   AND m.owner_id=$1 AND m.id=(a.basis->>'messageId')::uuid) AS said \
+                 FROM vault_activity a WHERE owner_id=$1 \
+                   AND ($2::timestamptz IS NULL OR at>=$2) \
+                   AND ($3::timestamptz IS NULL OR at<$3) \
+                 ORDER BY at ASC, id ASC",
+        )
+        .bind(&state.owner_id)
+        .bind(start)
+        .bind(end)
+        .bind(&zone)
+        .fetch_all(&pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => return ApiError::internal("trust_export_vault", error).into_response(),
+        };
+        for (
+            at,
+            formatted,
+            action,
+            origin,
+            item_kind,
+            task,
+            reason,
+            amount_minor,
+            currency,
+            basis,
+            said,
+        ) in rows
+        {
+            vault_rows.push(VaultRow {
+                at,
+                formatted,
+                action,
+                origin,
+                item_kind,
+                task,
+                reason,
+                amount_minor,
+                currency,
+                basis,
+                said,
+            });
+        }
+    }
+    let empty = String::new();
+    let mut out = String::from("\u{feff}");
+    out.push_str(&csv_line(&[
+        format!("Time ({zone})"),
+        "Request".to_string(),
+        "Source".to_string(),
+        "Kind".to_string(),
+        "Step".to_string(),
+        "Detail".to_string(),
+        "Allowed by".to_string(),
+        "Cost (USD)".to_string(),
+        "Command".to_string(),
+        "Exit code".to_string(),
+        "State".to_string(),
+        "Output".to_string(),
+    ]));
+    let mut vault_index = 0usize;
+    let vault_line = |row: &VaultRow, out: &mut String| {
+        let allowed_by = match reason_of(row.basis.as_ref(), row.said, false) {
+            Some(because) => because_text(&because),
+            None => vault_reason_text(&row.reason),
+        };
+        out.push_str(&csv_line(&[
+            row.formatted.clone(),
+            row.task.clone(),
+            "Vault".to_string(),
+            "Vault".to_string(),
+            vault_activity_title(
+                &row.action,
+                &row.origin,
+                row.item_kind.as_deref(),
+                row.amount_minor,
+                row.currency.as_deref(),
+            ),
+            empty.clone(),
+            allowed_by,
+            empty.clone(),
+            empty.clone(),
+            empty.clone(),
+            empty.clone(),
+            empty.clone(),
+        ]));
+    };
+    for entry in &entries {
+        let entry_at = entry.get("at").and_then(Value::as_str).and_then(|raw| {
+            OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339).ok()
+        });
+        if let Some(at) = entry_at {
+            while vault_index < vault_rows.len() && vault_rows[vault_index].at < at {
+                vault_line(&vault_rows[vault_index], &mut out);
+                vault_index += 1;
+            }
+        }
+        let entry_id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|raw| Uuid::parse_str(raw).ok());
+        let formatted_time = entry_id
+            .and_then(|id| entry_times.get(&id.to_string()))
+            .cloned()
+            .unwrap_or_else(|| {
+                entry
+                    .get("at")
+                    .and_then(Value::as_str)
+                    .map(|at| at.chars().take(19).collect())
+                    .unwrap_or_default()
+            });
+        let base = [
+            entry
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            source_label(entry.get("source").and_then(Value::as_str).unwrap_or("")).to_string(),
+        ];
+        let error_text = entry
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let entry_steps = entry_id.and_then(|id| steps.get(&id));
+        match entry_steps {
+            Some(steps_for_entry) if !steps_for_entry.is_empty() => {
+                for (step, formatted) in steps_for_entry {
+                    let command = step.get("command");
+                    let text_field = |key: &str| -> String {
+                        command
+                            .and_then(|c| c.get(key))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    let exit_code = command
+                        .and_then(|c| c.get("exitCode"))
+                        .and_then(Value::as_i64)
+                        .map(|code| code.to_string())
+                        .unwrap_or_default();
+                    let failed_suffix = if step.get("failed").and_then(Value::as_bool) == Some(true)
+                    {
+                        " (failed)"
+                    } else {
+                        ""
+                    };
+                    out.push_str(&csv_line(&[
+                        formatted.clone(),
+                        base[0].clone(),
+                        base[1].clone(),
+                        step_kind_label(step.get("kind").and_then(Value::as_str).unwrap_or(""))
+                            .to_string(),
+                        format!(
+                            "{}{failed_suffix}",
+                            step.get("title").and_then(Value::as_str).unwrap_or("")
+                        ),
+                        step.get("detail")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        step.get("because").map(because_text).unwrap_or_default(),
+                        cost_text(step.get("costUsd").and_then(Value::as_f64)),
+                        text_field("command"),
+                        exit_code,
+                        text_field("state"),
+                        text_field("output"),
+                    ]));
+                }
+            }
+            _ => {
+                out.push_str(&csv_line(&[
+                    formatted_time.clone(),
+                    base[0].clone(),
+                    base[1].clone(),
+                    empty.clone(),
+                    empty.clone(),
+                    empty.clone(),
+                    empty.clone(),
+                    cost_text(entry.get("costUsd").and_then(Value::as_f64)),
+                    empty.clone(),
+                    empty.clone(),
+                    empty.clone(),
+                    empty.clone(),
+                ]));
+            }
+        }
+        if !error_text.is_empty() {
+            out.push_str(&csv_line(&[
+                formatted_time,
+                base[0].clone(),
+                base[1].clone(),
+                "Error".to_string(),
+                error_text,
+                empty.clone(),
+                empty.clone(),
+                empty.clone(),
+                empty.clone(),
+                empty.clone(),
+                empty.clone(),
+                empty.clone(),
+            ]));
+        }
+    }
+    while vault_index < vault_rows.len() {
+        vault_line(&vault_rows[vault_index], &mut out);
+        vault_index += 1;
+    }
+    let mut response = out.into_bytes().into_response();
+    let insert = |name: &'static str, value: String, response: &mut axum::response::Response| {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&value) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::HeaderName::from_static(name), value);
+        }
+    };
+    insert(
+        "content-type",
+        "text/csv; charset=utf-8".to_string(),
+        &mut response,
+    );
+    insert(
+        "cache-control",
+        "private, no-store".to_string(),
+        &mut response,
+    );
+    insert(
+        "x-content-type-options",
+        "nosniff".to_string(),
+        &mut response,
+    );
+    insert(
+        "content-disposition",
+        format!("attachment; filename=\"nod-activity-{today}.csv\""),
+        &mut response,
+    );
+    response
+}
+
+pub async fn work_usage_handler(State(state): State<AppState>) -> ApiResult<Value> {
+    let pool = state.require_pool()?.clone();
+    let thresholds = match &state.models {
+        Some(models) => models.pricing_thresholds().await,
+        None => Vec::new(),
+    };
+    let view = work_usage(&pool, &state.owner_id, &thresholds)
+        .await
+        .map_err(ledger_error)?;
+    Ok(AxumJson(view))
+}
+
 // ---------------------------------------------------------------------------
 // HTTP routes.
 // ---------------------------------------------------------------------------
@@ -1677,6 +2590,77 @@ mod tests {
         assert_eq!(
             reason_of(Some(&approved), false, false).unwrap()["kind"],
             "approved"
+        );
+    }
+
+    #[test]
+    fn csv_cell_escapes_formulas_and_quotes() {
+        assert_eq!(csv_cell("=cmd"), "'=cmd");
+        assert_eq!(csv_cell("-x"), "'-x");
+        assert_eq!(csv_cell("@x"), "'@x");
+        assert_eq!(csv_cell("plain"), "plain");
+        assert_eq!(csv_cell("a,b"), "\"a,b\"");
+        assert_eq!(csv_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_line(&["a".to_string(), "b".to_string()]), "a,b\r\n");
+        assert_eq!(cost_text(Some(0.25)), "0.250000");
+        assert_eq!(cost_text(None), "");
+    }
+
+    #[test]
+    fn vault_titles_cover_card_login_held_permission() {
+        assert_eq!(
+            vault_activity_title(
+                "reveal",
+                "https://www.bank.example.com",
+                Some("login"),
+                None,
+                None,
+            ),
+            "Revealed a saved value for bank.example.com"
+        );
+        assert_eq!(
+            vault_activity_title(
+                "held",
+                "https://shop.example.com",
+                Some("login"),
+                None,
+                None
+            ),
+            "Didn’t sign in to shop.example.com"
+        );
+        assert_eq!(
+            vault_activity_title("held", "https://shop.example.com", Some("card"), None, None),
+            "Didn’t pay at shop.example.com"
+        );
+        assert_eq!(
+            vault_activity_title(
+                "card",
+                "https://shop.example.com",
+                Some("card"),
+                Some(1250),
+                Some("USD"),
+            ),
+            "Submitted card for 12.50 USD at shop.example.com"
+        );
+        assert_eq!(
+            vault_activity_title(
+                "permission",
+                "https://shop.example.com",
+                Some("card"),
+                None,
+                None,
+            ),
+            "Changed payment permission"
+        );
+        assert_eq!(vault_reason_text("asked"), "You asked");
+        assert_eq!(vault_reason_text("payment"), "You approved");
+        assert_eq!(
+            because_text(&json!({ "kind": "message", "text": "file it", "whole": true })),
+            "You asked for it"
+        );
+        assert_eq!(
+            because_text(&json!({ "kind": "schedule", "text": "weekly" })),
+            "Your schedule says “weekly”"
         );
     }
 }

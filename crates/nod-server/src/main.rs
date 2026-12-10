@@ -601,9 +601,29 @@ async fn run() -> anyhow::Result<()> {
         state.channel_settings = Some(channel_service);
         // Integrations (Phase 3f): Composio proxy identity
         // (DB checkpoint) + provider + connection service.
-        // The hosted connection browser lands with Phase 5
-        // web serving; until then the proxy runs browserless
-        // and connect fails with upstream's no-browser error.
+        // The hosted connection browser registers its routes
+        // in hosted mode only (upstream
+        // `createIntegrationBrowser(desktopMode ? undefined :
+        // {origin})`); desktop keeps the no-browser error.
+        let integration_base_url = config
+            .public_url
+            .clone()
+            .unwrap_or_else(|| format!("http://{}:{}", config.host, config.port));
+        let hosted_browser: Option<
+            std::sync::Arc<nod_server::integration_browser::HostedIntegrationBrowser>,
+        > = if config.desktop {
+            None
+        } else {
+            Some(std::sync::Arc::new(
+                nod_server::integration_browser::HostedIntegrationBrowser::new(
+                    &integration_base_url,
+                ),
+            ))
+        };
+        let proxy_browser: Option<std::sync::Arc<dyn nod_ports::IntegrationConnectionBrowser>> =
+            hosted_browser.clone().map(|browser| {
+                browser as std::sync::Arc<dyn nod_ports::IntegrationConnectionBrowser>
+            });
         let integration_checkpoint =
             nod_server::integration_identity::IntegrationIdentityCheckpointDb::new(
                 pool.clone(),
@@ -616,7 +636,7 @@ async fn run() -> anyhow::Result<()> {
                 config.data_root.clone(),
                 inner_for_proxy,
                 integration_checkpoint,
-                None,
+                proxy_browser,
             )
             .map_err(anyhow::Error::msg)
             .context("create integration proxy")?,
@@ -628,10 +648,6 @@ async fn run() -> anyhow::Result<()> {
             .context("initialize integration identity")?;
         let integration_provider: std::sync::Arc<dyn nod_ports::IntegrationProvider> =
             nod_providers::composio_provider::ComposioProvider::new(integration_proxy);
-        let integration_base_url = config
-            .public_url
-            .clone()
-            .unwrap_or_else(|| format!("http://{}:{}", config.host, config.port));
         // Discovered transports (Phase 4 Slice 3): the
         // SSRF-safe public fetch behind the remote MCP/HTTP
         // transport and OAuth client the integrations
@@ -680,6 +696,7 @@ async fn run() -> anyhow::Result<()> {
             .map_err(|error| anyhow::anyhow!("{error:?}"))
             .context("initialize integrations")?;
         state.integrations = Some(integrations_service.clone());
+        state.integration_browser = hosted_browser;
         // Approvals over the integrations executor (Phase 4
         // Slice 3): sweep rows stranded in `executing` by a
         // previous process before publishing, exactly like
@@ -788,7 +805,7 @@ async fn run() -> anyhow::Result<()> {
             );
         state.learned_skills = Some(std::sync::Arc::new(
             nod_server::learned_skills::LearnedSkills::new(
-                memory_service,
+                memory_service.clone(),
                 memory_curator.clone(),
                 nod_server::learned_skills::BUILT_IN_CATALOG
                     .iter()
@@ -797,6 +814,25 @@ async fn run() -> anyhow::Result<()> {
                 env_redactor.clone(),
             ),
         ));
+        // Onboarding suggestions (upstream
+        // `createOnboardingSuggestions` + `initialize()` at
+        // boot): an unfinished greeted-but-unposted row
+        // resumes delivery.
+        let onboarding_suggestions = std::sync::Arc::new(
+            nod_server::onboarding_suggestions::OnboardingSuggestions::new(
+                pool.clone(),
+                config.owner_id.clone(),
+                state.events.clone(),
+                Some(memory_curator.clone()),
+                state.integrations.clone(),
+                Some(memory_service),
+                state.channel_settings.clone(),
+            ),
+        );
+        state.onboarding_suggestions = Some(onboarding_suggestions.clone());
+        tokio::spawn(async move {
+            onboarding_suggestions.initialize().await;
+        });
     }
     // Speech (checkpoint/1.19.0 Phase 2): vendor providers over
     // the model connections, assembled even without a database or
@@ -1032,6 +1068,12 @@ async fn run() -> anyhow::Result<()> {
                 agent_factory: Some(agent_factory.clone()),
                 documentation: documentation_service,
                 feedback: state.feedback.clone(),
+                speech: state.speech.clone(),
+                // No Google Flights provider or observation reader
+                // is registered yet (providers slice); the arms
+                // stay fail-closed and `flights` stays unbound.
+                flights: None,
+                observation_reader: None,
             },
         )
         .await

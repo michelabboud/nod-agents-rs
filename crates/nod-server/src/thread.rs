@@ -51,6 +51,7 @@ use nod_runtime::tools::{
 };
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -4545,6 +4546,79 @@ pub struct ServerToolRegistry {
     /// Models service behind `nod` `models_get` (writes route
     /// through approvals as `NOD_model_select`).
     pub models: Option<Arc<crate::models::Models>>,
+    /// Speech service behind `create_audio` (Gap §8). `None`
+    /// keeps the arm at upstream's exact unavailable guidance.
+    pub speech: Option<Arc<crate::speech::SpeechService>>,
+    /// Flight search port behind `flights` (Gap §1, upstream
+    /// `ports/flights.ts`). The Google Flights provider itself
+    /// lands with the providers slice; `None` keeps the def
+    /// unbound and the arm fail-closed.
+    pub flights: Option<Arc<dyn FlightSearchPort>>,
+    /// Observation reader behind `read_source` (Gap §2). `None`
+    /// answers upstream's no-registered-reader error.
+    pub observation_reader: Option<Arc<dyn ObservationReaderPort>>,
+    /// Data root holding `artifacts/` (Gap §7-§8 storage).
+    pub data_root: Option<std::path::PathBuf>,
+    /// Host workspace root (`<data_root>/workspaces`); published
+    /// files read from `<root>/<threadId>/…` (Gap §7).
+    pub workspace_root: Option<std::path::PathBuf>,
+    /// Turn-scoped staged artifacts (`share_file` publishes land
+    /// here and attach to the turn's next `send_message` row,
+    /// upstream `shared` list semantics).
+    pub staged_artifacts: Arc<Mutex<HashMap<Uuid, Vec<Value>>>>,
+    /// In-memory flight offers keyed by turn-scoped option id
+    /// (upstream `saveOffers('flights', …)`, 1 h validity). The
+    /// durable card-interactions offer store is a follow-up;
+    /// entries expire by wall clock here.
+    pub flight_offers: Arc<Mutex<HashMap<String, StoredFlightOffer>>>,
+    /// Per-turn cumulative flight search count (upstream
+    /// `searched` counter behind the provider's `first` field).
+    pub flight_firsts: Arc<Mutex<HashMap<Uuid, usize>>>,
+    /// Per-turn `read_source` count (upstream `issuedReads`,
+    /// limit 12 outside saving reads).
+    pub issued_reads: Arc<Mutex<HashMap<Uuid, usize>>>,
+    /// Per-turn failed-source memo (upstream `failedSources`).
+    pub failed_reads: Arc<Mutex<HashMap<Uuid, HashMap<String, String>>>>,
+}
+
+/// One stored flight offer (upstream persisted `saveOffers`
+/// payload plus its thread scope and expiry).
+#[derive(Debug, Clone)]
+pub struct StoredFlightOffer {
+    pub thread_id: Uuid,
+    pub option: Value,
+    pub amount: Option<f64>,
+    pub upper_bound: bool,
+    pub currency: String,
+    pub language: String,
+    pub source_label: String,
+    pub source_url: String,
+    pub searched_at: String,
+    pub expires_at: OffsetDateTime,
+}
+
+/// Flight search port (upstream `FlightSearch`,
+/// `ports/flights.ts:33-35`): one request value in, one
+/// `FlightSearchResult` value out (`{searchedAt, travellers,
+/// searches[]}`), mirroring the upstream JSON shapes so the
+/// dispatch tagging port stays provider-agnostic.
+#[async_trait::async_trait]
+pub trait FlightSearchPort: Send + Sync {
+    async fn search(&self, request: Value, cancel: CancellationToken) -> Result<Value, String>;
+}
+
+/// Observation reader behind `read_source` (upstream
+/// `options.read` in `proactivity.ts`, over the
+/// `ObservationProvider` port). Implementations serve one
+/// catalog source per call.
+#[async_trait::async_trait]
+pub trait ObservationReaderPort: Send + Sync {
+    async fn read(
+        &self,
+        source_id: &str,
+        query: Value,
+        cancel: CancellationToken,
+    ) -> Result<nod_ports::ObservationBatch, String>;
 }
 
 /// Services behind the Phase 5 slice 2 runtime-owned tool arms,
@@ -4572,6 +4646,16 @@ pub struct RuntimeToolServices {
     /// Feedback service behind `nod` `bug_report_draft`;
     /// `None` reads as unconfigured.
     pub feedback: Option<Arc<crate::feedback::FeedbackService>>,
+    /// Speech service behind `create_audio` (Gap §8);
+    /// `None` keeps the arm at upstream's unavailable guidance.
+    pub speech: Option<Arc<crate::speech::SpeechService>>,
+    /// Flight search port behind `flights` (Gap §1); the Google
+    /// Flights provider lands with the providers slice, so
+    /// production passes `None` until then.
+    pub flights: Option<Arc<dyn FlightSearchPort>>,
+    /// Observation reader behind `read_source` (Gap §2); no
+    /// production reader is registered yet.
+    pub observation_reader: Option<Arc<dyn ObservationReaderPort>>,
 }
 
 /// Built-in skill guide bodies (Phase 5 slice 2 closeout; upstream
@@ -7193,6 +7277,727 @@ fn validate_proposal(proposal: &Value) -> Result<ParsedProposal, String> {
     })
 }
 
+// ---------------------------------------------------------------------
+// Gap dispatch helpers (plan §1-§12): proactivity fingerprints and
+// issue shaping (`proactivity.ts`), publication resolution
+// (`artifacts.ts`), quiet-hours delivery (`preferences.ts`), and
+// flight card items (`flightItems`, `shared/presentation.ts`).
+// ---------------------------------------------------------------------
+
+fn sha256_hex(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Upstream `fingerprint(value)` over a JSON value.
+fn fingerprint_value(value: &Value) -> String {
+    sha256_hex(&serde_json::to_string(value).unwrap_or_default())
+}
+
+/// Upstream `matterKey`: 64-hex passes through, else the sha256
+/// of the trimmed lowercase key.
+fn matter_key_hash(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.len() == 64
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        trimmed.to_string()
+    } else {
+        sha256_hex(&trimmed.to_lowercase())
+    }
+}
+
+/// Upstream `sourceVersions`: sorted `[sourceId, id, version]`
+/// triples (JSON-string sort), as a JSON array value.
+fn source_versions_value(sources: &[Value]) -> Value {
+    let mut triples: Vec<Value> = sources
+        .iter()
+        .map(|source| {
+            serde_json::json!([
+                source
+                    .get("sourceId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                source.get("id").and_then(Value::as_str).unwrap_or_default(),
+                source
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ])
+        })
+        .collect();
+    triples.sort_by_key(|triple| serde_json::to_string(triple).unwrap_or_default());
+    Value::Array(triples)
+}
+
+/// Upstream `clean` link scrub (the `publicText` redaction pass
+/// has no registry-side port; link scrubbing is replicated).
+fn clean_link_text(text: &str) -> String {
+    fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+        let hay = haystack.as_bytes();
+        let needle = needle.as_bytes();
+        if needle.is_empty() || hay.len() < needle.len() {
+            return None;
+        }
+        (0..=hay.len() - needle.len())
+            .find(|start| hay[*start..start + needle.len()].eq_ignore_ascii_case(needle))
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let hit = ["https://", "http://", "www.", "mailto:"]
+            .iter()
+            .filter_map(|needle| find_ascii_ci(rest, needle).map(|at| (at, needle.len())))
+            .min_by_key(|(at, _)| *at);
+        let Some((at, _)) = hit else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || c == '<' || c == '>')
+            .unwrap_or(tail.len());
+        out.push_str("[source link]");
+        rest = &tail[end..];
+    }
+    out
+}
+
+/// Upstream `messageText`: escape markdown-active characters.
+fn message_text_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\`*_[ ]{}()#+.!-".contains(c) && c != ' ' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn parse_instant(text: &str) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()
+}
+
+fn iso_ms_or_null(at: Option<OffsetDateTime>) -> Value {
+    match at {
+        Some(at) => Value::String(crate::memory::format_iso_ms(at)),
+        None => Value::Null,
+    }
+}
+
+/// One `proactive_issues` row (upstream `Row`).
+#[derive(Debug, Clone)]
+struct ProactiveIssueRow {
+    id: Uuid,
+    identity: String,
+    proposal: Value,
+    sources: Value,
+    state: String,
+    next_check: Option<OffsetDateTime>,
+    snoozed_until: Option<OffsetDateTime>,
+    notified_at: Option<OffsetDateTime>,
+    notified_versions: Option<String>,
+    pending_delivery: Option<String>,
+    notified_deadline: Option<OffsetDateTime>,
+    feedback: Option<String>,
+    updated_at: OffsetDateTime,
+}
+
+impl ProactiveIssueRow {
+    fn from_pgrow(row: &sqlx::postgres::PgRow) -> Self {
+        Self {
+            id: row.get("id"),
+            identity: row.try_get("identity").unwrap_or_default(),
+            proposal: row.get("proposal"),
+            sources: row.get("sources"),
+            state: row.get("state"),
+            next_check: row.get("next_check"),
+            snoozed_until: row.get("snoozed_until"),
+            notified_at: row.get("notified_at"),
+            notified_versions: row.try_get("notified_versions").unwrap_or(None),
+            pending_delivery: row.try_get("pending_delivery").unwrap_or(None),
+            notified_deadline: row.try_get("notified_deadline").unwrap_or(None),
+            feedback: row.try_get("feedback").unwrap_or(None),
+            updated_at: row.get("updated_at"),
+        }
+    }
+}
+
+fn proposal_str(proposal: &Value, key: &str) -> String {
+    proposal
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Upstream `publicIssue(row)`.
+fn proactive_public_issue(row: &ProactiveIssueRow) -> Value {
+    let proposal = &row.proposal;
+    let sources: Vec<Value> = row
+        .sources
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|source| {
+                    let mut cleaned = source.clone();
+                    if let Some(object) = cleaned.as_object_mut() {
+                        object.remove("revision");
+                    }
+                    cleaned
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    serde_json::json!({
+        "id": row.id,
+        "url": format!("/prepared/{}", row.id),
+        "matterKey": proposal_str(proposal, "matterKey"),
+        "primary": proposal.get("primary").cloned().unwrap_or(Value::Null),
+        "category": proposal_str(proposal, "category"),
+        "title": proposal_str(proposal, "title"),
+        "summary": proposal_str(proposal, "summary"),
+        "benefit": proposal_str(proposal, "benefit"),
+        "delayCost": proposal_str(proposal, "delayCost"),
+        "draft": proposal_str(proposal, "draft"),
+        "unknowns": proposal.get("unknowns").and_then(Value::as_array).cloned().unwrap_or_default(),
+        "impact": proposal_str(proposal, "impact"),
+        "sources": sources,
+        "state": row.state,
+        "deadline": proposal.get("deadline").cloned().unwrap_or(Value::Null),
+        "nextCheck": iso_ms_or_null(row.next_check),
+        "snoozedUntil": iso_ms_or_null(row.snoozed_until),
+        "notifiedAt": iso_ms_or_null(row.notified_at),
+        "feedback": row.feedback,
+        "updatedAt": crate::memory::format_iso_ms(row.updated_at),
+    })
+}
+
+/// Upstream `index()` field pick over one public issue.
+fn proactive_index_pick(issue: &Value) -> Value {
+    let pick = |key: &str| issue.get(key).cloned().unwrap_or(Value::Null);
+    serde_json::json!({
+        "id": pick("id"),
+        "url": pick("url"),
+        "matterKey": pick("matterKey"),
+        "primary": pick("primary"),
+        "category": pick("category"),
+        "title": pick("title"),
+        "summary": pick("summary"),
+        "state": pick("state"),
+        "feedback": pick("feedback"),
+        "sources": pick("sources"),
+        "deadline": pick("deadline"),
+        "nextCheck": pick("nextCheck"),
+        "snoozedUntil": pick("snoozedUntil"),
+    })
+}
+
+/// Upstream `isQuietTime` over the Rust preferences shape:
+/// local `HH:MM` wall-clock comparison in the owner's zone.
+fn is_quiet_time(prefs: &crate::account::Preferences, at: OffsetDateTime) -> bool {
+    if !prefs.quiet_hours_enabled || prefs.quiet_start == prefs.quiet_end {
+        return false;
+    }
+    let zone_name = prefs.time_zone.as_deref().unwrap_or("UTC");
+    let Some(tz) = crate::cron::resolve_zone(zone_name) else {
+        return false;
+    };
+    use time_tz::ToTimezone;
+    let local = at.to_timezone(tz);
+    let current = format!("{:02}:{:02}", local.hour(), local.minute());
+    if prefs.quiet_start < prefs.quiet_end {
+        current >= prefs.quiet_start && current < prefs.quiet_end
+    } else {
+        current >= prefs.quiet_start || current < prefs.quiet_end
+    }
+}
+
+/// Upstream `deliveryTime`: first non-quiet minute within 48 h,
+/// never before `now`.
+fn delivery_time(
+    prefs: &crate::account::Preferences,
+    now: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    let start = now.replace_second(0).ok()?.replace_nanosecond(0).ok()?;
+    for step in 0..2880i64 {
+        let candidate = start + time::Duration::minutes(step);
+        if !is_quiet_time(prefs, candidate) {
+            return Some(if candidate > now { candidate } else { now });
+        }
+    }
+    None
+}
+
+/// Resolved publication (upstream `resolvePublication`).
+struct ResolvedPublication {
+    artifact_type: Option<&'static str>,
+    source_path: String,
+    relative_path: String,
+    file_name: String,
+    mime_type: String,
+}
+
+fn resolve_publication(
+    thread_id: Uuid,
+    path: &str,
+    name: Option<&str>,
+    artifact: Option<&str>,
+) -> Result<ResolvedPublication, String> {
+    if path.is_empty() || path.chars().count() > 4096 || path.contains('\0') || path.contains('\\')
+    {
+        return Err("A workspace file path is required.".to_string());
+    }
+    let base = format!("/workspace/{thread_id}");
+    let joined = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("{base}/{path}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let actual = format!("/{}", parts.join("/"));
+    if !actual.starts_with(&format!("{base}/")) {
+        return Err("Only files inside this workspace can be published.".to_string());
+    }
+    let file = actual.rsplit('/').next().unwrap_or_default().to_string();
+    let lower = file.to_lowercase();
+    let suffix = if lower.ends_with(".n8n.json") {
+        file[file.len() - ".n8n.json".len()..].to_string()
+    } else if lower.ends_with(".tar.gz") {
+        file[file.len() - ".tar.gz".len()..].to_string()
+    } else {
+        match file.rfind('.') {
+            Some(index) if index > 0 => file[index..].to_string(),
+            _ => String::new(),
+        }
+    };
+    let mime_type = crate::artifacts::file_mime_type(&actual).to_string();
+    let artifact_type = crate::artifacts::artifact_type(&file, &mime_type);
+    if artifact.is_some() && artifact_type.is_none() {
+        return Err("This file cannot update an artifact.".to_string());
+    }
+    let file_name = match name.filter(|name| !name.is_empty()) {
+        Some(name)
+            if !suffix.is_empty() && !name.to_lowercase().ends_with(&suffix.to_lowercase()) =>
+        {
+            format!("{name}{suffix}")
+        }
+        Some(name) => name.to_string(),
+        None => file.clone(),
+    };
+    Ok(ResolvedPublication {
+        artifact_type,
+        source_path: actual.clone(),
+        relative_path: actual[base.len() + 1..].to_string(),
+        file_name,
+        mime_type,
+    })
+}
+
+fn flight_airport_code(airport: &str) -> String {
+    let trimmed = airport.trim_end();
+    if let Some(stripped) = trimmed.strip_suffix(')')
+        && let Some(open) = stripped.rfind('(')
+    {
+        let code = &stripped[open + 1..];
+        if code.len() == 3 && code.chars().all(|c| c.is_ascii_alphabetic()) {
+            return code.to_string();
+        }
+    }
+    airport.to_string()
+}
+
+fn flight_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn flight_stop_of(segment: &Value, key: &str) -> Value {
+    match segment.get(key) {
+        Some(place) => flight_stop(place),
+        None => flight_stop(&Value::Null),
+    }
+}
+
+fn flight_stop(place: &Value) -> Value {
+    let mut stop = serde_json::json!({
+        "place": pres_clip(&flight_airport_code(flight_str(place, "airport").unwrap_or_default()), 80),
+        "time": pres_clip(flight_str(place, "time").unwrap_or_default(), 40),
+    });
+    if let Some(date) = flight_str(place, "date") {
+        stop["note"] = Value::String(pres_clip(date, 80));
+    }
+    stop
+}
+
+fn flight_carrier(flight_number: &str) -> Option<String> {
+    let chars: Vec<char> = flight_number.chars().collect();
+    if chars.len() < 3 {
+        return None;
+    }
+    let first_two: String = chars[..2].iter().collect();
+    if !first_two.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let rest: String = chars[2..]
+        .iter()
+        .skip(if chars[2] == ' ' { 1 } else { 0 })
+        .collect();
+    if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        Some(first_two)
+    } else {
+        None
+    }
+}
+
+/// Upstream `flightItems` (`shared/presentation.ts:974`): shape
+/// a resolved flights presentation into the items card the
+/// validators and clients already understand.
+fn flight_items(value: &Value) -> Value {
+    let options = value
+        .get("options")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let items: Vec<Value> = options
+        .iter()
+        .map(|option| {
+            let journeys = option
+                .get("journeys")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let segments = journeys
+                .first()
+                .and_then(|journey| journey.get("segments"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let airlines: std::collections::HashSet<String> = journeys
+                .iter()
+                .flat_map(|journey| {
+                    journey
+                        .get("segments")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .filter_map(|segment| flight_str(&segment, "airline").map(str::to_string))
+                .collect();
+            let airlines_count = airlines.len();
+            let journey_items: Vec<Value> = journeys
+                .iter()
+                .map(|journey| {
+                    let journey_segments = journey
+                        .get("segments")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let summary_parts: Vec<String> = [
+                        flight_str(journey, "duration").map(str::to_string),
+                        if journey_segments.len() > 1 {
+                            Some(format!(
+                                "{} change{}",
+                                journey_segments.len() - 1,
+                                if journey_segments.len() == 2 { "" } else { "s" }
+                            ))
+                        } else if journey_segments
+                            .first()
+                            .and_then(|segment| segment.get("technicalStops"))
+                            .and_then(Value::as_array)
+                            .is_none_or(|stops| stops.is_empty())
+                        {
+                            Some("Nonstop".to_string())
+                        } else {
+                            None
+                        },
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    let legs: Vec<Value> = journey_segments
+                        .iter()
+                        .map(|segment| {
+                            let connection = segment.get("connectionAfter");
+                            let mut detail_parts: Vec<String> = Vec::new();
+                            if airlines_count > 1
+                                && let Some(airline) = flight_str(segment, "airline")
+                                    && flight_str(segment, "flightNumber").is_some() {
+                                        detail_parts.push(airline.to_string());
+                                    }
+                            if let Some(duration) = flight_str(segment, "duration") {
+                                detail_parts.push(duration.to_string());
+                            }
+                            if let Some(operated) = flight_str(segment, "operatedBy") {
+                                detail_parts.push(format!("Operated by {operated}"));
+                            }
+                            if let Some(stops) =
+                                segment.get("technicalStops").and_then(Value::as_array)
+                            {
+                                for stop in stops {
+                                    let mut parts: Vec<String> = Vec::new();
+                                    if let Some(airport) = flight_str(stop, "airport") {
+                                        parts.push(flight_airport_code(airport));
+                                    }
+                                    if let Some(duration) = flight_str(stop, "duration") {
+                                        parts.push(duration.to_string());
+                                    }
+                                    if !parts.is_empty() {
+                                        detail_parts.push(format!("Technical stop {}", parts.join(" ")));
+                                    }
+                                }
+                            }
+                            let detail = detail_parts.join(" · ");
+                            let mut after_parts: Vec<String> = Vec::new();
+                            if let Some(connection) = connection {
+                                if let Some(airport) = connection
+                                    .get("arrival")
+                                    .and_then(|arrival| flight_str(arrival, "airport"))
+                                {
+                                    after_parts.push(format!(
+                                        "Change at {}",
+                                        flight_airport_code(airport)
+                                    ));
+                                }
+                                after_parts.push(
+                                    flight_str(connection, "duration")
+                                        .map(|d| format!("Duration {d}"))
+                                        .unwrap_or_else(|| "Duration not given".to_string()),
+                                );
+                                match flight_str(connection, "airportChange") {
+                                    Some("yes") => after_parts.push("Airport change".to_string()),
+                                    Some("unknown") => {
+                                        after_parts.push("Airport change unknown".to_string())
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let after = if connection.is_some() {
+                                after_parts.join(" · ")
+                            } else {
+                                String::new()
+                            };
+                            let mut leg = serde_json::json!({
+                                "from": flight_stop_of(segment, "departure"),
+                                "to": flight_stop_of(segment, "arrival"),
+                                "name": pres_clip(
+                                    flight_str(segment, "flightNumber").unwrap_or_else(|| flight_str(segment, "airline").unwrap_or_default()),
+                                    80,
+                                ),
+                            });
+                            if !detail.is_empty() {
+                                leg["detail"] = Value::String(pres_clip(&detail, 160));
+                            }
+                            if !after.is_empty() {
+                                leg["after"] = Value::String(pres_clip(&after, 160));
+                            }
+                            leg
+                        })
+                        .collect();
+                    let mut item = serde_json::json!({
+                        "label": pres_clip(flight_str(journey, "label").unwrap_or_default(), 80),
+                        "legs": legs,
+                    });
+                    if !summary_parts.is_empty() {
+                        item["summary"] = Value::String(pres_clip(&summary_parts.join(" · "), 400));
+                    }
+                    item
+                })
+                .collect();
+            let mut risks: Vec<String> = Vec::new();
+            for journey in &journeys {
+                if let Some(journey_segments) = journey.get("segments").and_then(Value::as_array) {
+                    for segment in journey_segments.iter().take(journey_segments.len().saturating_sub(1)) {
+                        if segment
+                            .get("connectionAfter")
+                            .and_then(|c| flight_str(c, "airportChange"))
+                            == Some("yes")
+                        {
+                            let risk = format!(
+                                "Airport change at {}",
+                                segment
+                                    .get("connectionAfter")
+                                    .and_then(|c| c.get("arrival"))
+                                    .and_then(|a| flight_str(a, "airport"))
+                                    .map(flight_airport_code)
+                                    .unwrap_or_default()
+                            );
+                            risks.push(if journeys.len() > 1 {
+                                format!("{}: {risk}", flight_str(journey, "label").unwrap_or_default())
+                            } else {
+                                risk
+                            });
+                        }
+                    }
+                }
+            }
+            let first = segments.first().cloned().unwrap_or(Value::Null);
+            let last = segments.last().cloned().unwrap_or(Value::Null);
+            let connections = if segments.len() > 1 {
+                &segments[..segments.len() - 1]
+            } else {
+                &[][..]
+            };
+            let mut facts: Vec<Value> = Vec::new();
+            if let Some(reference) = flight_str(option, "bookingReference") {
+                facts.push(serde_json::json!({ "label": "Booking reference", "value": pres_clip(reference, 400) }));
+            }
+            if let Some(baggage) = flight_str(option, "baggage") {
+                facts.push(serde_json::json!({ "label": "Baggage", "value": pres_clip(baggage, 400) }));
+            }
+            // Re-clip fact labels to the validator's 80 bound.
+            for fact in facts.iter_mut() {
+                if let Some(label) = fact.get("label").and_then(Value::as_str).map(str::to_string) {
+                    fact["label"] = Value::String(pres_clip(&label, 80));
+                }
+            }
+            let airlines_joined: Vec<String> = {
+                let mut seen: Vec<String> = Vec::new();
+                for journey in &journeys {
+                    if let Some(journey_segments) = journey.get("segments").and_then(Value::as_array) {
+                        for segment in journey_segments {
+                            if let Some(airline) = flight_str(segment, "airline")
+                                && !seen.iter().any(|a| a == airline) {
+                                    seen.push(airline.to_string());
+                                }
+                        }
+                    }
+                }
+                seen
+            };
+            let mut item = serde_json::json!({
+                "title": pres_clip(&airlines_joined.join(" + "), 120),
+            });
+            if let Some(label) = flight_str(option, "label") {
+                item["sub"] = Value::String(pres_clip(label, 160));
+            }
+            let status = flight_str(option, "status").unwrap_or_default();
+            if (flight_str(option, "recommended").is_some() || option.get("recommended") == Some(&Value::Bool(true)))
+                && status != "booked" && status != "unknown" {
+                    item["badge"] = Value::String("Best".to_string());
+                }
+            if status == "booked" {
+                item["status"] = serde_json::json!({ "label": "Booked", "tone": "done" });
+            }
+            if let Some(price) = flight_str(option, "price") {
+                item["value"] = Value::String(pres_clip(price, 40));
+            }
+            if !connections.is_empty() {
+                let airports: Vec<String> = connections
+                    .iter()
+                    .map(|segment| {
+                        segment
+                            .get("arrival")
+                            .and_then(|a| flight_str(a, "airport"))
+                            .map(flight_airport_code)
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                item["valueSub"] = Value::String(pres_clip(
+                    &format!(
+                        "{} change{} · {}",
+                        connections.len(),
+                        if connections.len() == 1 { "" } else { "s" },
+                        airports.join(", ")
+                    ),
+                    48,
+                ));
+            } else if first
+                .get("technicalStops")
+                .and_then(Value::as_array)
+                .is_none_or(|stops| stops.is_empty())
+            {
+                item["valueSub"] = Value::String("Nonstop".to_string());
+            }
+            let duration = journeys
+                .first()
+                .and_then(|journey| flight_str(journey, "duration"))
+                .map(str::to_string)
+                .or_else(|| {
+                    if segments.len() == 1 {
+                        flight_str(&first, "duration").map(str::to_string)
+                    } else {
+                        None
+                    }
+                });
+            let mut route = serde_json::json!({
+                "from": flight_stop_of(&first, "departure"),
+                "to": flight_stop_of(&last, "arrival"),
+            });
+            if let Some(duration) = duration {
+                route["duration"] = Value::String(pres_clip(&duration, 40));
+            }
+            if !connections.is_empty() {
+                route["middle"] = Value::Array(
+                    connections
+                        .iter()
+                        .map(|segment| {
+                            Value::String(pres_clip(
+                                &flight_airport_code(
+                                    segment
+                                        .get("arrival")
+                                        .and_then(|a| flight_str(a, "airport"))
+                                        .unwrap_or_default(),
+                                ),
+                                80,
+                            ))
+                        })
+                        .collect(),
+                );
+            }
+            item["route"] = route;
+            if !risks.is_empty() {
+                item["warning"] = Value::String(pres_clip(&risks.join(". "), 200));
+            }
+            item["journeys"] = Value::Array(journey_items);
+            if !facts.is_empty() {
+                item["facts"] = Value::Array(facts);
+            }
+            if let Some(url) = flight_str(option, "url") {
+                item["url"] = Value::String(url.to_string());
+            }
+            if let Some(flight_number) = flight_str(&first, "flightNumber")
+                && let Some(code) = flight_carrier(flight_number) {
+                    item["image"] = Value::String(format!(
+                        "https://www.gstatic.com/flights/airline_logos/70px/{code}.png"
+                    ));
+                }
+            item
+        })
+        .collect();
+    let mut out = serde_json::json!({
+        "version": 1,
+        "type": "items",
+        "items": items,
+    });
+    if let Some(title) = flight_str(value, "title") {
+        out["title"] = Value::String(title.to_string());
+    }
+    if let Some(caption) = flight_str(value, "caption") {
+        out["caption"] = Value::String(caption.to_string());
+    }
+    if let Some(sources) = value.get("sources") {
+        out["sources"] = sources.clone();
+    }
+    if let Some(as_of) = flight_str(value, "asOf") {
+        out["asOf"] = Value::String(as_of.to_string());
+    }
+    out
+}
+
 impl ServerToolRegistry {
     /// Parse the shared `{action, args}` envelope of the `memory`,
     /// `nod`, and `task` tools. A missing/null `args` reads as `{}`;
@@ -7558,9 +8363,11 @@ impl ServerToolRegistry {
     /// over the documentation port slot, `channels_get` reads the
     /// channel-settings rows pool-direct, and `bug_report_draft`
     /// inserts the draft (plus its visible bug-report card) when
-    /// the feedback service is configured. `prepared_*` stays
-    /// fail-closed: the upstream proactivity subsystem has no
-    /// Rust port or table yet, so there is nothing honest to list.
+    /// the feedback service is configured. `prepared_*` run
+    /// directly over `proactive_issues` (Gap §12): list is an
+    /// untrusted-block read, update is upstream `control()`
+    /// with its owner-started lineage gate — neither routes
+    /// through approvals, exactly like upstream `turn-manage`.
     /// Confirmed-write replay lands in the composition root's
     /// personal executor.
     async fn dispatch_nod(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
@@ -7754,10 +8561,8 @@ impl ServerToolRegistry {
                 }
             }
             "channels_get" => self.dispatch_channels_get().await,
-            "prepared_list" | "prepared_update" => ToolDispatch::Failed(format!(
-                "{action} is unavailable: prepared work (proactivity) is not \
-                 implemented in this build. The action did not run."
-            )),
+            "prepared_list" => self.dispatch_prepared_list(&args).await,
+            "prepared_update" => self.dispatch_prepared_update(&args, ctx).await,
             "bug_report_draft" => {
                 if ctx.is_delegate_child {
                     return ToolDispatch::Failed(
@@ -8439,6 +9244,22 @@ impl ServerToolRegistry {
         };
         let presentation = match object.get("presentation").filter(|value| !value.is_null()) {
             None => None,
+            Some(raw) if raw.get("type").and_then(Value::as_str) == Some("flights") => {
+                // Flights cards resolve through the offer store
+                // (`withFlights`), then shape into the items
+                // presentation the validator accepts (Gap §1).
+                match self.resolve_flights_presentation(raw, ctx.thread_id) {
+                    Ok(items) => match validate_presentation_input(&items) {
+                        Ok(normalized) => Some(normalized),
+                        Err(detail) => {
+                            return ToolDispatch::Failed(format!("invalid_presentation: {detail}"));
+                        }
+                    },
+                    Err(detail) => {
+                        return ToolDispatch::Failed(format!("invalid_presentation: {detail}"));
+                    }
+                }
+            }
             Some(raw) => match validate_presentation_input(raw) {
                 Ok(normalized) => Some(normalized),
                 Err(detail) => {
@@ -8491,6 +9312,14 @@ impl ServerToolRegistry {
             },
         };
         if intent == "final" {
+            // Staged `share_file` artifacts attach at settle
+            // upstream; the terminal row is written by the
+            // executor settle plan, so drain here and record
+            // the follow-up (Gap §7 leftover).
+            self.staged_artifacts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&ctx.turn_id);
             // Terminal final (plan B1 + B2 half 2): the executor
             // stops the loop and its settle plan carries the
             // normalized presentation and reply target onto the
@@ -8531,19 +9360,40 @@ impl ServerToolRegistry {
         )
         .await
         {
-            Ok(_) => ToolDispatch::Completed(
-                serde_json::json!({
-                    "delivered": true,
-                    "presentation": presentation_kind,
-                    "message": if presentation.is_some() {
-                        "The visual and accompanying text are already visible to \
-                         the owner."
-                    } else {
-                        "The text answer is already visible to the owner."
-                    },
-                })
-                .to_string(),
-            ),
+            Ok(message_id) => {
+                // Drain this turn's staged `share_file`
+                // artifacts onto the row just inserted
+                // (upstream `shared` list semantics, Gap §7).
+                let staged = self
+                    .staged_artifacts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&ctx.turn_id)
+                    .unwrap_or_default();
+                if !staged.is_empty() {
+                    let _ = sqlx::query(
+                        "UPDATE messages SET attachments=$1 WHERE id=$2 AND owner_id=$3",
+                    )
+                    .bind(Value::Array(staged))
+                    .bind(message_id)
+                    .bind(owner_id.as_str())
+                    .execute(&mut *conn)
+                    .await;
+                }
+                ToolDispatch::Completed(
+                    serde_json::json!({
+                        "delivered": true,
+                        "presentation": presentation_kind,
+                        "message": if presentation.is_some() {
+                            "The visual and accompanying text are already visible to \
+                             the owner."
+                        } else {
+                            "The text answer is already visible to the owner."
+                        },
+                    })
+                    .to_string(),
+                )
+            }
             Err(error) => ToolDispatch::Failed(format!(
                 "Sending the message failed: {error}. The message was not sent."
             )),
@@ -8641,6 +9491,2356 @@ impl ServerToolRegistry {
             }
             Err(message) => ToolDispatch::Failed(message),
         }
+    }
+
+    /// Catalog `(id, revision)` pairs from `proactive_sources`
+    /// (the Rust stand-in for upstream's live `sourceCatalog`).
+    async fn proactive_catalog(
+        pool: &PgPool,
+        owner_id: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT source_id,revision FROM proactive_sources WHERE owner_id=$1",
+        )
+        .bind(owner_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    /// Upstream `list(pool, filter)`: issues whose every cited
+    /// source still matches a catalog revision, newest first
+    /// (open/offered first), limit 3 filtered / 100 unfiltered.
+    async fn proactive_list_rows(
+        &self,
+        pool: &PgPool,
+        owner_id: &str,
+        filter_id: Option<Uuid>,
+        query: Option<&str>,
+    ) -> Result<Vec<ProactiveIssueRow>, String> {
+        let catalog = Self::proactive_catalog(pool, owner_id).await?;
+        let catalog_json = Value::Array(
+            catalog
+                .iter()
+                .map(|(id, revision)| serde_json::json!({ "id": id, "revision": revision }))
+                .collect(),
+        );
+        let limit = if filter_id.is_some() || query.is_some() {
+            3
+        } else {
+            100
+        };
+        let rows = sqlx::query(
+            "SELECT * FROM proactive_issues WHERE owner_id=$1 AND ($2::uuid IS NULL OR id=$2) \
+             AND ($3::text IS NULL OR strpos(lower(proposal->>'title'),lower($3))>0) \
+             AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(sources) s WHERE NOT EXISTS( \
+               SELECT 1 FROM jsonb_array_elements($5::jsonb) a WHERE a->>'id'=s->>'sourceId' AND a->>'revision'=s->>'revision')) \
+             ORDER BY (state IN ('open','offered')) DESC,updated_at DESC LIMIT $4",
+        )
+        .bind(owner_id)
+        .bind(filter_id)
+        .bind(query)
+        .bind(limit)
+        .bind(catalog_json)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(rows.iter().map(ProactiveIssueRow::from_pgrow).collect())
+    }
+
+    /// `prepared` index (no id/query): open/offered or feedback
+    /// rows, first 30, index field pick (upstream `index`).
+    async fn proactive_index(&self, pool: &PgPool, owner_id: &str) -> Result<Value, String> {
+        let rows = self.proactive_list_rows(pool, owner_id, None, None).await?;
+        let picked: Vec<Value> = rows
+            .iter()
+            .filter(|row| row.state == "open" || row.state == "offered" || row.feedback.is_some())
+            .take(30)
+            .map(|row| proactive_index_pick(&proactive_public_issue(row)))
+            .collect();
+        Ok(Value::Array(picked))
+    }
+
+    /// `nod prepared_list` (Gap §12): direct read, no approvals
+    /// request, `untrustedBlock('prepared work', …)` wrapping.
+    async fn dispatch_prepared_list(&self, args: &Value) -> ToolDispatch {
+        let Some(object) = args.as_object() else {
+            return ToolDispatch::Failed(
+                "prepared_list arguments must be a JSON object. The action did not run."
+                    .to_string(),
+            );
+        };
+        let filter_id = match object.get("id") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_str().and_then(|text| Uuid::parse_str(text).ok()) {
+                Some(id) => Some(id),
+                None => {
+                    return ToolDispatch::Failed(
+                        "prepared_list id must be a prepared work id. The action did not run."
+                            .to_string(),
+                    );
+                }
+            },
+        };
+        let query = match object.get("query") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty() && text.chars().count() <= 200)
+            {
+                Some(text) => Some(text.to_string()),
+                None => {
+                    return ToolDispatch::Failed(
+                        "prepared_list query must be 1 to 200 characters. \
+                         The action did not run."
+                            .to_string(),
+                    );
+                }
+            },
+        };
+        let (Some(pool), Some(owner_id)) = (&self.pool, &self.owner_id) else {
+            return ToolDispatch::Failed(
+                "prepared_list is unavailable: prepared work storage is not wired in \
+                 this build. The action did not run."
+                    .to_string(),
+            );
+        };
+        let result = if filter_id.is_none() && query.is_none() {
+            self.proactive_index(pool, owner_id).await
+        } else {
+            self.proactive_list_rows(pool, owner_id, filter_id, query.as_deref())
+                .await
+                .map(|rows| {
+                    Value::Array(rows.iter().map(proactive_public_issue).collect::<Vec<_>>())
+                })
+        };
+        match result {
+            Ok(value) => ToolDispatch::Completed(untrusted_block(
+                "prepared work",
+                &serde_json::to_string(&value).unwrap_or_else(|_| "[]".to_string()),
+            )),
+            Err(error) => ToolDispatch::Failed(format!(
+                "prepared_list failed: {error}. The action did not run."
+            )),
+        }
+    }
+
+    /// Owner-started lineage check (upstream `ownerStarted`):
+    /// the oldest turn in this turn's parent chain is a `user`
+    /// turn carrying a source message.
+    async fn owner_started_on_conn(
+        conn: &mut PgConnection,
+        owner_id: &str,
+        ctx: &ToolDispatchContext,
+    ) -> Result<bool, String> {
+        let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
+            "WITH RECURSIVE lineage AS ( \
+               SELECT id,parent_turn_id,source,message_id,0 AS depth FROM turns \
+               WHERE id=$1 AND owner_id=$2 AND thread_id=$3 \
+               UNION ALL SELECT p.id,p.parent_turn_id,p.source,p.message_id,c.depth+1 \
+               FROM turns p JOIN lineage c ON c.parent_turn_id=p.id \
+               WHERE p.owner_id=$2 AND c.depth<100 \
+             ) SELECT source,message_id FROM lineage ORDER BY depth DESC LIMIT 1",
+        )
+        .bind(ctx.turn_id)
+        .bind(owner_id)
+        .bind(ctx.thread_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(matches!(row, Some((source, Some(_))) if source == "user"))
+    }
+
+    /// `nod prepared_update` (Gap §12): upstream `control()`
+    /// direct write (no approvals), gated on owner-started
+    /// lineage inside a proactivity-locked transaction.
+    async fn dispatch_prepared_update(
+        &self,
+        args: &Value,
+        ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        let invalid = |detail: &str| {
+            ToolDispatch::Failed(format!("prepared_update {detail}. The action did not run."))
+        };
+        let Some(object) = args.as_object() else {
+            return invalid("arguments must be a JSON object");
+        };
+        let id = object
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|text| Uuid::parse_str(text).ok());
+        let Some(id) = id else {
+            return invalid("requires {id,action} with a prepared work id");
+        };
+        let action = object
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let (state, feedback, minutes): (Option<String>, Option<String>, Option<i32>) = match action
+        {
+            "dismiss" => (Some("dismissed".to_string()), None, None),
+            "handled" => (Some("resolved".to_string()), None, None),
+            "useful" => (None, Some("useful".to_string()), None),
+            "not_useful" => (None, Some("not_useful".to_string()), None),
+            "snooze" => match object.get("minutes").and_then(Value::as_i64) {
+                Some(minutes) if (15..=10080).contains(&minutes) => {
+                    (None, None, Some(minutes as i32))
+                }
+                _ => return invalid("snooze requires minutes between 15 and 10080"),
+            },
+            other => {
+                return ToolDispatch::Failed(format!(
+                    "Unknown prepared_update action '{other}'. The action did not run."
+                ));
+            }
+        };
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "id" | "action" | "minutes"))
+        {
+            return invalid("has unknown fields");
+        }
+        let (Some(pool), Some(owner_id)) = (&self.pool, &self.owner_id) else {
+            return ToolDispatch::Failed(
+                "prepared_update is unavailable: prepared work storage is not wired in \
+                 this build. The action did not run."
+                    .to_string(),
+            );
+        };
+        let mut tx = match pool.begin().await {
+            Ok(tx) => tx,
+            Err(error) => {
+                return ToolDispatch::Failed(format!(
+                    "prepared_update failed: {error}. The action did not run."
+                ));
+            }
+        };
+        if let Err(error) = lock_proactivity_on_conn(tx.as_mut(), owner_id).await {
+            return ToolDispatch::Failed(format!(
+                "prepared_update failed: {error}. The action did not run."
+            ));
+        }
+        match Self::owner_started_on_conn(tx.as_mut(), owner_id, ctx).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return ToolDispatch::Failed(
+                    "Only a turn started by an owner message can change prepared work.".to_string(),
+                );
+            }
+            Err(error) => {
+                return ToolDispatch::Failed(format!(
+                    "prepared_update failed: {error}. The action did not run."
+                ));
+            }
+        }
+        let updated = sqlx::query(
+            "UPDATE proactive_issues SET state=COALESCE($3,state),feedback=COALESCE($4,feedback), \
+             snoozed_until=CASE WHEN $5::integer IS NOT NULL THEN now()+$5*interval '1 minute' ELSE snoozed_until END, \
+             next_check=CASE WHEN $3 IS NOT NULL THEN NULL WHEN $5::integer IS NOT NULL THEN now()+$5*interval '1 minute' ELSE next_check END, \
+             pending_delivery=CASE WHEN $3 IS NOT NULL THEN NULL ELSE pending_delivery END, \
+             updated_at=now() WHERE id=$1 AND owner_id=$2 RETURNING *",
+        )
+        .bind(id)
+        .bind(owner_id.as_str())
+        .bind(state.as_deref())
+        .bind(feedback.as_deref())
+        .bind(minutes)
+        .fetch_optional(tx.as_mut())
+        .await;
+        let row = match updated {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                return ToolDispatch::Failed("This prepared work is unavailable.".to_string());
+            }
+            Err(error) => {
+                return ToolDispatch::Failed(format!(
+                    "prepared_update failed: {error}. The action did not run."
+                ));
+            }
+        };
+        let issue = proactive_public_issue(&ProactiveIssueRow::from_pgrow(&row));
+        if let Err(error) = tx.commit().await {
+            return ToolDispatch::Failed(format!(
+                "prepared_update failed: {error}. The action did not run."
+            ));
+        }
+        ToolDispatch::Completed(
+            serde_json::json!({
+                "id": issue.get("id").cloned().unwrap_or(Value::Null),
+                "state": issue.get("state").cloned().unwrap_or(Value::Null),
+                "snoozedUntil": issue.get("snoozedUntil").cloned().unwrap_or(Value::Null),
+                "feedback": issue.get("feedback").cloned().unwrap_or(Value::Null),
+            })
+            .to_string(),
+        )
+    }
+
+    /// Validate one `read_source` input (upstream
+    /// `sourceReadSchema` + `sourceReadError` texts).
+    fn read_source_form(input: &Value) -> Result<Value, String> {
+        let default = || {
+            "Use {sourceId}, {sourceId,ids}, {sourceId,query}, or {sourceId,tool,args?}."
+                .to_string()
+        };
+        let Some(object) = input.as_object() else {
+            return Err(default());
+        };
+        let present = |key: &str| object.get(key).is_some_and(|value| !value.is_null());
+        if ["ids", "query", "tool"]
+            .iter()
+            .filter(|key| present(key))
+            .count()
+            > 1
+        {
+            return Err("Use ids, query or tool, not more than one.".to_string());
+        }
+        if present("args") && !present("tool") {
+            return Err("args belong to a tool read.".to_string());
+        }
+        let text_ok = |key: &str, max: usize| {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|text| !text.is_empty() && text.chars().count() <= max)
+        };
+        if !text_ok("sourceId", 200) {
+            return Err(default());
+        }
+        if present("ids") {
+            let ids = object.get("ids").and_then(Value::as_array);
+            let valid = ids.is_some_and(|ids| {
+                (1..=10).contains(&ids.len())
+                    && ids.iter().all(|id| {
+                        id.as_str().is_some_and(|text| {
+                            let text = text.trim();
+                            !text.is_empty()
+                                && text.chars().count() <= 1024
+                                && !text.chars().any(|c| c.is_control())
+                        })
+                    })
+            });
+            if !valid {
+                return Err(default());
+            }
+        }
+        if present("query") && !text_ok("query", 1000) {
+            return Err(default());
+        }
+        if present("tool") && !text_ok("tool", 300) {
+            return Err(default());
+        }
+        if present("args") && !object.get("args").is_some_and(Value::is_object) {
+            return Err(default());
+        }
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "sourceId" | "ids" | "query" | "tool" | "args"))
+        {
+            return Err(default());
+        }
+        Ok(input.clone())
+    }
+
+    /// `read_source` (Gap §2): bounded port of upstream
+    /// `read()` over the `proactive_sources` catalog rows and
+    /// the registry's observation reader. The live source
+    /// catalog builders (`options.sources`) and scan-progress
+    /// persistence ride with the proactivity composition slice;
+    /// with no reader wired this answers upstream's exact
+    /// no-registered-reader error. Snapshot `ownerTimes` stays
+    /// empty (record-instant localisation is not ported).
+    async fn dispatch_read_source(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        let Some(input) = call.arguments.get("input") else {
+            return ToolDispatch::Failed(
+                "Use {sourceId}, {sourceId,ids}, {sourceId,query}, or {sourceId,tool,args?}."
+                    .to_string(),
+            );
+        };
+        let form = match Self::read_source_form(input) {
+            Ok(form) => form,
+            Err(message) => return ToolDispatch::Failed(message),
+        };
+        let (Some(pool), Some(owner_id)) = (&self.pool, &self.owner_id) else {
+            return ToolDispatch::unavailable("read_source");
+        };
+        let prefs = match crate::account::read_preferences(pool, owner_id).await {
+            Ok(prefs) => prefs,
+            Err(error) => {
+                return ToolDispatch::Failed(format!(
+                    "read_source failed: {error}. The action did not run."
+                ));
+            }
+        };
+        if prefs.proactive_paused {
+            return ToolDispatch::Failed("Private preparation is paused.".to_string());
+        }
+        let source_id = form
+            .get("sourceId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let source_row: Option<(String, String, String, Value)> = sqlx::query_as(
+            "SELECT label,revision,status,events FROM proactive_sources \
+             WHERE owner_id=$1 AND source_id=$2",
+        )
+        .bind(owner_id.as_str())
+        .bind(&source_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+        let Some((label, revision, _status, events)) = source_row else {
+            return ToolDispatch::Failed(
+                "This source has no registered read-only reader.".to_string(),
+            );
+        };
+        let Some(reader) = &self.observation_reader else {
+            return ToolDispatch::Failed(
+                "This source has no registered read-only reader.".to_string(),
+            );
+        };
+        let (issued, memo_key) = {
+            let mut issued = self.issued_reads.lock().unwrap_or_else(|p| p.into_inner());
+            let count = issued.entry(ctx.turn_id).or_default();
+            *count += 1;
+            let key = serde_json::json!([source_id, revision]).to_string();
+            (*count, key)
+        };
+        if issued > 12 {
+            return ToolDispatch::Failed(
+                "This source check has reached its read limit. Save prepared work \
+                 with the source references already read, or finish this check."
+                    .to_string(),
+            );
+        }
+        {
+            let failed = self.failed_reads.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(message) = failed.get(&ctx.turn_id).and_then(|per| per.get(&memo_key)) {
+                return ToolDispatch::Failed(format!(
+                    "This source failed during this check: {message} Its state is \
+                     unknown. Wait for its next scheduled check instead of reading \
+                     it again now."
+                ));
+            }
+        }
+        let mut query = serde_json::json!({ "sourceId": source_id, "revision": revision });
+        for key in ["ids", "query", "tool", "args"] {
+            if let Some(value) = form.get(key).filter(|value| !value.is_null()) {
+                query[key] = value.clone();
+            }
+        }
+        let batch = match reader.read(&source_id, query, ctx.cancel.clone()).await {
+            Ok(batch) => {
+                let mut failed = self.failed_reads.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(per) = failed.get_mut(&ctx.turn_id) {
+                    per.remove(&memo_key);
+                }
+                batch
+            }
+            Err(message) => {
+                let mut failed = self.failed_reads.lock().unwrap_or_else(|p| p.into_inner());
+                failed
+                    .entry(ctx.turn_id)
+                    .or_default()
+                    .insert(memo_key, message.clone());
+                return ToolDispatch::Failed(message);
+            }
+        };
+        let now_iso = crate::memory::format_iso_ms(OffsetDateTime::now_utc());
+        let records: Vec<Value> = batch
+            .records
+            .iter()
+            .map(|record| {
+                let mut value =
+                    serde_json::to_value(record).unwrap_or(Value::Object(Default::default()));
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("sourceId".to_string(), Value::String(source_id.clone()));
+                    object.insert("label".to_string(), Value::String(label.clone()));
+                    object.insert("checkedAt".to_string(), Value::String(now_iso.clone()));
+                }
+                value
+            })
+            .collect();
+        let event_texts: Vec<Value> = events
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .take(10)
+                    .map(|text| Value::String(text.chars().take(4000).collect::<String>()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let dismissed_rows: Vec<(String, Value, Value)> = sqlx::query_as(
+            "SELECT matter_key,primary_record,sources FROM proactive_closures \
+             WHERE owner_id=$1 AND state='dismissed' ORDER BY updated_at DESC LIMIT 20",
+        )
+        .bind(owner_id.as_str())
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        let dismissed: Vec<Value> = dismissed_rows
+            .iter()
+            .map(|(matter_key, primary, sources)| {
+                serde_json::json!({
+                    "matterKey": matter_key,
+                    "primary": primary,
+                    "sources": sources
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .map(|source| {
+                                    serde_json::json!({
+                                        "sourceId": source.get("sourceId").cloned().unwrap_or(Value::Null),
+                                        "id": source.get("id").cloned().unwrap_or(Value::Null),
+                                        "version": source.get("version").cloned().unwrap_or(Value::Null),
+                                    })
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default(),
+                })
+            })
+            .collect();
+        let mut snapshot = serde_json::json!({
+            "checkedAt": now_iso,
+            "records": records,
+            "events": event_texts,
+            "ownerDismissedMatters": dismissed,
+            "remainingReads": 12usize.saturating_sub(issued),
+            "ownerTimeZone": prefs.time_zone,
+            "ownerTimes": [],
+        });
+        if let Some(cursor) = batch.next_cursor {
+            snapshot["nextCursor"] = Value::String(cursor);
+        }
+        ToolDispatch::Completed(snapshot.to_string())
+    }
+
+    /// Validate+normalise cited sources (upstream
+    /// `proactiveSourcesSchema`: 1-6 strict refs, deduped).
+    fn proactive_sources_input(value: &Value) -> Result<Vec<Value>, String> {
+        let invalid = || "proactive_issue sources must be 1 to 6 cited source records.".to_string();
+        let Some(items) = value.as_array() else {
+            return Err(invalid());
+        };
+        if items.is_empty() || items.len() > 6 {
+            return Err(invalid());
+        }
+        let mut out: Vec<Value> = Vec::new();
+        for item in items {
+            let Some(object) = item.as_object() else {
+                return Err(invalid());
+            };
+            if object
+                .keys()
+                .any(|key| !matches!(key.as_str(), "sourceId" | "id" | "version"))
+            {
+                return Err(invalid());
+            }
+            let field = |key: &str, max: usize| -> Option<String> {
+                object
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty() && text.chars().count() <= max)
+                    .map(str::to_string)
+            };
+            let (Some(source_id), Some(id), Some(version)) = (
+                field("sourceId", 200),
+                field("id", 1024),
+                field("version", 1000),
+            ) else {
+                return Err(invalid());
+            };
+            if id.chars().any(|c| c.is_control()) {
+                return Err(invalid());
+            }
+            let normalized = serde_json::json!({
+                "sourceId": source_id,
+                "id": id,
+                "version": version,
+            });
+            if !out.contains(&normalized) {
+                out.push(normalized);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Upstream `evidence()`: re-check every cited record
+    /// against fresh `proactive_evidence` rows in this turn.
+    async fn proactive_evidence_check(
+        conn: &mut PgConnection,
+        owner_id: &str,
+        refs: &[Value],
+        turn_id: Uuid,
+        saving: bool,
+    ) -> Result<Vec<Value>, String> {
+        let mut out = Vec::new();
+        for reference in refs {
+            let source_id = reference
+                .get("sourceId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let resource_id = reference
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let wanted_version = reference
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            type EvidenceRow = (
+                String,
+                String,
+                Option<bool>,
+                Option<String>,
+                OffsetDateTime,
+                Uuid,
+                String,
+                String,
+                String,
+                bool,
+            );
+            let row: Option<EvidenceRow> = sqlx::query_as(
+                "SELECT e.source_revision,e.version,e.available,e.url,e.checked_at,e.turn_id, \
+                 s.label,s.revision,s.status AS source_status, \
+                 (e.checked_at>clock_timestamp()-interval '120 seconds') AS fresh \
+                 FROM proactive_evidence e JOIN proactive_sources s \
+                   ON s.owner_id=e.owner_id AND s.source_id=e.source_id \
+                 WHERE e.owner_id=$1 AND e.source_id=$2 AND e.resource_id=$3",
+            )
+            .bind(owner_id)
+            .bind(source_id)
+            .bind(resource_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|error| error.to_string())?;
+            let Some((
+                source_revision,
+                version,
+                available,
+                url,
+                checked_at,
+                evidence_turn,
+                label,
+                revision,
+                source_status,
+                fresh,
+            )) = row
+            else {
+                return Err(format!(
+                    "Read source {source_id} record {resource_id} again before \
+                     saving: the evidence is missing."
+                ));
+            };
+            let reason = if source_revision != revision {
+                Some("the source connection changed")
+            } else if source_status != "ready" {
+                Some("the source is not ready")
+            } else if evidence_turn != turn_id {
+                Some("the evidence belongs to an earlier turn")
+            } else if version != wanted_version {
+                Some("the record version changed")
+            } else if !fresh {
+                Some("the read is more than two minutes old")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Err(format!(
+                    "Read source {source_id} record {resource_id} again before \
+                     saving: {reason}."
+                ));
+            }
+            let Some(available) = available else {
+                return Err(format!(
+                    "Source {source_id} record {resource_id} could not be checked. \
+                     It cannot support preparation or resolution."
+                ));
+            };
+            if saving && !available {
+                return Err(format!(
+                    "Source {source_id} record {resource_id} is no longer available."
+                ));
+            }
+            let mut entry = serde_json::json!({
+                "sourceId": source_id,
+                "id": resource_id,
+                "version": wanted_version,
+                "label": label,
+                "revision": revision,
+                "checkedAt": crate::memory::format_iso_ms(checked_at),
+            });
+            if let Some(url) = url {
+                entry["url"] = Value::String(url);
+            }
+            out.push(entry);
+        }
+        Ok(out)
+    }
+
+    /// `proactive_issue` (Gap §3): list/read over the prepared
+    /// index, save/resolve over `proactive_issues` with the
+    /// upstream evidence re-check and delivery decision.
+    /// Quiet-hours delivery uses the preferences read before
+    /// the transaction (upstream re-reads under `FOR SHARE`).
+    async fn dispatch_proactive_issue(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        let fail = |message: String| ToolDispatch::Failed(message);
+        let Some(input) = call.arguments.get("input").cloned() else {
+            return fail(
+                "proactive_issue requires {input} with an action. The action did not run."
+                    .to_string(),
+            );
+        };
+        let Some(object) = input.as_object().cloned() else {
+            return fail(
+                "proactive_issue input must be an object. The action did not run.".to_string(),
+            );
+        };
+        let action = object
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let (Some(pool), Some(owner_id)) = (&self.pool, &self.owner_id) else {
+            return ToolDispatch::Failed(
+                "Tool 'proactive_issue' is unavailable: prepared work storage is not \
+                 wired in this build. The action did not run."
+                    .to_string(),
+            );
+        };
+        match action.as_str() {
+            "list" => match self.proactive_index(pool, owner_id).await {
+                Ok(value) => ToolDispatch::Completed(value.to_string()),
+                Err(error) => fail(format!(
+                    "proactive_issue list failed: {error}. The action did not run."
+                )),
+            },
+            "read" => {
+                let id = object
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|text| Uuid::parse_str(text).ok());
+                let Some(id) = id else {
+                    return fail(
+                        "proactive_issue read requires a prepared work id. \
+                         The action did not run."
+                            .to_string(),
+                    );
+                };
+                match self
+                    .proactive_list_rows(pool, owner_id, Some(id), None)
+                    .await
+                {
+                    Ok(rows) => ToolDispatch::Completed(
+                        Value::Array(rows.iter().map(proactive_public_issue).collect::<Vec<_>>())
+                            .to_string(),
+                    ),
+                    Err(error) => fail(format!(
+                        "proactive_issue read failed: {error}. The action did not run."
+                    )),
+                }
+            }
+            "resolve" => {
+                let id = object
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|text| Uuid::parse_str(text).ok());
+                let Some(id) = id else {
+                    return fail(
+                        "proactive_issue resolve requires a prepared work id. \
+                         The action did not run."
+                            .to_string(),
+                    );
+                };
+                let Some(sources_raw) = object.get("sources") else {
+                    return fail(
+                        "proactive_issue resolve requires cited sources. \
+                         The action did not run."
+                            .to_string(),
+                    );
+                };
+                let refs = match Self::proactive_sources_input(sources_raw) {
+                    Ok(refs) => refs,
+                    Err(message) => return fail(message),
+                };
+                let prefs = match crate::account::read_preferences(pool, owner_id).await {
+                    Ok(prefs) => prefs,
+                    Err(error) => {
+                        return fail(format!(
+                            "proactive_issue resolve failed: {error}. The action did not run."
+                        ));
+                    }
+                };
+                if prefs.proactive_paused {
+                    return fail("Private preparation is paused.".to_string());
+                }
+                let mut tx = match pool.begin().await {
+                    Ok(tx) => tx,
+                    Err(error) => {
+                        return fail(format!(
+                            "proactive_issue resolve failed: {error}. The action did not run."
+                        ));
+                    }
+                };
+                if let Err(error) = lock_proactivity_on_conn(tx.as_mut(), owner_id).await {
+                    return fail(format!(
+                        "proactive_issue resolve failed: {error}. The action did not run."
+                    ));
+                }
+                let entries = match Self::proactive_evidence_check(
+                    tx.as_mut(),
+                    owner_id,
+                    &refs,
+                    ctx.turn_id,
+                    false,
+                )
+                .await
+                {
+                    Ok(entries) => entries,
+                    Err(message) => return fail(message),
+                };
+                let first = &entries[0];
+                let first_ref = serde_json::json!({
+                    "sourceId": first.get("sourceId").cloned().unwrap_or(Value::Null),
+                    "id": first.get("id").cloned().unwrap_or(Value::Null),
+                    "revision": first.get("revision").cloned().unwrap_or(Value::Null),
+                });
+                let updated = sqlx::query(
+                    "UPDATE proactive_issues SET state='resolved',next_check=NULL, \
+                     pending_delivery=NULL,updated_at=now(), \
+                     sources=(SELECT jsonb_agg(COALESCE((SELECT n FROM \
+                       jsonb_array_elements($4::jsonb) n \
+                       WHERE n->>'sourceId'=s->>'sourceId' AND n->>'revision'=s->>'revision' \
+                         AND n->>'id'=s->>'id'),s)) FROM jsonb_array_elements(sources) s) \
+                     WHERE id=$1 AND owner_id=$2 AND state IN ('open','offered') \
+                       AND sources @> $3::jsonb RETURNING *",
+                )
+                .bind(id)
+                .bind(owner_id.as_str())
+                .bind(first_ref.to_string())
+                .bind(Value::Array(entries.clone()).to_string())
+                .fetch_optional(tx.as_mut())
+                .await;
+                match updated {
+                    Ok(Some(row)) => {
+                        let issue = proactive_public_issue(&ProactiveIssueRow::from_pgrow(&row));
+                        if let Err(error) = tx.commit().await {
+                            return fail(format!(
+                                "proactive_issue resolve failed: {error}. The action did not run."
+                            ));
+                        }
+                        ToolDispatch::Completed(
+                            serde_json::json!({ "status": "resolved", "issue": issue }).to_string(),
+                        )
+                    }
+                    Ok(None) => ToolDispatch::Completed(
+                        serde_json::json!({ "status": "unchanged" }).to_string(),
+                    ),
+                    Err(error) => fail(format!(
+                        "proactive_issue resolve failed: {error}. The action did not run."
+                    )),
+                }
+            }
+            "save" => {
+                self.dispatch_proactive_save(&object, ctx, pool, owner_id)
+                    .await
+            }
+            other => fail(format!(
+                "Unknown proactive_issue action '{other}'. The action did not run."
+            )),
+        }
+    }
+
+    /// `proactive_issue save` (Gap §3): proposal validation,
+    /// evidence re-check, identity/upsert, closure reopen
+    /// rules, and the server-controlled delivery decision.
+    async fn dispatch_proactive_save(
+        &self,
+        object: &serde_json::Map<String, Value>,
+        ctx: &ToolDispatchContext,
+        pool: &PgPool,
+        owner_id: &str,
+    ) -> ToolDispatch {
+        let fail = |message: String| ToolDispatch::Failed(message);
+        let text_field = |key: &str, max: usize| -> Result<String, String> {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty() && text.chars().count() <= max)
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    format!("proactive_issue save requires {key} of 1 to {max} characters.")
+                })
+        };
+        let primary = object.get("primary").and_then(Value::as_object);
+        let primary_source = primary
+            .and_then(|primary| primary.get("sourceId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty() && text.chars().count() <= 200)
+            .map(str::to_string);
+        let primary_id = primary
+            .and_then(|primary| primary.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| {
+                !text.is_empty()
+                    && text.chars().count() <= 1024
+                    && !text.chars().any(|c| c.is_control())
+            })
+            .map(str::to_string);
+        let (
+            matter_key_raw,
+            category,
+            title,
+            summary,
+            benefit,
+            delay_cost,
+            draft,
+            impact,
+            evidence_level,
+        ) = match (
+            text_field("matterKey", 200),
+            text_field("category", 60),
+            text_field("title", 120),
+            text_field("summary", 600),
+            text_field("benefit", 600),
+            text_field("delayCost", 600),
+            text_field("draft", 20000),
+            text_field("impact", 20),
+            text_field("evidence", 20),
+        ) {
+            (
+                Ok(matter),
+                Ok(category),
+                Ok(title),
+                Ok(summary),
+                Ok(benefit),
+                Ok(delay_cost),
+                Ok(draft),
+                Ok(impact),
+                Ok(evidence_level),
+            ) => (
+                matter,
+                category,
+                title,
+                summary,
+                benefit,
+                delay_cost,
+                draft,
+                impact,
+                evidence_level,
+            ),
+            (Err(message), ..)
+            | (_, Err(message), ..)
+            | (_, _, Err(message), ..)
+            | (_, _, _, Err(message), ..)
+            | (_, _, _, _, Err(message), ..)
+            | (_, _, _, _, _, Err(message), ..)
+            | (_, _, _, _, _, _, Err(message), ..)
+            | (_, _, _, _, _, _, _, Err(message), ..)
+            | (_, _, _, _, _, _, _, _, Err(message)) => {
+                return fail(format!("{message} The action did not run."));
+            }
+        };
+        if !matches!(impact.as_str(), "low" | "medium" | "high") {
+            return fail(
+                "proactive_issue save impact must be low, medium or high. \
+                 The action did not run."
+                    .to_string(),
+            );
+        }
+        if !matches!(evidence_level.as_str(), "strong" | "uncertain") {
+            return fail(
+                "proactive_issue save evidence must be strong or uncertain. \
+                 The action did not run."
+                    .to_string(),
+            );
+        }
+        let delivery_kind = match object.get("delivery") {
+            None | Some(Value::Null) => "offer".to_string(),
+            Some(value) => value.as_str().unwrap_or_default().to_string(),
+        };
+        if !matches!(delivery_kind.as_str(), "private" | "offer") {
+            return fail(
+                "proactive_issue save delivery must be private or offer. \
+                 The action did not run."
+                    .to_string(),
+            );
+        }
+        let material_change = match object.get("materialChange") {
+            None | Some(Value::Null) => "none".to_string(),
+            Some(value) => value.as_str().unwrap_or_default().to_string(),
+        };
+        if !matches!(
+            material_change.as_str(),
+            "none" | "deadline_advanced" | "condition_changed" | "new_option"
+        ) {
+            return fail(
+                "proactive_issue save materialChange is not a known change kind. \
+                 The action did not run."
+                    .to_string(),
+            );
+        }
+        let unknowns: Vec<String> = match object.get("unknowns") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) if items.len() <= 8 => {
+                let mut out = Vec::new();
+                for item in items {
+                    match item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty() && text.chars().count() <= 500)
+                    {
+                        Some(text) => out.push(text.to_string()),
+                        None => {
+                            return fail(
+                                "proactive_issue save unknowns must be short text \
+                                 entries. The action did not run."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                out
+            }
+            Some(_) => {
+                return fail(
+                    "proactive_issue save unknowns must be at most 8 entries. \
+                     The action did not run."
+                        .to_string(),
+                );
+            }
+        };
+        let (Some(primary_source), Some(primary_id)) = (primary_source, primary_id) else {
+            return fail(
+                "proactive_issue save requires primary {sourceId,id}. \
+                 The action did not run."
+                    .to_string(),
+            );
+        };
+        let Some(sources_raw) = object.get("sources") else {
+            return fail(
+                "proactive_issue save requires cited sources. The action did not run.".to_string(),
+            );
+        };
+        let refs = match Self::proactive_sources_input(sources_raw) {
+            Ok(refs) => refs,
+            Err(message) => return fail(message),
+        };
+        if !refs.iter().any(|reference| {
+            reference.get("sourceId").and_then(Value::as_str) == Some(primary_source.as_str())
+                && reference.get("id").and_then(Value::as_str) == Some(primary_id.as_str())
+        }) {
+            return fail("The primary record must be one of the cited sources.".to_string());
+        }
+        let instant_field = |key: &str| -> Result<Option<OffsetDateTime>, String> {
+            match object.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => value
+                    .as_str()
+                    .and_then(parse_instant)
+                    .map(Some)
+                    .ok_or_else(|| format!("proactive_issue save {key} must be a date-time.")),
+            }
+        };
+        let (deadline_instant, next_check_instant) =
+            match (instant_field("deadline"), instant_field("nextCheck")) {
+                (Ok(deadline), Ok(next_check)) => (deadline, next_check),
+                (Err(message), _) | (_, Err(message)) => {
+                    return fail(format!("{message} The action did not run."));
+                }
+            };
+        let prefs = match crate::account::read_preferences(pool, owner_id).await {
+            Ok(prefs) => prefs,
+            Err(error) => {
+                return fail(format!(
+                    "proactive_issue save failed: {error}. The action did not run."
+                ));
+            }
+        };
+        if prefs.proactive_paused {
+            return fail("Private preparation is paused.".to_string());
+        }
+        let mut tx = match pool.begin().await {
+            Ok(tx) => tx,
+            Err(error) => {
+                return fail(format!(
+                    "proactive_issue save failed: {error}. The action did not run."
+                ));
+            }
+        };
+        if let Err(error) = lock_proactivity_on_conn(tx.as_mut(), owner_id).await {
+            return fail(format!(
+                "proactive_issue save failed: {error}. The action did not run."
+            ));
+        }
+        let entries =
+            match Self::proactive_evidence_check(tx.as_mut(), owner_id, &refs, ctx.turn_id, true)
+                .await
+            {
+                Ok(entries) => entries,
+                Err(message) => return fail(message),
+            };
+        let primary_entry = entries
+            .iter()
+            .find(|entry| {
+                entry.get("sourceId").and_then(Value::as_str) == Some(primary_source.as_str())
+                    && entry.get("id").and_then(Value::as_str) == Some(primary_id.as_str())
+            })
+            .cloned()
+            .unwrap_or(Value::Null);
+        let primary_ref = serde_json::json!({
+            "sourceId": primary_source,
+            "id": primary_id,
+        });
+        let primary_triple = serde_json::json!([{
+            "sourceId": primary_entry.get("sourceId").cloned().unwrap_or(Value::Null),
+            "id": primary_entry.get("id").cloned().unwrap_or(Value::Null),
+            "revision": primary_entry.get("revision").cloned().unwrap_or(Value::Null),
+        }]);
+        let key = matter_key_hash(&matter_key_raw);
+        let mut identity = fingerprint_value(&serde_json::json!([
+            primary_entry
+                .get("sourceId")
+                .cloned()
+                .unwrap_or(Value::Null),
+            primary_entry
+                .get("revision")
+                .cloned()
+                .unwrap_or(Value::Null),
+            primary_entry.get("id").cloned().unwrap_or(Value::Null),
+            key,
+        ]));
+        let previous_row: Option<sqlx::postgres::PgRow> = sqlx::query(
+            "SELECT * FROM proactive_issues WHERE owner_id=$1 \
+             AND proposal->'primary' @> $2::jsonb AND sources @> $3::jsonb \
+             AND proposal->>'matterKey'=$4 \
+             ORDER BY (state IN ('open','offered')) DESC,updated_at DESC LIMIT 1 FOR UPDATE",
+        )
+        .bind(owner_id)
+        .bind(primary_ref.to_string())
+        .bind(primary_triple.to_string())
+        .bind(&key)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap_or(None);
+        let mut previous = previous_row.map(|row| ProactiveIssueRow::from_pgrow(&row));
+        // Upstream `closed = previous ?? closures lookup`: a
+        // resolved/dismissed previous row gates reopening
+        // exactly like a closure row.
+        let closed_candidate: Option<(String, Value, String)> = match previous.as_ref() {
+            Some(row) if row.state == "resolved" || row.state == "dismissed" => {
+                Some((row.state.clone(), row.sources.clone(), row.identity.clone()))
+            }
+            Some(_) => None,
+            None => sqlx::query_as(
+                "SELECT state,sources,identity FROM proactive_closures WHERE owner_id=$1 \
+                     AND primary_record @> $2::jsonb AND sources @> $3::jsonb AND matter_key=$4 \
+                     ORDER BY updated_at DESC LIMIT 1",
+            )
+            .bind(owner_id)
+            .bind(primary_ref.to_string())
+            .bind(primary_triple.to_string())
+            .bind(&key)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|error| error.to_string())
+            .unwrap_or(None),
+        };
+        if let Some((closed_state, closed_sources, closed_identity)) = closed_candidate
+            && (closed_state == "resolved" || closed_state == "dismissed")
+        {
+            let changed = (material_change == "condition_changed"
+                || (closed_state == "dismissed" && material_change == "new_option"))
+                && closed_sources.as_array().is_some_and(|old_sources| {
+                    old_sources.iter().any(|old| {
+                        entries.iter().any(|source| {
+                            source.get("sourceId").and_then(Value::as_str)
+                                == old.get("sourceId").and_then(Value::as_str)
+                                && source.get("id").and_then(Value::as_str)
+                                    == old.get("id").and_then(Value::as_str)
+                                && source.get("version").and_then(Value::as_str)
+                                    != old.get("version").and_then(Value::as_str)
+                        })
+                    })
+                });
+            if !changed {
+                let mut out = serde_json::json!({ "status": closed_state });
+                if let Some(previous) = &previous {
+                    out["issue"] = proactive_public_issue(previous);
+                }
+                if let Err(error) = tx.commit().await {
+                    return fail(format!(
+                        "proactive_issue save failed: {error}. The action did not run."
+                    ));
+                }
+                return ToolDispatch::Completed(out.to_string());
+            }
+            identity = fingerprint_value(&serde_json::json!([
+                identity,
+                closed_identity,
+                source_versions_value(&entries),
+            ]));
+            previous = None;
+        }
+        let now = OffsetDateTime::now_utc();
+        if let Some(deadline) = deadline_instant
+            && deadline <= now
+        {
+            return fail(
+                "This deadline has passed. Reassess whether the result is still useful."
+                    .to_string(),
+            );
+        }
+        if let Some(requested) = next_check_instant
+            && (requested <= now || requested > now + time::Duration::days(30))
+        {
+            return fail("The next check must be within the next 30 days.".to_string());
+        }
+        let minimum_check = now + time::Duration::minutes(15);
+        let next_check: Option<OffsetDateTime> = if let Some(requested) = next_check_instant {
+            let ceiling = deadline_instant.unwrap_or(now + time::Duration::days(3650));
+            Some(requested.max(minimum_check).min(ceiling))
+        } else if let Some(deadline) = deadline_instant {
+            let already_notified = previous
+                .as_ref()
+                .is_some_and(|row| row.notified_at.is_some());
+            let lead = deadline - time::Duration::minutes(120);
+            if !already_notified && lead > minimum_check {
+                Some(lead)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let clean = |text: &str| clean_link_text(text);
+        let prepared = serde_json::json!({
+            "action": "save",
+            "matterKey": key,
+            "primary": primary_ref,
+            "category": category,
+            "title": clean(&title),
+            "summary": clean(&summary),
+            "benefit": clean(&benefit),
+            "delayCost": clean(&delay_cost),
+            "draft": clean(&draft),
+            "unknowns": unknowns.iter().map(|text| clean(text)).collect::<Vec<_>>(),
+            "sources": refs,
+            "impact": impact,
+            "delivery": delivery_kind,
+            "evidence": evidence_level,
+            "deadline": object.get("deadline").cloned().unwrap_or(Value::Null),
+            "nextCheck": object.get("nextCheck").cloned().unwrap_or(Value::Null),
+            "materialChange": material_change,
+        });
+        let issue_id = previous
+            .as_ref()
+            .map(|row| row.id)
+            .unwrap_or_else(Uuid::new_v4);
+        let policy = fingerprint_value(&serde_json::json!([prefs.notification_rule, prefs.rules,]));
+        let insert_identity = previous
+            .as_ref()
+            .map(|row| row.identity.clone())
+            .unwrap_or_else(|| identity.clone());
+        if let Err(error) = sqlx::query(
+            "INSERT INTO proactive_issues(id,owner_id,identity,proposal,sources,next_check,policy) \
+             VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(owner_id,identity) DO UPDATE SET \
+               proposal=EXCLUDED.proposal,sources=EXCLUDED.sources, \
+               next_check=CASE WHEN proactive_issues.snoozed_until>now() \
+                 THEN proactive_issues.snoozed_until ELSE EXCLUDED.next_check END, \
+               policy=EXCLUDED.policy,updated_at=now()",
+        )
+        .bind(issue_id)
+        .bind(owner_id)
+        .bind(&insert_identity)
+        .bind(prepared.to_string())
+        .bind(Value::Array(entries.clone()).to_string())
+        .bind(next_check)
+        .bind(&policy)
+        .execute(tx.as_mut())
+        .await
+        {
+            return fail(format!(
+                "proactive_issue save failed: {error}. The action did not run."
+            ));
+        }
+        let versions = fingerprint_value(&source_versions_value(&entries));
+        let already_shown = previous
+            .as_ref()
+            .is_some_and(|row| row.notified_at.is_some());
+        let changed_material = previous.as_ref().is_some_and(|row| {
+            already_shown
+                && row.notified_versions.as_deref() != Some(versions.as_str())
+                && (material_change != "none"
+                    || row.pending_delivery.as_deref() == Some(versions.as_str()))
+                && (material_change != "deadline_advanced"
+                    || (deadline_instant.is_some() && row.notified_deadline != deadline_instant))
+        });
+        let snoozed = previous
+            .as_ref()
+            .and_then(|row| row.snoozed_until)
+            .is_some_and(|until| until > now);
+        let snooze_ended = previous
+            .as_ref()
+            .and_then(|row| row.snoozed_until)
+            .is_some_and(|until| until <= now);
+        let delivery_at: Option<OffsetDateTime> = if delivery_kind == "offer"
+            && evidence_level == "strong"
+            && impact != "low"
+            && (!already_shown || changed_material || snooze_ended)
+            && !snoozed
+        {
+            delivery_time(&prefs, now)
+        } else {
+            None
+        };
+        let allowed = delivery_at.is_some_and(|delivery| {
+            delivery <= now
+                || (impact == "high"
+                    && deadline_instant.is_some_and(|deadline| deadline < delivery))
+        });
+        if allowed {
+            let text = format!(
+                "{}\n\n[{}](/prepared/{})",
+                message_text_escape(&clean(&summary)),
+                message_text_escape(&clean(&title)),
+                issue_id
+            );
+            let turn_ref = TurnRef {
+                thread_id: ctx.thread_id,
+                turn_id: ctx.turn_id,
+                task_message_id: None,
+            };
+            let message_id = match insert_assistant_message_with_presentation_on_conn(
+                tx.as_mut(),
+                owner_id,
+                &turn_ref,
+                &text,
+                None,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(id) => id,
+                Err(error) => {
+                    return fail(format!(
+                        "proactive_issue save failed: {error}. The action did not run."
+                    ));
+                }
+            };
+            if let Err(error) = sqlx::query(
+                "UPDATE messages SET created_at=clock_timestamp() WHERE id=$1 AND owner_id=$2",
+            )
+            .bind(message_id)
+            .bind(owner_id)
+            .execute(tx.as_mut())
+            .await
+            {
+                return fail(format!(
+                    "proactive_issue save failed: {error}. The action did not run."
+                ));
+            }
+            if let Err(error) = sqlx::query(
+                "UPDATE proactive_issues SET state='offered',message_id=$3, \
+                 notified_at=clock_timestamp(),notified_versions=$4, \
+                 notified_deadline=$5,pending_delivery=NULL,snoozed_until=NULL \
+                 WHERE id=$1 AND owner_id=$2",
+            )
+            .bind(issue_id)
+            .bind(owner_id)
+            .bind(message_id)
+            .bind(&versions)
+            .bind(deadline_instant)
+            .execute(tx.as_mut())
+            .await
+            {
+                return fail(format!(
+                    "proactive_issue save failed: {error}. The action did not run."
+                ));
+            }
+        } else if let Some(delivery) = delivery_at {
+            let pending_check = match deadline_instant {
+                Some(deadline) if delivery >= deadline => None,
+                _ => Some(delivery),
+            };
+            if let Err(error) = sqlx::query(
+                "UPDATE proactive_issues SET next_check=$3,pending_delivery=$4 \
+                 WHERE id=$1 AND owner_id=$2",
+            )
+            .bind(issue_id)
+            .bind(owner_id)
+            .bind(pending_check)
+            .bind(&versions)
+            .execute(tx.as_mut())
+            .await
+            {
+                return fail(format!(
+                    "proactive_issue save failed: {error}. The action did not run."
+                ));
+            }
+        } else if previous
+            .as_ref()
+            .is_some_and(|row| row.pending_delivery.is_some())
+            && let Err(error) = sqlx::query(
+                "UPDATE proactive_issues SET pending_delivery=NULL WHERE id=$1 AND owner_id=$2",
+            )
+            .bind(issue_id)
+            .bind(owner_id)
+            .execute(tx.as_mut())
+            .await
+        {
+            return fail(format!(
+                "proactive_issue save failed: {error}. The action did not run."
+            ));
+        }
+        let row: Option<sqlx::postgres::PgRow> =
+            sqlx::query("SELECT * FROM proactive_issues WHERE id=$1 AND owner_id=$2")
+                .bind(issue_id)
+                .bind(owner_id)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(|error| error.to_string())
+                .unwrap_or(None);
+        let Some(row) = row else {
+            return fail(
+                "proactive_issue save failed: the prepared issue was not stored. \
+                 The action did not run."
+                    .to_string(),
+            );
+        };
+        let issue = proactive_public_issue(&ProactiveIssueRow::from_pgrow(&row));
+        if let Err(error) = tx.commit().await {
+            return fail(format!(
+                "proactive_issue save failed: {error}. The action did not run."
+            ));
+        }
+        ToolDispatch::Completed(
+            serde_json::json!({
+                "status": if allowed { "notified" } else { "prepared" },
+                "issue": issue,
+            })
+            .to_string(),
+        )
+    }
+
+    /// Store one artifact row + bytes on a caller transaction
+    /// (upstream `storeArtifact`): file written `wx` 0600 under
+    /// the owner directory before the row lands; the caller
+    /// removes the row by rolling back, and a failed insert
+    /// removes the file here.
+    #[allow(clippy::too_many_arguments)]
+    async fn store_artifact_on_tx(
+        tx: &mut PgConnection,
+        data_root: &std::path::Path,
+        owner_id: &str,
+        thread_id: Option<Uuid>,
+        bytes: &[u8],
+        name: &str,
+        mime_type: &str,
+        version: Option<(Uuid, i32, String, String, String)>,
+    ) -> Result<crate::artifacts::ArtifactView, String> {
+        if bytes.is_empty() || bytes.len() > crate::objects::FILE_BYTES {
+            return Err(format!(
+                "Files must be between 1 byte and {} MB.",
+                crate::objects::FILE_BYTES / 1024 / 1024
+            ));
+        }
+        let id = Uuid::new_v4();
+        let directory = crate::artifacts::owner_directory(data_root, owner_id);
+        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+        }
+        let location = directory.join(id.to_string());
+        {
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&location).map_err(|error| error.to_string())?;
+            file.write_all(bytes).map_err(|error| error.to_string())?;
+        }
+        let (group_id, group_version, title, source_path, artifact_type) = match version {
+            Some((group, ver, title, source, kind)) => (
+                Some(group),
+                Some(ver),
+                Some(title),
+                Some(source),
+                Some(kind),
+            ),
+            None => (None, None, None, None, None),
+        };
+        let inserted = sqlx::query(
+            "INSERT INTO artifacts(id,owner_id,thread_id,name,mime_type,size,storage_path,expires_at,artifact_group_id,artifact_version,artifact_title,source_path,artifact_type) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,NULL,$8,$9,$10,$11,$12) RETURNING *",
+        )
+        .bind(id)
+        .bind(owner_id)
+        .bind(thread_id)
+        .bind(crate::artifacts::stored_name(name))
+        .bind(mime_type)
+        .bind(bytes.len() as i32)
+        .bind(location.to_string_lossy().as_ref())
+        .bind(group_id)
+        .bind(group_version)
+        .bind(title)
+        .bind(source_path)
+        .bind(artifact_type)
+        .fetch_one(&mut *tx)
+        .await;
+        match inserted {
+            Ok(row) => Ok(crate::artifacts::artifact_view(
+                &crate::artifacts::ArtifactRow::from_pgrow(&row),
+            )),
+            Err(error) => {
+                let _ = std::fs::remove_file(&location);
+                Err(error.to_string())
+            }
+        }
+    }
+
+    /// `share_file` (Gap §7): resolve the publication path,
+    /// read the workspace bytes from the host workspace root,
+    /// plan/store the artifact version, and stage the view for
+    /// the turn's next `send_message` row (upstream `shared`).
+    /// Final-intent staging drains at settle, which rides the
+    /// executor settle plan — a recorded follow-up.
+    async fn dispatch_share_file(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        let fail = |message: String| ToolDispatch::Failed(message);
+        let Some(object) = call.arguments.as_object() else {
+            return fail(
+                "share_file arguments must be a JSON object. The action did not run.".to_string(),
+            );
+        };
+        let path = object
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty());
+        let Some(path) = path else {
+            return fail("share_file requires a path. The action did not run.".to_string());
+        };
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty());
+        let artifact = object
+            .get("artifact")
+            .and_then(Value::as_str)
+            .filter(|artifact| !artifact.is_empty());
+        let resolved = match resolve_publication(ctx.thread_id, path, name, artifact) {
+            Ok(resolved) => resolved,
+            Err(message) => return fail(format!("{message} The action did not run.")),
+        };
+        let (Some(pool), Some(owner_id), Some(data_root), Some(workspace_root)) = (
+            &self.pool,
+            &self.owner_id,
+            &self.data_root,
+            &self.workspace_root,
+        ) else {
+            return fail("Workspace file delivery is unavailable.".to_string());
+        };
+        let host_path = workspace_root
+            .join(ctx.thread_id.to_string())
+            .join(&resolved.relative_path);
+        let metadata = match std::fs::metadata(&host_path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => {
+                return fail(format!(
+                    "File not found or not readable: {path}. The action did not run."
+                ));
+            }
+        };
+        if metadata.len() == 0 || metadata.len() > crate::objects::FILE_BYTES as u64 {
+            return fail(format!(
+                "Files must be between 1 byte and {} MB. The action did not run.",
+                crate::objects::FILE_BYTES / 1024 / 1024
+            ));
+        }
+        let bytes = match std::fs::read(&host_path) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return fail(format!(
+                    "File not found or not readable: {path}. The action did not run."
+                ));
+            }
+        };
+        let mut tx = match pool.begin().await {
+            Ok(tx) => tx,
+            Err(error) => {
+                return fail(format!(
+                    "Publishing the file failed: {error}. The action did not run."
+                ));
+            }
+        };
+        // `planArtifact` port.
+        let mut version_plan: Option<(Uuid, i32, String, String, String)> = None;
+        if let Some(kind) = resolved.artifact_type {
+            let mut group_id: Uuid = match artifact {
+                Some(target) => {
+                    let Some(parsed) = Uuid::parse_str(target)
+                        .ok()
+                        .map(|id| Uuid::parse_str(&id.to_string()).unwrap_or(id))
+                    else {
+                        return fail("The artifact is unavailable.".to_string());
+                    };
+                    let known: Option<(i32,)> = sqlx::query_as(
+                        "SELECT 1 FROM artifacts WHERE owner_id=$1 AND artifact_group_id=$2 \
+                         AND deleting_at IS NULL LIMIT 1",
+                    )
+                    .bind(owner_id.as_str())
+                    .bind(parsed)
+                    .fetch_optional(tx.as_mut())
+                    .await
+                    .map_err(|error| error.to_string())
+                    .unwrap_or(None);
+                    if known.is_none() {
+                        return fail("The artifact is unavailable.".to_string());
+                    }
+                    parsed
+                }
+                None => {
+                    let found: Option<(Option<Uuid>,)> = sqlx::query_as(
+                        "SELECT artifact_group_id FROM artifacts WHERE owner_id=$1 \
+                         AND thread_id=$2 AND source_path=$3 AND artifact_group_id IS NOT NULL \
+                         AND deleting_at IS NULL ORDER BY created_at DESC,artifact_version DESC \
+                         LIMIT 1",
+                    )
+                    .bind(owner_id.as_str())
+                    .bind(ctx.thread_id)
+                    .bind(&resolved.source_path)
+                    .fetch_optional(tx.as_mut())
+                    .await
+                    .map_err(|error| error.to_string())
+                    .unwrap_or(None);
+                    match found {
+                        Some((Some(group),)) => group,
+                        _ => Uuid::new_v4(),
+                    }
+                }
+            };
+            if let Err(error) = sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+                .bind(format!("artifact-group:{owner_id}:{group_id}"))
+                .execute(tx.as_mut())
+                .await
+            {
+                return fail(format!(
+                    "Publishing the file failed: {error}. The action did not run."
+                ));
+            }
+            let latest: Option<sqlx::postgres::PgRow> = sqlx::query(
+                "SELECT * FROM artifacts WHERE owner_id=$1 AND artifact_group_id=$2 \
+                 AND deleting_at IS NULL ORDER BY artifact_version DESC LIMIT 1",
+            )
+            .bind(owner_id.as_str())
+            .bind(group_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|error| error.to_string())
+            .unwrap_or(None);
+            if latest.is_none() && artifact.is_some() {
+                return fail("The artifact is unavailable.".to_string());
+            }
+            if let Some(latest_row) = &latest {
+                let latest_data = crate::artifacts::ArtifactRow::from_pgrow(latest_row);
+                let kept_type = crate::artifacts::stored_type(latest_data.artifact_type.as_deref());
+                if kept_type != kind {
+                    return fail(format!(
+                        "This artifact is kept under {kept_type}, so a {kind} file \
+                         cannot replace it. The action did not run."
+                    ));
+                }
+                let unchanged = (artifact.is_some()
+                    || latest_data.thread_id == Some(ctx.thread_id))
+                    && latest_data.size as usize == bytes.len()
+                    && match std::fs::read(&latest_data.storage_path) {
+                        Ok(stored) => stored == bytes,
+                        Err(_) => {
+                            return fail("An attachment is unavailable.".to_string());
+                        }
+                    };
+                if unchanged {
+                    let view = crate::artifacts::artifact_view(&latest_data);
+                    if let Err(error) = tx.commit().await {
+                        return fail(format!(
+                            "Publishing the file failed: {error}. The action did not run."
+                        ));
+                    }
+                    let staged_value = serde_json::to_value(&view).unwrap_or(Value::Null);
+                    self.staged_artifacts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .entry(ctx.turn_id)
+                        .or_default()
+                        .push(staged_value);
+                    return ToolDispatch::Completed(
+                        serde_json::to_string(&view).unwrap_or_default(),
+                    );
+                }
+            } else {
+                let any_row: Option<(i32,)> = sqlx::query_as(
+                    "SELECT 1 FROM artifacts WHERE owner_id=$1 AND artifact_group_id=$2 LIMIT 1",
+                )
+                .bind(owner_id.as_str())
+                .bind(group_id)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(|error| error.to_string())
+                .unwrap_or(None);
+                if any_row.is_some() {
+                    group_id = Uuid::new_v4();
+                }
+            }
+            let next_version = latest
+                .as_ref()
+                .map(|row| {
+                    crate::artifacts::ArtifactRow::from_pgrow(row)
+                        .artifact_version
+                        .unwrap_or(0)
+                        + 1
+                })
+                .unwrap_or(1);
+            version_plan = Some((
+                group_id,
+                next_version,
+                crate::artifacts::stored_name(&resolved.file_name),
+                resolved.source_path.clone(),
+                kind.to_string(),
+            ));
+        }
+        let view = match Self::store_artifact_on_tx(
+            tx.as_mut(),
+            data_root,
+            owner_id,
+            Some(ctx.thread_id),
+            &bytes,
+            &resolved.file_name,
+            &resolved.mime_type,
+            version_plan,
+        )
+        .await
+        {
+            Ok(view) => view,
+            Err(error) => {
+                return fail(format!(
+                    "Publishing the file failed: {error}. The action did not run."
+                ));
+            }
+        };
+        if let Err(error) = tx.commit().await {
+            return fail(format!(
+                "Publishing the file failed: {error}. The action did not run."
+            ));
+        }
+        let staged_value = serde_json::to_value(&view).unwrap_or(Value::Null);
+        self.staged_artifacts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(ctx.turn_id)
+            .or_default()
+            .push(staged_value);
+        ToolDispatch::Completed(serde_json::to_string(&view).unwrap_or_default())
+    }
+
+    /// `create_audio` (Gap §8): synthesize with the turn cancel
+    /// token, store the bytes, and publish the assistant row
+    /// carrying the artifact immediately (upstream `attach`).
+    async fn dispatch_create_audio(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        let fail = |message: String| ToolDispatch::Failed(message);
+        if ctx.is_delegate_child {
+            return fail(
+                "create_audio is only available in the main conversation. \
+                 The action did not run."
+                    .to_string(),
+            );
+        }
+        let text = call
+            .arguments
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty() && text.chars().count() <= 4096);
+        let Some(text) = text else {
+            return fail(
+                "create_audio requires text of 1 to 4096 characters. \
+                 The action did not run."
+                    .to_string(),
+            );
+        };
+        let Some(speech) = &self.speech else {
+            return fail("Audio generation is not available in this runtime.".to_string());
+        };
+        let (Some(pool), Some(owner_id), Some(data_root)) =
+            (&self.pool, &self.owner_id, &self.data_root)
+        else {
+            return fail(
+                "create_audio is unavailable: artifact storage is not wired in \
+                 this build. The action did not run."
+                    .to_string(),
+            );
+        };
+        let saved_voice = crate::account::read_preferences(pool, owner_id)
+            .await
+            .ok()
+            .and_then(|prefs| prefs.speech_voice);
+        let audio = match speech
+            .synthesize(
+                text,
+                ctx.cancel.clone(),
+                saved_voice.as_deref(),
+                nod_ports::SpeechSynthesisOptions::default(),
+                None,
+            )
+            .await
+        {
+            Ok(audio) => audio,
+            Err(crate::speech::SpeechError::Setup) => {
+                return fail("Audio generation is not available in this runtime.".to_string());
+            }
+            Err(error) => {
+                return fail(format!(
+                    "Audio generation failed: {error}. The action did not run."
+                ));
+            }
+        };
+        let mut tx = match pool.begin().await {
+            Ok(tx) => tx,
+            Err(error) => {
+                return fail(format!(
+                    "Audio generation failed: {error}. The action did not run."
+                ));
+            }
+        };
+        let view = match Self::store_artifact_on_tx(
+            tx.as_mut(),
+            data_root,
+            owner_id,
+            Some(ctx.thread_id),
+            &audio.bytes,
+            &audio.file_name,
+            &audio.mime_type,
+            None,
+        )
+        .await
+        {
+            Ok(view) => view,
+            Err(error) => {
+                return fail(format!(
+                    "Audio generation failed: {error}. The action did not run."
+                ));
+            }
+        };
+        let running: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM turns WHERE id=$1 AND owner_id=$2 AND thread_id=$3")
+                .bind(ctx.turn_id)
+                .bind(owner_id.as_str())
+                .bind(ctx.thread_id)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(|error| error.to_string())
+                .unwrap_or(None);
+        if !matches!(running, Some((status,)) if status == "running") {
+            return fail("This turn is no longer active.".to_string());
+        }
+        let reply_to = self.turn_message_id(ctx).await;
+        let view_value = serde_json::to_value(&view).unwrap_or(Value::Null);
+        let message_id = Uuid::new_v4();
+        if let Err(error) = sqlx::query(
+            "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,reply_to_message_id,attachments) \
+             VALUES($1,$2,'assistant','',$3,$4,$5,$6)",
+        )
+        .bind(message_id)
+        .bind(owner_id.as_str())
+        .bind(ctx.thread_id)
+        .bind(ctx.turn_id)
+        .bind(reply_to)
+        .bind(Value::Array(vec![view_value]))
+        .execute(tx.as_mut())
+        .await
+        {
+            return fail(format!(
+                "Audio generation failed: {error}. The action did not run."
+            ));
+        }
+        if let Err(error) = tx.commit().await {
+            return fail(format!(
+                "Audio generation failed: {error}. The action did not run."
+            ));
+        }
+        ToolDispatch::Completed(serde_json::to_string(&view).unwrap_or_default())
+    }
+
+    /// `flights` (Gap §1): provider search plus upstream
+    /// turn-tagging, cheapest re-tagging, and the 1 h offer
+    /// store. Money/clock `Intl` formatting has no Rust port;
+    /// stored `searchedAt` and bounded money strings ride
+    /// along (recorded divergence).
+    async fn dispatch_flights(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
+        let fail = |message: String| ToolDispatch::Failed(message);
+        let Some(provider) = &self.flights else {
+            return fail(
+                "Tool 'flights' is unavailable: no flight search provider is wired \
+                 in this build. The action did not run."
+                    .to_string(),
+            );
+        };
+        let Some(object) = call.arguments.as_object() else {
+            return fail(
+                "flights arguments must be a JSON object. The action did not run.".to_string(),
+            );
+        };
+        let searches = object.get("searches").and_then(Value::as_array);
+        let valid_searches = searches.is_some_and(|searches| {
+            (1..=6).contains(&searches.len())
+                && searches.iter().all(|search| {
+                    search.as_object().is_some_and(|search| {
+                        ["from", "to", "date"]
+                            .iter()
+                            .all(|key| search.contains_key(*key))
+                    })
+                })
+        });
+        if !valid_searches {
+            return fail(
+                "flights requires 1 to 6 searches with from, to and date. \
+                 The action did not run."
+                    .to_string(),
+            );
+        }
+        let currency = object
+            .get("currency")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty());
+        let language = object
+            .get("language")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty());
+        let (Some(currency), Some(language)) = (currency, language) else {
+            return fail(
+                "flights requires currency and language. The action did not run.".to_string(),
+            );
+        };
+        let searches = searches.cloned().unwrap_or_default();
+        let first = {
+            let mut counters = self
+                .flight_firsts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = counters.entry(ctx.turn_id).or_default();
+            let current = *entry;
+            *entry += searches.len();
+            current
+        };
+        let mut request = serde_json::json!({
+            "searches": searches,
+            "adults": object.get("adults").and_then(Value::as_u64).unwrap_or(1),
+            "children": object.get("children").and_then(Value::as_u64).unwrap_or(0),
+            "infants": object.get("infants").and_then(Value::as_u64).unwrap_or(0),
+            "cabin": object.get("cabin").and_then(Value::as_str).unwrap_or("economy"),
+            "currency": currency,
+            "language": language,
+            "first": first,
+        });
+        if let Some(max_stops) = object.get("maxStops").filter(|value| !value.is_null()) {
+            request["maxStops"] = max_stops.clone();
+        }
+        let result = match provider.search(request, ctx.cancel.clone()).await {
+            Ok(result) => result,
+            Err(message) => return fail(message),
+        };
+        let searched_at = result
+            .get("searchedAt")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let travellers = result
+            .get("travellers")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let result_searches = result
+            .get("searches")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let turn_tag: String = ctx
+            .turn_id
+            .to_string()
+            .replace('-', "")
+            .chars()
+            .take(4)
+            .collect();
+        let expires_at = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let mut out_searches: Vec<Value> = Vec::new();
+        for search in &result_searches {
+            if search.get("error").is_some() {
+                out_searches.push(search.clone());
+                continue;
+            }
+            let source_url = search
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let upper_bound = search.get("upperBound") == Some(&Value::Bool(true));
+            let options = search
+                .get("options")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut summaries: Vec<Value> = Vec::new();
+            for item in &options {
+                let Some(option_obj) = item.get("option").and_then(Value::as_object) else {
+                    continue;
+                };
+                let raw_id = option_obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if raw_id.is_empty() {
+                    continue;
+                }
+                let scoped_id = format!("{turn_tag}-{raw_id}");
+                let raw_summary = item
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or(raw_id.as_str())
+                    .to_string();
+                let next_summary = if raw_summary == raw_id
+                    || raw_summary.starts_with(&format!("{raw_id} "))
+                    || raw_summary.starts_with(&format!("{raw_id}:"))
+                {
+                    format!("{scoped_id}{}", &raw_summary[raw_id.len()..])
+                } else {
+                    raw_summary
+                };
+                let mut tagged_option = item.get("option").cloned().unwrap_or(Value::Null);
+                if let Some(tagged) = tagged_option.as_object_mut() {
+                    tagged.insert("id".to_string(), Value::String(scoped_id.clone()));
+                    if let Some(journeys) = tagged.get_mut("journeys").and_then(Value::as_array_mut)
+                    {
+                        for (index, journey) in journeys.iter_mut().enumerate() {
+                            if let Some(journey) = journey.as_object_mut() {
+                                journey.insert(
+                                    "id".to_string(),
+                                    Value::String(format!("{scoped_id}-{}", index + 1)),
+                                );
+                            }
+                        }
+                    }
+                }
+                let amount = item.get("amount").and_then(Value::as_f64);
+                self.flight_offers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(
+                        scoped_id.clone(),
+                        StoredFlightOffer {
+                            thread_id: ctx.thread_id,
+                            option: tagged_option,
+                            amount,
+                            upper_bound,
+                            currency: currency.to_string(),
+                            language: language.to_string(),
+                            source_label: "Google Flights".to_string(),
+                            source_url: source_url.clone(),
+                            searched_at: searched_at.clone(),
+                            expires_at,
+                        },
+                    );
+                summaries.push(Value::String(next_summary));
+            }
+            let mut out = search.clone();
+            if let Some(out_object) = out.as_object_mut() {
+                out_object.remove("options");
+                if let Some(cheapest) = search
+                    .get("cheapest")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                {
+                    out_object.insert(
+                        "cheapest".to_string(),
+                        Value::String(format!("{turn_tag}-{cheapest}")),
+                    );
+                }
+                out_object.insert("options".to_string(), Value::Array(summaries));
+            }
+            out_searches.push(out);
+        }
+        ToolDispatch::Completed(
+            serde_json::json!({
+                "searchedAt": searched_at,
+                "pricesCover": travellers,
+                "searches": out_searches,
+            })
+            .to_string(),
+        )
+    }
+
+    /// Resolve a model-sent flights presentation through the
+    /// offer store (upstream `withFlights`): referenced option
+    /// ids (possibly `a+b` multi-leg) become the stored flight
+    /// options, then `flightItems` shapes the card. Returns
+    /// the items presentation value to validate/persist.
+    fn resolve_flights_presentation(&self, raw: &Value, thread_id: Uuid) -> Result<Value, String> {
+        let need_results = || pres_err("flights presentations need flight search results");
+        let Some(options_raw) = raw.get("options").and_then(Value::as_array) else {
+            let first_id = raw
+                .get("options")
+                .and_then(Value::as_array)
+                .and_then(|options| options.first())
+                .and_then(|option| option.get("id"))
+                .and_then(Value::as_str)
+                .map(|id| id.split('+').next().unwrap_or_default().trim().to_string())
+                .filter(|id| !id.is_empty());
+            return Err(match first_id {
+                Some(id) => pres_err(format!(
+                    "Flight option {id} is not in this conversation's flights results. \
+                     Search again or include its journeys."
+                )),
+                None => need_results(),
+            });
+        };
+        if options_raw.is_empty() || options_raw.len() > 8 {
+            return Err(need_results());
+        }
+        let now = OffsetDateTime::now_utc();
+        let offers = self
+            .flight_offers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut parts_per_option: Vec<Vec<StoredFlightOffer>> = Vec::new();
+        for reference in options_raw {
+            let Some(id_field) = reference.get("id").and_then(Value::as_str) else {
+                return Err(need_results());
+            };
+            let mut legs = Vec::new();
+            for part in id_field.split('+') {
+                let part = part.trim();
+                match offers.get(part) {
+                    Some(offer) if offer.thread_id == thread_id && offer.expires_at > now => {
+                        legs.push(offer.clone());
+                    }
+                    _ => {
+                        return Err(pres_err(format!(
+                            "Flight option {part} is not in this conversation's \
+                             flights results. Search again or include its journeys."
+                        )));
+                    }
+                }
+            }
+            parts_per_option.push(legs);
+        }
+        let mut sources: Vec<Value> = Vec::new();
+        for legs in &parts_per_option {
+            for leg in legs {
+                if !sources.iter().any(|source| {
+                    source.get("url").and_then(Value::as_str) == Some(leg.source_url.as_str())
+                }) {
+                    sources.push(serde_json::json!({
+                        "label": leg.source_label,
+                        "url": leg.source_url,
+                    }));
+                }
+            }
+        }
+        if sources.len() > 8 {
+            return Err(pres_err("One flight card can cite at most eight searches."));
+        }
+        let money = |amount: f64, currency: &str| -> String {
+            let rounded = amount.round() as i64;
+            let digits = rounded.unsigned_abs().to_string();
+            let mut grouped = String::new();
+            for (index, digit) in digits.chars().enumerate() {
+                if index > 0 && (digits.len() - index).is_multiple_of(3) {
+                    grouped.push(',');
+                }
+                grouped.push(digit);
+            }
+            let sign = if rounded < 0 { "-" } else { "" };
+            match currency {
+                "USD" => format!("{sign}${grouped}"),
+                "EUR" => format!("{sign}€{grouped}"),
+                "GBP" => format!("{sign}£{grouped}"),
+                _ => format!("{sign}{currency} {grouped}"),
+            }
+        };
+        let mut options_out: Vec<Value> = Vec::new();
+        for (index, legs) in parts_per_option.iter().enumerate() {
+            let journeys_count: usize = legs
+                .iter()
+                .map(|leg| {
+                    leg.option
+                        .get("journeys")
+                        .and_then(Value::as_array)
+                        .map(|journeys| journeys.len())
+                        .unwrap_or_default()
+                })
+                .sum();
+            if journeys_count > 6 {
+                return Err(pres_err(
+                    "One flight card option can hold at most six journeys.",
+                ));
+            }
+            let mut merged = if legs.len() == 1 {
+                legs[0].option.clone()
+            } else {
+                let total: Option<f64> = if legs.iter().all(|leg| leg.amount.is_some())
+                    && legs.iter().all(|leg| leg.currency == legs[0].currency)
+                {
+                    Some(legs.iter().map(|leg| leg.amount.unwrap_or_default()).sum())
+                } else {
+                    None
+                };
+                let mut merged = serde_json::json!({
+                    "id": legs
+                        .iter()
+                        .map(|leg| leg.option.get("id").and_then(Value::as_str).unwrap_or_default().to_string())
+                        .collect::<Vec<_>>()
+                        .join("-"),
+                    "status": "option",
+                    "journeys": legs
+                        .iter()
+                        .flat_map(|leg| {
+                            leg.option
+                                .get("journeys")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default()
+                        })
+                        .collect::<Vec<_>>(),
+                });
+                if let Some(total) = total {
+                    let prefix = if legs.iter().any(|leg| leg.upper_bound) {
+                        "≤ "
+                    } else {
+                        ""
+                    };
+                    merged["price"] =
+                        Value::String(format!("{prefix}{}", money(total, &legs[0].currency)));
+                }
+                merged
+            };
+            let reference = &options_raw[index];
+            if reference.get("recommended") == Some(&Value::Bool(true)) {
+                merged["recommended"] = Value::Bool(true);
+            }
+            if let Some(label) = reference.get("label").and_then(Value::as_str) {
+                merged["label"] = Value::String(label.to_string());
+            }
+            options_out.push(merged);
+        }
+        let earliest = parts_per_option
+            .iter()
+            .flatten()
+            .map(|leg| leg.searched_at.clone())
+            .min()
+            .unwrap_or_default();
+        let mut flights = serde_json::json!({
+            "version": 1,
+            "type": "flights",
+            "options": options_out,
+            "sources": sources,
+            "asOf": earliest,
+        });
+        if let Some(flights_object) = flights.as_object_mut()
+            && let Some(raw_object) = raw.as_object()
+        {
+            for (key, value) in raw_object {
+                if !matches!(
+                    key.as_str(),
+                    "sources" | "asOf" | "options" | "type" | "version"
+                ) {
+                    flights_object.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        Ok(flight_items(&flights))
+    }
+
+    /// `files` (Gap §5): route through the approvals chain as
+    /// `LOCAL_FILES_<ACTION>` exactly like upstream's
+    /// `integration()` call. The server-side local-files
+    /// service does not exist yet, so the executor answers
+    /// fail-closed today; delegate children refuse whenever
+    /// the action would need the owner's yes (upstream text).
+    async fn dispatch_files(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
+        let (action, args) = match Self::action_args(call) {
+            Ok(parsed) => parsed,
+            Err(message) => return ToolDispatch::Failed(message),
+        };
+        const ACTIONS: &[&str] = &[
+            "list",
+            "read",
+            "import",
+            "create_folder",
+            "move",
+            "trash",
+            "write",
+            "edit",
+            "export",
+            "keep_out",
+        ];
+        if !ACTIONS.contains(&action.as_str()) {
+            return ToolDispatch::Failed(format!(
+                "Unknown files action '{action}'. The action did not run."
+            ));
+        }
+        let upstream_action = format!("LOCAL_FILES_{}", action.to_uppercase());
+        if ctx.is_delegate_child {
+            let allowed = match &self.trust {
+                Some(trust) => trust
+                    .read_only(&upstream_action, &args, &serde_json::json!({}))
+                    .await
+                    .unwrap_or(false),
+                None => false,
+            };
+            if !allowed {
+                return ToolDispatch::Failed(
+                    "This file action needs the owner's yes, and a subagent cannot ask. \
+                     Stop and return it to the parent agent with the paths and what \
+                     it would change."
+                        .to_string(),
+                );
+            }
+        }
+        self.dispatch_through_approvals(&upstream_action, args, ctx)
+            .await
     }
 
     /// Committing sandbox tools (`bash`/`write`/`edit`): route
@@ -8789,7 +11989,7 @@ impl ServerToolRegistry {
     /// labels within the upstream schema bounds) and pause as a
     /// question. The pending call carries the full arguments
     /// (choices/presentation included) into the held segment.
-    fn dispatch_ask_user(&self, call: &ToolCall) -> ToolDispatch {
+    fn dispatch_ask_user(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
         let question = call
             .arguments
             .get("question")
@@ -8822,6 +12022,19 @@ impl ServerToolRegistry {
                 return ToolDispatch::Failed(
                     "ask_user presentation must be items, compare, or flights.".to_string(),
                 );
+            }
+            if kind == "flights" {
+                // Flights references resolve through the offer
+                // store like `send_message` (Gap §1); unknown
+                // ids fail before the question pauses.
+                let raw = call
+                    .arguments
+                    .get("presentation")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if let Err(detail) = self.resolve_flights_presentation(&raw, ctx.thread_id) {
+                    return ToolDispatch::Failed(detail);
+                }
             }
         }
         if has_choices {
@@ -8896,7 +12109,32 @@ impl ToolRegistry for ServerToolRegistry {
             // this registry in production composition.
             "browser" => self.dispatch_browser_committing(call, ctx).await,
             "pay" => self.dispatch_pay(call, ctx).await,
-            "ask_user" => self.dispatch_ask_user(call),
+            "ask_user" => self.dispatch_ask_user(call, ctx),
+            "flights" => self.dispatch_flights(call, ctx).await,
+            "read_source" => self.dispatch_read_source(call, ctx).await,
+            "proactive_issue" => self.dispatch_proactive_issue(call, ctx).await,
+            "files" => self.dispatch_files(call, ctx).await,
+            // Gap §6 SEAM-EXTERNAL: upstream binds `computer`
+            // only with a desktop accessibility helper, which
+            // this runtime does not have (the `computer` slot
+            // above is the browser engine, not desktop control).
+            // The def stays unbound; never fake it.
+            "computer" => ToolDispatch::unavailable("computer"),
+            "share_file" => self.dispatch_share_file(call, ctx).await,
+            "create_audio" => self.dispatch_create_audio(call, ctx).await,
+            // Gap §9-§11 SEAMs: no pinned web-search provider,
+            // no script engine. Defs stay unbound; fail closed
+            // explicitly instead of the generic fallthrough.
+            "get_search_content" | "source_check" => ToolDispatch::Failed(format!(
+                "Tool '{}' is unavailable: the web search provider is not pinned \
+                 in this build. The action did not run.",
+                call.name
+            )),
+            "codemode" => ToolDispatch::Failed(
+                "Tool 'codemode' is unavailable: no script engine is wired in this \
+                 build. The action did not run."
+                    .to_string(),
+            ),
             // Phase 5 slice 2 runtime-owned tools. `delegate` is
             // intercepted by `DelegateToolRegistry` around this
             // registry in production composition; a bare
@@ -8909,12 +12147,11 @@ impl ToolRegistry for ServerToolRegistry {
             "manage_apps" => self.dispatch_manage_apps(call, ctx).await,
             "send_message" => self.dispatch_send_message(call, ctx).await,
             "react_to_message" => self.dispatch_react_to_message(call, ctx).await,
-            // Remaining documented seams (files/computer
-            // substrates, share_file, create_audio, flights,
-            // sign_in, read_source,
-            // proactive_issue, browser_run) are dispatched by
-            // later slices, never executed here; fail closed
-            // unavailable.
+            // Remaining documented seams (sign_in,
+            // browser_run) are dispatched by later slices,
+            // never executed here; fail closed unavailable.
+            // Gap tools above route to their ports/services
+            // and fail closed there when unwired.
             other => ToolDispatch::unavailable(other),
         }
     }
@@ -9147,8 +12384,14 @@ pub async fn build_tool_registry_with_services(
     }
 
     let mcp_defs = mcp_tool_defs(&servers);
+    // Gap binding gates (plan §1/§5/§6): `flights` binds only
+    // when a provider port is supplied, `files` only when the
+    // local-files service exists, `computer` only with a
+    // desktop helper. None are wired at this composition root
+    // yet, so all three stay unbound fail-closed (the defaults).
     let options = ToolBindOptions {
         include_delegate: true,
+        include_flights: services.flights.is_some(),
         coordinator_plain_chat: true,
         ..ToolBindOptions::default()
     };
@@ -9158,14 +12401,15 @@ pub async fn build_tool_registry_with_services(
     // Delegate child definitions: parent-only tools and
     // `delegate` itself drop out. `bind_tool_defs` also filters
     // `computer` out for children (upstream `parentTools` excludes
-    // it too); files/flights stay bound for the child.
+    // it too). `files`/`flights`/`computer` stay unbound for
+    // children too while their substrates are unwired (same
+    // gates as the main turn above; the dispatch arms fail
+    // closed if a caller reaches them anyway).
     let child_defs = bind_tool_defs(
         &ToolBindOptions {
             is_delegate_child: true,
+            include_flights: services.flights.is_some(),
             coordinator_plain_chat: true,
-            include_files: true,
-            include_flights: true,
-            include_computer: true,
             ..ToolBindOptions::default()
         },
         &mcp_defs,
@@ -9191,6 +12435,16 @@ pub async fn build_tool_registry_with_services(
         models: services.models,
         documentation: services.documentation,
         feedback: services.feedback,
+        speech: services.speech,
+        flights: services.flights,
+        observation_reader: services.observation_reader,
+        data_root: workspace_root.parent().map(|parent| parent.to_path_buf()),
+        workspace_root: Some(workspace_root.clone()),
+        staged_artifacts: Arc::new(Mutex::new(HashMap::new())),
+        flight_offers: Arc::new(Mutex::new(HashMap::new())),
+        flight_firsts: Arc::new(Mutex::new(HashMap::new())),
+        issued_reads: Arc::new(Mutex::new(HashMap::new())),
+        failed_reads: Arc::new(Mutex::new(HashMap::new())),
     });
     // Compose the browser/workspace decorators over the server
     // registry (Slice 10): preparation-phase browser actions and
@@ -10878,6 +14132,16 @@ mod tests {
             history_search: None,
             schedules: None,
             models: None,
+            speech: None,
+            flights: None,
+            observation_reader: None,
+            data_root: None,
+            workspace_root: None,
+            staged_artifacts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            flight_offers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            flight_firsts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            issued_reads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            failed_reads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         };
         let ctx = ToolDispatchContext {
             turn_id: Uuid::new_v4(),
@@ -10948,6 +14212,16 @@ mod tests {
             history_search: None,
             schedules: None,
             models: None,
+            speech: None,
+            flights: None,
+            observation_reader: None,
+            data_root: None,
+            workspace_root: None,
+            staged_artifacts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            flight_offers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            flight_firsts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            issued_reads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            failed_reads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -11409,20 +14683,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepared_stays_unavailable_and_bug_report_guards() {
+    async fn prepared_fails_closed_when_unwired_and_bug_report_guards() {
         let registry = bare_registry();
         let ctx = dispatch_ctx();
-        for action in ["prepared_list", "prepared_update"] {
-            let call = tool_call("nod", serde_json::json!({ "action": action, "args": {} }));
-            match registry.dispatch(&call, &ctx).await {
-                ToolDispatch::Failed(text) => {
-                    assert!(
-                        text.contains("prepared work (proactivity) is not implemented"),
-                        "{text}"
-                    );
-                }
-                other => panic!("expected prepared failure, got {other:?}"),
+        // Gap §12: `prepared_list` reads storage directly, so
+        // an unwired pool is the failure (never a fake list);
+        // `prepared_update` validates the control shape first.
+        let call = tool_call(
+            "nod",
+            serde_json::json!({ "action": "prepared_list", "args": {} }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(
+                    text.contains("prepared work storage is not wired"),
+                    "{text}"
+                );
             }
+            other => panic!("expected prepared_list failure, got {other:?}"),
+        }
+        let call = tool_call(
+            "nod",
+            serde_json::json!({ "action": "prepared_update", "args": {} }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(text.contains("prepared_update requires"), "{text}");
+            }
+            other => panic!("expected prepared_update failure, got {other:?}"),
         }
 
         // Unconfigured feedback reads as upstream's Completed
@@ -11466,6 +14754,267 @@ mod tests {
                 other => panic!("expected child refusal, got {other:?}"),
             }
         }
+    }
+
+    struct FakeFlights;
+
+    #[async_trait::async_trait]
+    impl FlightSearchPort for FakeFlights {
+        async fn search(
+            &self,
+            request: Value,
+            _cancel: CancellationToken,
+        ) -> Result<Value, String> {
+            assert_eq!(request["adults"], serde_json::json!(1));
+            assert_eq!(request["first"], serde_json::json!(0));
+            Ok(serde_json::json!({
+                "searchedAt": "2026-01-01T00:00:00.000Z",
+                "travellers": "1 adult",
+                "searches": [{
+                    "label": "JFK to LAX",
+                    "url": "https://www.google.com/travel/flights",
+                    "cheapest": "opt1",
+                    "options": [{
+                        "summary": "opt1 $123 nonstop",
+                        "amount": 123,
+                        "option": {
+                            "id": "opt1",
+                            "status": "option",
+                            "price": "$123",
+                            "journeys": [{
+                                "id": "j1",
+                                "label": "Outbound",
+                                "duration": "5h 30m",
+                                "segments": [{
+                                    "airline": "AA",
+                                    "flightNumber": "AA100",
+                                    "duration": "5h 30m",
+                                    "departure": {"airport": "JFK (JFK)", "time": "08:00", "date": "2026-01-02"},
+                                    "arrival": {"airport": "LAX (LAX)", "time": "11:30", "date": "2026-01-02"}
+                                }]
+                            }]
+                        }
+                    }]
+                }]
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn gap_tools_fail_closed_when_unwired() {
+        let registry = bare_registry();
+        let ctx = dispatch_ctx();
+        // create_audio: upstream's exact unavailable guidance.
+        let call = tool_call("create_audio", serde_json::json!({ "text": "hello" }));
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert_eq!(text, "Audio generation is not available in this runtime.")
+            }
+            other => panic!("expected audio guidance, got {other:?}"),
+        }
+        // create_audio text bounds reject before any wiring.
+        let call = tool_call("create_audio", serde_json::json!({ "text": "   " }));
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(text.contains("1 to 4096 characters"), "{text}");
+            }
+            other => panic!("expected bounds failure, got {other:?}"),
+        }
+        // flights without a provider.
+        let call = tool_call(
+            "flights",
+            serde_json::json!({
+                "searches": [{"from": ["JFK"], "to": ["LAX"], "date": "2026-01-02"}],
+                "currency": "USD",
+                "language": "en",
+            }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(text.contains("no flight search provider"), "{text}");
+            }
+            other => panic!("expected flights failure, got {other:?}"),
+        }
+        // share_file without workspace/storage wiring.
+        let call = tool_call("share_file", serde_json::json!({ "path": "report.pdf" }));
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(
+                    text.contains("Workspace file delivery is unavailable."),
+                    "{text}"
+                );
+            }
+            other => panic!("expected share_file failure, got {other:?}"),
+        }
+        // share_file path escape is refused before wiring.
+        let call = tool_call("share_file", serde_json::json!({ "path": "../secret.pdf" }));
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(text.contains("Only files inside this workspace"), "{text}");
+            }
+            other => panic!("expected escape refusal, got {other:?}"),
+        }
+        // read_source validation mirrors upstream exactly.
+        let call = tool_call(
+            "read_source",
+            serde_json::json!({
+                "input": {"sourceId": "s1", "ids": ["a"], "query": "x"},
+            }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert_eq!(text, "Use ids, query or tool, not more than one.");
+            }
+            other => panic!("expected read_source validation, got {other:?}"),
+        }
+        let call = tool_call(
+            "read_source",
+            serde_json::json!({ "input": {"sourceId": "s1"} }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(text.contains("unavailable"), "{text}");
+            }
+            other => panic!("expected read_source unavailable, got {other:?}"),
+        }
+        // proactive_issue without storage.
+        let call = tool_call(
+            "proactive_issue",
+            serde_json::json!({ "input": {"action": "list"} }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(
+                    text.contains("prepared work storage is not wired"),
+                    "{text}"
+                );
+            }
+            other => panic!("expected proactive_issue failure, got {other:?}"),
+        }
+        // files: unknown action, child refusal, parent routing
+        // to the approvals chain by its LOCAL_FILES_ name.
+        let call = tool_call(
+            "files",
+            serde_json::json!({ "action": "bogus", "args": {} }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(text.contains("Unknown files action 'bogus'"), "{text}");
+            }
+            other => panic!("expected files validation, got {other:?}"),
+        }
+        let child_ctx = ToolDispatchContext {
+            is_delegate_child: true,
+            ..dispatch_ctx()
+        };
+        let call = tool_call("files", serde_json::json!({ "action": "list", "args": {} }));
+        match registry.dispatch(&call, &child_ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(text.contains("subagent cannot ask"), "{text}");
+            }
+            other => panic!("expected child files refusal, got {other:?}"),
+        }
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(text.contains("LOCAL_FILES_LIST"), "{text}");
+                assert!(text.contains("did not run"), "{text}");
+            }
+            other => panic!("expected files routing failure, got {other:?}"),
+        }
+        // Honest seams: computer (desktop helper), codemode
+        // (script engine), pin-2 web content tools.
+        for name in ["computer", "codemode", "get_search_content", "source_check"] {
+            let call = tool_call(name, serde_json::json!({}));
+            match registry.dispatch(&call, &ctx).await {
+                ToolDispatch::Failed(text) => {
+                    assert!(text.contains("unavailable"), "{name}: {text}");
+                }
+                other => panic!("expected {name} unavailable, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn flights_fake_provider_tags_offers_and_resolves_card() {
+        let mut registry = bare_registry();
+        registry.flights = Some(Arc::new(FakeFlights));
+        let ctx = dispatch_ctx();
+        let tag: String = ctx
+            .turn_id
+            .to_string()
+            .replace('-', "")
+            .chars()
+            .take(4)
+            .collect();
+        let scoped = format!("{tag}-opt1");
+        let call = tool_call(
+            "flights",
+            serde_json::json!({
+                "searches": [{"from": ["JFK"], "to": ["LAX"], "date": "2026-01-02"}],
+                "currency": "USD",
+                "language": "en",
+            }),
+        );
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Completed(text) => {
+                assert!(text.contains(&format!("{scoped} $123 nonstop")), "{text}");
+                assert!(
+                    text.contains(&format!("\"cheapest\":\"{scoped}\"")),
+                    "{text}"
+                );
+            }
+            other => panic!("expected flights completed, got {other:?}"),
+        }
+        let presentation = serde_json::json!({
+            "type": "flights",
+            "title": "Flights",
+            "options": [{"id": scoped}],
+        });
+        let items = registry
+            .resolve_flights_presentation(&presentation, ctx.thread_id)
+            .expect("stored offer resolves");
+        assert_eq!(items["type"], serde_json::json!("items"));
+        assert_eq!(items["items"][0]["title"], serde_json::json!("AA"));
+        assert_eq!(
+            items["items"][0]["route"]["from"]["place"],
+            serde_json::json!("JFK")
+        );
+        assert!(
+            validate_presentation_input(&items).is_ok(),
+            "resolved card validates"
+        );
+        let missing = serde_json::json!({
+            "type": "flights",
+            "options": [{"id": "nope"}],
+        });
+        match registry.resolve_flights_presentation(&missing, ctx.thread_id) {
+            Err(detail) => {
+                assert!(
+                    detail.contains("not in this conversation's flights results"),
+                    "{detail}"
+                );
+            }
+            Ok(value) => panic!("expected missing-offer error, got {value}"),
+        }
+    }
+
+    #[test]
+    fn resolve_publication_matches_upstream_rules() {
+        let thread = Uuid::new_v4();
+        let resolved =
+            resolve_publication(thread, "docs/report.pdf", None, None).expect("resolves");
+        assert_eq!(resolved.relative_path, "docs/report.pdf");
+        assert_eq!(resolved.file_name, "report.pdf");
+        assert_eq!(resolved.artifact_type, Some("docs"));
+        let renamed =
+            resolve_publication(thread, "a/backup.tar.gz", Some("backup"), None).expect("resolves");
+        assert_eq!(renamed.file_name, "backup.tar.gz");
+        let err = resolve_publication(thread, "../escape.pdf", None, None)
+            .err()
+            .expect("escape refused");
+        assert_eq!(err, "Only files inside this workspace can be published.");
+        let err = resolve_publication(thread, "card.vcf", None, Some("x")).err();
+        assert_eq!(err.as_deref(), Some("This file cannot update an artifact."));
     }
 
     #[tokio::test]

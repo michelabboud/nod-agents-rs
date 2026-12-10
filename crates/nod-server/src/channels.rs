@@ -904,6 +904,301 @@ async fn whatsapp_webhook(
     }
 }
 
+/// Derived per-provider configuration for `GET /api/channels`
+/// (upstream `channelConfiguration` in
+/// `providers/chat-sdk/index.ts`, mediated by the Rust
+/// `TelegramConfig`/`WhatsAppConfig::from_environment`).
+struct ChannelDerivation {
+    provider: &'static str,
+    status: &'static str,
+    missing: Vec<String>,
+    available: Option<bool>,
+    account_id: Option<String>,
+    allowed_senders: Vec<String>,
+}
+
+fn telegram_missing_upstream(env: &BTreeMap<String, String>) -> Vec<String> {
+    // Fallback only, for the enabled-but-`Ok(None)` corner the
+    // config constructors do not produce; mirrors upstream
+    // `telegramMissing` including its format pushes.
+    let present = |key: &str| env.get(key).is_some_and(|value| !value.is_empty());
+    let mut missing: Vec<String> = ["TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET_TOKEN"]
+        .iter()
+        .filter(|key| !present(key))
+        .map(|key| (*key).to_string())
+        .collect();
+    if !present("TELEGRAM_PAIRING_EXPIRES_AT") && !present("TELEGRAM_ALLOWED_USER_ID") {
+        missing.push("TELEGRAM_ALLOWED_USER_ID".to_string());
+    }
+    if present("TELEGRAM_ALLOWED_USER_ID")
+        && !env["TELEGRAM_ALLOWED_USER_ID"]
+            .chars()
+            .all(|c| c.is_ascii_digit())
+    {
+        missing.push("TELEGRAM_ALLOWED_USER_ID".to_string());
+    }
+    if let Some(token) = env.get("TELEGRAM_BOT_TOKEN")
+        && !token.is_empty()
+        && !telegram_token_shape(token)
+    {
+        missing.push("TELEGRAM_BOT_TOKEN".to_string());
+    }
+    missing
+}
+
+fn telegram_token_shape(token: &str) -> bool {
+    match token.split_once(':') {
+        Some((digits, rest)) => {
+            !digits.is_empty()
+                && digits.chars().all(|c| c.is_ascii_digit())
+                && !rest.is_empty()
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }
+        None => false,
+    }
+}
+
+fn derive_channel(provider: &'static str, env: &BTreeMap<String, String>) -> ChannelDerivation {
+    let enabled_key = format!("{}_ENABLED", provider.to_uppercase());
+    let enabled = env.get(&enabled_key).map(String::as_str) == Some("true");
+    let base = |status: &'static str, missing: Vec<String>| ChannelDerivation {
+        provider,
+        status,
+        missing,
+        available: None,
+        account_id: None,
+        allowed_senders: Vec::new(),
+    };
+    match provider {
+        "telegram" => {
+            let mut derived = base("disabled", Vec::new());
+            derived.account_id = env
+                .get("TELEGRAM_BOT_TOKEN")
+                .filter(|value| !value.is_empty())
+                .map(|token| token.split(':').next().unwrap_or_default().to_string());
+            derived.allowed_senders = env
+                .get("TELEGRAM_ALLOWED_USER_ID")
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .into_iter()
+                .collect();
+            if !enabled {
+                return derived;
+            }
+            match TelegramConfig::from_environment(env) {
+                Ok(Some(config)) => {
+                    derived.status = "configured";
+                    derived.account_id = Some(config.account_id);
+                    derived.allowed_senders = config
+                        .allowed_user_id
+                        .into_iter()
+                        .filter(|value| !value.is_empty())
+                        .collect();
+                }
+                Ok(None) => {
+                    derived.status = "setup_required";
+                    derived.missing = telegram_missing_upstream(env);
+                }
+                Err(TransportError::NotConfigured { missing, .. }) => {
+                    derived.status = "setup_required";
+                    derived.missing = missing;
+                }
+                Err(_) => {
+                    derived.status = "setup_required";
+                    derived.missing = telegram_missing_upstream(env);
+                }
+            }
+            derived
+        }
+        _ => {
+            let mut derived = base("disabled", Vec::new());
+            let linked_mode = matches!(
+                env.get("WHATSAPP_MODE").map(String::as_str),
+                Some("linked" | "bot" | "self-chat")
+            );
+            if linked_mode {
+                // Upstream linked shape (`whatsapp.ts` channel):
+                // setup_required, no missing list, unavailable.
+                derived.available = Some(false);
+            }
+            derived.account_id = env
+                .get("WHATSAPP_PHONE_NUMBER_ID")
+                .filter(|value| !value.is_empty())
+                .cloned();
+            derived.allowed_senders = env
+                .get("WHATSAPP_ALLOWED_NUMBER")
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .into_iter()
+                .collect();
+            if !enabled {
+                return derived;
+            }
+            if linked_mode {
+                derived.status = "setup_required";
+                return derived;
+            }
+            match WhatsAppConfig::from_environment(env) {
+                Ok(Some(config)) => {
+                    derived.status = "configured";
+                    derived.account_id = Some(config.phone_number_id);
+                    derived.allowed_senders = vec![config.allowed_number];
+                }
+                Ok(None) => {
+                    derived.status = "setup_required";
+                    derived.missing = whatsapp_missing_upstream(env);
+                }
+                Err(TransportError::NotConfigured { missing, .. }) => {
+                    derived.status = "setup_required";
+                    derived.missing = missing;
+                }
+                Err(_) => {
+                    derived.status = "setup_required";
+                    derived.missing = whatsapp_missing_upstream(env);
+                }
+            }
+            derived
+        }
+    }
+}
+
+fn whatsapp_missing_upstream(env: &BTreeMap<String, String>) -> Vec<String> {
+    let present = |key: &str| env.get(key).is_some_and(|value| !value.is_empty());
+    let mut missing: Vec<String> = [
+        "WHATSAPP_ACCESS_TOKEN",
+        "WHATSAPP_APP_SECRET",
+        "WHATSAPP_PHONE_NUMBER_ID",
+        "WHATSAPP_VERIFY_TOKEN",
+        "WHATSAPP_ALLOWED_NUMBER",
+    ]
+    .iter()
+    .filter(|key| !present(key))
+    .map(|key| (*key).to_string())
+    .collect();
+    let digits = |value: &str, min: usize, max: usize| {
+        (min..=max).contains(&value.len()) && value.chars().all(|c| c.is_ascii_digit())
+    };
+    if present("WHATSAPP_ALLOWED_NUMBER") && !digits(&env["WHATSAPP_ALLOWED_NUMBER"], 7, 15) {
+        missing.push("WHATSAPP_ALLOWED_NUMBER".to_string());
+    }
+    if present("WHATSAPP_PHONE_NUMBER_ID")
+        && !env["WHATSAPP_PHONE_NUMBER_ID"]
+            .chars()
+            .all(|c| c.is_ascii_digit())
+    {
+        missing.push("WHATSAPP_PHONE_NUMBER_ID".to_string());
+    }
+    if env.get("WHATSAPP_POLICY_CONFIRMED").map(String::as_str) != Some("true") {
+        missing.push("WHATSAPP_POLICY_CONFIRMED".to_string());
+    }
+    missing
+}
+
+/// `GET /api/channels` (upstream channels.ts `registerRoutes`):
+/// per-provider configuration derived from the settings
+/// environment, owner-link and last-message facts from the
+/// inbox, plus inbox/delivery state counts. The upstream
+/// drain `lastError` is not retained by the Rust supervisor
+/// (it logs and continues), so `error` is `null` here.
+pub async fn channels_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, crate::ApiError> {
+    let pool = state.require_pool()?.clone();
+    let env = match ChannelDrain::from_state(&state) {
+        Some(drain) => drain
+            .environment()
+            .await
+            .map_err(|error| crate::ApiError::internal("channels_environment", error))?,
+        // No channel settings service wired: every provider
+        // derives disabled from the empty environment.
+        None => BTreeMap::new(),
+    };
+    let derivations = [
+        derive_channel("telegram", &env),
+        derive_channel("whatsapp", &env),
+    ];
+    let recent: Vec<(String, String, String, String, time::OffsetDateTime)> = sqlx::query_as(
+        "SELECT provider,account_id,sender_id,channel,max(created_at) AS at \
+             FROM channel_inbox WHERE owner_id=$1 AND channel IS NOT NULL \
+             GROUP BY provider,account_id,sender_id,channel \
+             ORDER BY max(created_at) DESC LIMIT 20",
+    )
+    .bind(&state.owner_id)
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| crate::ApiError::internal("channels_recent", e))?;
+    let owned = |provider: &str, account_id: &str, sender_id: &str| -> bool {
+        let Some(derived) = derivations.iter().find(|d| d.provider == provider) else {
+            return false;
+        };
+        if derived.status == "disabled" {
+            return false;
+        }
+        if !derived.allowed_senders.is_empty() && derived.account_id.is_some() {
+            derived.status == "configured"
+                && derived.account_id.as_deref() == Some(account_id)
+                && derived
+                    .allowed_senders
+                    .iter()
+                    .any(|sender| sender == sender_id)
+        } else {
+            derived.status == "setup_required"
+        }
+    };
+    let channels: Vec<Value> = derivations
+        .iter()
+        .map(|derived| {
+            let mut channel = json!({
+                "provider": derived.provider,
+                "status": derived.status,
+                "missing": derived.missing,
+            });
+            if let Some(available) = derived.available {
+                channel["available"] = json!(available);
+            }
+            channel["ownerLinked"] = json!(!derived.allowed_senders.is_empty());
+            channel["lastMessageAt"] = recent
+                .iter()
+                .filter(|(provider, account_id, sender_id, _, _)| {
+                    provider == derived.provider && owned(provider, account_id, sender_id)
+                })
+                .map(|(_, _, _, _, at)| crate::vault::iso_millis(*at))
+                .next()
+                .map(Value::String)
+                .unwrap_or(Value::Null);
+            channel
+        })
+        .collect();
+    let inbox: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT state,count(*)::int AS count FROM channel_inbox WHERE owner_id=$1 GROUP BY state",
+    )
+    .bind(&state.owner_id)
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| crate::ApiError::internal("channels_inbox_counts", e))?;
+    let deliveries: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT o.state,count(*)::int AS count FROM channel_outbox o \
+         JOIN channel_inbox i ON i.source_id=o.source_id WHERE i.owner_id=$1 GROUP BY o.state",
+    )
+    .bind(&state.owner_id)
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| crate::ApiError::internal("channels_delivery_counts", e))?;
+    let counts = |rows: &Vec<(String, i32)>| -> Vec<Value> {
+        rows.iter()
+            .map(|(state_name, count)| json!({ "state": state_name, "count": count }))
+            .collect()
+    };
+    Ok(Json(json!({
+        "channels": channels,
+        "error": Value::Null,
+        "inbox": counts(&inbox),
+        "deliveries": counts(&deliveries),
+    })))
+}
+
 /// Channel webhook routes, merged outside `require_auth` beside
 /// the integrations webhooks (paths pre-exempted in `access.rs`).
 /// Each handler gates on its own secret/signature before any DB
@@ -1145,5 +1440,97 @@ impl ChannelDrain {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod gap_channel_derivation_tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn telegram_disabled_has_no_missing() {
+        let derived = derive_channel("telegram", &BTreeMap::new());
+        assert_eq!(derived.status, "disabled");
+        assert!(derived.missing.is_empty());
+        assert!(!derived.account_id.is_some());
+    }
+
+    #[test]
+    fn telegram_enabled_incomplete_lists_missing() {
+        let derived = derive_channel(
+            "telegram",
+            &env(&[
+                ("TELEGRAM_ENABLED", "true"),
+                ("TELEGRAM_BOT_TOKEN", "123:abc"),
+            ]),
+        );
+        assert_eq!(derived.status, "setup_required");
+        assert!(
+            derived
+                .missing
+                .contains(&"TELEGRAM_WEBHOOK_SECRET_TOKEN".to_string()),
+            "{:?}",
+            derived.missing
+        );
+        assert!(
+            derived
+                .missing
+                .contains(&"TELEGRAM_ALLOWED_USER_ID".to_string()),
+            "{:?}",
+            derived.missing
+        );
+    }
+
+    #[test]
+    fn telegram_configured_when_complete() {
+        let derived = derive_channel(
+            "telegram",
+            &env(&[
+                ("TELEGRAM_ENABLED", "true"),
+                ("TELEGRAM_BOT_TOKEN", "123:abc"),
+                (
+                    "TELEGRAM_WEBHOOK_SECRET_TOKEN",
+                    "0123456789abcdef0123456789abcdef0123456789ab",
+                ),
+                ("TELEGRAM_ALLOWED_USER_ID", "999"),
+            ]),
+        );
+        assert_eq!(derived.status, "configured");
+        assert_eq!(derived.account_id.as_deref(), Some("123"));
+        assert_eq!(derived.allowed_senders, vec!["999".to_string()]);
+    }
+
+    #[test]
+    fn whatsapp_linked_shape_is_unavailable_setup_required() {
+        let derived = derive_channel(
+            "whatsapp",
+            &env(&[("WHATSAPP_ENABLED", "true"), ("WHATSAPP_MODE", "linked")]),
+        );
+        assert_eq!(derived.status, "setup_required");
+        assert_eq!(derived.available, Some(false));
+        assert!(derived.missing.is_empty());
+    }
+
+    #[test]
+    fn whatsapp_enabled_incomplete_lists_missing() {
+        let derived = derive_channel("whatsapp", &env(&[("WHATSAPP_ENABLED", "true")]));
+        assert_eq!(derived.status, "setup_required");
+        assert!(
+            derived
+                .missing
+                .contains(&"WHATSAPP_ACCESS_TOKEN".to_string())
+        );
+        assert!(
+            derived
+                .missing
+                .contains(&"WHATSAPP_POLICY_CONFIRMED".to_string())
+        );
     }
 }

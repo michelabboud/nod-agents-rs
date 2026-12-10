@@ -5,9 +5,14 @@ Rust: `nod-agents-rs` at checkpoint/1.35.0 plus the uncommitted fix pass
 described below. Four area audits were run against source (server HTTP API,
 agent tools + runtime, providers/channels/integrations/speech, desktop/web/
 packaging/evals), then a fix pass closed every server GAP that existing Rust
-services could serve pinned to upstream source. This document synthesizes
-the four audits, records the fixes, and gives the final classification of
-every audited upstream surface.
+services could serve pinned to upstream source. A second, gap-closure
+batch 1 (server + tools, at VERSION 1.35.1) then landed the remaining
+server GAP routes and the implementable tool dispatches; its integration
+pass is recorded below and the server/tools classifications are
+re-verdicted. Providers and desktop sections are unchanged except the
+counts table. This document synthesizes the four audits, records the
+fixes, and gives the final classification of every audited upstream
+surface.
 
 ## Final classifications
 
@@ -28,7 +33,7 @@ every audited upstream surface.
   (inferred from the upstream test oracle).
 - **GAP** — no production route, dispatch, or provider path. Every GAP is
   listed exactly in the final table. The GAP count is not zero, so the
-  version stays at 1.35.0 (see "VERSION decision").
+  version stays at 1.35.1 (see "VERSION decision").
 
 ## Counts after the fix pass
 
@@ -38,11 +43,20 @@ each area with a cross-reference, so row totals exceed distinct surfaces.
 
 | Area | DONE | SEAM-EXTERNAL | SEAM-DESIGN | SEAM-UNPINNED | GAP | Rows |
 |---|---|---|---|---|---|---|
-| Server HTTP API | 152 | 1 | 0 | 0 | 13 | 166 |
-| Agent tools + runtime | 13 | 0 | 5 | 2 | 10 | 30 |
+| Server HTTP API | 165 | 1 | 0 | 0 | 0 | 166 |
+| Agent tools + runtime | 17 | 1 | 4 | 5 | 3 | 30 |
 | Providers / channels / speech | 40 | 4 | 1 | 2 | 19 | 66 |
 | Desktop / web / packaging / evals | 7 | 5 | 3 | 0 | 22 | 37 |
-| **Total rows** | **212** | **10** | **9** | **4** | **64** | **299** |
+| **Total rows** | **229** | **11** | **8** | **7** | **44** | **299** |
+
+Batch 1 moved server GAP 13 → 0 and tools GAP 10 → 3 (unit basis
+unchanged from the fix-pass counts): `share_file`, `create_audio`, and
+the `files` dispatch plus the `nod` `prepared_*` actions resolved to
+DONE, `computer` was reclassified SEAM-EXTERNAL, and
+`get_search_content` / `source_check` / `codemode` were reclassified
+SEAM-UNPINNED (see the batch-1 notes below). The remaining tools GAP
+units are `flights` (provider), `read_source` (reader + proactivity
+binding), and `proactive_issue` (proactivity binding).
 
 Original audit counts before fixes: server DONE 131 / SEAM 1 / GAP 34;
 tools DONE 12 / SEAM 7 / GAP 11; providers DONE 40 / SEAM 3 / GAP 23;
@@ -87,6 +101,85 @@ Tool dispatch added:
   by the new reaction store. This also closes the server reaction GAP's
   tool half.
 
+## Batch-1 gap closure (server + tools, at 1.35.1)
+
+Server routes added (the 13 remaining GAPs):
+
+- `POST /api/onboarding/suggestions` — new `onboarding_suggestions.rs`
+  service (`prepare`/`load`/`build`/`complete`/`deliver`/`initialize`,
+  fallback cards plus curator `choose`/`checkedCards`/`assembled` port),
+  handler `onboarding_suggestions.rs:1020`, route `lib.rs:1456`, wired
+  and initialized at boot in `main.rs:821-834`.
+- `GET /api/prepared/{id}` — `prepared_issue` `lib.rs:480`, route
+  `lib.rs:1497` (owner-scoped read with source-revision freshness).
+- `GET /api/channels` — `channels::channels_handler`
+  `channels.rs:1105`, route `lib.rs:1459` (upstream `channelConfiguration`
+  derivation from env).
+- Discovered-connections HTTP in `integrations::routes()`
+  (`integrations.rs:6377-6387`): `PATCH /api/apps/mcp/{service}`,
+  `POST /api/apps/mcp`, `GET /api/apps/discovery/{id}`,
+  `POST /api/apps/discovery/{id}/instance`,
+  `POST /api/apps/discovery/{id}/authorize`,
+  `POST /api/apps/discovery/{id}/complete`. The bundled app catalog
+  loader has no Rust port yet, so the bundled map is empty
+  (`integrations.rs:6392-6402`): manual/custom proposals take the
+  correct branches, `catalogApp` is false, and the instance flow
+  answers upstream's "does not take an address" error
+  (`integrations.rs:6897-6936`). The loader remains a providers-area
+  GAP row below.
+- `GET|POST /api/apps/connect/{capability}` — new
+  `integration_browser.rs` hosted browser (in-memory attempts,
+  EC-proof page), `routes()` `integration_browser.rs:586`, merged
+  outside the protected router when wired (`lib.rs:1627-1632`) and
+  passed into `ComposioProxy` in `main.rs:613-699` (hosted mode only).
+- `GET /api/trust/export` — CSV export `ledger::export_handler`
+  `ledger.rs:2014`, route `lib.rs:1549`.
+- `GET /api/usage/work` — `ledger::work_usage_handler`
+  `ledger.rs:2393`, route `lib.rs:1550`. Integral amounts serialize as
+  integers (`ledger.rs:1551-1560`), matching upstream JS numbers.
+
+Tool dispatches added (`crates/nod-server/src/thread.rs` unless noted):
+
+- `share_file` — `dispatch_share_file` `thread.rs:11035` with
+  publication versioning and turn-scoped staging onto `send_message`.
+- `create_audio` — `dispatch_create_audio` `thread.rs:11278`; the
+  speech slot is wired from `AppState.speech` through
+  `RuntimeToolServices` (`thread.rs:4651`, `main.rs:1071`).
+- `nod prepared_list` / `prepared_update` — `thread.rs:9566` /
+  `thread.rs:9658`, arms at `thread.rs:8554-8555` (direct reads and the
+  `control()` port; no approvals routing, upstream-pinned).
+- `files` — `dispatch_files` `thread.rs:11802` routes through
+  approvals as `LOCAL_FILES_<ACTION>` exactly like upstream. No
+  local-files service exists yet, so the executor still answers 503
+  (`integrations.rs:3994-3999`) and the def stays unbound at the
+  composition root (`thread.rs:12387-12406`), which is upstream's
+  hosted-mode shape; the service and trash remain GAPs in their own
+  areas below.
+- `flights` — `dispatch_flights` `thread.rs:11412` plus the in-memory
+  offer store landed, but no Google Flights provider exists and the
+  slot stays `None` (`thread.rs:4552-4556`, `main.rs:1075`), so
+  the def stays unbound in production: still GAP (providers slice).
+- `read_source` — `dispatch_read_source` `thread.rs:9854` landed over
+  the `ObservationReaderPort`, but no production reader is registered
+  and normal binding excludes the tool
+  (`crates/nod-runtime/src/tools.rs:992`): still GAP.
+- `proactive_issue` — `dispatch_proactive_issue` `thread.rs:10198`
+  landed, but proactivity-mode binding has no production caller
+  (`proactivity: true` appears only in a runtime test,
+  `crates/nod-runtime/src/tools.rs:1239`): still GAP.
+- `computer` — reclassified SEAM-EXTERNAL: upstream binds it only
+  with a desktop accessibility helper (`thread.rs:12107-12112` keeps
+  the fail-closed arm and the unbound def). The helper itself remains
+  a desktop-area GAP below.
+- `get_search_content` / `source_check` — reclassified
+  SEAM-UNPINNED: their schemas live in the `pi-web-access` dist,
+  which is absent on this host (no `node_modules` under
+  `~/projects/nod`); the arms fail closed explicitly without
+  inventing a schema (`thread.rs:12115-12122`).
+- `codemode` — reclassified SEAM-UNPINNED: no JS/script engine
+  dependency exists in any workspace `Cargo.toml`; the arm fails
+  closed (`thread.rs:12123-12127`) pending an engine decision.
+
 ## Integration gates (this pass)
 
 - `cargo fmt --all` — applied; changed files are format-clean.
@@ -101,9 +194,35 @@ Tool dispatch added:
   68 passed, 0 failed, first run (no solo rerun was needed).
 - `cargo build --release -p nod-server` — built (40 MB binary).
 
+Batch-1 integration gates (pinned toolchain, bare `cargo`):
+
+- `cargo fmt --all` — applied; changed files are format-clean.
+- `cargo check --workspace` — clean after fixing 10 compile errors in
+  the new code (channels `&&str` maps, ledger CSV moves/header
+  lifetimes, thread escape/`contains_key` types) and one dead-code
+  warning (`onboarding_suggestions.rs` test-only `reasons` field).
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+  after 19 mechanical fixes in the touched files (collapsible
+  `if`/`match`, redundant closures/guards, complex-type aliases) and
+  6 `tool_call` arity fixes in the new `phase4_runtime` tests. The
+  pre-existing manifest `missing [lints] inheritance` notices remain.
+- `cargo test --workspace` — 739 passed, 0 failed, 107 ignored.
+- `TEST_DATABASE_URL=postgresql://nod:nod-local@127.0.0.1:54329/nod
+  cargo test -p nod-server --test phase4_runtime -- --ignored` —
+  69 passed, 0 failed, first run (no solo rerun was needed).
+- Same env, `cargo test -p nod-server --test gap_routes -- --ignored`
+  — 8 passed, 0 failed (the ninth test,
+  `connect_browser_http_flow`, is not ignored and passed in the
+  workspace run). Two new-test defects were fixed en route: a
+  text-bound UUID in a proposal-row query, `100.0` vs `100` number
+  serialization in `/api/usage/work`, and fixed seed ids that
+  collided on rerun (now UUID-suffixed).
+- `cargo build --release -p nod-server` — built (41,598,416-byte
+  binary).
+
 ## Area findings (summary)
 
-### Server HTTP API (166 endpoints, DONE 152 / SEAM-EXTERNAL 1 / GAP 13)
+### Server HTTP API (166 endpoints, DONE 165 / SEAM-EXTERNAL 1 / GAP 0)
 
 131 endpoints were already route-exact before the fix pass, covering
 account/session, messages intake and SSE events, artifacts, browser
@@ -111,33 +230,47 @@ handoff, channel settings and webhooks, integrations lifecycle, trust
 ledger, feedback, models and OAuth, payments, vault, memory and learned
 skills, schedules, tasks, speech settings, and static web serving with
 its security headers. The fix pass closed 21 of the 34 GAPs (listed
-above). Routing the computer-use and local-files keep-out paths to
-upstream's own unavailable branches makes those rows DONE as routes; the
-desktop host and the local-files service behind them remain GAPs in
-their own areas below. The one remaining seam is
+above), and batch 1 closed the remaining 13 (listed in the batch-1
+section above), leaving no server GAPs. Routing the computer-use and
+local-files keep-out paths to upstream's own unavailable branches makes
+those rows DONE as routes; the desktop host and the local-files service
+behind them remain GAPs in their own areas below. The discovered
+instance route is DONE on the same basis: it validates and answers
+upstream's own errors for every proposal reachable today, while the
+bundled catalog loader behind n8n instance proposals remains a
+providers-area GAP. The one remaining seam is
 `POST /api/browser-handoff/save-login`: the route exists but always
 answers 404 because typed-login capture into the vault has no Rust
-vault-save port. The 13 remaining server GAPs are in the final table.
+vault-save port.
 
-### Agent tools + runtime (30 units, DONE 13 / SEAM-DESIGN 5 / SEAM-UNPINNED 2 / GAP 10)
+### Agent tools + runtime (30 units, DONE 17 / SEAM-EXTERNAL 1 / SEAM-DESIGN 4 / SEAM-UNPINNED 5 / GAP 3)
 
 The production chain (`TurnExecutor` → delegate → workspace → browser →
 server registries, wired in `main.rs` with all services present) already
 executed skills, send_message, ask_user, pay, apps, manage_apps, memory,
 task, expanded `mcp__*`, `nod_tool_search`, and sandbox read/bash/write/
-edit. The fix pass added `react_to_message`. SEAM-DESIGN rows are
-delegate (shared parent thread/session, no child workspace or partial
-harvest), browser (fail-closed file actions, text-only screenshot,
-evaluate trust classification), sign_in (no saved-login vault fill),
-nod (no `prepared_*` actions), and fetch_content (public-fetch grade,
-single-url). `browser_run` is SEAM-UNPINNED on the trust-interleaving
-pin and `web_search` on the pin-2 provider decision. Runtime behaviors:
-guard/admission, steering, delegate caps, model fallback, and session
-checkpoint semantics are DONE; prompt assembly is reduced (chat tail for
-every turn — the task/background/compact tails are GAP sub-items);
-token streaming is SEAM-DESIGN (non-streaming provider by design); the
-compaction budget formulas are DONE and its trigger predicate is
-SEAM-UNPINNED (inferred, pinned by test).
+edit. The fix pass added `react_to_message`, and batch 1 added
+`share_file`, `create_audio`, the `files` approvals dispatch, and the
+`nod` `prepared_*` actions (see the batch-1 section above). SEAM-DESIGN
+rows are delegate (shared parent thread/session, no child workspace or
+partial harvest), browser (fail-closed file actions, text-only
+screenshot, evaluate trust classification), sign_in (no saved-login
+vault fill), and fetch_content (public-fetch grade, single-url).
+`computer` is SEAM-EXTERNAL on the missing desktop accessibility
+helper. `browser_run` is SEAM-UNPINNED on the trust-interleaving pin,
+`web_search` on the pin-2 provider decision, `get_search_content` /
+`source_check` on the absent `pi-web-access` dist schemas, and
+`codemode` on the pending script-engine decision. The remaining GAPs
+are `flights` (dispatch landed; Google Flights provider missing, def
+unbound in production), `read_source` (dispatch landed; no production
+reader registered), and `proactive_issue` (dispatch landed; no
+production proactivity-mode binding), plus the prompt-tail sub-items.
+Runtime behaviors: guard/admission, steering, delegate caps, model
+fallback, and session checkpoint semantics are DONE; prompt assembly is
+reduced (chat tail for every turn — the task/background/compact tails
+are GAP sub-items); token streaming is SEAM-DESIGN (non-streaming
+provider by design); the compaction budget formulas are DONE and its
+trigger predicate is SEAM-UNPINNED (inferred, pinned by test).
 
 ### Providers, channels, integrations, speech (66 surfaces, DONE 40 / SEAM-EXTERNAL 4 / SEAM-DESIGN 1 / SEAM-UNPINNED 2 / GAP 19)
 
@@ -175,34 +308,27 @@ operator scripts, registry publishing) remain GAPs.
 DONE groups below name the surfaces compactly; every non-DONE surface is
 listed on its own row. GAP is intentionally non-empty.
 
-### Server HTTP API — DONE (152)
+### Server HTTP API — DONE (165)
 
-All endpoints in the server audit except the SEAM and GAP rows below,
-including the 21 routes added by the fix pass. The analytics capture
-hook has no HTTP endpoint on either side (hook-only parity, not counted).
+All endpoints in the server audit except the SEAM row below, including
+the 21 routes added by the fix pass and the 13 added by batch 1. The
+analytics capture hook has no HTTP endpoint on either side (hook-only
+parity, not counted). The discovered instance route is DONE as a route
+(empty bundled catalog: upstream's own address error for every proposal
+reachable today; the loader itself is a providers-area GAP below).
 
 | Surface | Class |
 |---|---|
 | `POST /api/browser-handoff/save-login` (route exists, always 404; no vault-save port) | SEAM-EXTERNAL |
-| `POST /api/onboarding/suggestions` | GAP |
-| `GET /api/prepared/:id` | GAP |
-| `GET /api/channels` | GAP |
-| `PATCH /api/apps/mcp/:service` | GAP |
-| `POST /api/apps/mcp` | GAP |
-| `GET /api/apps/discovery/:id` | GAP |
-| `POST /api/apps/discovery/:id/instance` | GAP |
-| `POST /api/apps/discovery/:id/authorize` | GAP |
-| `POST /api/apps/discovery/:id/complete` | GAP |
-| `GET /api/apps/connect/:capability` | GAP |
-| `POST /api/apps/connect/:capability` | GAP |
-| `GET /api/trust/export` | GAP |
-| `GET /api/usage/work` | GAP |
 
 ### Agent tools + runtime
 
-DONE (13): skills, send_message, ask_user, pay, apps, manage_apps,
+DONE (17): skills, send_message, ask_user, pay, apps, manage_apps,
 memory, task, `mcp__*` expanded, nod_tool_search, react_to_message
-(fix pass), sandbox read, sandbox bash/write/edit. Runtime DONE also
+(fix pass), sandbox read, sandbox bash/write/edit, share_file
+(batch 1), create_audio (batch 1), files dispatch (batch 1; service
+absent, hosted-mode equivalence — see batch-1 notes), nod including
+`prepared_list`/`prepared_update` (batch 1). Runtime DONE also
 covers guard/admission, steering, delegate caps, model fallback, and
 session/checkpoint semantics (semantics, not Pi file format).
 
@@ -211,23 +337,19 @@ session/checkpoint semantics (semantics, not Pi file format).
 | delegate (shared thread/session; no child workspace or harvest) | SEAM-DESIGN |
 | browser (fail-closed file actions; text screenshot; evaluate trust) | SEAM-DESIGN |
 | sign_in (no saved-login vault fill) | SEAM-DESIGN |
-| nod (`prepared_list`/`prepared_update` unavailable) | SEAM-DESIGN |
 | fetch_content (single-url public fetch, no readable extraction) | SEAM-DESIGN |
 | prompt assembly layers 1-2 (task/background/compact tails missing) | SEAM-DESIGN |
 | token streaming (non-streaming provider by design) | SEAM-DESIGN |
+| computer (desktop accessibility helper absent; def unbound, fail-closed) | SEAM-EXTERNAL |
 | browser_run (trust interleaving unpinned; fail-closed) | SEAM-UNPINNED |
 | web_search (pin-2 provider decision pending; fail-closed) | SEAM-UNPINNED |
 | compaction trigger predicate (inferred from upstream test oracle) | SEAM-UNPINNED |
-| flights | GAP |
-| read_source | GAP |
-| proactive_issue | GAP |
-| files | GAP |
-| computer | GAP |
-| share_file | GAP |
-| create_audio | GAP |
-| get_search_content | GAP |
-| source_check | GAP |
-| codemode | GAP |
+| get_search_content (pi-web-access dist schemas absent; pin 2) | SEAM-UNPINNED |
+| source_check (pi-web-access dist schemas absent; pin 2) | SEAM-UNPINNED |
+| codemode (no JS engine in workspace; engine decision pending) | SEAM-UNPINNED |
+| flights (dispatch + offer store landed; Google Flights provider missing, def unbound) | GAP |
+| read_source (dispatch landed; no production reader, no proactivity binding) | GAP |
+| proactive_issue (dispatch landed; no production proactivity binding) | GAP |
 | prompt task/background/compact tails + compact shaping | GAP |
 
 ### Providers, channels, integrations, speech
@@ -325,11 +447,31 @@ JSON 404 + traversal containment (W4); app+Postgres self-host stack
 
 ## VERSION decision
 
-GAP count after the fix pass is **64 rows** (13 server + 10 tool + 19
+GAP count after batch 1 is **44 rows** (0 server + 3 tool + 19
 provider + 22 desktop/packaging/evals, with a few surfaces counted in
-two areas), so it is not zero. Per the brief, **no version bump**:
-`VERSION` stays at **1.35.0** and the README Status paragraph is
-unchanged. The exact remaining GAPs are the GAP rows in the final
-table above. Nothing was committed in this pass.
+two areas), so it is not zero. **No version bump**: `VERSION` stays at
+**1.35.1** and the README Status paragraph is unchanged. Batch 1 did
+not close every row it touched. The exact batch-1 remainders are:
+
+- `flights` — dispatch and offer store landed
+  (`thread.rs:11412`), but the Google Flights provider does not exist
+  and the def stays unbound in production (`thread.rs:4552-4556`,
+  `main.rs:1075`); provider slice.
+- `read_source` — dispatch landed (`thread.rs:9854`); no production
+  `ObservationReaderPort` implementation is registered and normal
+  binding excludes the tool (`crates/nod-runtime/src/tools.rs:992`).
+- `proactive_issue` — dispatch landed (`thread.rs:10198`); no
+  production caller binds proactivity mode
+  (`crates/nod-runtime/src/tools.rs:1239` is test-only).
+- Cross-area remainders noted, not reclassified here: the
+  local-files service and trash behind the `files` dispatch
+  (providers/desktop rows), and the bundled app catalog loader behind
+  n8n instance proposals (providers row).
+
+`computer`, `get_search_content`, `source_check`, and `codemode` left
+GAP only by reclassification to SEAM-EXTERNAL / SEAM-UNPINNED with the
+evidence in the batch-1 section above. The exact remaining GAPs overall
+are the GAP rows in the final table above. Nothing was committed in
+this pass.
 
 

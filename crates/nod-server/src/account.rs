@@ -635,6 +635,15 @@ pub async fn welcome(State(state): State<AppState>) -> ApiResult<SessionResponse
     .execute(&pool)
     .await
     .map_err(|e| ApiError::internal("welcome_update", e))?;
+    // Upstream welcome flow calls
+    // `onboardingSuggestions.complete(name)`; the Rust
+    // welcome route carries no name, so the greeting is
+    // nameless. Fire-and-forget like upstream.
+    if let Some(service) = state.onboarding_suggestions.clone() {
+        tokio::spawn(async move {
+            let _ = service.complete(None).await;
+        });
+    }
     session_json(&state).await
 }
 

@@ -6373,6 +6373,1204 @@ pub fn routes() -> Router<AppState> {
             "/api/apps/{slug}/accounts/{connectionId}/disconnect",
             post(disconnect_handler),
         )
+        .route(
+            "/api/apps/mcp/{service}",
+            axum::routing::patch(patch_mcp_handler),
+        )
+        .route("/api/apps/mcp", post(create_mcp_handler))
+        .route("/api/apps/discovery/{id}", get(discovery_handler))
+        .route("/api/apps/discovery/{id}/instance", post(instance_handler))
+        .route(
+            "/api/apps/discovery/{id}/authorize",
+            post(authorize_handler),
+        )
+        .route("/api/apps/discovery/{id}/complete", post(complete_handler))
+}
+
+// ---- Discovered-connections HTTP (discovered-connections.ts) ------------------
+//
+// The bundled app catalog (`loadAppCatalog` over
+// `src/apps/*/plugin.json`) has no Rust port yet, so the
+// bundled map is empty here: every service takes the
+// manual/custom branch, `catalogApp` is false, and the
+// instance-address flow answers upstream's own
+// "does not take an address" error. The localhost-trusting
+// transport (`local(origin)`) likewise has no port, so
+// endpoint validation failures take upstream's no-local
+// branch. Analytics `track()` calls are omitted (the
+// connection_changed capture has no Rust discovered-side
+// taxonomy yet); `verifyCli` remains the documented seam.
+
+fn is_manual_mcp_service(service: &str) -> bool {
+    service.strip_prefix("mcp-").is_some_and(|rest| {
+        rest.len() == 24
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+fn discovered_callback_url(base_url: &str) -> String {
+    let Some((scheme, rest)) = base_url.split_once("://") else {
+        return "/api/apps/callback".to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((user, host)) => (format!("{user}@"), host),
+        None => (String::new(), authority),
+    };
+    let hostport = if hostport == "localhost" || hostport.starts_with("localhost:") {
+        format!("127.0.0.1{}", &hostport["localhost".len()..])
+    } else {
+        hostport.to_string()
+    };
+    format!("{scheme}://{userinfo}{hostport}/api/apps/callback")
+}
+
+fn strict_subset(body: &Value, allowed: &[&str]) -> bool {
+    body.as_object()
+        .is_some_and(|object| object.keys().all(|key| allowed.contains(&key.as_str())))
+}
+
+fn trimmed_name(raw: Option<&Value>) -> Option<String> {
+    let text = raw?.as_str()?.trim();
+    if text.is_empty() || utf16_len(text) > 80 {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+fn discovered_headers(path: &Value, token: &str) -> serde_json::Map<String, Value> {
+    let mut headers = serde_json::Map::new();
+    if path.get("auth").and_then(Value::as_str) == Some("x-api-key") {
+        let name = path
+            .get("apiKeyHeader")
+            .and_then(Value::as_str)
+            .unwrap_or("X-API-Key")
+            .to_string();
+        headers.insert(name, json!(token));
+    } else {
+        headers.insert(
+            "Authorization".to_string(),
+            json!(format!("Bearer {token}")),
+        );
+    }
+    headers
+}
+
+struct Proposal {
+    id: Uuid,
+    service: String,
+    name: String,
+    display_name: Option<String>,
+    paths: Value,
+    connection_id: Option<Uuid>,
+    turn_id: Option<Uuid>,
+    setup_url: Option<String>,
+    setup_text: Option<String>,
+    account_name: Option<String>,
+    oauth_state_hash: Option<String>,
+    oauth_status: Option<String>,
+    oauth_error: Option<String>,
+    callback_return_to: Option<String>,
+    created_at: time::OffsetDateTime,
+}
+
+async fn load_proposal(
+    conn: &mut sqlx::PgConnection,
+    owner_id: &str,
+    id: Uuid,
+    lock: bool,
+) -> ServiceResult<Proposal> {
+    let sql = format!(
+        "SELECT id,service,name,paths,connection_id,turn_id,setup_url,setup_text,account_name,oauth_state_hash,oauth_status,oauth_error,callback_return_to,created_at, \
+         (SELECT min(display_name) FROM discovered_connections WHERE owner_id=$2 AND service=p.service) AS display_name \
+         FROM discovered_connection_proposals p WHERE id=$1 AND owner_id=$2 AND expires_at>now(){}",
+        if lock { " FOR UPDATE" } else { "" }
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(id)
+        .bind(owner_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(row) = row else {
+        return Err(service_error(404, "This connection request expired."));
+    };
+    Ok(Proposal {
+        id: row.get("id"),
+        service: row.get("service"),
+        name: row.get("name"),
+        display_name: row.try_get("display_name").unwrap_or(None),
+        paths: row.get("paths"),
+        connection_id: row.try_get("connection_id").unwrap_or(None),
+        turn_id: row.try_get("turn_id").unwrap_or(None),
+        setup_url: row.try_get("setup_url").unwrap_or(None),
+        setup_text: row.try_get("setup_text").unwrap_or(None),
+        account_name: row.try_get("account_name").unwrap_or(None),
+        oauth_state_hash: row.try_get("oauth_state_hash").unwrap_or(None),
+        oauth_status: row.try_get("oauth_status").unwrap_or(None),
+        oauth_error: row.try_get("oauth_error").unwrap_or(None),
+        callback_return_to: row.try_get("callback_return_to").unwrap_or(None),
+        created_at: row.get("created_at"),
+    })
+}
+
+async fn load_proposal_pool(service: &Integrations, id: Uuid) -> ServiceResult<Proposal> {
+    let mut conn = service.pool.acquire().await?;
+    load_proposal(&mut conn, &service.owner_id, id, false).await
+}
+
+fn grant_keys(service: &Integrations) -> ServiceResult<Arc<CheckedKeyStore>> {
+    service
+        .vault_keys
+        .clone()
+        .ok_or_else(|| service_error(503, "This app grant is unavailable."))
+}
+
+fn vault_error(error: crate::vault::VaultError) -> IntegrationError {
+    IntegrationError::new(error.status, error.message)
+}
+
+async fn patch_mcp_handler(
+    State(state): State<AppState>,
+    Path(service_name): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let service = match svc(&state) {
+        Ok(service) => service,
+        Err(error) => return route_error(error),
+    };
+    match patch_mcp(&service, &service_name, &body).await {
+        Ok(name) => Json(json!({ "name": name })).into_response(),
+        Err(error) => route_error(error),
+    }
+}
+
+async fn patch_mcp(
+    service: &Integrations,
+    service_name: &str,
+    body: &Value,
+) -> ServiceResult<String> {
+    if !is_manual_mcp_service(service_name) {
+        return Err(service_error(404, "This custom MCP server is unavailable."));
+    }
+    if !strict_subset(body, &["name"]) {
+        return Err(service_error(
+            400,
+            "To rename this server, enter a name of 1 to 80 characters.",
+        ));
+    }
+    let Some(name) = trimmed_name(body.get("name")) else {
+        return Err(service_error(
+            400,
+            "To rename this server, enter a name of 1 to 80 characters.",
+        ));
+    };
+    let mut tx = service.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))")
+        .bind(format!("discovered-mcp-name:{}", service.owner_id))
+        .bind(service_name)
+        .execute(tx.as_mut())
+        .await?;
+    let updated = sqlx::query(
+        "UPDATE discovered_connections SET display_name=$3 \
+         WHERE owner_id=$1 AND service=$2 AND paths @> '[{\"kind\":\"mcp\"}]'::jsonb",
+    )
+    .bind(&service.owner_id)
+    .bind(service_name)
+    .bind(&name)
+    .execute(tx.as_mut())
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(service_error(404, "This custom MCP server is unavailable."));
+    }
+    tx.commit().await?;
+    service.events.refresh();
+    Ok(name)
+}
+
+async fn create_mcp_handler(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let service = match svc(&state) {
+        Ok(service) => service,
+        Err(error) => return route_error(error),
+    };
+    match create_mcp(&service, &body).await {
+        Ok(result) => no_store(Json(result).into_response()),
+        Err(error) => route_error(error),
+    }
+}
+
+fn has_scheme_prefix(value: &str) -> bool {
+    let Some((scheme, _)) = value.split_once("://") else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+}
+
+async fn create_mcp(service: &Integrations, body: &Value) -> ServiceResult<Value> {
+    let generic = || service_error(400, "Enter a name, server URL and authentication method.");
+    if !body.is_object() {
+        return Err(generic());
+    }
+    let Some(name) = trimmed_name(body.get("name")) else {
+        return Err(service_error(400, "Enter a name of 1 to 80 characters."));
+    };
+    let Some(endpoint_raw) = body.get("endpoint").and_then(Value::as_str) else {
+        return Err(service_error(
+            400,
+            "Enter a valid server URL, such as https://example.com/mcp.",
+        ));
+    };
+    let endpoint_trimmed = endpoint_raw.trim();
+    let endpoint_candidate = if has_scheme_prefix(endpoint_trimmed) {
+        endpoint_trimmed.to_string()
+    } else {
+        format!("https://{endpoint_trimmed}")
+    };
+    let endpoint_shape_ok = utf16_len(&endpoint_candidate) <= 2048
+        && (endpoint_candidate.starts_with("http://")
+            || endpoint_candidate.starts_with("https://"))
+        && !endpoint_candidate
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        && endpoint_candidate
+            .split_once("://")
+            .is_some_and(|(_, rest)| {
+                let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+                !host.is_empty() && !host.contains('@')
+            });
+    if !endpoint_shape_ok {
+        return Err(service_error(
+            400,
+            "Enter a valid server URL, such as https://example.com/mcp.",
+        ));
+    }
+    let Some(auth) = body.get("auth").and_then(Value::as_str) else {
+        return Err(generic());
+    };
+    if !matches!(auth, "oauth" | "bearer" | "x-api-key") {
+        return Err(generic());
+    }
+    let client_id_required = match body.get("clientIdRequired") {
+        None => false,
+        Some(value) => match value.as_bool() {
+            Some(flag) => flag,
+            None => return Err(generic()),
+        },
+    };
+    if client_id_required && auth != "oauth" {
+        return Err(generic());
+    }
+    if !strict_subset(body, &["name", "endpoint", "auth", "clientIdRequired"]) {
+        return Err(generic());
+    }
+    let transport = service
+        .discovered_transport
+        .clone()
+        .ok_or_else(|| service_error(503, "The app connection check is unavailable."))?;
+    let endpoint = transport
+        .validate_endpoint(&endpoint_candidate)
+        .await
+        .map_err(|error| {
+            service_error(
+                400,
+                &format!(
+                    "Use a public HTTPS server address without a query or fragment. {}",
+                    error.message
+                ),
+            )
+        })?;
+    let service_id = format!("mcp-{}", &sha256_hex(&endpoint)[..24]);
+    let proposal_id = Uuid::new_v4();
+    let mut path = json!({
+        "kind": "mcp",
+        "endpoint": endpoint,
+        "auth": auth,
+        "id": proposal_id.to_string(),
+    });
+    if client_id_required {
+        path["clientIdRequired"] = json!(true);
+    }
+    sqlx::query(
+        "INSERT INTO discovered_connection_proposals \
+         (id,owner_id,service,name,paths,connection_id,turn_id,setup_url,setup_text,callback_return_to) \
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+    )
+    .bind(proposal_id)
+    .bind(&service.owner_id)
+    .bind(&service_id)
+    .bind(&name)
+    .bind(json!([path]))
+    .bind(None::<Uuid>)
+    .bind(None::<Uuid>)
+    .bind(None::<String>)
+    .bind(None::<String>)
+    .bind("apps")
+    .execute(&service.pool)
+    .await?;
+    Ok(json!({ "id": proposal_id.to_string(), "name": name }))
+}
+
+fn sanitized_paths(paths: &Value) -> Vec<Value> {
+    let Some(items) = paths.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .map(|path| {
+            let kind = path.get("kind").and_then(Value::as_str).unwrap_or("");
+            if kind == "cli" {
+                let mut out = json!({
+                    "kind": "cli",
+                    "command": path.get("command").cloned().unwrap_or(Value::Null),
+                    "auth": path.get("auth").cloned().unwrap_or(Value::Null),
+                    "env": path.get("env").cloned().unwrap_or(Value::Null),
+                    "source": path.get("source").cloned().unwrap_or(Value::Null),
+                });
+                if let Some(test_argv) = path.get("testArgv") {
+                    out["testArgv"] = test_argv.clone();
+                }
+                out
+            } else {
+                let mut out = json!({
+                    "kind": path.get("kind").cloned().unwrap_or(Value::Null),
+                    "endpoint": path.get("endpoint").cloned().unwrap_or(Value::Null),
+                    "auth": path.get("auth").cloned().unwrap_or(Value::Null),
+                });
+                if let Some(test_path) = path.get("testPath") {
+                    out["testPath"] = test_path.clone();
+                }
+                if kind == "http" {
+                    for key in ["apiKeyHeader", "testMethod", "testBody"] {
+                        if let Some(value) = path.get(key) {
+                            out[key] = value.clone();
+                        }
+                    }
+                }
+                if let Some(scope) = path.get("scope") {
+                    out["scope"] = scope.clone();
+                }
+                if let Some(required) = path.get("clientIdRequired") {
+                    out["clientIdRequired"] = required.clone();
+                }
+                out
+            }
+        })
+        .collect()
+}
+
+async fn discovery_handler(State(state): State<AppState>, Path(raw_id): Path<String>) -> Response {
+    let service = match svc(&state) {
+        Ok(service) => service,
+        Err(error) => return route_error(error),
+    };
+    match discovery_view(&service, &raw_id).await {
+        Ok(view) => no_store(Json(view).into_response()),
+        Err(error) => route_error(error),
+    }
+}
+
+async fn discovery_view(service: &Integrations, raw_id: &str) -> ServiceResult<Value> {
+    let id = Uuid::parse_str(raw_id).map_err(|_| bad_request())?;
+    let keys = grant_keys(service)?;
+    let mut tx = service.pool.begin().await?;
+    let proposal = load_proposal(tx.as_mut(), &service.owner_id, id, true).await?;
+    let grant = if proposal.oauth_state_hash.is_some() {
+        crate::vault::grant_read_versioned_on(
+            tx.as_mut(),
+            &keys,
+            &service.owner_id,
+            &proposal.id.to_string(),
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|(value, _version)| value)
+    } else {
+        None
+    };
+    tx.commit().await?;
+    let saved = grant.and_then(|value| serde_json::from_str::<Value>(&value).ok());
+    let attempt = saved
+        .as_ref()
+        .and_then(|saved| saved.get("attempt"))
+        .and_then(Value::as_str)
+        .filter(|attempt| crate::integration_browser::is_token_shape(attempt))
+        .filter(|attempt| {
+            proposal.oauth_state_hash.as_deref() == Some(sha256_hex(attempt).as_str())
+        })
+        .map(str::to_string);
+    let authorization_url = saved
+        .as_ref()
+        .and_then(|saved| saved.get("url"))
+        .and_then(Value::as_str)
+        .filter(|_| {
+            saved
+                .as_ref()
+                .and_then(|saved| saved.get("attempt"))
+                .is_none()
+                || attempt.is_some()
+        })
+        .map(str::to_string);
+    let needs_callback = proposal.paths.as_array().is_some_and(|paths| {
+        paths.iter().any(|path| {
+            path.get("kind").and_then(Value::as_str) != Some("cli")
+                && path.get("clientIdRequired").and_then(Value::as_bool) == Some(true)
+        })
+    });
+    let mut out = serde_json::Map::new();
+    out.insert("service".to_string(), json!(proposal.service));
+    out.insert(
+        "name".to_string(),
+        json!(
+            proposal
+                .display_name
+                .clone()
+                .unwrap_or_else(|| proposal.name.clone())
+        ),
+    );
+    out.insert("catalogApp".to_string(), json!(false));
+    out.insert(
+        "oauthStatus".to_string(),
+        match proposal.oauth_status.as_deref() {
+            Some("completing") => json!("pending"),
+            Some(status) => json!(status),
+            None => Value::Null,
+        },
+    );
+    if let Some(error) = &proposal.oauth_error {
+        out.insert("oauthError".to_string(), json!(error));
+    }
+    if let Some(url) = authorization_url {
+        out.insert("authorizationUrl".to_string(), json!(url));
+    }
+    if let Some(attempt) = attempt {
+        out.insert("attempt".to_string(), json!(attempt));
+    }
+    if needs_callback {
+        out.insert(
+            "callbackUrl".to_string(),
+            json!(discovered_callback_url(&service.base_url)),
+        );
+    }
+    out.insert(
+        "setupUrl".to_string(),
+        proposal
+            .setup_url
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    out.insert(
+        "setupText".to_string(),
+        proposal
+            .setup_text
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    out.insert(
+        "paths".to_string(),
+        Value::Array(sanitized_paths(&proposal.paths)),
+    );
+    Ok(Value::Object(out))
+}
+
+async fn instance_handler(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let service = match svc(&state) {
+        Ok(service) => service,
+        Err(error) => return route_error(error),
+    };
+    match instance_view(&service, &raw_id, &body).await {
+        Ok(view) => no_store(Json(view).into_response()),
+        Err(error) => route_error(error),
+    }
+}
+
+async fn instance_view(service: &Integrations, raw_id: &str, body: &Value) -> ServiceResult<Value> {
+    // Upstream `instance()` after strict body parsing and the
+    // proposal read. The bundled catalog loader has no Rust
+    // port yet, so no service is an instance service today
+    // and every proposal takes upstream's own address error.
+    if !strict_subset(body, &["instanceUrl", "token", "returnTo"]) {
+        return Err(bad_request());
+    }
+    let instance_url = body
+        .get("instanceUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| (3..=2048).contains(&utf16_len(value)));
+    if instance_url.is_none() {
+        return Err(bad_request());
+    }
+    if let Some(token) = body.get("token") {
+        let valid = token
+            .as_str()
+            .map(str::trim)
+            .is_some_and(|value| (8..=8192).contains(&utf16_len(value)));
+        if !valid {
+            return Err(bad_request());
+        }
+    }
+    if let Some(return_to) = body.get("returnTo")
+        && !matches!(
+            return_to.as_str(),
+            Some("apps" | "onboarding" | "window" | "desktop")
+        )
+    {
+        return Err(bad_request());
+    }
+    let id = Uuid::parse_str(raw_id).map_err(|_| bad_request())?;
+    let _proposal = load_proposal_pool(service, id).await?;
+    Err(service_error(
+        400,
+        "This connection does not take an address.",
+    ))
+}
+
+fn check_oauth_state(proposal: &Proposal, supplied_hash: Option<&str>) -> ServiceResult<Value> {
+    if let Some(supplied) = supplied_hash
+        && proposal.oauth_state_hash.as_deref() != Some(supplied)
+    {
+        return Err(service_error(
+            409,
+            "This sign-in changed. Use the newest window or try again.",
+        ));
+    }
+    let path = proposal
+        .paths
+        .as_array()
+        .and_then(|paths| paths.first())
+        .cloned()
+        .filter(|path| {
+            path.get("kind").and_then(Value::as_str) != Some("cli")
+                && path.get("auth").and_then(Value::as_str) == Some("oauth")
+        });
+    let Some(path) = path else {
+        return Err(service_error(400, "This connection uses a token."));
+    };
+    match proposal.oauth_status.as_deref() {
+        Some("connected") => {
+            return Err(service_error(409, "This app is already connected."));
+        }
+        Some("completing") => {
+            return Err(service_error(409, "Sign-in is finishing. Wait a moment."));
+        }
+        _ => {}
+    }
+    Ok(path)
+}
+
+async fn authorize_handler(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let service = match svc(&state) {
+        Ok(service) => service,
+        Err(error) => return route_error(error),
+    };
+    match authorize_view(&service, &raw_id, &body).await {
+        Ok(view) => no_store(Json(view).into_response()),
+        Err(error) => route_error(error),
+    }
+}
+
+async fn authorize_view(
+    service: &Integrations,
+    raw_id: &str,
+    body: &Value,
+) -> ServiceResult<Value> {
+    if !body.is_object()
+        || !strict_subset(body, &["clientId", "returnTo", "restart", "restartAttempt"])
+    {
+        return Err(bad_request());
+    }
+    let id = Uuid::parse_str(raw_id).map_err(|_| bad_request())?;
+    let client_id = match body.get("clientId") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let text = value.as_str().map(str::trim).unwrap_or_default();
+            if text.is_empty() || utf16_len(text) > 500 {
+                return Err(bad_request());
+            }
+            Some(text.to_string())
+        }
+    };
+    let return_to = match body.get("returnTo") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_str() {
+            Some(target @ ("apps" | "onboarding" | "window" | "desktop")) => {
+                Some(target.to_string())
+            }
+            _ => return Err(bad_request()),
+        },
+    };
+    let restart = match body.get("restart") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(bad_request)?,
+    };
+    let restart_attempt = match body.get("restartAttempt") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if crate::integration_browser::is_token_shape(text) => {
+            Some(text.clone())
+        }
+        Some(_) => return Err(bad_request()),
+    };
+    let supplied_hash = restart_attempt.as_ref().map(|attempt| sha256_hex(attempt));
+    let keys = grant_keys(service)?;
+    let oauth = service
+        .discovered_oauth
+        .clone()
+        .ok_or_else(|| service_error(503, "The service sign-in is unavailable."))?;
+    let result: ServiceResult<Value> = async {
+        'flow: {
+        // Phase 1: state checks + reuse fast path, locked.
+        let prepared = {
+            let mut tx = service.pool.begin().await?;
+            let proposal =
+                load_proposal(tx.as_mut(), &service.owner_id, id, true).await?;
+            let path = check_oauth_state(&proposal, supplied_hash.as_deref())?;
+            let mut saved: Option<Value> = None;
+            if proposal.oauth_state_hash.is_some() {
+                let grant = crate::vault::grant_read_versioned_on(
+                    tx.as_mut(),
+                    &keys,
+                    &service.owner_id,
+                    &proposal.id.to_string(),
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|(value, _version)| value);
+                saved = grant.and_then(|value| serde_json::from_str::<Value>(&value).ok());
+                if !restart {
+                    let url = saved
+                        .as_ref()
+                        .and_then(|saved| saved.get("url"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let Some(url) = url else {
+                        break 'flow Err(service_error(
+                            409,
+                            "Continue the sign-in already open in your browser.",
+                        ));
+                    };
+                    if let Some(target) = &return_to {
+                        sqlx::query(
+                            "UPDATE discovered_connection_proposals SET callback_return_to=$3 WHERE id=$1 AND owner_id=$2",
+                        )
+                        .bind(proposal.id)
+                        .bind(&service.owner_id)
+                        .bind(target)
+                        .execute(tx.as_mut())
+                        .await?;
+                    }
+                    let attempt = saved
+                        .as_ref()
+                        .and_then(|saved| saved.get("attempt"))
+                        .and_then(Value::as_str)
+                        .filter(|attempt| crate::integration_browser::is_token_shape(attempt))
+                        .filter(|attempt| {
+                            proposal.oauth_state_hash.as_deref()
+                                == Some(sha256_hex(attempt).as_str())
+                        })
+                        .map(str::to_string);
+                    tx.commit().await?;
+                    let mut reused = serde_json::Map::new();
+                    reused.insert("url".to_string(), json!(url));
+                    if let Some(attempt) = attempt {
+                        reused.insert("attempt".to_string(), json!(attempt));
+                    }
+                    break 'flow Ok(Value::Object(reused));
+                }
+            }
+            let selected_client_id = client_id
+                .clone()
+                .or_else(|| {
+                    saved
+                        .as_ref()
+                        .and_then(|saved| saved.get("clientId"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+            if path.get("clientIdRequired").and_then(Value::as_bool) == Some(true)
+                && selected_client_id.is_none()
+            {
+                break 'flow Err(service_error(400, "Enter the client ID."));
+            }
+            let prepared = (
+                proposal.id,
+                path,
+                selected_client_id,
+                proposal.oauth_state_hash.clone(),
+            );
+            tx.commit().await?;
+            prepared
+        };
+        let (_proposal_id, path, selected_client_id, prior_hash) = prepared;
+        let endpoint = path
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let scope = path.get("scope").and_then(Value::as_str).map(str::to_string);
+        let metadata = if path.get("kind").and_then(Value::as_str) == Some("http") {
+            path.get("oauth").cloned()
+        } else {
+            None
+        };
+        let state_token = crate::integration_browser::random_token();
+        let started = oauth
+            .begin(
+                &endpoint,
+                &discovered_callback_url(&service.base_url),
+                &state_token,
+                scope,
+                selected_client_id.clone(),
+                metadata,
+            )
+            .await
+            .map_err(|error| {
+                let reason: String = crate::redaction::redact_secret_text(&error.to_string())
+                    .chars()
+                    .take(500)
+                    .collect();
+                service_error(
+                    422,
+                    &format!("The service sign-in could not start: {reason}"),
+                )
+            })?;
+        // Phase 2: persist the attempt under lock.
+        let mut tx = service.pool.begin().await?;
+        let proposal = load_proposal(tx.as_mut(), &service.owner_id, id, true).await?;
+        check_oauth_state(&proposal, supplied_hash.as_deref())?;
+        if proposal.oauth_state_hash != prior_hash {
+            break 'flow Err(service_error(
+                409,
+                "This sign-in changed. Use the newest window or try again.",
+            ));
+        }
+        let account_name = proposal
+            .account_name
+            .clone()
+            .unwrap_or_else(|| proposal.name.clone());
+        let callback_return_to = return_to
+            .clone()
+            .or_else(|| proposal.callback_return_to.clone());
+        let updated = sqlx::query(
+            "UPDATE discovered_connection_proposals \
+             SET account_name=$3,oauth_state_hash=$4,oauth_status='pending',oauth_error=NULL,link_hash=$5,callback_return_to=$6 \
+             WHERE id=$1 AND owner_id=$2 AND expires_at>now()",
+        )
+        .bind(proposal.id)
+        .bind(&service.owner_id)
+        .bind(&account_name)
+        .bind(sha256_hex(&state_token))
+        .bind(sha256_hex(&started.url))
+        .bind(callback_return_to)
+        .execute(tx.as_mut())
+        .await?;
+        if updated.rows_affected() == 0 {
+            break 'flow Err(service_error(409, "This connection request expired."));
+        }
+        let mut grant = json!({
+            "state": serde_json::to_value(&started.saved).unwrap_or(Value::Null),
+            "url": started.url,
+            "attempt": state_token,
+        });
+        if let Some(client_id) = &selected_client_id {
+            grant["clientId"] = json!(client_id);
+        }
+        let expires = chrono::DateTime::<chrono::Utc>::from(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(15 * 60),
+        );
+        crate::vault::grant_put_expiring_on(
+            tx.as_mut(),
+            &keys,
+            &service.owner_id,
+            &proposal.id.to_string(),
+            &grant.to_string(),
+            Some(expires),
+        )
+        .await
+        .map_err(vault_error)?;
+        tx.commit().await?;
+        Ok(json!({ "url": started.url, "attempt": state_token }))
+        }
+    }
+    .await;
+    if result.is_err() {
+        let _ = sqlx::query(
+            "UPDATE discovered_connection_proposals SET oauth_error=NULL WHERE id=$1 AND owner_id=$2",
+        )
+        .bind(id)
+        .bind(&service.owner_id)
+        .execute(&service.pool)
+        .await;
+    }
+    result
+}
+
+fn redact_secrets(text: &str, secrets: &[String]) -> String {
+    let mut variants: Vec<String> = Vec::new();
+    for secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        variants.push(secret.clone());
+        let encoded = serde_json::to_string(secret).unwrap_or_default();
+        if encoded.len() >= 2 {
+            variants.push(encoded[1..encoded.len() - 1].to_string());
+        }
+        let mut percent = String::new();
+        for byte in secret.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    percent.push(byte as char)
+                }
+                _ => percent.push_str(&format!("%{byte:02X}")),
+            }
+        }
+        variants.push(percent.clone());
+        variants.push(percent.to_lowercase());
+    }
+    variants.sort_by_key(|variant| std::cmp::Reverse(variant.len()));
+    variants.dedup();
+    let mut out = text.to_string();
+    for variant in variants {
+        if !variant.is_empty() {
+            out = out.replace(&variant, "[redacted]");
+        }
+    }
+    out
+}
+
+async fn complete_handler(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let service = match svc(&state) {
+        Ok(service) => service,
+        Err(error) => return route_error(error),
+    };
+    match complete_view(&service, &raw_id, &body).await {
+        Ok(view) => no_store(Json(view).into_response()),
+        Err(error) => route_error(error),
+    }
+}
+
+async fn complete_view(service: &Integrations, raw_id: &str, body: &Value) -> ServiceResult<Value> {
+    if !body.is_object() || !strict_subset(body, &["token", "accountName"]) {
+        return Err(bad_request());
+    }
+    let account_name = body
+        .get("accountName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && utf16_len(value) <= 200)
+        .map(str::to_string)
+        .ok_or_else(bad_request)?;
+    enum Entered {
+        Text(String),
+        Record(serde_json::Map<String, Value>),
+    }
+    let entered = match body.get("token") {
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || utf16_len(trimmed) > 8192 {
+                return Err(bad_request());
+            }
+            Entered::Text(trimmed.to_string())
+        }
+        Some(Value::Object(map)) => {
+            for value in map.values() {
+                let valid = value
+                    .as_str()
+                    .map(str::trim)
+                    .is_some_and(|text| !text.is_empty() && utf16_len(text) <= 8192);
+                if !valid {
+                    return Err(bad_request());
+                }
+            }
+            Entered::Record(map.clone())
+        }
+        _ => return Err(bad_request()),
+    };
+    let id = Uuid::parse_str(raw_id).map_err(|_| bad_request())?;
+    let proposal = load_proposal_pool(service, id).await?;
+    let paths = proposal.paths.as_array().cloned().unwrap_or_default();
+    if paths
+        .first()
+        .and_then(|path| path.get("auth"))
+        .and_then(Value::as_str)
+        == Some("oauth")
+    {
+        return Err(service_error(400, "Use the service sign-in link."));
+    }
+    let cli_names: Vec<String> = paths
+        .iter()
+        .find(|path| path.get("kind").and_then(Value::as_str) == Some("cli"))
+        .and_then(|path| path.get("env"))
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(|name| name.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let (token, secrets) = match &entered {
+        Entered::Text(text) => {
+            if cli_names.len() > 1 {
+                return Err(service_error(400, "Enter a value for each setting."));
+            }
+            (text.clone(), vec![text.clone()])
+        }
+        Entered::Record(map) => {
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            let mut expected = cli_names.iter().map(String::as_str).collect::<Vec<_>>();
+            keys.sort_unstable();
+            expected.sort_unstable();
+            if cli_names.is_empty() || keys != expected {
+                return Err(service_error(400, "Enter a value for each setting."));
+            }
+            let values: Vec<String> = map
+                .values()
+                .filter_map(|value| value.as_str().map(str::trim).map(str::to_string))
+                .collect();
+            let token = if cli_names.len() == 1 {
+                map.get(&cli_names[0])
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            } else {
+                Value::Object(map.clone()).to_string()
+            };
+            let mut secrets = values;
+            secrets.push(token.clone());
+            (token, secrets)
+        }
+    };
+    let transport = service
+        .discovered_transport
+        .clone()
+        .ok_or_else(|| service_error(503, "The app connection check is unavailable."))?;
+    let verify_fail = |reason: String| -> IntegrationError {
+        service_error(
+            409,
+            &format!(
+                "The connection could not be verified: {}",
+                redact_secrets(&reason, &secrets)
+            ),
+        )
+    };
+    let transport_reason = |error: &nod_ports::DiscoveredTransportError| -> String {
+        if !error.message.is_empty() {
+            error.message.clone()
+        } else if let Some(status) = error.status {
+            format!("The service answered {status}.")
+        } else {
+            "The service did not confirm access.".to_string()
+        }
+    };
+    for path in &paths {
+        let kind = path.get("kind").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "mcp" => {
+                let endpoint = path
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let headers = discovered_headers(path, &token);
+                match transport.list_tools(endpoint, &headers, None).await {
+                    Ok(catalog) if !catalog.tools.is_empty() => {}
+                    Ok(_) => return Err(verify_fail("The server listed no tools.".to_string())),
+                    Err(error) => return Err(verify_fail(transport_reason(&error))),
+                }
+            }
+            "http" => {
+                let Some(test_path) = path.get("testPath").and_then(Value::as_str) else {
+                    return Err(verify_fail("The API path needs a read test.".to_string()));
+                };
+                let endpoint = path
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let url = app_request_url(endpoint, test_path).map_err(&verify_fail)?;
+                let method = path
+                    .get("testMethod")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET");
+                let test_body = path.get("testBody").cloned();
+                let headers = discovered_headers(path, &token);
+                match transport
+                    .http(&url, &headers, method, test_body, None)
+                    .await
+                {
+                    Ok(nod_ports::DiscoveredHttpResponse::Body { status, body }) => {
+                        if !(200..300).contains(&status) {
+                            let rendered: String = body.to_string().chars().take(4000).collect();
+                            return Err(verify_fail(format!(
+                                "The service answered {status}: {rendered}"
+                            )));
+                        }
+                    }
+                    Ok(nod_ports::DiscoveredHttpResponse::File { status, .. }) => {
+                        if !(200..300).contains(&status) {
+                            return Err(verify_fail(format!(
+                                "The service answered {status}: null"
+                            )));
+                        }
+                    }
+                    Err(error) => return Err(verify_fail(transport_reason(&error))),
+                }
+            }
+            "cli" if path.get("testArgv").is_some() => {
+                // No `verifyCli` port exists; upstream's
+                // no-verifyCli branch fails the check.
+                return Err(verify_fail(
+                    "The app connection check is unavailable.".to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    save_proposal(service, &proposal, &account_name, &token).await
+}
+
+async fn save_proposal(
+    service: &Integrations,
+    proposal: &Proposal,
+    account_name: &str,
+    token: &str,
+) -> ServiceResult<Value> {
+    let keys = grant_keys(service)?;
+    let id_to_save = proposal.connection_id.unwrap_or_else(Uuid::new_v4);
+    let mut tx = service.pool.begin().await?;
+    let used = if let Some(hash) = &proposal.oauth_state_hash {
+        sqlx::query(
+            "UPDATE discovered_connection_proposals SET oauth_status='connected',oauth_state_hash=NULL \
+             WHERE id=$1 AND owner_id=$2 AND expires_at>now() AND oauth_state_hash=$3 AND oauth_status='completing' \
+             RETURNING id",
+        )
+        .bind(proposal.id)
+        .bind(&service.owner_id)
+        .bind(hash)
+        .execute(tx.as_mut())
+        .await?
+        .rows_affected()
+    } else {
+        sqlx::query(
+            "DELETE FROM discovered_connection_proposals WHERE id=$1 AND owner_id=$2 AND expires_at>now() RETURNING id",
+        )
+        .bind(proposal.id)
+        .bind(&service.owner_id)
+        .execute(tx.as_mut())
+        .await?
+        .rows_affected()
+    };
+    if used == 0 {
+        return Err(service_error(409, "This connection request expired."));
+    }
+    if proposal.connection_id.is_some() {
+        let target: Option<(Option<time::OffsetDateTime>,)> = sqlx::query_as(
+            "SELECT replaced_at FROM discovered_connections WHERE id=$1 AND owner_id=$2 AND service=$3 FOR UPDATE",
+        )
+        .bind(id_to_save)
+        .bind(&service.owner_id)
+        .bind(&proposal.service)
+        .fetch_optional(tx.as_mut())
+        .await?;
+        let Some((replaced_at,)) = target else {
+            return Err(service_error(404, "This connected account is unavailable."));
+        };
+        let newer: Option<(i32,)> = sqlx::query_as(
+            "SELECT 1 FROM discovered_connection_proposals WHERE owner_id=$1 AND connection_id=$2 AND id<>$3 \
+             AND created_at>$4 AND (oauth_status='connected' OR (expires_at>now() \
+               AND (oauth_status IS NULL OR oauth_status IN ('pending','completing')))) LIMIT 1",
+        )
+        .bind(&service.owner_id)
+        .bind(id_to_save)
+        .bind(proposal.id)
+        .bind(proposal.created_at)
+        .fetch_optional(tx.as_mut())
+        .await?;
+        if newer.is_some() || replaced_at.is_some_and(|at| at >= proposal.created_at) {
+            return Err(service_error(
+                409,
+                "A newer sign-in exists for this account. Use the newest link.",
+            ));
+        }
+        sqlx::query(
+            "UPDATE discovered_connections SET name=$4,account_name=$5,paths=$6,account_id=gen_random_uuid(), \
+             reconnect_required=false,replaced_at=$7 WHERE id=$1 AND owner_id=$2 AND service=$3",
+        )
+        .bind(id_to_save)
+        .bind(&service.owner_id)
+        .bind(&proposal.service)
+        .bind(&proposal.name)
+        .bind(account_name)
+        .bind(&proposal.paths)
+        .bind(proposal.created_at)
+        .execute(tx.as_mut())
+        .await?;
+    } else {
+        let shares_name = is_manual_mcp_service(&proposal.service)
+            && proposal.paths.as_array().is_some_and(|paths| {
+                paths
+                    .iter()
+                    .any(|path| path.get("kind").and_then(Value::as_str) == Some("mcp"))
+            });
+        if shares_name {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))")
+                .bind(format!("discovered-mcp-name:{}", service.owner_id))
+                .bind(&proposal.service)
+                .execute(tx.as_mut())
+                .await?;
+        }
+        sqlx::query(
+            "INSERT INTO discovered_connections (id,owner_id,service,name,account_name,paths,display_name) \
+             VALUES($1,$2,$3,$4,$5,$6,CASE WHEN $7 THEN \
+               (SELECT min(display_name) FROM discovered_connections WHERE owner_id=$2 AND service=$3) \
+             END)",
+        )
+        .bind(id_to_save)
+        .bind(&service.owner_id)
+        .bind(&proposal.service)
+        .bind(&proposal.name)
+        .bind(account_name)
+        .bind(&proposal.paths)
+        .bind(shares_name)
+        .execute(tx.as_mut())
+        .await?;
+    }
+    crate::vault::grant_put_on(
+        tx.as_mut(),
+        &keys,
+        &service.owner_id,
+        &id_to_save.to_string(),
+        token,
+    )
+    .await
+    .map_err(vault_error)?;
+    tx.commit().await?;
+    service.events.refresh();
+    // Upstream then resumes the proposal's turn through
+    // `options.resumeConnection`; no Rust turn-resume hook
+    // exists for connection proposals yet, so `continued`
+    // stays false rather than faking a wake.
+    let _ = proposal.turn_id;
+    Ok(json!({ "ok": true, "continued": false }))
 }
 
 async fn webhook_handler(
