@@ -6,6 +6,7 @@ members = [
     "crates/nod-runtime",
     "crates/nod-providers",
     "crates/nod-server",
+    "crates/nod-desktop",
 ]
 
 [workspace.package]

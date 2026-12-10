@@ -37,7 +37,7 @@ pub struct ServiceError {
     pub not_run: bool,
     /// Extra JSON body fields merged into the error response
     /// (upstream workspace-selection errors carry `workspaces`).
-    pub extra: Option<Value>,
+    pub extra: Option<Box<Value>>,
 }
 
 impl ServiceError {
@@ -83,7 +83,7 @@ impl ServiceError {
             message: message.into(),
             code: None,
             not_run: false,
-            extra: Some(json!({ "workspaces": workspaces })),
+            extra: Some(Box::new(json!({ "workspaces": workspaces }))),
         }
     }
 

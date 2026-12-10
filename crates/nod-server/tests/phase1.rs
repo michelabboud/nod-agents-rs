@@ -4164,7 +4164,7 @@ async fn models_oauth_flow() {
         assert_eq!(error.status, 400);
         assert_eq!(
             error.extra,
-            Some(json!({ "failure": { "kind": "authentication" } }))
+            Some(Box::new(json!({ "failure": { "kind": "authentication" } })))
         );
         let (status,): (String,) =
             sqlx::query_as("SELECT status FROM model_connections WHERE id=$1")

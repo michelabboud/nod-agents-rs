@@ -3116,7 +3116,8 @@ fn attention_error(provider: &str, method: &str, managed: bool, status: &str) ->
     } else {
         format!("Reconnect {name} in {SETTINGS_MODELS}.")
     };
-    let extra = (status == "reconnect").then(|| json!({ "failure": { "kind": "authentication" } }));
+    let extra = (status == "reconnect")
+        .then(|| Box::new(json!({ "failure": { "kind": "authentication" } })));
     ServiceError {
         status: 400,
         message,
@@ -3132,7 +3133,7 @@ fn failure_error(message: &str, kind: &str) -> ServiceError {
         message: message.to_string(),
         code: None,
         not_run: false,
-        extra: Some(json!({ "failure": { "kind": kind } })),
+        extra: Some(Box::new(json!({ "failure": { "kind": kind } }))),
     }
 }
 
@@ -4095,7 +4096,7 @@ impl Models {
     pub async fn read(&self, id: Uuid) -> ServiceResult<Option<Value>> {
         enum ReadOutcome {
             Value(Option<Value>),
-            Reconnect(ModelRecord),
+            Reconnect(Box<ModelRecord>),
         }
         let oauth = self.oauth.clone();
         let outcome = self
@@ -4105,7 +4106,7 @@ impl Models {
                     return Ok(ReadOutcome::Value(None));
                 };
                 if row.status == "reconnect" {
-                    return Ok(ReadOutcome::Reconnect(row.clone()));
+                    return Ok(ReadOutcome::Reconnect(Box::new(row.clone())));
                 }
                 let Some(current) = row.credential.clone() else {
                     return Ok(ReadOutcome::Value(None));
@@ -4123,7 +4124,7 @@ impl Models {
                 };
                 if !valid {
                     row.status = "reconnect".to_string();
-                    return Ok(ReadOutcome::Reconnect(row.clone()));
+                    return Ok(ReadOutcome::Reconnect(Box::new(row.clone())));
                 }
                 let due = if kind == "oauth" {
                     let expires = current
@@ -4151,7 +4152,7 @@ impl Models {
                     Err(RefreshError::Reconnect(message)) => {
                         tracing::debug!(connection_id = %id, error = %message, "model credential needs reconnect");
                         row.status = "reconnect".to_string();
-                        Ok(ReadOutcome::Reconnect(row.clone()))
+                        Ok(ReadOutcome::Reconnect(Box::new(row.clone())))
                     }
                     Err(RefreshError::Unavailable(message)) => {
                         Err(failure_error(&message, "unavailable"))
@@ -5220,12 +5221,12 @@ mod tests {
         );
         assert_eq!(
             reconnect.extra,
-            Some(json!({ "failure": { "kind": "authentication" } }))
+            Some(Box::new(json!({ "failure": { "kind": "authentication" } })))
         );
         let unavailable = failure_error("try later", "unavailable");
         assert_eq!(
             unavailable.extra,
-            Some(json!({ "failure": { "kind": "unavailable" } }))
+            Some(Box::new(json!({ "failure": { "kind": "unavailable" } })))
         );
     }
 

@@ -1,0 +1,37 @@
+[package]
+name = "nod-desktop"
+edition.workspace = true
+# GPUI 0.3.0 tracks latest stable and gpui-macros uses `str::trim_prefix`,
+# stabilized in Rust 1.100; the workspace floor (1.94) cannot compile it.
+rust-version = "1.100"
+version.workspace = true
+license.workspace = true
+description = "Native GPUI desktop shell for Nod (Phase 5 slice 3): HTTP client + app state; GPUI views live in ui.rs."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "nod-desktop"
+path = "src/main.rs"
+
+[dependencies]
+nod-shared = { path = "../nod-shared" }
+# Official GPUI channel, pinned exact (see docs/desktop-decision.md and the
+# crate research): gpui 0.3.0 + gpui_platform 0.3.0, published 2026-12-09.
+# gpui_platform defaults enable neither Wayland nor X11 (its linux dep is
+# default-features = false), so both backends are opted in explicitly.
+# Do NOT mix with gpui-component/gpui-pre (a different crate channel).
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+reqwest = { version = "0.13.5", features = ["json"] }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+
+[dev-dependencies]
+# Headless #[gpui::test] support (no display/GPU needed for logic tests).
+gpui = { version = "=0.3.0", features = ["test-support"] }
+gpui_platform = { version = "=0.3.0", features = ["test-support"] }

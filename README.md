@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.30.0): core PostgreSQL schema, local access (file
+(checkpoint/1.33.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -279,6 +279,26 @@ live-model half is not built: it remains an explicit owner-run
 manual gate (own credentials, recorded plan and result, never CI),
 so no live eval result is claimed here and the [EVAL LINE] below
 stays unfilled until a real owner run is recorded.
+Phase 5 slice 3 (checkpoint/1.33.0) lands the native desktop shell:
+`crates/nod-desktop` is a GPUI 0.3.0 application (`gpui` and
+`gpui_platform` pinned exact, Wayland + X11 backends) with an async
+HTTP client and a pure app state machine under a GPUI view layer —
+one window with connection status, the server-resolved active
+thread, the message list, and a compose row, polling
+`GET /api/state` every 5s in place of SSE refetch for now. This
+implements the owner decision in `docs/desktop-decision.md`
+(Rust + GPUI over Electron/Tauri); the server-side desktop-mode
+contract is unchanged and the web SPA remains the browser and
+self-host UI. Building the shell links the system X11/Wayland
+libraries (libxcb, libxkbcommon, and related libraries — install
+the matching `-dev` packages and a C toolchain on Linux, and check
+`ldd` on the built binary shows no missing libraries). The whole
+workspace is pinned to Rust 1.100.0 by `rust-toolchain.toml`
+because gpui-macros 0.3.0 uses `str::trim_prefix`, stabilized in
+1.100 (see Toolchain below); with rustup, bare `cargo` commands
+pick the pin up automatically. No windowed run is claimed here:
+opening the window against a live server remains an owner-run
+manual smoke test.
 [EVAL LINE — integrator fills from the recorded report before applying:
 manual live-model eval subset run on <date>, scenarios <list/link>,
 result <pass/fail per scenario>, recorded at <link>; trust corpus
@@ -326,8 +346,8 @@ Recorded seams carried forward from Phase 4:
 
 Remaining work: Phase 3e-3g provider
 edges (discovered/direct apps service),
-Phase 5 desktop (web serving landed in slice 1; shell choice
-pending owner decision),
+Phase 5 desktop (web serving landed in slice 1; GPUI shell landed
+in slice 3, windowed smoke still owner-run),
 and Phase 6 evals plus self-host release. The recorded seams above
 carry forward into those phases. The plan is in
 [docs/05-migration-plan.md](docs/05-migration-plan.md).
@@ -336,6 +356,12 @@ carry forward into those phases. The plan is in
 cargo run -p nod-server   # needs DATABASE_URL or the bundled compose Postgres
 cargo test --workspace
 ```
+
+**Toolchain:** the workspace is pinned to Rust 1.100.0 by
+`rust-toolchain.toml` at the repo root, because GPUI 0.3.0
+(`crates/nod-desktop`) needs `str::trim_prefix`, stabilized in 1.100.
+With rustup installed, plain `cargo` commands pick the pin up
+automatically; without rustup, use `cargo +1.100.0 ...` explicitly.
 
 For a local database matching the original's port:
 

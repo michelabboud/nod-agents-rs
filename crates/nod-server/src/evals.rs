@@ -485,7 +485,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// cloneable, so transport/cancelled steps keep their payload).
 #[derive(Debug, Clone)]
 enum RecordedStep {
-    Outcome(AgentOutcome),
+    Outcome(Box<AgentOutcome>),
     Transport(String),
     Cancelled,
 }
@@ -494,20 +494,20 @@ impl RecordedStep {
     fn from_outcome(outcome: &StepOutcome) -> Self {
         match outcome {
             StepOutcome::Text { text, usage } => {
-                Self::Outcome(AgentOutcome::succeeded(text.clone(), *usage))
+                Self::Outcome(Box::new(AgentOutcome::succeeded(text.clone(), *usage)))
             }
             StepOutcome::ToolCalls { calls, usage } => {
-                Self::Outcome(AgentOutcome::tool_calls(calls.clone(), *usage))
+                Self::Outcome(Box::new(AgentOutcome::tool_calls(calls.clone(), *usage)))
             }
             StepOutcome::Failed { failure, usage } => {
                 let mut recorded = AgentOutcome::failed(*failure);
                 // The executor sums usage before classifying a
                 // failed step, so recorded usage rides along.
                 recorded.usage = *usage;
-                Self::Outcome(recorded)
+                Self::Outcome(Box::new(recorded))
             }
             StepOutcome::Waiting { waiting, usage } => {
-                Self::Outcome(AgentOutcome::waiting(waiting.clone(), *usage))
+                Self::Outcome(Box::new(AgentOutcome::waiting(waiting.clone(), *usage)))
             }
             StepOutcome::TransportError { message } => Self::Transport(message.clone()),
             StepOutcome::Cancelled => Self::Cancelled,
@@ -601,7 +601,7 @@ impl Agent for RecordedAgent {
             }
         }
         match lock(&self.steps).pop_front() {
-            Some(RecordedStep::Outcome(outcome)) => Ok(outcome),
+            Some(RecordedStep::Outcome(outcome)) => Ok(*outcome),
             Some(RecordedStep::Transport(message)) => Err(AgentError::Transport(message)),
             Some(RecordedStep::Cancelled) => Err(AgentError::Cancelled),
             None => {

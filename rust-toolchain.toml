@@ -1,0 +1,11 @@
+# Pinned toolchain for the whole workspace.
+#
+# GPUI 0.3.0 (crates/nod-desktop) requires Rust 1.100: gpui-macros uses
+# `str::trim_prefix`, stabilized in 1.100, so the older stable toolchains
+# cannot compile the workspace at all. Pinning here makes every bare
+# `cargo` invocation use the verified toolchain; bump deliberately and
+# re-run the full gate matrix (fmt, check, clippy -D warnings, test,
+# build -p nod-desktop) when you do.
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]

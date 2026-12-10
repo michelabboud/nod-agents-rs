@@ -185,7 +185,7 @@ pub struct ApiError {
     status: StatusCode,
     message: String,
     code: Option<String>,
-    pub(crate) extra: Option<serde_json::Value>,
+    pub(crate) extra: Option<Box<serde_json::Value>>,
 }
 
 impl ApiError {
