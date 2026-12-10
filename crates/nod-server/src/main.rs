@@ -19,9 +19,57 @@ fn build_memory_curator(
     ))
 }
 
+/// Construct the browser computer from settings (Phase 4
+/// Slice 8 Part B bootstrap): `NOD_BROWSER_CONTAINER` (the
+/// `nod-browser[-suffix]` container name; Part A validates
+/// the allowlist) selects the Part A container client over
+/// the `docker exec` bridge. No container configured, an
+/// invalid name, or a bridge that cannot spawn all resolve
+/// to `None` (fail-closed default, logged): browser tools
+/// and confirmed `NOD_browser` replays then answer
+/// unavailable/`NotRun` and nothing touches a page, without
+/// blocking server startup.
+async fn build_browser_engine(
+    data_root: std::path::PathBuf,
+) -> Option<std::sync::Arc<dyn nod_ports::Computer>> {
+    let container = std::env::var("NOD_BROWSER_CONTAINER")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let Some(container) = container else {
+        tracing::info!(
+            event = "browser_engine_unconfigured",
+            "no browser container configured (NOD_BROWSER_CONTAINER unset); browser tools fail closed"
+        );
+        return None;
+    };
+    let mut config = nod_providers::browser::ContainerConfig::new(data_root);
+    config.container = Some(container.clone());
+    match nod_providers::browser::ContainerBridgeClient::from_container_config(Some(config)).await {
+        Ok(client) => {
+            tracing::info!(
+                event = "browser_engine_ready",
+                container = %container,
+                namespace = client.namespace(),
+                "browser container client ready"
+            );
+            Some(std::sync::Arc::new(client))
+        }
+        Err(error) => {
+            tracing::warn!(
+                event = "browser_engine_unavailable",
+                container = %container,
+                error = %error,
+                "browser container client unavailable; browser tools fail closed"
+            );
+            None
+        }
+    }
+}
+
 /// Approvals ports over the real services (Phase 4
 /// Slice 3): the integrations executor behind the shared
-/// routing executor's `apps` handler (computer/browser/
+/// routing executor's `apps` handler, the Slice 8 browser
+/// replay handler when an engine is configured (computer/
 /// vault/personal families fail closed `NotRun` until
 /// their slices wire handlers), the deterministic
 /// presenter, and the trust-backed answer interpreter +
@@ -53,6 +101,7 @@ fn build_approvals(
     pool: sqlx::PgPool,
     owner_id: String,
     integrations: std::sync::Arc<nod_server::integrations::Integrations>,
+    browser_engine: Option<std::sync::Arc<dyn nod_ports::Computer>>,
 ) -> nod_server::approvals::Approvals {
     let trust = build_trust(state, pool.clone(), owner_id.clone());
     let mut service = nod_server::approvals::Approvals::new(pool, owner_id);
@@ -61,6 +110,11 @@ fn build_approvals(
             apps: Some(std::sync::Arc::new(
                 nod_server::integrations::IntegrationsActionExecutor::new(integrations.clone()),
             )),
+            browser: browser_engine.map(|engine| {
+                std::sync::Arc::new(nod_server::approvals::BrowserApprovalExecutor {
+                    computer: engine,
+                }) as std::sync::Arc<dyn nod_server::approvals::ActionExecutor>
+            }),
             ..Default::default()
         },
     ));
@@ -474,11 +528,14 @@ async fn run() -> anyhow::Result<()> {
         // Slice 3): sweep rows stranded in `executing` by a
         // previous process before publishing, exactly like
         // the pre-runtime wiring did.
+        let browser_engine = build_browser_engine(config.data_root.clone()).await;
+        state.browser.clone_from(&browser_engine);
         let approvals_service = build_approvals(
             &state,
             pool.clone(),
             config.owner_id.clone(),
             integrations_service.clone(),
+            browser_engine,
         );
         if let Err(error) = approvals_service.sweep_executing().await {
             anyhow::bail!("sweep interrupted approvals: {error}");

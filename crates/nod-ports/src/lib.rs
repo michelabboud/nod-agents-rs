@@ -8,6 +8,7 @@
 
 pub mod agent;
 pub mod channel_settings;
+pub mod computer;
 pub mod decisions;
 pub mod discovered;
 pub mod integration_identity;
@@ -25,6 +26,16 @@ pub use channel_settings::{
     ChannelLinkStatus, ChannelProvider, ChannelSetupConfiguration, ChannelSetupFailure,
     ChannelSetupSummary, ChannelSetupVerifier, LINK_STATES, SetupFailureReason,
     valid_telegram_secret, valid_telegram_user_id,
+};
+pub use computer::{
+    BROWSER_CHUNK_BYTES, BROWSER_FILE_BYTES, BROWSER_IMAGE_BYTES, BROWSER_REQUEST_BYTES,
+    BROWSER_RESPONSE_BYTES, BrowserAction, BrowserActionKind, BrowserControl, BrowserDownloadInput,
+    BrowserError, BrowserErrorCode, BrowserObservation, BrowserPage, BrowserPoint, BrowserResult,
+    BrowserUploadInput, BrowserViewFrame, CardDestinations, CardDetails, CardEntry,
+    CardExpiryField, CardFields, Computer, CredentialInput, CredentialKind, CredentialSelector,
+    CredentialSubmission, DownloadedFile, Expectations, HandoffInput, LoadState, MouseButton,
+    MouseEvent, PageSubmits, ScreenState, ScreenStatus, ScrollDirection, SubmissionStatus,
+    TypedLogin,
 };
 pub use decisions::{
     DecisionChoice, DecisionModel, DecisionQuestion, DecisionRequest, DecisionSelection, ForModel,

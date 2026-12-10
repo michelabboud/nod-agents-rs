@@ -6,6 +6,7 @@
 //! telemetry providers; see `docs/04-rust-crate-selection.md`.
 
 pub mod agent;
+pub mod browser;
 pub mod composio;
 pub mod composio_activity;
 pub mod composio_files;

@@ -4613,3 +4613,350 @@ async fn audio_pause_during_transcription_returns_409() {
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(value["error"], "This voice message was cancelled.");
 }
+
+// ---------------------------------------------------------------------------
+// Phase 4 Slice 8 Part B: browser dispatch + approvals replay.
+// The fake `Computer` stands in for the Part A container client:
+// no Chromium, Docker, or browser binary is involved. A confirmed
+// `NOD_browser` snapshot replays through `RoutingExecutor.browser`
+// (`BrowserApprovalExecutor`) exactly once; a declined approval
+// never reaches the computer; a missing browser binary (computer
+// unavailable) and a changed page both fail closed `NotRun` so
+// the row settles `expired`.
+
+type RecordedTier2BrowserActs = Arc<Mutex<Vec<(String, nod_ports::BrowserAction)>>>;
+
+struct FakeBrowserComputer {
+    page: nod_ports::BrowserPage,
+    unavailable: bool,
+    acts: RecordedTier2BrowserActs,
+}
+
+#[async_trait::async_trait]
+impl nod_ports::Computer for FakeBrowserComputer {
+    async fn act(
+        &self,
+        thread_id: &str,
+        action: &nod_ports::BrowserAction,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::BrowserResult<nod_ports::BrowserObservation> {
+        self.acts
+            .lock()
+            .expect("browser computer lock")
+            .push((thread_id.to_string(), action.clone()));
+        Ok(nod_ports::BrowserObservation {
+            text: "clicked #pay".to_string(),
+            url: "https://example.com/done".to_string(),
+            unmet: false,
+        })
+    }
+
+    async fn download(
+        &self,
+        _thread_id: &str,
+        _input: &nod_ports::BrowserDownloadInput,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::BrowserResult<nod_ports::DownloadedFile> {
+        Err(nod_ports::BrowserError::unavailable("fake computer"))
+    }
+
+    async fn upload(
+        &self,
+        _thread_id: &str,
+        _input: &nod_ports::BrowserUploadInput,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::BrowserResult<nod_ports::BrowserObservation> {
+        Err(nod_ports::BrowserError::unavailable("fake computer"))
+    }
+
+    async fn screenshot(
+        &self,
+        _thread_id: &str,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::BrowserResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    async fn control(
+        &self,
+        _thread_id: &str,
+        _input: &nod_ports::HandoffInput,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::BrowserResult<Option<String>> {
+        Err(nod_ports::BrowserError::unavailable("fake computer"))
+    }
+
+    async fn view(
+        &self,
+        _thread_id: &str,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::BrowserResult<Vec<nod_ports::BrowserViewFrame>> {
+        Err(nod_ports::BrowserError::unavailable("fake computer"))
+    }
+
+    async fn screen_status(&self, _thread_id: &str) -> nod_ports::ScreenStatus {
+        nod_ports::ScreenStatus::default()
+    }
+
+    async fn inject_credentials(
+        &self,
+        _input: &nod_ports::CredentialInput,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::BrowserResult<nod_ports::CredentialSubmission> {
+        Err(nod_ports::BrowserError::unavailable("fake computer"))
+    }
+
+    async fn fill_card(
+        &self,
+        _input: &nod_ports::CardEntry,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::BrowserResult<()> {
+        Err(nod_ports::BrowserError::unavailable("fake computer"))
+    }
+
+    async fn card_destinations(
+        &self,
+        _thread_id: &str,
+        _fields: &nod_ports::CardFields,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::BrowserResult<nod_ports::CardDestinations> {
+        Err(nod_ports::BrowserError::unavailable("fake computer"))
+    }
+
+    async fn checkout_image(
+        &self,
+        _thread_id: &str,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::BrowserResult<Vec<u8>> {
+        Err(nod_ports::BrowserError::unavailable("fake computer"))
+    }
+
+    async fn current_page(
+        &self,
+        _thread_id: &str,
+        _step: Option<&nod_ports::BrowserAction>,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::BrowserResult<nod_ports::BrowserPage> {
+        if self.unavailable {
+            return Err(nod_ports::BrowserError::unavailable(
+                "Browser unavailable: no browser binary is installed.",
+            ));
+        }
+        Ok(self.page.clone())
+    }
+
+    async fn hold(
+        &self,
+        _thread_id: &str,
+        _held: bool,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::BrowserResult<()> {
+        Err(nod_ports::BrowserError::unavailable("fake computer"))
+    }
+
+    async fn close(
+        &self,
+        _thread_id: &str,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::BrowserResult<()> {
+        Err(nod_ports::BrowserError::unavailable("fake computer"))
+    }
+
+    async fn clear(
+        &self,
+        _thread_id: &str,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::BrowserResult<()> {
+        Err(nod_ports::BrowserError::unavailable("fake computer"))
+    }
+
+    async fn discard(
+        &self,
+        _thread_id: &str,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::BrowserResult<()> {
+        Err(nod_ports::BrowserError::unavailable("fake computer"))
+    }
+
+    async fn dispose(
+        &self,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::BrowserResult<()> {
+        Err(nod_ports::BrowserError::unavailable("fake computer"))
+    }
+}
+
+fn tier2_browser_page() -> nod_ports::BrowserPage {
+    nod_ports::BrowserPage {
+        origin: "https://example.com".to_string(),
+        url: "https://example.com/checkout".to_string(),
+        target: Some("t1".to_string()),
+        controls: vec![nod_ports::BrowserControl {
+            role: "button".to_string(),
+            name: "Pay".to_string(),
+        }],
+        submits: Some(nod_ports::PageSubmits::Known {
+            method: "POST".to_string(),
+            to: "https://example.com/pay".to_string(),
+        }),
+        drop_target: None,
+        dialog: None,
+    }
+}
+
+fn tier2_browser_step_args() -> serde_json::Value {
+    json!({
+        "browserId": "session-1",
+        "page": serde_json::to_value(tier2_browser_page()).unwrap(),
+        "step": {"action": "click", "selector": "#pay"},
+    })
+}
+
+fn browser_approvals_service(
+    pool: PgPool,
+    owner: String,
+    computer: Arc<dyn nod_ports::Computer>,
+) -> Arc<nod_server::approvals::Approvals> {
+    let mut service = nod_server::approvals::Approvals::new(pool, owner);
+    service.executor = Some(Arc::new(nod_server::approvals::RoutingExecutor {
+        browser: Some(Arc::new(nod_server::approvals::BrowserApprovalExecutor {
+            computer,
+        })),
+        ..Default::default()
+    }));
+    Arc::new(service)
+}
+
+fn fake_browser_computer(
+    page: nod_ports::BrowserPage,
+    unavailable: bool,
+) -> (Arc<FakeBrowserComputer>, RecordedTier2BrowserActs) {
+    let computer = Arc::new(FakeBrowserComputer {
+        page,
+        unavailable,
+        acts: Arc::new(Mutex::new(Vec::new())),
+    });
+    let acts = computer.acts.clone();
+    (computer, acts)
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn browser_confirmed_step_executes_once_through_approvals() {
+    let (pool, owner) = setup("slice8-browser-executes").await;
+    let (computer, acts) = fake_browser_computer(tier2_browser_page(), false);
+    let service = browser_approvals_service(pool.clone(), owner.clone(), computer);
+    let (thread_id, approval_id) = seed_pending_approval(
+        &pool,
+        &owner,
+        &service,
+        "NOD_browser",
+        tier2_browser_step_args(),
+    )
+    .await;
+    assert!(
+        acts.lock().expect("browser computer lock").is_empty(),
+        "nothing reaches the computer before confirmation"
+    );
+
+    accept_approval(&pool, &service, thread_id, approval_id, true).await;
+    assert_eq!(approval_status(&pool, approval_id).await, "confirmed");
+    let seen: Arc<Mutex<Vec<CapturedCall>>> = Arc::new(Mutex::new(Vec::new()));
+    let resume_id = execute_resume_through_worker(&pool, &owner, thread_id, &service, &seen).await;
+
+    assert_eq!(approval_status(&pool, approval_id).await, "completed");
+    assert_eq!(status_of(&pool, resume_id).await, "succeeded");
+    let recorded = acts.lock().expect("browser computer lock").clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, "session-1");
+    assert_eq!(recorded[0].1.action, nod_ports::BrowserActionKind::Click);
+    assert_eq!(recorded[0].1.selector.as_deref(), Some("#pay"));
+    // Executing again is a no-op: the step ran exactly once.
+    assert!(
+        service
+            .execute_confirmed(resume_id)
+            .await
+            .expect("second execute_confirmed")
+            .is_none()
+    );
+    assert_eq!(acts.lock().expect("browser computer lock").len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn browser_declined_approval_never_reaches_computer() {
+    let (pool, owner) = setup("slice8-browser-declined").await;
+    let (computer, acts) = fake_browser_computer(tier2_browser_page(), false);
+    let service = browser_approvals_service(pool.clone(), owner.clone(), computer);
+    let (thread_id, approval_id) = seed_pending_approval(
+        &pool,
+        &owner,
+        &service,
+        "NOD_browser",
+        tier2_browser_step_args(),
+    )
+    .await;
+
+    accept_approval(&pool, &service, thread_id, approval_id, false).await;
+    assert_eq!(approval_status(&pool, approval_id).await, "declined");
+    let seen: Arc<Mutex<Vec<CapturedCall>>> = Arc::new(Mutex::new(Vec::new()));
+    execute_resume_through_worker(&pool, &owner, thread_id, &service, &seen).await;
+
+    assert!(acts.lock().expect("browser computer lock").is_empty());
+    assert_eq!(approval_status(&pool, approval_id).await, "declined");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn browser_missing_binary_fails_closed_expired() {
+    let (pool, owner) = setup("slice8-browser-missing").await;
+    let (computer, acts) = fake_browser_computer(tier2_browser_page(), true);
+    let service = browser_approvals_service(pool.clone(), owner.clone(), computer);
+    let (thread_id, approval_id) = seed_pending_approval(
+        &pool,
+        &owner,
+        &service,
+        "NOD_browser",
+        tier2_browser_step_args(),
+    )
+    .await;
+
+    accept_approval(&pool, &service, thread_id, approval_id, true).await;
+    let seen: Arc<Mutex<Vec<CapturedCall>>> = Arc::new(Mutex::new(Vec::new()));
+    execute_resume_through_worker(&pool, &owner, thread_id, &service, &seen).await;
+
+    assert_eq!(approval_status(&pool, approval_id).await, "expired");
+    assert!(acts.lock().expect("browser computer lock").is_empty());
+    let captured = seen.lock().expect("capture lock").clone();
+    assert_eq!(captured.len(), 1);
+    assert!(
+        captured[0].1.contains("did not run"),
+        "agent user_text carries the did-not-run outcome prompt: {}",
+        captured[0].1
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn browser_changed_page_after_approval_fails_closed_expired() {
+    let (pool, owner) = setup("slice8-browser-changed").await;
+    let mut page = tier2_browser_page();
+    page.url = "https://example.com/somewhere-else".to_string();
+    let (computer, acts) = fake_browser_computer(page, false);
+    let service = browser_approvals_service(pool.clone(), owner.clone(), computer);
+    let (thread_id, approval_id) = seed_pending_approval(
+        &pool,
+        &owner,
+        &service,
+        "NOD_browser",
+        tier2_browser_step_args(),
+    )
+    .await;
+
+    accept_approval(&pool, &service, thread_id, approval_id, true).await;
+    let seen: Arc<Mutex<Vec<CapturedCall>>> = Arc::new(Mutex::new(Vec::new()));
+    execute_resume_through_worker(&pool, &owner, thread_id, &service, &seen).await;
+
+    assert_eq!(approval_status(&pool, approval_id).await, "expired");
+    assert!(acts.lock().expect("browser computer lock").is_empty());
+}

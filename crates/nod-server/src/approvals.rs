@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::thread;
 
 pub(crate) type Tx<'a> = Transaction<'a, Postgres>;
@@ -164,6 +166,99 @@ impl ActionExecutor for RoutingExecutor {
                 "No executor is wired for {family} actions ({action}). The action did not run."
             ))),
         }
+    }
+}
+
+fn browser_exec_error(error: nod_ports::BrowserError) -> ExecFailure {
+    let message = error.to_string();
+    // `Unavailable` (no binary/container) also provably ran
+    // nothing, so it settles `expired` like `not_run` failures.
+    let nothing_ran =
+        error.not_run || matches!(error.code, nod_ports::BrowserErrorCode::Unavailable);
+    if nothing_ran {
+        if message.contains("did not run") {
+            ExecFailure::NotRun(message)
+        } else {
+            ExecFailure::NotRun(format!("{message} The action did not run."))
+        }
+    } else {
+        ExecFailure::Failed(message)
+    }
+}
+
+/// Confirmed `NOD_browser` replay (Slice 8 Part B; upstream
+/// `replayBrowserStep`): re-reads the current page through the
+/// Part A `Computer` port and requires equality with the
+/// approved `BrowserPage` snapshot, re-asserts the step's
+/// `expect*` binding, and only then dispatches the step. Any
+/// mismatch, malformed snapshot, or engine-reported target
+/// change fails closed as `NotRun` (`browser_target_changed`)
+/// so the row settles `expired`, never `uncertain` or retried.
+/// Snapshot shape: `{"browserId": str, "page": BrowserPage,
+/// "step": BrowserAction}` (the server registry builds it at
+/// approval time; `browserId` falls back to the thread id).
+/// Wired into [`RoutingExecutor::browser`] by the composition
+/// root; with no computer wired the routing slot stays `None`
+/// and fails closed `NotRun` as before.
+pub struct BrowserApprovalExecutor {
+    pub computer: Arc<dyn nod_ports::Computer>,
+}
+
+#[async_trait::async_trait]
+impl ActionExecutor for BrowserApprovalExecutor {
+    async fn execute(
+        &self,
+        action: &str,
+        args: &Value,
+        context: &ExecContext,
+    ) -> Result<Value, ExecFailure> {
+        if action != "NOD_browser" {
+            return Err(ExecFailure::NotRun(format!(
+                "BrowserApprovalExecutor only runs NOD_browser actions ({action}). The action did not run."
+            )));
+        }
+        if let Some(message) = proactive_refusal(action, context.proactive) {
+            return Err(ExecFailure::NotRun(message));
+        }
+        let browser_id = args
+            .get("browserId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| context.thread_id.to_string());
+        let not_run = |what: &str, detail: &dyn std::fmt::Display| {
+            ExecFailure::NotRun(format!(
+                "Invalid {what} in approval snapshot: {detail}. The action did not run."
+            ))
+        };
+        let step: nod_ports::BrowserAction =
+            serde_json::from_value(args.get("step").cloned().unwrap_or_else(|| args.clone()))
+                .map_err(|error| not_run("browser step", &error))?;
+        let approved_page: nod_ports::BrowserPage =
+            serde_json::from_value(args.get("page").cloned().unwrap_or(Value::Null))
+                .map_err(|error| not_run("browser page", &error))?;
+        let signal = CancellationToken::new();
+        let current = self
+            .computer
+            .current_page(&browser_id, Some(&step), signal.clone())
+            .await
+            .map_err(browser_exec_error)?;
+        if current != approved_page {
+            return Err(ExecFailure::NotRun(
+                "browser_target_changed: the browser page no longer matches the approved \
+                 step. The action did not run."
+                    .to_string(),
+            ));
+        }
+        step.expectations()
+            .check(&current.origin, &current.url, current.target.as_deref())
+            .map_err(browser_exec_error)?;
+        let observation = self
+            .computer
+            .act(&browser_id, &step, signal)
+            .await
+            .map_err(browser_exec_error)?;
+        Ok(json!({ "text": observation.text, "url": observation.url }))
     }
 }
 
@@ -2959,5 +3054,283 @@ mod tests {
             service.failure_reason(&"x".repeat(5000)).chars().count(),
             4000
         );
+    }
+
+    // -- Slice 8 Part B: BrowserApprovalExecutor replay binding. --
+
+    type RecordedBrowserActs = Arc<std::sync::Mutex<Vec<(String, nod_ports::BrowserAction)>>>;
+
+    struct FakeApprovalComputer {
+        page: nod_ports::BrowserPage,
+        page_error: Option<nod_ports::BrowserError>,
+        acts: RecordedBrowserActs,
+    }
+
+    #[async_trait::async_trait]
+    impl nod_ports::Computer for FakeApprovalComputer {
+        async fn act(
+            &self,
+            thread_id: &str,
+            action: &nod_ports::BrowserAction,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<nod_ports::BrowserObservation> {
+            self.acts
+                .lock()
+                .unwrap()
+                .push((thread_id.to_string(), action.clone()));
+            Ok(nod_ports::BrowserObservation {
+                text: "clicked #pay".to_string(),
+                url: "https://example.com/done".to_string(),
+                unmet: false,
+            })
+        }
+
+        async fn download(
+            &self,
+            _thread_id: &str,
+            _input: &nod_ports::BrowserDownloadInput,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<nod_ports::DownloadedFile> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn upload(
+            &self,
+            _thread_id: &str,
+            _input: &nod_ports::BrowserUploadInput,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<nod_ports::BrowserObservation> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn screenshot(
+            &self,
+            _thread_id: &str,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        async fn control(
+            &self,
+            _thread_id: &str,
+            _input: &nod_ports::HandoffInput,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<Option<String>> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn view(
+            &self,
+            _thread_id: &str,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<Vec<nod_ports::BrowserViewFrame>> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn screen_status(&self, _thread_id: &str) -> nod_ports::ScreenStatus {
+            nod_ports::ScreenStatus::default()
+        }
+
+        async fn inject_credentials(
+            &self,
+            _input: &nod_ports::CredentialInput,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<nod_ports::CredentialSubmission> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn fill_card(
+            &self,
+            _input: &nod_ports::CardEntry,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<()> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn card_destinations(
+            &self,
+            _thread_id: &str,
+            _fields: &nod_ports::CardFields,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<nod_ports::CardDestinations> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn checkout_image(
+            &self,
+            _thread_id: &str,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<Vec<u8>> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn current_page(
+            &self,
+            _thread_id: &str,
+            _step: Option<&nod_ports::BrowserAction>,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<nod_ports::BrowserPage> {
+            match &self.page_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(self.page.clone()),
+            }
+        }
+
+        async fn hold(
+            &self,
+            _thread_id: &str,
+            _held: bool,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<()> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn close(
+            &self,
+            _thread_id: &str,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<()> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn clear(
+            &self,
+            _thread_id: &str,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<()> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn discard(
+            &self,
+            _thread_id: &str,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<()> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn dispose(&self, _signal: CancellationToken) -> nod_ports::BrowserResult<()> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+    }
+
+    fn approved_browser_page() -> nod_ports::BrowserPage {
+        nod_ports::BrowserPage {
+            origin: "https://example.com".to_string(),
+            url: "https://example.com/checkout".to_string(),
+            target: Some("t1".to_string()),
+            controls: vec![nod_ports::BrowserControl {
+                role: "button".to_string(),
+                name: "Pay".to_string(),
+            }],
+            submits: Some(nod_ports::PageSubmits::Known {
+                method: "POST".to_string(),
+                to: "https://example.com/pay".to_string(),
+            }),
+            drop_target: None,
+            dialog: None,
+        }
+    }
+
+    fn browser_step_args() -> Value {
+        json!({
+            "browserId": "session-1",
+            "page": serde_json::to_value(approved_browser_page()).unwrap(),
+            "step": {"action": "click", "selector": "#pay"},
+        })
+    }
+
+    fn fake_approval_computer(
+        page: nod_ports::BrowserPage,
+    ) -> (FakeApprovalComputer, RecordedBrowserActs) {
+        let acts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            FakeApprovalComputer {
+                page,
+                page_error: None,
+                acts: acts.clone(),
+            },
+            acts,
+        )
+    }
+
+    #[tokio::test]
+    async fn browser_handler_executes_once_when_binding_matches() {
+        let (computer, acts) = fake_approval_computer(approved_browser_page());
+        let handler = BrowserApprovalExecutor {
+            computer: Arc::new(computer),
+        };
+        let result = handler
+            .execute("NOD_browser", &browser_step_args(), &test_context(false))
+            .await
+            .expect("matching binding executes");
+        assert_eq!(
+            result,
+            json!({ "text": "clicked #pay", "url": "https://example.com/done" })
+        );
+        let recorded = acts.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "session-1");
+        assert_eq!(recorded[0].1.action, nod_ports::BrowserActionKind::Click);
+        assert_eq!(recorded[0].1.selector.as_deref(), Some("#pay"));
+    }
+
+    #[tokio::test]
+    async fn browser_handler_refuses_changed_page_without_acting() {
+        let mut page = approved_browser_page();
+        page.url = "https://example.com/other".to_string();
+        let (computer, acts) = fake_approval_computer(page);
+        let handler = BrowserApprovalExecutor {
+            computer: Arc::new(computer),
+        };
+        match handler
+            .execute("NOD_browser", &browser_step_args(), &test_context(false))
+            .await
+        {
+            Err(ExecFailure::NotRun(message)) => {
+                assert!(message.contains("browser_target_changed"), "{message}");
+                assert!(message.contains("did not run"), "{message}");
+            }
+            other => panic!("expected not-run target change, got {other:?}"),
+        }
+        assert!(acts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_handler_missing_engine_is_not_run() {
+        let (mut computer, acts) = fake_approval_computer(approved_browser_page());
+        computer.page_error = Some(nod_ports::BrowserError::unavailable(
+            "Browser unavailable: no browser binary is installed.",
+        ));
+        let handler = BrowserApprovalExecutor {
+            computer: Arc::new(computer),
+        };
+        match handler
+            .execute("NOD_browser", &browser_step_args(), &test_context(false))
+            .await
+        {
+            Err(ExecFailure::NotRun(message)) => {
+                assert!(message.contains("did not run"), "{message}");
+            }
+            other => panic!("expected not-run unavailable, got {other:?}"),
+        }
+        assert!(acts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_handler_proactive_turn_is_refused() {
+        let (computer, acts) = fake_approval_computer(approved_browser_page());
+        let handler = BrowserApprovalExecutor {
+            computer: Arc::new(computer),
+        };
+        match handler
+            .execute("NOD_browser", &browser_step_args(), &test_context(true))
+            .await
+        {
+            Err(ExecFailure::NotRun(message)) => assert_eq!(message, PROACTIVE_REFUSAL),
+            other => panic!("expected proactive refusal, got {other:?}"),
+        }
+        assert!(acts.lock().unwrap().is_empty());
     }
 }

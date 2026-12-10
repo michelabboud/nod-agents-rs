@@ -23,6 +23,7 @@
 //! `refresh()` after settle (plan §3.2 — Slice 1 is refresh-only; no
 //! token streaming exists yet).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use nod_ports::agent::{SessionEntry, SteerQueue, SteeredMessage, Summarizer};
@@ -1093,6 +1094,217 @@ impl TurnExecutor {
                     compaction_disabled = true;
                 }
             }
+        }
+    }
+}
+
+/// `browser` actions that commit page state (submit, mutate,
+/// transfer, publish, or answer a dialog). They never run
+/// directly here: dispatch delegates them to the inner
+/// registry, whose server side routes the `NOD_browser`
+/// approval snapshot through trust + owner confirmation first
+/// (upstream `check()` / `replayBrowserStep`). `hover` stays
+/// committing (fail-closed; relax with trust parity if
+/// upstream classifies it as preparation). `upload`,
+/// `download`, and `share_screenshot` delegate because their
+/// bytes move through server-side workspace/artifact channels.
+pub const BROWSER_COMMITTING_ACTIONS: &[&str] = &[
+    "click",
+    "fill",
+    "type",
+    "press",
+    "select",
+    "check",
+    "uncheck",
+    "hover",
+    "drag",
+    "upload",
+    "download",
+    "share_screenshot",
+    "accept_dialog",
+    "dismiss_dialog",
+];
+
+/// `browser` actions that read or prepare without committing
+/// and map onto the `Computer` port directly.
+pub const BROWSER_PREPARATION_ACTIONS: &[&str] = &[
+    "open",
+    "snapshot",
+    "scroll",
+    "back",
+    "forward",
+    "reload",
+    "tab_list",
+    "tab_switch",
+    "screenshot",
+    "evaluate",
+];
+
+pub fn browser_is_committing_action(action: &str) -> bool {
+    BROWSER_COMMITTING_ACTIONS.contains(&action)
+}
+
+/// Fail-closed dispatch result when no computer is wired
+/// (missing browser binary/container): model-visible, never a
+/// fake success.
+fn browser_engine_unavailable(tool_name: &str) -> ToolDispatch {
+    ToolDispatch::failed(format!(
+        "Browser is unavailable for {tool_name}: no browser engine is wired \
+         (missing browser binary or container). The action did not run."
+    ))
+}
+
+fn browser_engine_failed(error: &nod_ports::BrowserError) -> ToolDispatch {
+    let message = error.to_string();
+    let nothing_ran =
+        error.not_run || matches!(error.code, nod_ports::BrowserErrorCode::Unavailable);
+    if nothing_ran && !message.contains("did not run") {
+        ToolDispatch::failed(format!("{message} The action did not run."))
+    } else {
+        ToolDispatch::failed(message)
+    }
+}
+
+fn observation_text(observation: &nod_ports::BrowserObservation) -> String {
+    if observation.text.is_empty() {
+        observation.url.clone()
+    } else if observation.unmet {
+        format!("{}\n[wait condition was not met]", observation.text)
+    } else {
+        observation.text.clone()
+    }
+}
+
+/// `ToolRegistry` decorator for the browser family (Slice 8
+/// Part B): `browser` preparation actions and `screenshot`
+/// run against the injected Part A `Computer` port;
+/// `browser` handoff and `sign_in` pause as browser handoffs;
+/// committing `browser` actions and `pay` delegate to `inner`
+/// (the server registry, which owns the approvals chain, the
+/// payments ports, and artifact publishing); every other tool
+/// delegates untouched. The turn's `session_id` is the browser
+/// thread id (upstream resolves the session as the browser).
+/// With no computer wired, browser-family calls fail closed
+/// except delegation.
+pub struct BrowserToolRegistry {
+    pub inner: Arc<dyn ToolRegistry>,
+    pub computer: Option<Arc<dyn nod_ports::Computer>>,
+}
+
+impl BrowserToolRegistry {
+    pub fn new(
+        inner: Arc<dyn ToolRegistry>,
+        computer: Option<Arc<dyn nod_ports::Computer>>,
+    ) -> Self {
+        Self { inner, computer }
+    }
+
+    async fn dispatch_browser_action(
+        &self,
+        call: &nod_ports::ToolCall,
+        ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        let action = call
+            .arguments
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let thread_id = ctx.session_id.to_string();
+        if action == "handoff" {
+            return match &self.computer {
+                Some(_) => ToolDispatch::Waiting {
+                    reason: WaitingReason::Question,
+                    message: call
+                        .arguments
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    browser_handoff: true,
+                },
+                None => browser_engine_unavailable("browser handoff"),
+            };
+        }
+        if action == "screenshot" {
+            let Some(computer) = &self.computer else {
+                return browser_engine_unavailable("browser screenshot");
+            };
+            return match computer.screenshot(&thread_id, ctx.cancel.clone()).await {
+                Ok(Some(bytes)) => ToolDispatch::completed(format!(
+                    "[Screenshot captured ({} bytes of PNG). Image content is not \
+                     carried in this build's text tool results; use snapshot for \
+                     page text.]",
+                    bytes.len()
+                )),
+                Ok(None) => ToolDispatch::failed(
+                    "No browser screenshot is available. The action did not run.".to_string(),
+                ),
+                Err(error) => browser_engine_failed(&error),
+            };
+        }
+        if browser_is_committing_action(action) {
+            return self.inner.dispatch(call, ctx).await;
+        }
+        if !BROWSER_PREPARATION_ACTIONS.contains(&action) {
+            return ToolDispatch::failed(format!(
+                "Unknown browser action '{action}'. The action did not run."
+            ));
+        }
+        let Some(computer) = &self.computer else {
+            return browser_engine_unavailable("browser");
+        };
+        let step: nod_ports::BrowserAction = match serde_json::from_value(call.arguments.clone()) {
+            Ok(step) => step,
+            Err(error) => {
+                return ToolDispatch::failed(format!(
+                    "Invalid browser action '{action}': {error}. The action did not run."
+                ));
+            }
+        };
+        match computer.act(&thread_id, &step, ctx.cancel.clone()).await {
+            Ok(observation) => ToolDispatch::completed(observation_text(&observation)),
+            Err(error) => browser_engine_failed(&error),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolRegistry for BrowserToolRegistry {
+    async fn dispatch(
+        &self,
+        call: &nod_ports::ToolCall,
+        ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        match call.name.as_str() {
+            "browser" => self.dispatch_browser_action(call, ctx).await,
+            // The `Computer` port carries no snippet surface and
+            // the runtime has no JS engine: `browser_run` fails
+            // closed until a snippet bridge lands (plan: pin the
+            // trust interleaving first). Never a fake success.
+            "browser_run" => ToolDispatch::failed(
+                "browser_run is unavailable: snippet execution is not wired in this \
+                 build. The action did not run."
+                    .to_string(),
+            ),
+            // No saved-login injection lives in the runtime: with
+            // a computer the owner takes the real page (handoff
+            // pause, persisted by the server settle); vault entry
+            // is the server `NOD_vault_allow` path.
+            "sign_in" => match &self.computer {
+                Some(_) => ToolDispatch::Waiting {
+                    reason: WaitingReason::Question,
+                    message: call
+                        .arguments
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    browser_handoff: true,
+                },
+                None => browser_engine_unavailable("sign_in"),
+            },
+            // Private payment approval lives server-side with the
+            // payments ports; the inner registry owns it.
+            "pay" => self.inner.dispatch(call, ctx).await,
+            _ => self.inner.dispatch(call, ctx).await,
         }
     }
 }
@@ -2262,5 +2474,368 @@ mod tests {
         );
         assert_eq!(agent.calls.load(Ordering::SeqCst), 1);
         assert!(plan.session_entries_appended.is_empty());
+    }
+
+    // -- Slice 8 Part B: browser dispatch decorator + fake Computer. --
+
+    struct FakeComputer {
+        acts: Arc<Mutex<Vec<(String, nod_ports::BrowserAction)>>>,
+        screenshot_bytes: Option<Vec<u8>>,
+        act_error: Option<nod_ports::BrowserError>,
+    }
+
+    impl FakeComputer {
+        fn new() -> Self {
+            Self {
+                acts: Arc::new(Mutex::new(Vec::new())),
+                screenshot_bytes: None,
+                act_error: None,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl nod_ports::Computer for FakeComputer {
+        async fn act(
+            &self,
+            thread_id: &str,
+            action: &nod_ports::BrowserAction,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<nod_ports::BrowserObservation> {
+            self.acts
+                .lock()
+                .unwrap()
+                .push((thread_id.to_string(), action.clone()));
+            match &self.act_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(nod_ports::BrowserObservation {
+                    text: "page text".to_string(),
+                    url: "https://example.com/".to_string(),
+                    unmet: false,
+                }),
+            }
+        }
+
+        async fn download(
+            &self,
+            _thread_id: &str,
+            _input: &nod_ports::BrowserDownloadInput,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<nod_ports::DownloadedFile> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn upload(
+            &self,
+            _thread_id: &str,
+            _input: &nod_ports::BrowserUploadInput,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<nod_ports::BrowserObservation> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn screenshot(
+            &self,
+            _thread_id: &str,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<Option<Vec<u8>>> {
+            Ok(self.screenshot_bytes.clone())
+        }
+
+        async fn control(
+            &self,
+            _thread_id: &str,
+            _input: &nod_ports::HandoffInput,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<Option<String>> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn view(
+            &self,
+            _thread_id: &str,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<Vec<nod_ports::BrowserViewFrame>> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn screen_status(&self, _thread_id: &str) -> nod_ports::ScreenStatus {
+            nod_ports::ScreenStatus::default()
+        }
+
+        async fn inject_credentials(
+            &self,
+            _input: &nod_ports::CredentialInput,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<nod_ports::CredentialSubmission> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn fill_card(
+            &self,
+            _input: &nod_ports::CardEntry,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<()> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn card_destinations(
+            &self,
+            _thread_id: &str,
+            _fields: &nod_ports::CardFields,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<nod_ports::CardDestinations> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn checkout_image(
+            &self,
+            _thread_id: &str,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<Vec<u8>> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn current_page(
+            &self,
+            _thread_id: &str,
+            _step: Option<&nod_ports::BrowserAction>,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<nod_ports::BrowserPage> {
+            Ok(nod_ports::BrowserPage::default())
+        }
+
+        async fn hold(
+            &self,
+            _thread_id: &str,
+            _held: bool,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<()> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn close(
+            &self,
+            _thread_id: &str,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<()> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn clear(
+            &self,
+            _thread_id: &str,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<()> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn discard(
+            &self,
+            _thread_id: &str,
+            _signal: CancellationToken,
+        ) -> nod_ports::BrowserResult<()> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+
+        async fn dispose(&self, _signal: CancellationToken) -> nod_ports::BrowserResult<()> {
+            Err(nod_ports::BrowserError::unavailable("fake computer"))
+        }
+    }
+
+    fn browser_dispatch_ctx() -> (ToolDispatchContext, Uuid) {
+        let session_id = Uuid::new_v4();
+        (
+            ToolDispatchContext {
+                turn_id: Uuid::new_v4(),
+                thread_id: Uuid::new_v4(),
+                session_id,
+                fence_token: 4,
+                cancel: CancellationToken::new(),
+                is_delegate_child: false,
+            },
+            session_id,
+        )
+    }
+
+    #[tokio::test]
+    async fn browser_preparation_action_runs_on_computer_without_inner() {
+        let computer = Arc::new(FakeComputer::new());
+        let inner = Arc::new(FakeRegistry::new(HashMap::new()));
+        let registry = BrowserToolRegistry::new(inner.clone(), Some(computer.clone()));
+        let (ctx, session_id) = browser_dispatch_ctx();
+        let call = tool_call_args("c1", "browser", serde_json::json!({"action": "snapshot"}));
+        let dispatched = registry.dispatch(&call, &ctx).await;
+        assert_eq!(dispatched, ToolDispatch::completed("page text"));
+        let acts = computer.acts.lock().unwrap().clone();
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].0, session_id.to_string());
+        assert_eq!(acts[0].1.action, nod_ports::BrowserActionKind::Snapshot);
+        assert!(inner.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_committing_action_delegates_to_inner_and_skips_computer() {
+        let computer = Arc::new(FakeComputer::new());
+        let inner = Arc::new(registry_with("browser", ToolDispatch::AppConfirmation));
+        let registry = BrowserToolRegistry::new(inner.clone(), Some(computer.clone()));
+        let (ctx, _) = browser_dispatch_ctx();
+        let call = tool_call_args(
+            "c1",
+            "browser",
+            serde_json::json!({"action": "click", "selector": "#pay"}),
+        );
+        let dispatched = registry.dispatch(&call, &ctx).await;
+        assert_eq!(dispatched, ToolDispatch::AppConfirmation);
+        assert_eq!(*inner.calls.lock().unwrap(), vec!["browser".to_string()]);
+        assert!(computer.acts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_handoff_and_sign_in_pause_as_browser_handoff() {
+        let registry = BrowserToolRegistry::new(
+            Arc::new(FakeRegistry::new(HashMap::new())),
+            Some(Arc::new(FakeComputer::new())),
+        );
+        let (ctx, _) = browser_dispatch_ctx();
+        let handoff = tool_call_args(
+            "c1",
+            "browser",
+            serde_json::json!({"action": "handoff", "text": "Please log in"}),
+        );
+        assert_eq!(
+            registry.dispatch(&handoff, &ctx).await,
+            ToolDispatch::Waiting {
+                reason: WaitingReason::Question,
+                message: Some("Please log in".to_string()),
+                browser_handoff: true,
+            }
+        );
+        let sign_in = tool_call_args(
+            "c2",
+            "sign_in",
+            serde_json::json!({"origin": "https://example.com", "message": "Sign in please"}),
+        );
+        assert_eq!(
+            registry.dispatch(&sign_in, &ctx).await,
+            ToolDispatch::Waiting {
+                reason: WaitingReason::Question,
+                message: Some("Sign in please".to_string()),
+                browser_handoff: true,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_family_fails_closed_without_computer() {
+        let registry = BrowserToolRegistry::new(Arc::new(FakeRegistry::new(HashMap::new())), None);
+        let (ctx, _) = browser_dispatch_ctx();
+        for call in [
+            tool_call_args("c1", "browser", serde_json::json!({"action": "snapshot"})),
+            tool_call_args(
+                "c2",
+                "sign_in",
+                serde_json::json!({"origin": "https://example.com", "message": "m"}),
+            ),
+            tool_call_args(
+                "c3",
+                "browser_run",
+                serde_json::json!({"code": "await page.open('https://example.com')"}),
+            ),
+        ] {
+            match registry.dispatch(&call, &ctx).await {
+                ToolDispatch::Failed(message) => {
+                    assert!(message.contains("did not run"), "{message}");
+                }
+                other => panic!("expected fail-closed Failed, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_run_unwired_and_unknown_action_fail_closed() {
+        let registry = BrowserToolRegistry::new(
+            Arc::new(FakeRegistry::new(HashMap::new())),
+            Some(Arc::new(FakeComputer::new())),
+        );
+        let (ctx, _) = browser_dispatch_ctx();
+        let run = tool_call_args(
+            "c1",
+            "browser_run",
+            serde_json::json!({"code": "await page.snapshot()"}),
+        );
+        match registry.dispatch(&run, &ctx).await {
+            ToolDispatch::Failed(message) => {
+                assert!(
+                    message.contains("snippet execution is not wired"),
+                    "{message}"
+                );
+                assert!(message.contains("did not run"), "{message}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        let unknown = tool_call_args("c2", "browser", serde_json::json!({"action": "explode"}));
+        match registry.dispatch(&unknown, &ctx).await {
+            ToolDispatch::Failed(message) => {
+                assert!(message.contains("Unknown browser action"), "{message}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_screenshot_reports_capture_without_computer_act() {
+        let mut fake = FakeComputer::new();
+        fake.screenshot_bytes = Some(vec![0x89, 0x50, 0x4e, 0x47]);
+        let computer = Arc::new(fake);
+        let registry = BrowserToolRegistry::new(
+            Arc::new(FakeRegistry::new(HashMap::new())),
+            Some(computer.clone()),
+        );
+        let (ctx, _) = browser_dispatch_ctx();
+        let call = tool_call_args("c1", "browser", serde_json::json!({"action": "screenshot"}));
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Completed(text) => {
+                assert!(text.contains("Screenshot captured"), "{text}");
+                assert!(text.contains("4 bytes"), "{text}");
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert!(computer.acts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn executor_loop_runs_browser_snapshot_through_decorator() {
+        let computer = Arc::new(FakeComputer::new());
+        let registry = BrowserToolRegistry::new(
+            Arc::new(FakeRegistry::new(HashMap::new())),
+            Some(computer.clone()),
+        );
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(
+                vec![tool_call_args(
+                    "c1",
+                    "browser",
+                    serde_json::json!({"action": "snapshot"}),
+                )],
+                None,
+            ),
+            AgentOutcome::succeeded("saw the page", None),
+        ]);
+        let plan = TurnExecutor::default()
+            .execute_with_tools(
+                &agent,
+                &registry,
+                &ctx(),
+                CancellationToken::new(),
+                None,
+                &[test_def("browser", false)],
+                false,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert_eq!(computer.acts.lock().unwrap().len(), 1);
     }
 }

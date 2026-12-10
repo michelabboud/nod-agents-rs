@@ -23,10 +23,11 @@ pub use compaction::{
     split_keep_recent,
 };
 pub use executor::{
+    BROWSER_COMMITTING_ACTIONS, BROWSER_PREPARATION_ACTIONS, BrowserToolRegistry,
     DEFAULT_MAX_TOOL_ROUNDS, HISTORY_LIMIT, MINIMAL_SYSTEM_PROMPT, SettlePlan, SettleStatus,
-    TURN_EVENT_STARTED, TURN_MAX_WALL_CLOCK, TurnContext, TurnExecutor, build_step_request,
-    build_turn_request, effective_history, execute_turn, recent_history, select_history,
-    terminal_turn_event,
+    TURN_EVENT_STARTED, TURN_MAX_WALL_CLOCK, TurnContext, TurnExecutor,
+    browser_is_committing_action, build_step_request, build_turn_request, effective_history,
+    execute_turn, recent_history, select_history, terminal_turn_event,
 };
 pub use guard::{
     ADMISSION_BLOCKED_MESSAGE, AdmissionGate, COMMAND_OUTPUT_CHARS, DELEGATE_MAX_STEPS,

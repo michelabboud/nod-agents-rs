@@ -97,6 +97,11 @@ pub struct AppState {
     pub vault_keys: Option<Arc<vault::CheckedKeyStore>>,
     pub approvals: Option<Arc<approvals::Approvals>>,
     pub payments: Option<Arc<payments::Payments>>,
+    /// Part A browser computer when one is configured
+    /// (Slice 8): `None` (the fail-closed default) means
+    /// browser tools and confirmed `NOD_browser` replays
+    /// never touch a page.
+    pub browser: Option<Arc<dyn nod_ports::Computer>>,
     pub memory: Option<Arc<memory::MemoryService>>,
     pub learned_skills: Option<Arc<crate::learned_skills::LearnedSkills>>,
     pub schedules: Option<Arc<schedules::Schedules>>,
@@ -135,6 +140,7 @@ impl AppState {
             vault_keys: None,
             approvals: None,
             payments: None,
+            browser: None,
             memory: None,
             learned_skills: None,
             schedules: None,

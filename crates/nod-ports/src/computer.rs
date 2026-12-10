@@ -1,0 +1,956 @@
+//! Port of upstream `src/ports/computer.ts`: the container-browser
+//! surface (the `Computer` port **is** the browser; the model-facing
+//! desktop `computer` tool is a different surface owned by a later
+//! slice).
+//!
+//! Intent types only — no vendor, protocol, or transport types cross
+//! this boundary (the `nod-providers` browser client maps these to
+//! the newline-JSON container protocol). Cancellation uses
+//! `tokio_util::sync::CancellationToken` in place of `AbortSignal`,
+//! matching the speech port.
+//!
+//! Recorded Slice 8 decisions carried by this module's docs:
+//! - The loopback SSRF proxy stays container-side (inside the
+//!   `nod-browser` worker next to Chromium); this port carries no
+//!   proxy surface. Host-side public-URL validation lives in the
+//!   providers client and reuses the shared public-address guard.
+//! - `view` collects frames in the Phase 4 core client; the live
+//!   ack-paced streaming endpoint is layered on later without
+//!   changing the other methods.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+/// Host->worker request cap (upstream `browserRequestBytes`,
+/// `ports/computer.ts:74`).
+pub const BROWSER_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+/// Worker->host response cap (container protocol `responseBytes`).
+pub const BROWSER_RESPONSE_BYTES: usize = 17 * 1024 * 1024;
+/// Still-image cap for screenshots/checkout images (protocol
+/// `imageBytes`).
+pub const BROWSER_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+/// One transfer chunk cap (protocol `transferBytes`); upload data
+/// frames and download chunk frames stay within it.
+pub const BROWSER_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Download/upload file cap (upstream `fileBytes`, shared/files).
+pub const BROWSER_FILE_BYTES: usize = 90 * 1024 * 1024;
+
+/// Browser error codes (upstream `shared/browser-errors.ts`, 24
+/// codes) plus the three container-wire codes (`cancelled`,
+/// `locked`, `unavailable`) that never reach the model verbatim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BrowserErrorCode {
+    ClickIntercepted,
+    NavigationFailed,
+    ActionFailed,
+    DialogOpen,
+    NotOpen,
+    StartFailed,
+    Restarted,
+    ObservationFailed,
+    SnapshotScopeMissing,
+    SnapshotScopeInvalid,
+    WaitConditionRequired,
+    CardPaused,
+    ScriptPaused,
+    CardReload,
+    CardField,
+    CardDisabled,
+    CardSite,
+    CardTotal,
+    CardUnread,
+    CardChanged,
+    TargetChanged,
+    ScriptWrites,
+    DownloadControl,
+    SessionsBusy,
+    /// Wire `cancelled`: the caller cancelled the operation.
+    Cancelled,
+    /// Wire `locked`: credential entry in progress (HTTP 423).
+    Locked,
+    /// Wire `unavailable`: no browser is configured or reachable.
+    Unavailable,
+}
+
+impl BrowserErrorCode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ClickIntercepted => "browser_click_intercepted",
+            Self::NavigationFailed => "browser_navigation_failed",
+            Self::ActionFailed => "browser_action_failed",
+            Self::DialogOpen => "browser_dialog_open",
+            Self::NotOpen => "browser_not_open",
+            Self::StartFailed => "browser_start_failed",
+            Self::Restarted => "browser_restarted",
+            Self::ObservationFailed => "browser_observation_failed",
+            Self::SnapshotScopeMissing => "browser_snapshot_scope_missing",
+            Self::SnapshotScopeInvalid => "browser_snapshot_scope_invalid",
+            Self::WaitConditionRequired => "browser_wait_condition_required",
+            Self::CardPaused => "browser_card_paused",
+            Self::ScriptPaused => "browser_script_paused",
+            Self::CardReload => "browser_card_reload",
+            Self::CardField => "browser_card_field",
+            Self::CardDisabled => "browser_card_disabled",
+            Self::CardSite => "browser_card_site",
+            Self::CardTotal => "browser_card_total",
+            Self::CardUnread => "browser_card_unread",
+            Self::CardChanged => "browser_card_changed",
+            Self::TargetChanged => "browser_target_changed",
+            Self::ScriptWrites => "browser_script_writes",
+            Self::DownloadControl => "browser_download_control",
+            Self::SessionsBusy => "browser_sessions_busy",
+            Self::Cancelled => "cancelled",
+            Self::Locked => "locked",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    /// Parse a wire/protocol error string. Unknown strings return
+    /// `None` so callers can fall back to `ActionFailed` with the
+    /// original detail preserved.
+    pub fn from_wire_str(value: &str) -> Option<Self> {
+        Some(match value {
+            "browser_click_intercepted" => Self::ClickIntercepted,
+            "browser_navigation_failed" => Self::NavigationFailed,
+            "browser_action_failed" => Self::ActionFailed,
+            "browser_dialog_open" => Self::DialogOpen,
+            "browser_not_open" => Self::NotOpen,
+            "browser_start_failed" => Self::StartFailed,
+            "browser_restarted" => Self::Restarted,
+            "browser_observation_failed" => Self::ObservationFailed,
+            "browser_snapshot_scope_missing" => Self::SnapshotScopeMissing,
+            "browser_snapshot_scope_invalid" => Self::SnapshotScopeInvalid,
+            "browser_wait_condition_required" => Self::WaitConditionRequired,
+            "browser_card_paused" => Self::CardPaused,
+            "browser_script_paused" => Self::ScriptPaused,
+            "browser_card_reload" => Self::CardReload,
+            "browser_card_field" => Self::CardField,
+            "browser_card_disabled" => Self::CardDisabled,
+            "browser_card_site" => Self::CardSite,
+            "browser_card_total" => Self::CardTotal,
+            "browser_card_unread" => Self::CardUnread,
+            "browser_card_changed" => Self::CardChanged,
+            "browser_target_changed" => Self::TargetChanged,
+            "browser_script_writes" => Self::ScriptWrites,
+            "browser_download_control" => Self::DownloadControl,
+            "browser_sessions_busy" => Self::SessionsBusy,
+            "cancelled" => Self::Cancelled,
+            "locked" => Self::Locked,
+            "unavailable" => Self::Unavailable,
+            _ => return None,
+        })
+    }
+}
+
+/// Typed browser failure. `not_run` marks failures proven to have
+/// happened before dispatch (approval-replay target changes), so
+/// the approvals layer records `expired` instead of `uncertain`.
+/// `status_code` carries 423 for the credential lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserError {
+    pub code: BrowserErrorCode,
+    pub detail: Option<String>,
+    pub status_code: Option<u16>,
+    pub not_run: bool,
+}
+
+impl BrowserError {
+    pub fn new(code: BrowserErrorCode) -> Self {
+        Self {
+            code,
+            detail: None,
+            status_code: None,
+            not_run: false,
+        }
+    }
+
+    pub fn with_detail(code: BrowserErrorCode, detail: impl Into<String>) -> Self {
+        Self {
+            detail: Some(detail.into()),
+            ..Self::new(code)
+        }
+    }
+
+    /// Fail-closed "no browser here": nothing was spawned or sent.
+    pub fn unavailable(detail: impl Into<String>) -> Self {
+        Self::with_detail(BrowserErrorCode::Unavailable, detail)
+    }
+
+    /// Credential-entry lock (wire `locked`, HTTP 423).
+    pub fn locked(detail: impl Into<String>) -> Self {
+        Self {
+            status_code: Some(423),
+            ..Self::with_detail(BrowserErrorCode::Locked, detail)
+        }
+    }
+
+    /// Approval-binding mismatch detected before commit.
+    pub fn target_changed(detail: impl Into<String>) -> Self {
+        Self {
+            not_run: true,
+            ..Self::with_detail(BrowserErrorCode::TargetChanged, detail)
+        }
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.code == BrowserErrorCode::Locked || self.status_code == Some(423)
+    }
+}
+
+impl fmt::Display for BrowserError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.detail {
+            Some(detail) => write!(f, "{}: {}", self.code.as_str(), detail),
+            None => write!(f, "{}", self.code.as_str()),
+        }
+    }
+}
+
+impl std::error::Error for BrowserError {}
+
+pub type BrowserResult<T> = Result<T, BrowserError>;
+
+/// The 21 `BrowserAction.action` values (upstream
+/// `ports/computer.ts:18-40`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserActionKind {
+    #[default]
+    Open,
+    Snapshot,
+    Click,
+    Fill,
+    Type,
+    Press,
+    Scroll,
+    Select,
+    Check,
+    Uncheck,
+    Hover,
+    Drag,
+    Back,
+    Forward,
+    Reload,
+    TabList,
+    TabSwitch,
+    Evaluate,
+    Wait,
+    AcceptDialog,
+    DismissDialog,
+}
+
+/// `load` values for the `wait` action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoadState {
+    #[serde(rename = "load")]
+    Load,
+    #[serde(rename = "domcontentloaded")]
+    DomContentLoaded,
+    #[serde(rename = "networkidle")]
+    NetworkIdle,
+}
+
+/// `direction` values for the `scroll` action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollDirection {
+    Up,
+    Down,
+}
+
+/// A fractional page point (`x`/`y` are fractions in `0..=1`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BrowserPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// One browser step (upstream `BrowserAction`, `computer.ts:18-64`).
+/// All fields besides `action` are optional in the upstream wire
+/// shape; the client validates each kind's requirements before
+/// dispatch.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BrowserAction {
+    pub action: BrowserActionKind,
+    pub url: Option<String>,
+    pub script: Option<String>,
+    pub tab_id: Option<String>,
+    pub selector: Option<String>,
+    pub target_selector: Option<String>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub points: Option<Vec<BrowserPoint>>,
+    /// Gesture duration; upstream cap 120_000 ms.
+    pub duration_ms: Option<u64>,
+    pub text: Option<String>,
+    pub key: Option<String>,
+    pub load: Option<LoadState>,
+    pub direction: Option<ScrollDirection>,
+    pub amount: Option<f64>,
+    /// Wait budget; upstream cap 120_000 ms.
+    pub wait_ms: Option<u64>,
+    pub offset: Option<u64>,
+    pub time_zone: Option<String>,
+    pub locale: Option<String>,
+    pub expect_origin: Option<String>,
+    pub expect_url: Option<String>,
+    /// Expected tab target id (sha256 hex upstream).
+    pub expect_target: Option<String>,
+    /// Script classification hint: the caller asserts the script
+    /// does not write to the page.
+    pub read_only: Option<bool>,
+    /// `false` returns an empty observation text (token saving).
+    pub observe: Option<bool>,
+}
+
+impl BrowserAction {
+    pub fn new(action: BrowserActionKind) -> Self {
+        Self {
+            action,
+            ..Self::default()
+        }
+    }
+
+    pub fn has_expectations(&self) -> bool {
+        self.expect_origin.is_some() || self.expect_url.is_some() || self.expect_target.is_some()
+    }
+
+    pub fn expectations(&self) -> Expectations {
+        Expectations {
+            origin: self.expect_origin.clone(),
+            url: self.expect_url.clone(),
+            target: self.expect_target.clone(),
+        }
+    }
+
+    /// Actions that never mutate the page (fencing exemption for
+    /// `evaluate` depends on the `read_only` flag).
+    pub fn is_read_only_kind(&self) -> bool {
+        use BrowserActionKind::*;
+        match self.action {
+            Snapshot | TabList | Wait => true,
+            Evaluate => self.read_only == Some(true),
+            _ => false,
+        }
+    }
+}
+
+/// Approval-binding expectations checked before a committing
+/// action runs (`expectOrigin/expectUrl/expectTarget`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Expectations {
+    pub origin: Option<String>,
+    pub url: Option<String>,
+    pub target: Option<String>,
+}
+
+impl Expectations {
+    pub fn any(&self) -> bool {
+        self.origin.is_some() || self.url.is_some() || self.target.is_some()
+    }
+
+    /// Compare against a page identity. Any mismatch is a
+    /// `TargetChanged` failure with `not_run` set.
+    pub fn check(&self, origin: &str, url: &str, target: Option<&str>) -> BrowserResult<()> {
+        if let Some(expected) = &self.origin
+            && expected != origin
+        {
+            return Err(BrowserError::target_changed(format!(
+                "expected origin {expected}, on {origin}"
+            )));
+        }
+        if let Some(expected) = &self.url
+            && expected != url
+        {
+            return Err(BrowserError::target_changed(format!(
+                "expected url {expected}, on {url}"
+            )));
+        }
+        if let Some(expected) = &self.target
+            && target != Some(expected.as_str())
+        {
+            return Err(BrowserError::target_changed(format!(
+                "expected target {expected}, on {}",
+                target.unwrap_or("<none>")
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Result of one `act` step (upstream `BrowserObservation`).
+/// `unmet` is set when a `wait` condition expired without throwing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BrowserObservation {
+    pub text: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unmet: bool,
+}
+
+/// One named control on the current page (approval binding).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserControl {
+    pub role: String,
+    pub name: String,
+}
+
+/// Form-submission destination of the current page
+/// (`{method, to} | 'unknown'` upstream).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PageSubmits {
+    Known { method: String, to: String },
+    Unknown(String),
+}
+
+/// Approval-binding page read (upstream `BrowserPage`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BrowserPage {
+    pub origin: String,
+    pub url: String,
+    pub target: Option<String>,
+    pub controls: Vec<BrowserControl>,
+    pub submits: Option<PageSubmits>,
+    pub drop_target: Option<Vec<BrowserControl>>,
+    pub dialog: Option<String>,
+}
+
+/// Download selector/url/naming inputs (upstream
+/// `BrowserDownloadInput`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BrowserDownloadInput {
+    pub selector: Option<String>,
+    pub url: Option<String>,
+    pub name: Option<String>,
+    pub expect_origin: Option<String>,
+    pub expect_url: Option<String>,
+    pub expect_target: Option<String>,
+}
+
+impl BrowserDownloadInput {
+    pub fn expectations(&self) -> Expectations {
+        Expectations {
+            origin: self.expect_origin.clone(),
+            url: self.expect_url.clone(),
+            target: self.expect_target.clone(),
+        }
+    }
+}
+
+/// One completed download. `bytes` is already size-capped and
+/// MIME-sniffed by the client (`BROWSER_FILE_BYTES`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadedFile {
+    pub bytes: Vec<u8>,
+    pub name: String,
+    pub mime_type: String,
+}
+
+/// Upload inputs (upstream `BrowserUploadInput`). `bytes` travel
+/// as chunked data frames; the port carries them whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserUploadInput {
+    pub selector: String,
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub expect_origin: Option<String>,
+    pub expect_url: Option<String>,
+    pub expect_target: Option<String>,
+}
+
+impl BrowserUploadInput {
+    pub fn expectations(&self) -> Expectations {
+        Expectations {
+            origin: self.expect_origin.clone(),
+            url: self.expect_url.clone(),
+            target: self.expect_target.clone(),
+        }
+    }
+}
+
+/// Credential field kind (upstream `CredentialKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CredentialKind {
+    Identifier,
+    Password,
+    Otp,
+}
+
+/// A password selector: one field, or one field per OTP character.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CredentialSelector {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+/// Private credential entry (upstream `CredentialInput`). Field
+/// values are secrets: `Debug` redacts them, and the client treats
+/// the whole entry as masking material for later observations.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CredentialInput {
+    pub thread_id: String,
+    pub origin: String,
+    pub kind: Option<CredentialKind>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub code: Option<String>,
+    pub username_selector: Option<String>,
+    pub password_selector: Option<CredentialSelector>,
+    pub submit_selector: Option<String>,
+}
+
+impl fmt::Debug for CredentialInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialInput")
+            .field("thread_id", &self.thread_id)
+            .field("origin", &self.origin)
+            .field("kind", &self.kind)
+            .field("username", &self.username.as_ref().map(|_| "[redacted]"))
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .field("code", &self.code.as_ref().map(|_| "[redacted]"))
+            .field("username_selector", &self.username_selector)
+            .field("password_selector", &self.password_selector)
+            .field("submit_selector", &self.submit_selector)
+            .finish()
+    }
+}
+
+/// Successful credential submission (upstream
+/// `CredentialSubmission`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialSubmission {
+    pub status: SubmissionStatus,
+}
+
+/// The only submission status upstream reports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubmissionStatus {
+    #[default]
+    Submitted,
+}
+
+/// One card-field selector, optionally with format/locale
+/// (upstream `CardExpiryField`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CardExpiryField {
+    Selector(String),
+    Detailed {
+        selector: String,
+        format: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+    },
+}
+
+/// Card field selectors (upstream `CardFields`). The string
+/// fields name page fields; they never carry card values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CardFields {
+    pub number: String,
+    pub expiry: Option<CardExpiryField>,
+    pub expiry_month: Option<CardExpiryField>,
+    pub expiry_year: Option<CardExpiryField>,
+    pub security_code: Option<String>,
+    pub name: Option<String>,
+}
+
+/// Card values for one private entry (upstream `CardEntry.card`).
+/// `Debug` redacts the number and security code.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CardDetails {
+    pub card_number: String,
+    pub expiry_month: u32,
+    pub expiry_year: u32,
+    pub cardholder: String,
+    pub security_code: Option<String>,
+}
+
+impl fmt::Debug for CardDetails {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CardDetails")
+            .field("card_number", &"[redacted]")
+            .field("expiry_month", &self.expiry_month)
+            .field("expiry_year", &self.expiry_year)
+            .field("cardholder", &self.cardholder)
+            .field(
+                "security_code",
+                &self.security_code.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
+/// One approved private card entry (upstream `CardEntry`).
+/// `document`/`destinations` bind the entry to the exact page and
+/// form destinations read back at approval time. `Debug` redacts
+/// the card values via `CardDetails`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CardEntry {
+    pub thread_id: String,
+    pub fields: CardFields,
+    pub document: String,
+    pub destinations: BTreeMap<String, String>,
+    pub submit_selector: Option<String>,
+    pub card: CardDetails,
+}
+
+/// Card approval binding read (upstream `cardDestinations`
+/// result): the document plus each field's form destination.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardDestinations {
+    pub document: String,
+    pub destinations: BTreeMap<String, String>,
+}
+
+/// Credentials typed by the human during handoff, captured only
+/// for values typed after the caller's `since` instant. `Debug`
+/// redacts both secrets.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypedLogin {
+    pub origin: String,
+    pub username: String,
+    pub password: String,
+}
+
+impl fmt::Debug for TypedLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TypedLogin")
+            .field("origin", &self.origin)
+            .field("username", &"[redacted]")
+            .field("password", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Human handoff input (upstream `shared/browser-handoff.ts`;
+/// coordinates are page fractions in `0..=1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HandoffInput {
+    Mouse {
+        event: MouseEvent,
+        x: f64,
+        y: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<MouseButton>,
+    },
+    Wheel {
+        #[serde(rename = "deltaX")]
+        delta_x: i64,
+        #[serde(rename = "deltaY")]
+        delta_y: i64,
+    },
+    Text {
+        text: String,
+    },
+    Copy,
+    Key {
+        key: String,
+    },
+}
+
+/// Mouse event phase for `HandoffInput::Mouse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseEvent {
+    Move,
+    Down,
+    Up,
+}
+
+/// Mouse button for `HandoffInput::Mouse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+/// One live-view frame. `image` is a JPEG in the upstream stream;
+/// the port carries decoded bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserViewFrame {
+    pub image: Vec<u8>,
+    pub origin: Option<String>,
+}
+
+/// Cached screen freshness for a thread (upstream `screenStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScreenState {
+    #[serde(rename = "live")]
+    Live,
+    #[serde(rename = "last_known")]
+    LastKnown,
+    #[serde(rename = "unavailable")]
+    Unavailable,
+}
+
+/// Screen cache entry returned by `Computer::screen_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ScreenStatus {
+    pub state: ScreenState,
+    pub captured_at: Option<String>,
+}
+
+impl Default for ScreenStatus {
+    fn default() -> Self {
+        Self {
+            state: ScreenState::Unavailable,
+            captured_at: None,
+        }
+    }
+}
+
+/// The browser port (upstream `Computer`, `ports/computer.ts:152-192`).
+///
+/// Implementations are fail-closed: with no browser configured,
+/// every fallible method returns `Unavailable` without side
+/// effects. Read-only methods (`screenshot`, `current_page`,
+/// `typed_login`, read-only `act` kinds) never fence a session on
+/// cancellation; mutating failures fence the thread's session
+/// until an `open` recovers it (client contract, providers layer).
+#[async_trait]
+pub trait Computer: Send + Sync {
+    async fn act(
+        &self,
+        thread_id: &str,
+        action: &BrowserAction,
+        signal: CancellationToken,
+    ) -> BrowserResult<BrowserObservation>;
+
+    async fn download(
+        &self,
+        thread_id: &str,
+        input: &BrowserDownloadInput,
+        signal: CancellationToken,
+    ) -> BrowserResult<DownloadedFile>;
+
+    async fn upload(
+        &self,
+        thread_id: &str,
+        input: &BrowserUploadInput,
+        signal: CancellationToken,
+    ) -> BrowserResult<BrowserObservation>;
+
+    /// Still PNG, or `None` when no screen is available. While
+    /// credentials are being injected this fails `Locked` (423).
+    async fn screenshot(
+        &self,
+        thread_id: &str,
+        signal: CancellationToken,
+    ) -> BrowserResult<Option<Vec<u8>>>;
+
+    /// One human handoff input. `Copy` returns the copied text.
+    async fn control(
+        &self,
+        thread_id: &str,
+        input: &HandoffInput,
+        signal: CancellationToken,
+    ) -> BrowserResult<Option<String>>;
+
+    /// Live-view frames. The core client collects frames until
+    /// the stream ends, the frame cap is reached, or `signal`
+    /// cancels (which returns the frames collected so far); the
+    /// streaming handoff endpoint layers over the same transport.
+    async fn view(
+        &self,
+        thread_id: &str,
+        signal: CancellationToken,
+    ) -> BrowserResult<Vec<BrowserViewFrame>>;
+
+    /// Handoff typed-login capture. Optional upstream; the
+    /// default captures nothing.
+    async fn typed_login(
+        &self,
+        _thread_id: &str,
+        _since_ms: u64,
+        _signal: CancellationToken,
+    ) -> BrowserResult<Option<TypedLogin>> {
+        Ok(None)
+    }
+
+    /// Cached screen freshness; never fails and never blocks.
+    async fn screen_status(&self, thread_id: &str) -> ScreenStatus;
+
+    async fn inject_credentials(
+        &self,
+        input: &CredentialInput,
+        signal: CancellationToken,
+    ) -> BrowserResult<CredentialSubmission>;
+
+    async fn fill_card(&self, input: &CardEntry, signal: CancellationToken) -> BrowserResult<()>;
+
+    async fn card_destinations(
+        &self,
+        thread_id: &str,
+        fields: &CardFields,
+        signal: CancellationToken,
+    ) -> BrowserResult<CardDestinations>;
+
+    async fn checkout_image(
+        &self,
+        thread_id: &str,
+        signal: CancellationToken,
+    ) -> BrowserResult<Vec<u8>>;
+
+    async fn current_page(
+        &self,
+        thread_id: &str,
+        step: Option<&BrowserAction>,
+        signal: CancellationToken,
+    ) -> BrowserResult<BrowserPage>;
+
+    /// Eviction shield: held sessions are never evicted.
+    async fn hold(
+        &self,
+        thread_id: &str,
+        held: bool,
+        signal: CancellationToken,
+    ) -> BrowserResult<()>;
+
+    /// Close the tab; screen files survive for `last_known`.
+    async fn close(&self, thread_id: &str, signal: CancellationToken) -> BrowserResult<()>;
+
+    /// Delete downloads, screen files, and metadata for a thread.
+    async fn clear(&self, thread_id: &str, signal: CancellationToken) -> BrowserResult<()>;
+
+    /// Like `clear`, and fence the thread against future use.
+    async fn discard(&self, thread_id: &str, signal: CancellationToken) -> BrowserResult<()>;
+
+    /// Close every session and the owner browser.
+    async fn dispose(&self, signal: CancellationToken) -> BrowserResult<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_codes_round_trip_wire_strings() {
+        let codes = [
+            BrowserErrorCode::ClickIntercepted,
+            BrowserErrorCode::NavigationFailed,
+            BrowserErrorCode::ActionFailed,
+            BrowserErrorCode::DialogOpen,
+            BrowserErrorCode::NotOpen,
+            BrowserErrorCode::StartFailed,
+            BrowserErrorCode::Restarted,
+            BrowserErrorCode::ObservationFailed,
+            BrowserErrorCode::SnapshotScopeMissing,
+            BrowserErrorCode::SnapshotScopeInvalid,
+            BrowserErrorCode::WaitConditionRequired,
+            BrowserErrorCode::CardPaused,
+            BrowserErrorCode::ScriptPaused,
+            BrowserErrorCode::CardReload,
+            BrowserErrorCode::CardField,
+            BrowserErrorCode::CardDisabled,
+            BrowserErrorCode::CardSite,
+            BrowserErrorCode::CardTotal,
+            BrowserErrorCode::CardUnread,
+            BrowserErrorCode::CardChanged,
+            BrowserErrorCode::TargetChanged,
+            BrowserErrorCode::ScriptWrites,
+            BrowserErrorCode::DownloadControl,
+            BrowserErrorCode::SessionsBusy,
+            BrowserErrorCode::Cancelled,
+            BrowserErrorCode::Locked,
+            BrowserErrorCode::Unavailable,
+        ];
+        for code in codes {
+            assert_eq!(BrowserErrorCode::from_wire_str(code.as_str()), Some(code));
+        }
+        assert_eq!(BrowserErrorCode::from_wire_str("browser_nope"), None);
+        assert_eq!(BrowserErrorCode::from_wire_str(""), None);
+    }
+
+    #[test]
+    fn locked_error_carries_423_and_target_changed_is_not_run() {
+        let locked = BrowserError::locked("injecting");
+        assert!(locked.is_locked());
+        assert_eq!(locked.status_code, Some(423));
+        let changed = BrowserError::target_changed("moved");
+        assert!(changed.not_run);
+        assert_eq!(changed.code, BrowserErrorCode::TargetChanged);
+    }
+
+    #[test]
+    fn expectations_match_and_mismatch() {
+        let expect = Expectations {
+            origin: Some("https://example.com".into()),
+            url: Some("https://example.com/a".into()),
+            target: Some("t1".into()),
+        };
+        assert!(
+            expect
+                .check("https://example.com", "https://example.com/a", Some("t1"))
+                .is_ok()
+        );
+        for (origin, url, target) in [
+            ("https://other.com", "https://example.com/a", Some("t1")),
+            ("https://example.com", "https://example.com/b", Some("t1")),
+            ("https://example.com", "https://example.com/a", Some("t2")),
+            ("https://example.com", "https://example.com/a", None),
+        ] {
+            let err = expect.check(origin, url, target).unwrap_err();
+            assert_eq!(err.code, BrowserErrorCode::TargetChanged);
+            assert!(err.not_run);
+        }
+        assert!(
+            Expectations::default()
+                .check("anything", "anything", None)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn action_serde_uses_upstream_field_names() {
+        let action = BrowserAction {
+            action: BrowserActionKind::Wait,
+            text: Some("ready".into()),
+            wait_ms: Some(5000),
+            ..BrowserAction::default()
+        };
+        let value = serde_json::to_value(&action).unwrap();
+        assert_eq!(value["action"], "wait");
+        assert_eq!(value["waitMs"], 5000);
+        assert!(value.get("selector").is_none_or(|v| v.is_null()));
+        let back: BrowserAction = serde_json::from_value(value).unwrap();
+        assert_eq!(back, action);
+    }
+
+    #[test]
+    fn secrets_debug_redacts() {
+        let login = TypedLogin {
+            origin: "https://example.com".into(),
+            username: "someone".into(),
+            password: "hunter2".into(),
+        };
+        let text = format!("{login:?}");
+        assert!(!text.contains("hunter2"));
+        assert!(!text.contains("someone"));
+        let cred = CredentialInput {
+            password: Some("hunter2".into()),
+            ..CredentialInput::default()
+        };
+        assert!(!format!("{cred:?}").contains("hunter2"));
+    }
+}

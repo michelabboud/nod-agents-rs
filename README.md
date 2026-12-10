@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.26.0): core PostgreSQL schema, local access (file
+(checkpoint/1.27.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -166,10 +166,30 @@ so a security-code transcript submits as an ordinary message while
 the model-ready pre-check defers to the worker's fail-closed
 settle. Configuration is read only in the composition root,
 exactly as the original reads environment only in
-`src/server/composition.ts`. Remaining work: Phase 3e-3g provider
+`src/server/composition.ts`. Phase 4 Slice 8 lands the browser
+bridge/worker core: the `Computer` port surface (21-action `act`,
+credential/card/private-document methods, live `view`) and the
+container-bridge client speaking newline-JSON to the in-container
+`agent-browser` worker over `docker exec` stdio (no CDP from Rust),
+with expectation checks before committing actions, secret masking
+in observations, uncertainty fencing after mutating timeouts,
+download guards (90 MiB cap, PDF sniff, name sanitising), and
+upload/download chunking. The runtime `browser` tool and
+`screenshot` dispatch preparation actions directly to the
+configured engine, committing actions pause behind owner approval,
+and confirmed `NOD_browser` approvals replay exactly once through
+binding checks (origin/URL/target, controls, submit destination)
+that fail closed `NotRun` on any mismatch; with no engine
+configured (`NOD_BROWSER_CONTAINER` unset or unavailable) browser
+tools and replays fail closed without touching a page. Recorded
+seams: the SSRF loopback proxy stays container-side next to
+Chromium (the host URL gate is enforced client-side), and handoff
+streaming endpoints, the payments browser adapter, `browser_run`
+snippets, and container assets are deferred to follow-up Slice 8
+parts. Remaining work: Phase 3e-3g provider
 edges (discovered/direct apps service),
 the remaining Phase 4 native runtime slices,
-browser and workspace commands, Phase 5 web serving and desktop,
+workspace commands, Phase 5 web serving and desktop,
 and Phase 6 evals plus self-host release. The plan is in
 [docs/05-migration-plan.md](docs/05-migration-plan.md).
 
