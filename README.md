@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.22.0): core PostgreSQL schema, local access (file
+(checkpoint/1.23.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -81,11 +81,25 @@ store, hardened vault file-store/CAS grant semantics, and the
 cloud speech providers (OpenAI, OpenRouter, and ElevenLabs
 transcription/synthesis over buffered raw HTTP, with the speech
 settings service, voice catalog, router, and usage ledger).
-Claimed web-chat turns now execute through the native runtime
-(text-only `Agent` port, fenced settle, lease heartbeat, one
-read-only retry) and settle with the model's reply; with no model
-configured they fail closed with an explicit unavailable message —
-never a fake success. The production task runtime is now real
+Claimed web-chat turns now execute through the native runtime: a
+multi-step tool loop over the `Agent` port (fenced settle, lease
+heartbeat, one read-only retry) with the model-facing tool catalog
+(21 builtins with conditional binding, the single-dispatch `apps`
+tool, and `mcp__<namespace>__<tool>` expansion), TypeBox-equivalent
+argument validation before any dispatch, an admission gate that
+serializes non-read calls behind an owner ask, and the turn guard
+(5-counted-failure cutoff with a fresh tracker per delegate, the
+6-evaluation delegate stop cap, bounded tool output, and untrusted
+results delimited and time-annotated); `shouldStop`/`nextMessages`
+steering drains between steps behind the stop check, with no
+production producer until the session slice. Prompt assembly is
+split: the system prompt is still the minimal static text in the
+runtime executor, while the prompt context (preferences and rules,
+memory and learned-skills indexes, connected apps, last-10
+approvals, time zone and locale) is assembled server-side in
+`thread.rs` and prepended as data — there is no
+`nod-runtime/prompt.rs`. With no model configured turns fail
+closed with an explicit unavailable message — never a fake success. The production task runtime is now real
 (transactional enqueue with `(owner_id, source_id)` dedupe on the
 caller's connection, registry-backed cancellation, fenced
 assistant inserts, resume, delayed wakes, and chat-context

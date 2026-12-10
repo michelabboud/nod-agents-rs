@@ -18,7 +18,8 @@ pub mod speech;
 
 pub use agent::{
     Agent, AgentError, AgentOutcome, AgentOutcomeStatus, HistoryMessage, ModelFailure,
-    ModelFailureKind, TurnRequest, Usage,
+    ModelFailureKind, SteerQueue, SteeredMessage, ToolCall, ToolDef, ToolExchange, ToolLoopEvent,
+    ToolResult, TurnRequest, Usage, WaitingOutcome, WaitingReason,
 };
 pub use channel_settings::{
     ChannelLinkStatus, ChannelProvider, ChannelSetupConfiguration, ChannelSetupFailure,

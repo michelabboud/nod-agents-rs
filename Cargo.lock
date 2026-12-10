@@ -1612,6 +1612,7 @@ dependencies = [
  "async-trait",
  "nod-ports",
  "nod-shared",
+ "serde_json",
  "tokio",
  "tokio-util",
  "uuid",

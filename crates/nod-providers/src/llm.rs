@@ -46,6 +46,123 @@ pub struct CompletionResponse {
     pub usage: CompletionUsage,
 }
 
+/// One model-facing tool definition for the tool-call request path
+/// (Phase 4 Slice 4). Provider-neutral: each wire API's tool shape is
+/// built from this in the `*_tools_body` mappers below. `parameters`
+/// is a JSON Schema value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolDef {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+impl ToolDef {
+    pub fn new(name: impl Into<String>, description: impl Into<String>, parameters: Value) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            parameters,
+        }
+    }
+}
+
+/// Tool-selection directive for one tool-call request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    None,
+    Required,
+    Named(String),
+}
+
+/// One tool call emitted by the model. `arguments` is the parsed
+/// JSON object the provider sent (a string on some wire APIs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCallReq {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// One message in a tool-call request: plain user/assistant text, an
+/// assistant step that emitted tool calls, or a tool result fed
+/// back to the model. Provider-neutral; wire shapes are built per
+/// API in the `*_tools_body` mappers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatMessage {
+    User(String),
+    Assistant {
+        text: String,
+        tool_calls: Vec<ToolCallReq>,
+    },
+    Tool {
+        tool_call_id: String,
+        name: String,
+        content: String,
+        is_error: bool,
+    },
+}
+
+impl ChatMessage {
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::User(text.into())
+    }
+
+    pub fn assistant(text: impl Into<String>, tool_calls: Vec<ToolCallReq>) -> Self {
+        Self::Assistant {
+            text: text.into(),
+            tool_calls,
+        }
+    }
+
+    pub fn tool_result(
+        tool_call_id: impl Into<String>,
+        name: impl Into<String>,
+        content: impl Into<String>,
+        is_error: bool,
+    ) -> Self {
+        Self::Tool {
+            tool_call_id: tool_call_id.into(),
+            name: name.into(),
+            content: content.into(),
+            is_error,
+        }
+    }
+}
+
+/// Why a tool-call response ended: final text, pending tool calls,
+/// or anything else the provider reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    Stop,
+    ToolCalls,
+    Other,
+}
+
+/// Request for one non-streaming model step with tool definitions
+/// and prior tool exchanges (Phase 4 Slice 4). The text-only
+/// `CompletionRequest` above stays for non-agent callers (model
+/// discovery, summarizers) untouched.
+#[derive(Debug, Clone)]
+pub struct ChatCompletionRequest {
+    pub system: String,
+    pub messages: Vec<ChatMessage>,
+    pub model: String,
+    pub tools: Vec<ToolDef>,
+    pub tool_choice: ToolChoice,
+}
+
+/// Response of one model step: final text and/or tool calls.
+#[derive(Debug, Clone)]
+pub struct ChatCompletionResponse {
+    pub text: String,
+    pub tool_calls: Vec<ToolCallReq>,
+    pub finish_reason: FinishReason,
+    pub usage: CompletionUsage,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ModelCost {
     pub input: f64,
@@ -151,6 +268,536 @@ fn error_detail(body: &str, api_key: &str) -> String {
     detail
 }
 
+/// Parse a tool-call `arguments` string (OpenAI Chat/Responses wire
+/// both carry arguments as a JSON string) into a value. An empty
+/// string means no arguments. Malformed JSON is a decode failure
+/// the caller maps to `invalid_tool_calls`.
+fn parse_arguments_string(raw: &str, tool_name: &str) -> Result<Value, ProviderError> {
+    if raw.trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    serde_json::from_str(raw).map_err(|error| ProviderError::Decode {
+        message: format!("invalid tool call arguments for {tool_name}: {error}"),
+    })
+}
+
+fn arguments_to_string(arguments: &Value) -> String {
+    match arguments {
+        Value::String(text) => text.clone(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
+    }
+}
+
+fn anthropic_tools_body(request: &ChatCompletionRequest) -> Value {
+    let mut messages: Vec<Value> = Vec::new();
+    let mut pending_results: Vec<Value> = Vec::new();
+    let flush_results = |messages: &mut Vec<Value>, pending: &mut Vec<Value>| {
+        if !pending.is_empty() {
+            messages.push(serde_json::json!({
+                "role": "user",
+                "content": std::mem::take(pending),
+            }));
+        }
+    };
+    for message in &request.messages {
+        match message {
+            ChatMessage::Tool {
+                tool_call_id,
+                content,
+                is_error,
+                ..
+            } => {
+                pending_results.push(serde_json::json!({
+                    "type": "tool_result",
+                    "tool_use_id": tool_call_id,
+                    "content": content,
+                    "is_error": is_error,
+                }));
+            }
+            ChatMessage::User(text) => {
+                flush_results(&mut messages, &mut pending_results);
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": [{ "type": "text", "text": text }],
+                }));
+            }
+            ChatMessage::Assistant { text, tool_calls } => {
+                flush_results(&mut messages, &mut pending_results);
+                let mut content: Vec<Value> = Vec::new();
+                if !text.is_empty() {
+                    content.push(serde_json::json!({ "type": "text", "text": text }));
+                }
+                for call in tool_calls {
+                    content.push(serde_json::json!({
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": call.name,
+                        "input": call.arguments,
+                    }));
+                }
+                messages.push(serde_json::json!({ "role": "assistant", "content": content }));
+            }
+        }
+    }
+    flush_results(&mut messages, &mut pending_results);
+    let mut body = serde_json::json!({
+        "model": request.model,
+        "max_tokens": 16384,
+        "system": request.system,
+        "messages": messages,
+    });
+    if !request.tools.is_empty() {
+        body["tools"] = serde_json::json!(
+            request
+                .tools
+                .iter()
+                .map(|tool| serde_json::json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.parameters,
+                }))
+                .collect::<Vec<_>>()
+        );
+        body["tool_choice"] = match &request.tool_choice {
+            ToolChoice::Auto => serde_json::json!({ "type": "auto" }),
+            ToolChoice::None => serde_json::json!({ "type": "none" }),
+            ToolChoice::Required => serde_json::json!({ "type": "any" }),
+            ToolChoice::Named(name) => serde_json::json!({ "type": "tool", "name": name }),
+        };
+    }
+    body
+}
+
+fn parse_anthropic_tools_response(parsed: &Value) -> ChatCompletionResponse {
+    let mut text = String::new();
+    let mut tool_calls = Vec::new();
+    if let Some(blocks) = parsed.get("content").and_then(Value::as_array) {
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(chunk) = block.get("text").and_then(Value::as_str) {
+                        text.push_str(chunk);
+                    }
+                }
+                Some("tool_use") => {
+                    tool_calls.push(ToolCallReq {
+                        id: block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        name: block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        arguments: block
+                            .get("input")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({})),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    let finish_reason = match parsed.get("stop_reason").and_then(Value::as_str) {
+        Some("tool_use") => FinishReason::ToolCalls,
+        Some("end_turn") | Some("stop_sequence") => FinishReason::Stop,
+        _ if !tool_calls.is_empty() => FinishReason::ToolCalls,
+        _ => FinishReason::Other,
+    };
+    let usage = parsed.get("usage").cloned().unwrap_or(Value::Null);
+    ChatCompletionResponse {
+        text,
+        tool_calls,
+        finish_reason,
+        usage: CompletionUsage {
+            input_tokens: u64_field(&usage, "input_tokens").unwrap_or(0),
+            output_tokens: u64_field(&usage, "output_tokens").unwrap_or(0),
+            cache_read_tokens: u64_field(&usage, "cache_read_input_tokens").unwrap_or(0),
+            cache_write_tokens: u64_field(&usage, "cache_creation_input_tokens").unwrap_or(0),
+        },
+    }
+}
+
+fn chat_tools_body(request: &ChatCompletionRequest) -> Value {
+    let mut messages: Vec<Value> =
+        vec![serde_json::json!({ "role": "system", "content": request.system })];
+    for message in &request.messages {
+        match message {
+            ChatMessage::User(text) => {
+                messages.push(serde_json::json!({ "role": "user", "content": text }));
+            }
+            ChatMessage::Assistant { text, tool_calls } => {
+                let mut entry = serde_json::json!({ "role": "assistant", "content": text });
+                if !tool_calls.is_empty() {
+                    entry["tool_calls"] = serde_json::json!(
+                        tool_calls
+                            .iter()
+                            .map(|call| serde_json::json!({
+                                "id": call.id,
+                                "type": "function",
+                                "function": {
+                                    "name": call.name,
+                                    "arguments": arguments_to_string(&call.arguments),
+                                },
+                            }))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                messages.push(entry);
+            }
+            ChatMessage::Tool {
+                tool_call_id,
+                content,
+                ..
+            } => {
+                messages.push(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "content": content,
+                }));
+            }
+        }
+    }
+    let mut body = serde_json::json!({ "model": request.model, "messages": messages });
+    if !request.tools.is_empty() {
+        body["tools"] = serde_json::json!(
+            request
+                .tools
+                .iter()
+                .map(|tool| serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    },
+                }))
+                .collect::<Vec<_>>()
+        );
+        body["tool_choice"] = match &request.tool_choice {
+            ToolChoice::Auto => serde_json::json!("auto"),
+            ToolChoice::None => serde_json::json!("none"),
+            ToolChoice::Required => serde_json::json!("required"),
+            ToolChoice::Named(name) => serde_json::json!({
+                "type": "function",
+                "function": { "name": name },
+            }),
+        };
+    }
+    body
+}
+
+fn parse_chat_tools_response(parsed: &Value) -> Result<ChatCompletionResponse, ProviderError> {
+    let choice = parsed
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let message = choice.get("message").cloned().unwrap_or(Value::Null);
+    let text = text_content(&message.get("content").cloned().unwrap_or(Value::Null));
+    let mut tool_calls = Vec::new();
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for call in calls {
+            let function = call.get("function").cloned().unwrap_or(Value::Null);
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let raw_args = function
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let arguments = parse_arguments_string(raw_args, &name)?;
+            tool_calls.push(ToolCallReq {
+                id: call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                name,
+                arguments,
+            });
+        }
+    }
+    let finish_reason = match choice.get("finish_reason").and_then(Value::as_str) {
+        Some("tool_calls") => FinishReason::ToolCalls,
+        Some("stop") => FinishReason::Stop,
+        _ if !tool_calls.is_empty() => FinishReason::ToolCalls,
+        _ => FinishReason::Other,
+    };
+    let usage = parsed.get("usage").cloned().unwrap_or(Value::Null);
+    let details = usage
+        .get("prompt_tokens_details")
+        .cloned()
+        .unwrap_or(Value::Null);
+    Ok(ChatCompletionResponse {
+        text,
+        tool_calls,
+        finish_reason,
+        usage: CompletionUsage {
+            input_tokens: u64_field(&usage, "prompt_tokens").unwrap_or(0),
+            output_tokens: u64_field(&usage, "completion_tokens").unwrap_or(0),
+            cache_read_tokens: u64_field(&details, "cached_tokens").unwrap_or(0),
+            cache_write_tokens: 0,
+        },
+    })
+}
+
+fn responses_tools_body(request: &ChatCompletionRequest) -> Value {
+    let mut input: Vec<Value> = Vec::new();
+    for message in &request.messages {
+        match message {
+            ChatMessage::User(text) => {
+                input.push(serde_json::json!({ "role": "user", "content": text }));
+            }
+            ChatMessage::Assistant { text, tool_calls } => {
+                if !text.is_empty() {
+                    input.push(serde_json::json!({ "role": "assistant", "content": text }));
+                }
+                for call in tool_calls {
+                    input.push(serde_json::json!({
+                        "type": "function_call",
+                        "call_id": call.id,
+                        "name": call.name,
+                        "arguments": arguments_to_string(&call.arguments),
+                    }));
+                }
+            }
+            ChatMessage::Tool {
+                tool_call_id,
+                content,
+                ..
+            } => {
+                input.push(serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": tool_call_id,
+                    "output": content,
+                }));
+            }
+        }
+    }
+    let mut body = serde_json::json!({
+        "model": request.model,
+        "instructions": request.system,
+        "input": input,
+    });
+    if !request.tools.is_empty() {
+        body["tools"] = serde_json::json!(
+            request
+                .tools
+                .iter()
+                .map(|tool| serde_json::json!({
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                    "strict": false,
+                }))
+                .collect::<Vec<_>>()
+        );
+        body["tool_choice"] = match &request.tool_choice {
+            ToolChoice::Auto => serde_json::json!("auto"),
+            ToolChoice::None => serde_json::json!("none"),
+            ToolChoice::Required => serde_json::json!("required"),
+            ToolChoice::Named(name) => serde_json::json!({
+                "type": "function",
+                "name": name,
+            }),
+        };
+    }
+    body
+}
+
+fn parse_responses_tools_response(parsed: &Value) -> Result<ChatCompletionResponse, ProviderError> {
+    let mut text = parsed
+        .get("output_text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut tool_calls = Vec::new();
+    if let Some(outputs) = parsed.get("output").and_then(Value::as_array) {
+        for item in outputs {
+            if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let raw_args = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+                let arguments = parse_arguments_string(raw_args, &name)?;
+                tool_calls.push(ToolCallReq {
+                    id: item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    name,
+                    arguments,
+                });
+            } else if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                for part in parts {
+                    if let Some(chunk) = part.get("text").and_then(Value::as_str) {
+                        text.push_str(chunk);
+                    }
+                }
+            }
+        }
+    }
+    let finish_reason = if tool_calls.is_empty() {
+        FinishReason::Stop
+    } else {
+        FinishReason::ToolCalls
+    };
+    let usage = parsed.get("usage").cloned().unwrap_or(Value::Null);
+    let details = usage
+        .get("input_tokens_details")
+        .cloned()
+        .unwrap_or(Value::Null);
+    Ok(ChatCompletionResponse {
+        text,
+        tool_calls,
+        finish_reason,
+        usage: CompletionUsage {
+            input_tokens: u64_field(&usage, "input_tokens").unwrap_or(0),
+            output_tokens: u64_field(&usage, "output_tokens").unwrap_or(0),
+            cache_read_tokens: u64_field(&details, "cached_tokens").unwrap_or(0),
+            cache_write_tokens: 0,
+        },
+    })
+}
+
+fn google_tools_body(request: &ChatCompletionRequest) -> Value {
+    let mut contents: Vec<Value> = Vec::new();
+    for message in &request.messages {
+        match message {
+            ChatMessage::User(text) => {
+                contents.push(serde_json::json!({
+                    "role": "user",
+                    "parts": [{ "text": text }],
+                }));
+            }
+            ChatMessage::Assistant { text, tool_calls } => {
+                let mut parts: Vec<Value> = Vec::new();
+                if !text.is_empty() {
+                    parts.push(serde_json::json!({ "text": text }));
+                }
+                for call in tool_calls {
+                    parts.push(serde_json::json!({
+                        "functionCall": { "name": call.name, "args": call.arguments },
+                    }));
+                }
+                contents.push(serde_json::json!({ "role": "model", "parts": parts }));
+            }
+            ChatMessage::Tool {
+                name,
+                content,
+                is_error,
+                ..
+            } => {
+                let response_value: Value = serde_json::from_str(content)
+                    .unwrap_or_else(|_| Value::String(content.clone()));
+                let response = if *is_error {
+                    serde_json::json!({ "error": response_value })
+                } else {
+                    serde_json::json!({ "result": response_value })
+                };
+                contents.push(serde_json::json!({
+                    "role": "user",
+                    "parts": [{ "functionResponse": { "name": name, "response": response } }],
+                }));
+            }
+        }
+    }
+    let mut body = serde_json::json!({
+        "systemInstruction": { "parts": [{ "text": request.system }] },
+        "contents": contents,
+    });
+    if !request.tools.is_empty() {
+        body["tools"] = serde_json::json!([{
+            "functionDeclarations": request
+                .tools
+                .iter()
+                .map(|tool| serde_json::json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                }))
+                .collect::<Vec<_>>(),
+        }]);
+        let mut function_config = serde_json::json!({
+            "mode": match &request.tool_choice {
+                ToolChoice::Auto => "AUTO",
+                ToolChoice::None => "NONE",
+                ToolChoice::Required | ToolChoice::Named(_) => "ANY",
+            },
+        });
+        if let ToolChoice::Named(name) = &request.tool_choice {
+            function_config["allowedFunctionNames"] = serde_json::json!([name]);
+        }
+        body["toolConfig"] = serde_json::json!({ "functionConfig": function_config });
+    }
+    body
+}
+
+fn parse_google_tools_response(parsed: &Value) -> ChatCompletionResponse {
+    let mut text = String::new();
+    let mut tool_calls = Vec::new();
+    if let Some(candidates) = parsed.get("candidates").and_then(Value::as_array)
+        && let Some(first) = candidates.first()
+        && let Some(parts) = first
+            .get("content")
+            .and_then(|content| content.get("parts"))
+            .and_then(Value::as_array)
+    {
+        for part in parts {
+            if let Some(chunk) = part.get("text").and_then(Value::as_str) {
+                text.push_str(chunk);
+            }
+            if let Some(call) = part.get("functionCall") {
+                let name = call
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let index = tool_calls.len();
+                // Google carries no call id; pair results by the
+                // synthesized id `"{name}:{index}"` within the step.
+                tool_calls.push(ToolCallReq {
+                    id: format!("{name}:{index}"),
+                    name,
+                    arguments: call
+                        .get("args")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({})),
+                });
+            }
+        }
+    }
+    let finish_reason = if tool_calls.is_empty() {
+        FinishReason::Stop
+    } else {
+        FinishReason::ToolCalls
+    };
+    let usage = parsed.get("usageMetadata").cloned().unwrap_or(Value::Null);
+    ChatCompletionResponse {
+        text,
+        tool_calls,
+        finish_reason,
+        usage: CompletionUsage {
+            input_tokens: u64_field(&usage, "promptTokenCount").unwrap_or(0),
+            output_tokens: u64_field(&usage, "candidatesTokenCount").unwrap_or(0),
+            cache_read_tokens: u64_field(&usage, "cachedContentTokenCount").unwrap_or(0),
+            cache_write_tokens: 0,
+        },
+    }
+}
+
 /// A chat client bound to one connection's wire API, base URL and
 /// credential. Dispatches on the Pi `api` identifier stored in the
 /// model definition spec.
@@ -228,6 +875,91 @@ impl ChatClient {
             "google-generative-ai" => self.complete_google(request).await,
             _ => self.complete_chat(request).await,
         }
+    }
+
+    /// One non-streaming model step with tool definitions and prior
+    /// tool exchanges (Phase 4 Slice 4). Reuses `send_json`
+    /// unchanged; streaming stays out until the spike gate adopts it.
+    pub async fn complete_with_tools(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, ProviderError> {
+        match self.api.as_str() {
+            "anthropic-messages" => self.complete_tools_anthropic(request).await,
+            "openai-responses" => self.complete_tools_responses(request).await,
+            "google-generative-ai" => self.complete_tools_google(request).await,
+            _ => self.complete_tools_chat(request).await,
+        }
+    }
+
+    async fn complete_tools_anthropic(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, ProviderError> {
+        let body = anthropic_tools_body(request);
+        let mut builder = self
+            .http
+            .post(format!("{}/v1/messages", self.base_url))
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body);
+        if let Some(workspace) = &self.workspace_id {
+            builder = builder.header("anthropic-workspace-id", workspace);
+        }
+        let parsed = self.send_json(builder).await?;
+        Ok(parse_anthropic_tools_response(&parsed))
+    }
+
+    async fn complete_tools_chat(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, ProviderError> {
+        let body = chat_tools_body(request);
+        let parsed = self
+            .send_json(
+                self.http
+                    .post(format!("{}/chat/completions", self.base_url))
+                    .header("Authorization", self.auth_header())
+                    .json(&body),
+            )
+            .await?;
+        parse_chat_tools_response(&parsed)
+    }
+
+    async fn complete_tools_responses(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, ProviderError> {
+        let body = responses_tools_body(request);
+        let parsed = self
+            .send_json(
+                self.http
+                    .post(format!("{}/responses", self.base_url))
+                    .header("Authorization", self.auth_header())
+                    .json(&body),
+            )
+            .await?;
+        parse_responses_tools_response(&parsed)
+    }
+
+    async fn complete_tools_google(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, ProviderError> {
+        let body = google_tools_body(request);
+        let url = format!(
+            "{}/v1beta/models/{}:generateContent",
+            self.base_url, request.model
+        );
+        let parsed = self
+            .send_json(
+                self.http
+                    .post(url)
+                    .header("x-goog-api-key", &self.api_key)
+                    .json(&body),
+            )
+            .await?;
+        Ok(parse_google_tools_response(&parsed))
     }
 
     async fn complete_anthropic(
@@ -896,5 +1628,143 @@ mod tests {
             vec!["text".to_string(), "image".to_string()]
         );
         assert!(models_dev_entry(&snapshot, "anthropic", "missing").is_none());
+    }
+
+    fn sample_tools_request() -> ChatCompletionRequest {
+        ChatCompletionRequest {
+            system: "sys".into(),
+            messages: vec![
+                ChatMessage::user("weather?"),
+                ChatMessage::assistant(
+                    "",
+                    vec![ToolCallReq {
+                        id: "call_1".into(),
+                        name: "get_weather".into(),
+                        arguments: json!({ "city": "Paris" }),
+                    }],
+                ),
+                ChatMessage::tool_result("call_1", "get_weather", "sunny", false),
+            ],
+            model: "m1".into(),
+            tools: vec![ToolDef::new(
+                "get_weather",
+                "Get weather",
+                json!({ "type": "object", "properties": { "city": { "type": "string" } } }),
+            )],
+            tool_choice: ToolChoice::Auto,
+        }
+    }
+
+    #[test]
+    fn anthropic_tools_body_and_parse_round_trip() {
+        let body = anthropic_tools_body(&sample_tools_request());
+        assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["content"][0]["type"], "tool_use");
+        assert_eq!(messages[2]["content"][0]["type"], "tool_result");
+        assert_eq!(messages[2]["content"][0]["tool_use_id"], "call_1");
+        let parsed = parse_anthropic_tools_response(&json!({
+            "stop_reason": "tool_use",
+            "content": [
+                { "type": "text", "text": "checking" },
+                { "type": "tool_use", "id": "toolu_9", "name": "get_weather", "input": { "city": "Rome" } },
+            ],
+            "usage": { "input_tokens": 10, "output_tokens": 5 },
+        }));
+        assert_eq!(parsed.text, "checking");
+        assert_eq!(parsed.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(parsed.tool_calls[0].id, "toolu_9");
+        assert_eq!(parsed.tool_calls[0].arguments, json!({ "city": "Rome" }));
+        assert_eq!(parsed.usage.input_tokens, 10);
+    }
+
+    #[test]
+    fn chat_tools_body_and_parse_round_trip() {
+        let body = chat_tools_body(&sample_tools_request());
+        assert_eq!(body["tools"][0]["function"]["name"], "get_weather");
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[2]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(messages[3]["role"], "tool");
+        let parsed = parse_chat_tools_response(&json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_9",
+                        "type": "function",
+                        "function": { "name": "get_weather", "arguments": "{\"city\":\"Rome\"}" },
+                    }],
+                },
+            }],
+            "usage": { "prompt_tokens": 7, "completion_tokens": 3 },
+        }))
+        .unwrap();
+        assert_eq!(parsed.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(parsed.tool_calls[0].arguments, json!({ "city": "Rome" }));
+    }
+
+    #[test]
+    fn chat_tools_malformed_arguments_are_decode_errors() {
+        let err = parse_chat_tools_response(&json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": { "content": null, "tool_calls": [{
+                    "id": "c1", "type": "function",
+                    "function": { "name": "get_weather", "arguments": "not json" },
+                }] },
+            }],
+        }))
+        .unwrap_err();
+        assert!(matches!(err, ProviderError::Decode { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn responses_tools_body_and_parse_round_trip() {
+        let body = responses_tools_body(&sample_tools_request());
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["input"][1]["type"], "function_call");
+        assert_eq!(body["input"][2]["type"], "function_call_output");
+        let parsed = parse_responses_tools_response(&json!({
+            "status": "completed",
+            "output": [{
+                "type": "function_call",
+                "call_id": "fc_9",
+                "name": "get_weather",
+                "arguments": "{\"city\":\"Rome\"}",
+            }],
+            "usage": { "input_tokens": 8, "output_tokens": 4 },
+        }))
+        .unwrap();
+        assert_eq!(parsed.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(parsed.tool_calls[0].id, "fc_9");
+        assert_eq!(parsed.tool_calls[0].arguments, json!({ "city": "Rome" }));
+    }
+
+    #[test]
+    fn google_tools_body_and_parse_round_trip() {
+        let body = google_tools_body(&sample_tools_request());
+        assert_eq!(
+            body["tools"][0]["functionDeclarations"][0]["name"],
+            "get_weather"
+        );
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(
+            contents[1]["parts"][0]["functionCall"]["name"],
+            "get_weather"
+        );
+        assert_eq!(
+            contents[2]["parts"][0]["functionResponse"]["response"]["result"],
+            "sunny"
+        );
+        let parsed = parse_google_tools_response(&json!({
+            "candidates": [{ "content": { "parts": [
+                { "functionCall": { "name": "get_weather", "args": { "city": "Rome" } } },
+            ] } }],
+            "usageMetadata": { "promptTokenCount": 6, "candidatesTokenCount": 2 },
+        }));
+        assert_eq!(parsed.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(parsed.tool_calls[0].id, "get_weather:0");
+        assert_eq!(parsed.tool_calls[0].arguments, json!({ "city": "Rome" }));
     }
 }

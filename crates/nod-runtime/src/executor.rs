@@ -1,25 +1,55 @@
 //! Turn executor: pure turn logic over the `Agent` port (plan §2.2
-//! item 3, §2.3). Given a loaded `TurnContext` and an `Agent`, it runs
-//! the turn, races cancellation / lease-loss / the wall clock against
-//! the model call, classifies the outcome, and returns a `SettlePlan`.
-//! It owns no SQL: the DB halves in `nod-server` apply the plan under
-//! the turn fence, insert `started`/terminal `turn_events` rows, and
-//! publish `refresh()` after settle (plan §3.2 — Slice 1 is
-//! refresh-only; no token streaming exists yet).
+//! item 3, §2.3) extended to the Slice 4 step loop. One `run_turn`
+//! call is one model step; on tool calls the executor runs the
+//! guard (admission gate, failure cutoff, delegate cap), dispatches
+//! through the injected `ToolRegistry`, formats/bounds the results,
+//! and feeds them into the next step. A pause from dispatch (the
+//! `appConfirmation` sentinel, `ask_user`, browser handoff, `pay`)
+//! ends the segment as `waiting` — never auto-continued.
+//!
+//! The `nextMessages` steering hook (upstream order pinned in the
+//! slice-4 research: `shouldStop` first, then `nextMessages`) is
+//! honored between steps: after a tool round passes the stop
+//! checks, the executor drains the turn's `SteerQueue` and the
+//! texts ride the next step's request as user messages. When the
+//! stop check ends the loop, on a waiting pause, on failure, or
+//! after a terminal text step, the queue is not drained — steered
+//! messages arriving that late are dropped for this turn.
+//! Cancellation and lease loss still win over any pending steer.
+//! No production producer pushes yet (the session layer lands in
+//! slice 5); tests push through fake producers. It owns no
+//! SQL: the DB halves in `nod-server` apply the plan under the turn
+//! fence, insert `started`/terminal `turn_events` rows, and publish
+//! `refresh()` after settle (plan §3.2 — Slice 1 is refresh-only; no
+//! token streaming exists yet).
 
 use std::time::Duration;
 
+use nod_ports::agent::{SteerQueue, SteeredMessage};
 use nod_ports::{
-    Agent, AgentOutcomeStatus, HistoryMessage, ModelFailure, ModelFailureKind, TurnRequest, Usage,
+    Agent, AgentOutcomeStatus, HistoryMessage, ModelFailure, ModelFailureKind, ToolDef,
+    ToolExchange, ToolLoopEvent, ToolResult, TurnRequest, Usage, WaitingOutcome, WaitingReason,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::TurnFence;
+use crate::guard::{
+    AdmissionGate, DelegateStopCap, ToolProgress, bound_output, command_output, format_tool_result,
+    is_invalid_tool_call_error, is_ordered_tool, is_time_annotated_tool,
+};
+use crate::tools::{ToolDispatch, ToolDispatchContext, ToolRegistry, UnavailableToolRegistry};
 
 /// Wall-clock bound for one turn execution (upstream
 /// `turnMaxWallClockMs`, plan §2.2 item 5): 30 minutes.
 pub const TURN_MAX_WALL_CLOCK: Duration = Duration::from_secs(30 * 60);
+
+/// Default bound on tool-dispatch rounds per turn. Upstream imposes
+/// no main-turn round cap (the loop ends on model stop, `shouldStop`,
+/// error, or abort); this is a runtime safety bound so tool
+/// ping-pong cannot fill the whole wall clock, configurable per
+/// executor via `TurnExecutor::with_max_rounds`.
+pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 32;
 
 /// Slice 1 history cap: last 30 visible messages (plan §2.2 item 5).
 pub const HISTORY_LIMIT: usize = 30;
@@ -65,9 +95,17 @@ pub enum SettleStatus {
     /// Do not settle: the transient failure is requeued once via the
     /// existing read-only retry path.
     Retry,
+    /// Pause the segment: settle `waiting` with `waiting_reason`
+    /// from `waiting.reason` (`approval` for an appConfirmation
+    /// sentinel) and persist the held call state. Never retried
+    /// and never auto-continued.
+    Waiting,
 }
 
 /// The executor's verdict. `retryable` is true exactly for `Retry`.
+/// `ran_non_read_tool` records whether any non-read-only tool
+/// completed this turn: once true, the transient-failure retry is
+/// disallowed (the turn is no longer provably side-effect-free).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettlePlan {
     pub status: SettleStatus,
@@ -75,46 +113,56 @@ pub struct SettlePlan {
     pub failure: Option<ModelFailure>,
     pub usage: Option<Usage>,
     pub retryable: bool,
+    pub waiting: Option<WaitingOutcome>,
+    pub ran_non_read_tool: bool,
 }
 
 impl SettlePlan {
-    fn succeeded(text: String, usage: Option<Usage>) -> Self {
+    fn succeeded(text: String, usage: Option<Usage>, ran_non_read_tool: bool) -> Self {
         Self {
             status: SettleStatus::Succeeded,
             assistant_text: Some(text),
             failure: None,
             usage,
             retryable: false,
+            waiting: None,
+            ran_non_read_tool,
         }
     }
 
-    fn failed(failure: ModelFailure) -> Self {
+    fn failed(failure: ModelFailure, usage: Option<Usage>, ran_non_read_tool: bool) -> Self {
         Self {
             status: SettleStatus::Failed,
             assistant_text: None,
             failure: Some(failure),
-            usage: None,
+            usage,
             retryable: false,
+            waiting: None,
+            ran_non_read_tool,
         }
     }
 
-    fn cancelled() -> Self {
+    fn cancelled(ran_non_read_tool: bool) -> Self {
         Self {
             status: SettleStatus::Cancelled,
             assistant_text: None,
             failure: None,
             usage: None,
             retryable: false,
+            waiting: None,
+            ran_non_read_tool,
         }
     }
 
-    fn interrupted() -> Self {
+    fn interrupted(ran_non_read_tool: bool) -> Self {
         Self {
             status: SettleStatus::Interrupted,
             assistant_text: None,
             failure: Some(ModelFailure::simple(ModelFailureKind::Unknown)),
             usage: None,
             retryable: false,
+            waiting: None,
+            ran_non_read_tool,
         }
     }
 
@@ -125,6 +173,20 @@ impl SettlePlan {
             failure: Some(failure),
             usage,
             retryable: true,
+            waiting: None,
+            ran_non_read_tool: false,
+        }
+    }
+
+    fn waiting(waiting: WaitingOutcome, usage: Option<Usage>, ran_non_read_tool: bool) -> Self {
+        Self {
+            status: SettleStatus::Waiting,
+            assistant_text: None,
+            failure: None,
+            usage,
+            retryable: false,
+            waiting: Some(waiting),
+            ran_non_read_tool,
         }
     }
 }
@@ -139,6 +201,7 @@ pub fn terminal_turn_event(status: SettleStatus) -> Option<(&'static str, &'stat
         SettleStatus::Succeeded => Some(("final", "succeeded")),
         SettleStatus::Failed | SettleStatus::Interrupted => Some(("final", "failed")),
         SettleStatus::Cancelled => Some(("final", "cancelled")),
+        SettleStatus::Waiting => Some(("final", "waiting")),
         SettleStatus::Retry => None,
     }
 }
@@ -161,6 +224,22 @@ pub fn recent_history(chronological: Vec<HistoryMessage>) -> Vec<HistoryMessage>
 /// forwarded into the request so the provider impl can abort its HTTP
 /// call; the executor races the same token itself.
 pub fn build_turn_request(ctx: &TurnContext, cancel: CancellationToken) -> TurnRequest {
+    build_step_request(ctx, cancel, &[], &[], &[], &SteerQueue::new())
+}
+
+/// Build the request for one model step of the tool loop: the same
+/// context plus the exposed tool definitions, the tool exchanges
+/// completed by earlier steps, and the steered messages drained
+/// before this step (empty on the first step). `steer_queue` is
+/// the turn's live queue handle, shared across steps.
+pub fn build_step_request(
+    ctx: &TurnContext,
+    cancel: CancellationToken,
+    tools: &[ToolDef],
+    tool_exchange: &[ToolExchange],
+    steered_messages: &[SteeredMessage],
+    steer_queue: &SteerQueue,
+) -> TurnRequest {
     TurnRequest {
         turn_id: ctx.turn_id,
         thread_id: ctx.thread_id,
@@ -170,25 +249,54 @@ pub fn build_turn_request(ctx: &TurnContext, cancel: CancellationToken) -> TurnR
         history: ctx.history.clone(),
         user_text: ctx.user_text.clone(),
         cancel,
+        tools: tools.to_vec(),
+        tool_exchange: tool_exchange.to_vec(),
+        steered_messages: steered_messages.to_vec(),
+        steer_queue: steer_queue.clone(),
+    }
+}
+
+fn add_usage(total: &mut Option<Usage>, step: Option<Usage>) {
+    let Some(step) = step else { return };
+    match total {
+        None => *total = Some(step),
+        Some(current) => {
+            current.input_tokens = sum_opt(current.input_tokens, step.input_tokens);
+            current.output_tokens = sum_opt(current.output_tokens, step.output_tokens);
+        }
+    }
+}
+
+fn sum_opt(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(a + b),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
     }
 }
 
 /// Classify an agent failure (plan §2.3 rule 4): a transient kind
 /// (`rate_limited|timeout|unavailable`, incl. offline-class transport
 /// failures already mapped to `unavailable`) requeues once when the
-/// Slice 1 turn is provably side-effect-free — no tools exist yet, so
-/// `reply_committed` and `task_started` are both false,
-/// `owner_message_count <= 1`, `retry_count < 1`, and no
-/// context/output-limit or model-output state applies. This mirrors
-/// `read_only_retry_allowed` in `nod-server` with those values; the DB
-/// half re-checks the full predicate inside its requeue transaction.
-fn classify_failure(failure: ModelFailure, usage: Option<Usage>, ctx: &TurnContext) -> SettlePlan {
-    let retry_eligible =
-        failure.is_transient() && ctx.owner_message_count <= 1 && ctx.retry_count < 1;
+/// turn is provably side-effect-free: no non-read tool ran this turn
+/// (`ran_non_read_tool` false, standing in for `reply_committed` /
+/// `task_started`), `owner_message_count <= 1`, `retry_count < 1`.
+/// The DB half re-checks the full predicate inside its requeue
+/// transaction.
+fn classify_failure(
+    failure: ModelFailure,
+    usage: Option<Usage>,
+    ctx: &TurnContext,
+    ran_non_read_tool: bool,
+) -> SettlePlan {
+    let retry_eligible = failure.is_transient()
+        && !ran_non_read_tool
+        && ctx.owner_message_count <= 1
+        && ctx.retry_count < 1;
     if retry_eligible {
         SettlePlan::retry(failure, usage)
     } else {
-        SettlePlan::failed(failure)
+        SettlePlan::failed(failure, usage, ran_non_read_tool)
     }
 }
 
@@ -197,29 +305,49 @@ fn classify_failure(failure: ModelFailure, usage: Option<Usage>, ctx: &TurnConte
 #[derive(Debug, Clone, Copy)]
 pub struct TurnExecutor {
     wall_clock: Duration,
+    max_rounds: usize,
 }
 
 impl Default for TurnExecutor {
     fn default() -> Self {
         Self {
             wall_clock: TURN_MAX_WALL_CLOCK,
+            max_rounds: DEFAULT_MAX_TOOL_ROUNDS,
         }
     }
 }
 
 impl TurnExecutor {
     pub fn new(wall_clock: Duration) -> Self {
-        Self { wall_clock }
+        Self {
+            wall_clock,
+            max_rounds: DEFAULT_MAX_TOOL_ROUNDS,
+        }
+    }
+
+    /// Bound tool-dispatch rounds per turn (see
+    /// [`DEFAULT_MAX_TOOL_ROUNDS`]).
+    pub fn with_max_rounds(self, max_rounds: usize) -> Self {
+        Self { max_rounds, ..self }
     }
 
     pub fn wall_clock(&self) -> Duration {
         self.wall_clock
     }
 
+    pub fn max_rounds(&self) -> usize {
+        self.max_rounds
+    }
+
     /// Run one turn to a `SettlePlan`. `lease_lost`, when supplied, is
     /// cancelled by the DB half's heartbeat task on fence loss; it
     /// classifies ahead of the agent's own answer but behind explicit
     /// user cancellation (plan §2.3 rules 1 and 3).
+    ///
+    /// Slice 1 entry point: no tool definitions are exposed and any
+    /// tool call the model still emits dispatches to the fail-closed
+    /// unavailable registry. Production tool turns use
+    /// `execute_with_tools`.
     pub async fn execute(
         &self,
         agent: &dyn Agent,
@@ -227,78 +355,436 @@ impl TurnExecutor {
         cancel: CancellationToken,
         lease_lost: Option<CancellationToken>,
     ) -> SettlePlan {
+        self.execute_with_tools(
+            agent,
+            &UnavailableToolRegistry,
+            ctx,
+            cancel,
+            lease_lost,
+            &[],
+            false,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Run the Slice 4 step loop with a fresh, empty steer queue
+    /// (no producer). Production steering callers use
+    /// `execute_with_tools_and_steering` with their own queue
+    /// handle; until the slice-5 session producer lands, only
+    /// tests supply one.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_with_tools(
+        &self,
+        agent: &dyn Agent,
+        tools: &dyn ToolRegistry,
+        ctx: &TurnContext,
+        cancel: CancellationToken,
+        lease_lost: Option<CancellationToken>,
+        tool_defs: &[ToolDef],
+        delegate_child: bool,
+        on_event: Option<&(dyn Fn(ToolLoopEvent) + Send + Sync)>,
+        time_annotator: Option<&(dyn Fn(&str) -> String + Send + Sync)>,
+    ) -> SettlePlan {
+        self.execute_with_tools_and_steering(
+            agent,
+            tools,
+            ctx,
+            cancel,
+            lease_lost,
+            tool_defs,
+            delegate_child,
+            on_event,
+            time_annotator,
+            SteerQueue::new(),
+        )
+        .await
+    }
+
+    /// Run the Slice 4 step loop: model step → guard → dispatch →
+    /// formatted result → next step, until final text, a waiting
+    /// pause, a guard stop, failure, cancellation, lease loss, the
+    /// wall clock (shared across steps), or the round bound.
+    ///
+    /// Steering (`nextMessages`): between steps, after the stop
+    /// checks pass, `steer_queue` is drained and its messages ride
+    /// the next step's request. A stop, waiting pause, or failure
+    /// returns before the drain, so late steered messages are
+    /// dropped for this turn (upstream parity: Pi's wrapper ends
+    /// the turn on `shouldStop` without consulting `nextMessages`).
+    ///
+    /// `delegate_child` runs a fresh failure tracker plus the
+    /// 6-evaluation stop cap. `on_event`, when supplied, receives
+    /// `tool_start`/`tool_complete`/`tool_failed`/`waiting` events
+    /// in dispatch order. `time_annotator` formats the local-time
+    /// annotation for annotated tools' results (composition owns
+    /// the time zone; the runtime only prepends its output).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_with_tools_and_steering(
+        &self,
+        agent: &dyn Agent,
+        tools: &dyn ToolRegistry,
+        ctx: &TurnContext,
+        cancel: CancellationToken,
+        lease_lost: Option<CancellationToken>,
+        tool_defs: &[ToolDef],
+        delegate_child: bool,
+        on_event: Option<&(dyn Fn(ToolLoopEvent) + Send + Sync)>,
+        time_annotator: Option<&(dyn Fn(&str) -> String + Send + Sync)>,
+        steer_queue: SteerQueue,
+    ) -> SettlePlan {
         // An unstarted turn (zero/negative fence) never calls the model.
         if !TurnFence::new(i64::from(ctx.fence_token)).allows_write(i64::from(ctx.fence_token)) {
-            return SettlePlan::failed(ModelFailure::simple(ModelFailureKind::Unknown));
+            return SettlePlan::failed(
+                ModelFailure::simple(ModelFailureKind::Unknown),
+                None,
+                false,
+            );
         }
         if cancel.is_cancelled() {
-            return SettlePlan::cancelled();
+            return SettlePlan::cancelled(false);
         }
         if lease_lost
             .as_ref()
             .is_some_and(|token| token.is_cancelled())
         {
-            return SettlePlan::interrupted();
+            return SettlePlan::interrupted(false);
         }
 
-        let lease_check = lease_lost.clone();
-        let lease_wait = async move {
-            match lease_lost {
-                Some(token) => token.cancelled().await,
-                None => std::future::pending::<()>().await,
+        let deadline = tokio::time::Instant::now() + self.wall_clock;
+        let mut progress = ToolProgress::new();
+        let mut gate = AdmissionGate::new();
+        let mut delegate_cap = delegate_child.then(DelegateStopCap::default);
+        let mut exchange: Vec<ToolExchange> = Vec::new();
+        let mut total_usage: Option<Usage> = None;
+        let mut ran_non_read_tool = false;
+        let mut dispatch_rounds = 0usize;
+        // Steered messages drained after the previous tool round;
+        // taken into the next step's request, then cleared.
+        let mut pending_steered: Vec<SteeredMessage> = Vec::new();
+
+        loop {
+            if cancel.is_cancelled() {
+                return SettlePlan::cancelled(ran_non_read_tool);
             }
-        };
+            if lease_lost
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                return SettlePlan::interrupted(ran_non_read_tool);
+            }
 
-        let request = build_turn_request(ctx, cancel.clone());
-        let agent_fut = agent.run_turn(request);
+            let step_steered = std::mem::take(&mut pending_steered);
+            let request = build_step_request(
+                ctx,
+                cancel.clone(),
+                tool_defs,
+                &exchange,
+                &step_steered,
+                &steer_queue,
+            );
+            let mut lease_wait: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+                match &lease_lost {
+                    Some(token) => Box::pin(token.cancelled()),
+                    None => Box::pin(std::future::pending::<()>()),
+                };
+            let step = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return SettlePlan::cancelled(ran_non_read_tool),
+                _ = &mut lease_wait => return SettlePlan::interrupted(ran_non_read_tool),
+                result = tokio::time::timeout_at(deadline, agent.run_turn(request)) => result,
+            };
 
-        let outcome = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return SettlePlan::cancelled(),
-            _ = lease_wait => return SettlePlan::interrupted(),
-            result = tokio::time::timeout(self.wall_clock, agent_fut) => result,
-        };
+            // Cancellation/lease loss that landed while the step ran
+            // still wins over its answer (rules 1 and 3).
+            if cancel.is_cancelled() {
+                return SettlePlan::cancelled(ran_non_read_tool);
+            }
+            if lease_lost
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                return SettlePlan::interrupted(ran_non_read_tool);
+            }
 
-        // The agent answered; cancellation that landed meanwhile still
-        // wins (rules 1 and 3 outrank a late success).
-        if cancel.is_cancelled() {
-            return SettlePlan::cancelled();
-        }
-        if lease_check
-            .as_ref()
-            .is_some_and(|token| token.is_cancelled())
-        {
-            return SettlePlan::interrupted();
-        }
-
-        match outcome {
-            // Rule 2: wall-clock expiry settles failed, never retried,
-            // even though `timeout` is a transient kind for rule 4.
-            Err(_elapsed) => SettlePlan::failed(ModelFailure::simple(ModelFailureKind::Timeout)),
-            Ok(Err(error)) => {
-                if error.is_cancelled() {
-                    SettlePlan::cancelled()
-                } else {
-                    classify_failure(error.failure(), None, ctx)
+            let outcome = match step {
+                // Rule 2: wall-clock expiry settles failed, never retried.
+                Err(_elapsed) => {
+                    return SettlePlan::failed(
+                        ModelFailure::simple(ModelFailureKind::Timeout),
+                        total_usage,
+                        ran_non_read_tool,
+                    );
                 }
+                Ok(Err(error)) => {
+                    if error.is_cancelled() {
+                        return SettlePlan::cancelled(ran_non_read_tool);
+                    }
+                    return classify_failure(error.failure(), total_usage, ctx, ran_non_read_tool);
+                }
+                Ok(Ok(outcome)) => outcome,
+            };
+            add_usage(&mut total_usage, outcome.usage);
+
+            if outcome.status == AgentOutcomeStatus::Failed {
+                let failure = outcome
+                    .failure
+                    .unwrap_or_else(|| ModelFailure::simple(ModelFailureKind::Unknown));
+                return classify_failure(failure, total_usage, ctx, ran_non_read_tool);
             }
-            Ok(Ok(outcome)) => match outcome.status {
-                AgentOutcomeStatus::Succeeded => {
-                    let text = outcome.assistant_text.unwrap_or_default();
-                    if text.trim().is_empty() {
-                        // Rule 6: never insert an empty success message.
-                        SettlePlan::failed(ModelFailure::simple(ModelFailureKind::Unknown))
-                    } else {
-                        SettlePlan::succeeded(text, outcome.usage)
+
+            // A waiting outcome (from the step itself, or attached to
+            // tool calls) pauses the segment with held state.
+            if outcome.status == AgentOutcomeStatus::Waiting || outcome.waiting.is_some() {
+                let mut waiting = outcome.waiting.unwrap_or(WaitingOutcome {
+                    reason: WaitingReason::Question,
+                    message: None,
+                    browser_handoff: false,
+                    pending_call: None,
+                    blocked_calls: Vec::new(),
+                });
+                if waiting.pending_call.is_none() {
+                    waiting.pending_call = outcome.tool_calls.first().cloned();
+                }
+                if waiting.blocked_calls.is_empty() && outcome.tool_calls.len() > 1 {
+                    waiting.blocked_calls = outcome.tool_calls[1..].to_vec();
+                }
+                if let Some(on_event) = on_event {
+                    on_event(ToolLoopEvent::Waiting {
+                        reason: waiting.reason,
+                        call_id: waiting.pending_call.as_ref().map(|call| call.id.clone()),
+                    });
+                }
+                return SettlePlan::waiting(waiting, total_usage, ran_non_read_tool);
+            }
+
+            let calls = outcome.tool_calls;
+            if calls.is_empty() {
+                let text = outcome.assistant_text.unwrap_or_default();
+                if text.trim().is_empty() {
+                    // Rule 6: never insert an empty success message.
+                    return SettlePlan::failed(
+                        ModelFailure::simple(ModelFailureKind::Unknown),
+                        total_usage,
+                        ran_non_read_tool,
+                    );
+                }
+                return SettlePlan::succeeded(text, total_usage, ran_non_read_tool);
+            }
+
+            if dispatch_rounds >= self.max_rounds {
+                return SettlePlan::failed(
+                    ModelFailure::simple(ModelFailureKind::Unknown),
+                    total_usage,
+                    ran_non_read_tool,
+                );
+            }
+            dispatch_rounds += 1;
+            gate.begin_step();
+            exchange.push(ToolExchange::AssistantCalls(calls.clone()));
+
+            let mut results: Vec<ToolResult> = Vec::new();
+            let mut outcomes: Vec<(String, Option<String>)> = Vec::new();
+            let mut pending_waiting: Option<WaitingOutcome> = None;
+
+            for (index, call) in calls.iter().enumerate() {
+                if let Some(on_event) = on_event {
+                    on_event(ToolLoopEvent::ToolStarted {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                    });
+                }
+                let def = tool_defs.iter().find(|tool| tool.name == call.name);
+                let read_only = def.is_some_and(|tool| tool.read_only);
+
+                // Argument validation against the bound schema
+                // runs before admission and dispatch (upstream
+                // runtime `bind` validates inside the gate wrapper,
+                // before `execute`): invalid calls never reach the
+                // registry and do not count as execution, but the
+                // failure is model-visible and counts toward the
+                // repeated-failure cutoff. Calls for tools with no
+                // bound definition keep the pre-validation path:
+                // the registry fails closed for them.
+                if let Some(def) = def
+                    && let Err(message) =
+                        crate::tools::validate_tool_arguments(def, &call.arguments)
+                {
+                    if let Some(on_event) = on_event {
+                        on_event(ToolLoopEvent::ToolFailed {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            error: command_output(&message),
+                        });
+                    }
+                    outcomes.push((call.name.clone(), Some(message.clone())));
+                    results.push(ToolResult::error(call, bound_output(&message)));
+                    continue;
+                }
+
+                let gated =
+                    def.is_some_and(|tool| tool.is_deferred()) || is_ordered_tool(&call.name);
+
+                // Admission gate: behind an earlier owner-ask in this
+                // step, gated non-read calls do not run.
+                if gated && gate.admit(read_only).is_err() {
+                    let message = crate::guard::ADMISSION_BLOCKED_MESSAGE;
+                    if let Some(on_event) = on_event {
+                        on_event(ToolLoopEvent::ToolFailed {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            error: message.to_string(),
+                        });
+                    }
+                    outcomes.push((call.name.clone(), Some(message.to_string())));
+                    results.push(ToolResult::error(call, message));
+                    continue;
+                }
+
+                // Delegate cap spent: reject without dispatching.
+                if delegate_cap.as_ref().is_some_and(|cap| !cap.steps_left()) {
+                    let message = crate::guard::DELEGATE_SPENT_MESSAGE;
+                    if let Some(on_event) = on_event {
+                        on_event(ToolLoopEvent::ToolFailed {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            error: message.to_string(),
+                        });
+                    }
+                    outcomes.push((call.name.clone(), Some(message.to_string())));
+                    results.push(ToolResult::error(call, message));
+                    continue;
+                }
+
+                let dispatch_ctx = ToolDispatchContext {
+                    turn_id: ctx.turn_id,
+                    thread_id: ctx.thread_id,
+                    session_id: ctx.session_id,
+                    fence_token: ctx.fence_token,
+                    cancel: cancel.clone(),
+                    is_delegate_child: delegate_child,
+                };
+                let dispatched = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return SettlePlan::cancelled(ran_non_read_tool),
+                    result = tools.dispatch(call, &dispatch_ctx) => result,
+                };
+                if cancel.is_cancelled() {
+                    return SettlePlan::cancelled(ran_non_read_tool);
+                }
+
+                match dispatched {
+                    ToolDispatch::Completed(text) => {
+                        if !read_only {
+                            ran_non_read_tool = true;
+                        }
+                        let note: Option<String> = if is_time_annotated_tool(&call.name) {
+                            time_annotator.map(|format| format(&text))
+                        } else {
+                            None
+                        };
+                        let content = format_tool_result(&call.name, &text, note.as_deref());
+                        if let Some(on_event) = on_event {
+                            on_event(ToolLoopEvent::ToolCompleted {
+                                call_id: call.id.clone(),
+                                name: call.name.clone(),
+                            });
+                        }
+                        outcomes.push((call.name.clone(), None));
+                        results.push(ToolResult::success(call, content));
+                    }
+                    ToolDispatch::Failed(error) => {
+                        if let Some(on_event) = on_event {
+                            on_event(ToolLoopEvent::ToolFailed {
+                                call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                error: command_output(&error),
+                            });
+                        }
+                        outcomes.push((call.name.clone(), Some(error.clone())));
+                        results.push(ToolResult::error(call, bound_output(&error)));
+                    }
+                    ToolDispatch::AppConfirmation => {
+                        gate.mark_asked();
+                        if let Some(on_event) = on_event {
+                            on_event(ToolLoopEvent::Waiting {
+                                reason: WaitingReason::Approval,
+                                call_id: Some(call.id.clone()),
+                            });
+                        }
+                        pending_waiting = Some(WaitingOutcome {
+                            reason: WaitingReason::Approval,
+                            message: None,
+                            browser_handoff: false,
+                            pending_call: Some(call.clone()),
+                            blocked_calls: calls[index + 1..].to_vec(),
+                        });
+                        outcomes.push((call.name.clone(), None));
+                        results.push(ToolResult::success(call, crate::tools::CONFIRMATION_NOTICE));
+                        break;
+                    }
+                    ToolDispatch::Waiting {
+                        reason,
+                        message,
+                        browser_handoff,
+                    } => {
+                        gate.mark_asked();
+                        if let Some(on_event) = on_event {
+                            on_event(ToolLoopEvent::Waiting {
+                                reason,
+                                call_id: Some(call.id.clone()),
+                            });
+                        }
+                        pending_waiting = Some(WaitingOutcome {
+                            reason,
+                            message,
+                            browser_handoff,
+                            pending_call: Some(call.clone()),
+                            blocked_calls: calls[index + 1..].to_vec(),
+                        });
+                        break;
                     }
                 }
-                AgentOutcomeStatus::Failed => {
-                    let failure = outcome
-                        .failure
-                        .unwrap_or_else(|| ModelFailure::simple(ModelFailureKind::Unknown));
-                    classify_failure(failure, outcome.usage, ctx)
-                }
-            },
+            }
+
+            exchange.push(ToolExchange::Results(results));
+
+            if let Some(waiting) = pending_waiting {
+                return SettlePlan::waiting(waiting, total_usage, ran_non_read_tool);
+            }
+
+            // shouldStop: failure cutoff first, then the delegate cap
+            // (one evaluation per completed tool step).
+            let progress_stopped = progress.stopped(&outcomes);
+            if progress_stopped {
+                let (_, error) = progress.failed_tool().unwrap_or(("", ""));
+                let kind = if is_invalid_tool_call_error(error) {
+                    ModelFailureKind::InvalidToolCalls
+                } else {
+                    ModelFailureKind::Unknown
+                };
+                return SettlePlan::failed(
+                    ModelFailure::simple(kind),
+                    total_usage,
+                    ran_non_read_tool,
+                );
+            }
+            if let Some(cap) = delegate_cap.as_mut()
+                && cap.should_stop(false)
+            {
+                return SettlePlan::failed(
+                    ModelFailure::simple(ModelFailureKind::Unknown),
+                    total_usage,
+                    ran_non_read_tool,
+                );
+            }
+
+            // nextMessages (upstream order: shouldStop already
+            // passed above, so only now drain). Cancellation and
+            // lease loss are re-checked at the loop top before the
+            // steered texts reach a model step.
+            pending_steered = steer_queue.drain();
         }
     }
 }
@@ -317,10 +803,14 @@ pub async fn execute_turn(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
-    use nod_ports::{AgentError, AgentOutcome};
+    use nod_ports::{
+        AgentError, AgentOutcome, ToolCall, ToolDef, ToolExchange, ToolLoopEvent, WaitingOutcome,
+        WaitingReason,
+    };
 
     use super::*;
 
@@ -569,6 +1059,700 @@ mod tests {
             Some(("final", "failed"))
         );
         assert_eq!(terminal_turn_event(SettleStatus::Retry), None);
+        assert_eq!(
+            terminal_turn_event(SettleStatus::Waiting),
+            Some(("final", "waiting"))
+        );
+    }
+
+    fn tool_call(id: &str, name: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    fn tool_call_args(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments,
+        }
+    }
+
+    fn test_def(name: &str, read_only: bool) -> ToolDef {
+        let mut def = ToolDef::new(name, "test tool");
+        def.read_only = read_only;
+        def
+    }
+
+    fn schema_def(name: &str, read_only: bool) -> ToolDef {
+        let mut def = test_def(name, read_only);
+        def.parameters = serde_json::json!({
+            "type": "object",
+            "properties": {"action": {"type": "string"}},
+            "required": ["action"]
+        });
+        def
+    }
+
+    struct ScriptedAgent {
+        queue: Mutex<VecDeque<AgentOutcome>>,
+        fallback: AgentOutcome,
+        seen: Arc<Mutex<Vec<Vec<ToolExchange>>>>,
+        seen_steered: Arc<Mutex<Vec<Vec<String>>>>,
+        calls: Arc<AtomicUsize>,
+        /// Fake-producer pushes: (1-based call number, queue, text).
+        /// Applied inside `run_turn`, so the push lands mid-step
+        /// exactly like an owner message arriving during a step.
+        steer_pushes: Vec<(usize, SteerQueue, String)>,
+    }
+
+    impl ScriptedAgent {
+        fn new(outcomes: Vec<AgentOutcome>) -> Self {
+            Self {
+                queue: Mutex::new(outcomes.into()),
+                fallback: AgentOutcome::succeeded("fallback", None),
+                seen: Arc::new(Mutex::new(Vec::new())),
+                seen_steered: Arc::new(Mutex::new(Vec::new())),
+                calls: Arc::new(AtomicUsize::new(0)),
+                steer_pushes: Vec::new(),
+            }
+        }
+
+        fn repeating(outcome: AgentOutcome) -> Self {
+            Self {
+                queue: Mutex::new(VecDeque::new()),
+                fallback: outcome,
+                seen: Arc::new(Mutex::new(Vec::new())),
+                seen_steered: Arc::new(Mutex::new(Vec::new())),
+                calls: Arc::new(AtomicUsize::new(0)),
+                steer_pushes: Vec::new(),
+            }
+        }
+
+        fn pushing_steer_on(mut self, call_number: usize, queue: SteerQueue, text: &str) -> Self {
+            self.steer_pushes
+                .push((call_number, queue, text.to_string()));
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Agent for ScriptedAgent {
+        async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+            let call_number = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.seen
+                .lock()
+                .unwrap()
+                .push(request.tool_exchange.clone());
+            self.seen_steered.lock().unwrap().push(
+                request
+                    .steered_messages
+                    .iter()
+                    .map(|message| message.text.clone())
+                    .collect(),
+            );
+            for (number, queue, text) in &self.steer_pushes {
+                if *number == call_number {
+                    queue.push(text.clone());
+                }
+            }
+            let next = self.queue.lock().unwrap().pop_front();
+            Ok(next.unwrap_or_else(|| self.fallback.clone()))
+        }
+    }
+
+    struct FakeRegistry {
+        map: HashMap<String, ToolDispatch>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeRegistry {
+        fn new(map: HashMap<String, ToolDispatch>) -> Self {
+            Self {
+                map,
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ToolRegistry for FakeRegistry {
+        async fn dispatch(&self, call: &ToolCall, _ctx: &ToolDispatchContext) -> ToolDispatch {
+            self.calls.lock().unwrap().push(call.name.clone());
+            self.map
+                .get(&call.name)
+                .cloned()
+                .unwrap_or_else(|| ToolDispatch::unavailable(&call.name))
+        }
+    }
+
+    fn registry_with(name: &str, outcome: ToolDispatch) -> FakeRegistry {
+        FakeRegistry::new(HashMap::from([(name.to_string(), outcome)]))
+    }
+
+    #[tokio::test]
+    async fn tool_result_feeds_next_step_and_events_fire() {
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(
+                vec![tool_call("c1", "memory")],
+                Some(Usage {
+                    input_tokens: Some(5),
+                    output_tokens: None,
+                }),
+            ),
+            AgentOutcome::succeeded(
+                "final answer",
+                Some(Usage {
+                    input_tokens: Some(7),
+                    output_tokens: Some(2),
+                }),
+            ),
+        ]);
+        let registry = registry_with("memory", ToolDispatch::completed("found fact"));
+        let events: Arc<Mutex<Vec<ToolLoopEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = {
+            let events = events.clone();
+            move |event: ToolLoopEvent| events.lock().unwrap().push(event)
+        };
+        let plan = TurnExecutor::default()
+            .execute_with_tools(
+                &agent,
+                &registry,
+                &ctx(),
+                CancellationToken::new(),
+                None,
+                &[test_def("memory", true)],
+                false,
+                Some(&sink),
+                None,
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert_eq!(plan.assistant_text.as_deref(), Some("final answer"));
+        assert_eq!(
+            plan.usage,
+            Some(Usage {
+                input_tokens: Some(12),
+                output_tokens: Some(2)
+            })
+        );
+        assert!(!plan.ran_non_read_tool);
+        let seen = agent.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].is_empty());
+        assert!(matches!(
+            &seen[1][0],
+            ToolExchange::AssistantCalls(calls) if calls[0].id == "c1"
+        ));
+        assert!(matches!(
+            &seen[1][1],
+            ToolExchange::Results(results)
+                if results[0].content == "found fact" && !results[0].is_error
+        ));
+        let recorded = events.lock().unwrap();
+        assert_eq!(
+            *recorded,
+            vec![
+                ToolLoopEvent::ToolStarted {
+                    call_id: "c1".to_string(),
+                    name: "memory".to_string()
+                },
+                ToolLoopEvent::ToolCompleted {
+                    call_id: "c1".to_string(),
+                    name: "memory".to_string()
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn app_confirmation_pauses_waiting_and_blocks_rest_of_step() {
+        let agent = ScriptedAgent::new(vec![AgentOutcome::tool_calls(
+            vec![tool_call("c1", "apps"), tool_call("c2", "apps")],
+            None,
+        )]);
+        let registry = registry_with("apps", ToolDispatch::AppConfirmation);
+        let plan = execute_with(&agent, &registry, &[test_def("apps", false)], false).await;
+        assert_eq!(plan.status, SettleStatus::Waiting);
+        assert!(!plan.retryable);
+        let waiting = plan.waiting.expect("waiting settle carries held state");
+        assert_eq!(waiting.reason, WaitingReason::Approval);
+        assert_eq!(waiting.reason.as_str(), "approval");
+        assert_eq!(
+            waiting.pending_call.as_ref().map(|call| call.id.as_str()),
+            Some("c1")
+        );
+        assert_eq!(waiting.blocked_calls.len(), 1);
+        assert_eq!(waiting.blocked_calls[0].id, "c2");
+        // The second call never dispatched.
+        assert_eq!(*registry.calls.lock().unwrap(), vec!["apps".to_string()]);
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn ask_user_waiting_dispatch_pauses_as_question() {
+        let agent = ScriptedAgent::new(vec![AgentOutcome::tool_calls(
+            vec![tool_call("c1", "ask_user")],
+            None,
+        )]);
+        let registry = registry_with(
+            "ask_user",
+            ToolDispatch::Waiting {
+                reason: WaitingReason::Question,
+                message: Some("Which city?".to_string()),
+                browser_handoff: false,
+            },
+        );
+        let plan = execute_with(&agent, &registry, &[test_def("ask_user", false)], false).await;
+        assert_eq!(plan.status, SettleStatus::Waiting);
+        let waiting = plan.waiting.expect("waiting settle");
+        assert_eq!(waiting.reason, WaitingReason::Question);
+        assert_eq!(waiting.message.as_deref(), Some("Which city?"));
+        assert!(!waiting.browser_handoff);
+    }
+
+    #[tokio::test]
+    async fn tool_failure_feeds_error_result_and_loop_continues() {
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(vec![tool_call("c1", "memory")], None),
+            AgentOutcome::succeeded("recovered", None),
+        ]);
+        let registry = registry_with("memory", ToolDispatch::failed("boom"));
+        let events: Arc<Mutex<Vec<ToolLoopEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = {
+            let events = events.clone();
+            move |event: ToolLoopEvent| events.lock().unwrap().push(event)
+        };
+        let plan = TurnExecutor::default()
+            .execute_with_tools(
+                &agent,
+                &registry,
+                &ctx(),
+                CancellationToken::new(),
+                None,
+                &[test_def("memory", true)],
+                false,
+                Some(&sink),
+                None,
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert_eq!(plan.assistant_text.as_deref(), Some("recovered"));
+        let seen = agent.seen.lock().unwrap();
+        assert!(matches!(
+            &seen[1][1],
+            ToolExchange::Results(results)
+                if results[0].is_error && results[0].content == "boom"
+        ));
+        assert!(matches!(
+            events.lock().unwrap().last(),
+            Some(ToolLoopEvent::ToolFailed { error, .. }) if error == "boom"
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalid_arguments_never_reach_the_registry() {
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(
+                vec![tool_call_args("c1", "apps", serde_json::json!({}))],
+                None,
+            ),
+            AgentOutcome::succeeded("recovered", None),
+        ]);
+        let registry = registry_with("apps", ToolDispatch::completed("done"));
+        let events: Arc<Mutex<Vec<ToolLoopEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = {
+            let events = events.clone();
+            move |event: ToolLoopEvent| events.lock().unwrap().push(event)
+        };
+        let plan = TurnExecutor::default()
+            .execute_with_tools(
+                &agent,
+                &registry,
+                &ctx(),
+                CancellationToken::new(),
+                None,
+                &[schema_def("apps", false)],
+                false,
+                Some(&sink),
+                None,
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        // No handler call, and no execution counted for the turn.
+        assert!(registry.calls.lock().unwrap().is_empty());
+        assert!(!plan.ran_non_read_tool);
+        let seen = agent.seen.lock().unwrap();
+        assert!(matches!(
+            &seen[1][1],
+            ToolExchange::Results(results)
+                if results[0].is_error
+                    && results[0].content.starts_with("Validation failed for tool apps")
+        ));
+        assert!(matches!(
+            events.lock().unwrap().last(),
+            Some(ToolLoopEvent::ToolFailed { error, .. })
+                if error.starts_with("Validation failed for tool apps")
+        ));
+    }
+
+    #[tokio::test]
+    async fn validation_failure_does_not_block_transient_retry() {
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(
+                vec![tool_call_args(
+                    "c1",
+                    "apps",
+                    serde_json::json!({"action": 3}),
+                )],
+                None,
+            ),
+            AgentOutcome::failed(ModelFailure::simple(ModelFailureKind::RateLimited)),
+        ]);
+        let registry = registry_with("apps", ToolDispatch::completed("done"));
+        let plan = execute_with(&agent, &registry, &[schema_def("apps", false)], false).await;
+        // The invalid call never executed, so the turn is still
+        // provably side-effect-free and the retry stays eligible.
+        assert_eq!(plan.status, SettleStatus::Retry);
+        assert!(plan.retryable);
+        assert!(!plan.ran_non_read_tool);
+        assert!(registry.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unavailable_registry_result_is_model_visible_and_safe() {
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(vec![tool_call("c1", "bash")], None),
+            AgentOutcome::succeeded("continued", None),
+        ]);
+        let plan = TurnExecutor::default()
+            .execute_with_tools(
+                &agent,
+                &UnavailableToolRegistry,
+                &ctx(),
+                CancellationToken::new(),
+                None,
+                &[test_def("bash", false)],
+                false,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        let seen = agent.seen.lock().unwrap();
+        assert!(matches!(
+            &seen[1][1],
+            ToolExchange::Results(results)
+                if results[0].is_error && results[0].content.contains("unavailable")
+        ));
+    }
+
+    async fn execute_with(
+        agent: &dyn Agent,
+        registry: &dyn ToolRegistry,
+        defs: &[ToolDef],
+        delegate_child: bool,
+    ) -> SettlePlan {
+        TurnExecutor::default()
+            .execute_with_tools(
+                agent,
+                registry,
+                &ctx(),
+                CancellationToken::new(),
+                None,
+                defs,
+                delegate_child,
+                None,
+                None,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn round_limit_stops_the_loop_after_bounded_dispatches() {
+        let agent = ScriptedAgent::repeating(AgentOutcome::tool_calls(
+            vec![tool_call("c1", "memory")],
+            None,
+        ));
+        let registry = registry_with("memory", ToolDispatch::completed("fact"));
+        let plan = TurnExecutor::default()
+            .with_max_rounds(2)
+            .execute_with_tools(
+                &agent,
+                &registry,
+                &ctx(),
+                CancellationToken::new(),
+                None,
+                &[test_def("memory", true)],
+                false,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Failed);
+        assert!(!plan.retryable);
+        assert_eq!(registry.calls.lock().unwrap().len(), 2);
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn five_counted_failures_stop_with_invalid_tool_calls() {
+        let agent = ScriptedAgent::repeating(AgentOutcome::tool_calls(
+            vec![tool_call("c1", "memory")],
+            None,
+        ));
+        let registry = registry_with(
+            "memory",
+            ToolDispatch::failed("Invalid memory arguments at /args: bad"),
+        );
+        let plan = execute_with(&agent, &registry, &[test_def("memory", true)], false).await;
+        assert_eq!(plan.status, SettleStatus::Failed);
+        assert_eq!(
+            plan.failure,
+            Some(ModelFailure::simple(ModelFailureKind::InvalidToolCalls))
+        );
+        assert_eq!(registry.calls.lock().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn delegate_cap_counts_stop_checks_not_tool_calls() {
+        let agent = ScriptedAgent::repeating(AgentOutcome::tool_calls(
+            vec![tool_call("c1", "memory")],
+            None,
+        ));
+        let registry = registry_with("memory", ToolDispatch::completed("fact"));
+        let plan = execute_with(&agent, &registry, &[test_def("memory", true)], true).await;
+        assert_eq!(plan.status, SettleStatus::Failed);
+        // Six evaluations permit six dispatches; the seventh step's
+        // call is rejected spent without dispatching, then stops.
+        assert_eq!(registry.calls.lock().unwrap().len(), 6);
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 7);
+        // The seventh step's call was rejected spent without
+        // dispatching; the last exchange the model saw is step six.
+        let seen = agent.seen.lock().unwrap();
+        assert!(matches!(
+            seen.last().unwrap().last(),
+            Some(ToolExchange::Results(results)) if results[0].content == "fact"
+        ));
+    }
+
+    #[tokio::test]
+    async fn transient_retry_survives_read_tool_but_not_non_read_tool() {
+        let transient =
+            || AgentOutcome::failed(ModelFailure::simple(ModelFailureKind::RateLimited));
+        let read_agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(vec![tool_call("c1", "memory")], None),
+            transient(),
+        ]);
+        let read_registry = registry_with("memory", ToolDispatch::completed("fact"));
+        let read_plan = execute_with(
+            &read_agent,
+            &read_registry,
+            &[test_def("memory", true)],
+            false,
+        )
+        .await;
+        assert_eq!(read_plan.status, SettleStatus::Retry);
+        assert!(!read_plan.ran_non_read_tool);
+
+        let write_agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(vec![tool_call("c1", "apps")], None),
+            transient(),
+        ]);
+        let write_registry = registry_with("apps", ToolDispatch::completed("done"));
+        let write_plan = execute_with(
+            &write_agent,
+            &write_registry,
+            &[test_def("apps", false)],
+            false,
+        )
+        .await;
+        assert_eq!(write_plan.status, SettleStatus::Failed);
+        assert!(write_plan.ran_non_read_tool);
+        assert!(!write_plan.retryable);
+    }
+
+    #[tokio::test]
+    async fn agent_level_waiting_outcome_pauses_with_held_call() {
+        let agent = ScriptedAgent::new(vec![AgentOutcome::waiting(
+            WaitingOutcome {
+                reason: WaitingReason::Credentials,
+                message: Some("card needed".to_string()),
+                browser_handoff: false,
+                pending_call: Some(tool_call("c9", "pay")),
+                blocked_calls: Vec::new(),
+            },
+            None,
+        )]);
+        let registry = registry_with("pay", ToolDispatch::completed("unused"));
+        let plan = execute_with(&agent, &registry, &[test_def("pay", false)], false).await;
+        assert_eq!(plan.status, SettleStatus::Waiting);
+        let waiting = plan.waiting.expect("waiting settle");
+        assert_eq!(waiting.reason, WaitingReason::Credentials);
+        assert_eq!(
+            waiting.pending_call.as_ref().map(|call| call.id.as_str()),
+            Some("c9")
+        );
+        assert!(registry.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn steered_message_pushed_mid_step_arrives_in_next_step() {
+        let queue = SteerQueue::new();
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(vec![tool_call("c1", "memory")], None),
+            AgentOutcome::succeeded("also checked", None),
+        ])
+        .pushing_steer_on(1, queue.clone(), "also check flights");
+        let registry = registry_with("memory", ToolDispatch::completed("fact"));
+        let plan = TurnExecutor::default()
+            .execute_with_tools_and_steering(
+                &agent,
+                &registry,
+                &ctx(),
+                CancellationToken::new(),
+                None,
+                &[test_def("memory", true)],
+                false,
+                None,
+                None,
+                queue.clone(),
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert_eq!(plan.assistant_text.as_deref(), Some("also checked"));
+        let seen = agent.seen_steered.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].is_empty());
+        assert_eq!(seen[1], vec!["also check flights".to_string()]);
+        assert!(queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_steer_queue_leaves_step_requests_unchanged() {
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(vec![tool_call("c1", "memory")], None),
+            AgentOutcome::succeeded("plain", None),
+        ]);
+        let registry = registry_with("memory", ToolDispatch::completed("fact"));
+        let plan = execute_with(&agent, &registry, &[test_def("memory", true)], false).await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        let seen = agent.seen_steered.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(Vec::is_empty));
+    }
+
+    #[tokio::test]
+    async fn steered_after_final_step_is_dropped_for_this_turn() {
+        let queue = SteerQueue::new();
+        let agent = ScriptedAgent::new(vec![AgentOutcome::succeeded("done", None)])
+            .pushing_steer_on(1, queue.clone(), "too late");
+        let registry = registry_with("memory", ToolDispatch::completed("fact"));
+        let plan = TurnExecutor::default()
+            .execute_with_tools_and_steering(
+                &agent,
+                &registry,
+                &ctx(),
+                CancellationToken::new(),
+                None,
+                &[test_def("memory", true)],
+                false,
+                None,
+                None,
+                queue.clone(),
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert_eq!(plan.assistant_text.as_deref(), Some("done"));
+        // The terminal text step ended the loop before any drain:
+        // one model call, and the steered text was never delivered.
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(queue.pending(), 1);
+    }
+
+    #[tokio::test]
+    async fn stop_check_runs_before_steer_drain() {
+        // Upstream order: shouldStop ends the turn without
+        // consulting nextMessages. The fifth counted failure stops
+        // the loop; a steer pushed during that fifth step must
+        // stay queued (dropped for this turn), never delivered.
+        let queue = SteerQueue::new();
+        let agent = ScriptedAgent::repeating(AgentOutcome::tool_calls(
+            vec![tool_call("c1", "memory")],
+            None,
+        ))
+        .pushing_steer_on(5, queue.clone(), "never reached");
+        let registry = registry_with(
+            "memory",
+            ToolDispatch::failed("Invalid memory arguments at /args: bad"),
+        );
+        let plan = TurnExecutor::default()
+            .execute_with_tools_and_steering(
+                &agent,
+                &registry,
+                &ctx(),
+                CancellationToken::new(),
+                None,
+                &[test_def("memory", true)],
+                false,
+                None,
+                None,
+                queue.clone(),
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Failed);
+        assert_eq!(
+            plan.failure,
+            Some(ModelFailure::simple(ModelFailureKind::InvalidToolCalls))
+        );
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 5);
+        let seen = agent.seen_steered.lock().unwrap();
+        assert!(seen.iter().all(Vec::is_empty));
+        assert_eq!(queue.pending(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_steering_still_cancels_before_delivery() {
+        struct CancellingRegistry {
+            token: CancellationToken,
+        }
+        #[async_trait::async_trait]
+        impl ToolRegistry for CancellingRegistry {
+            async fn dispatch(&self, _call: &ToolCall, _ctx: &ToolDispatchContext) -> ToolDispatch {
+                self.token.cancel();
+                ToolDispatch::completed("fact")
+            }
+        }
+
+        let queue = SteerQueue::new();
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(vec![tool_call("c1", "memory")], None),
+            AgentOutcome::succeeded("never", None),
+        ])
+        .pushing_steer_on(1, queue.clone(), "also check flights");
+        let cancel = CancellationToken::new();
+        let registry = CancellingRegistry {
+            token: cancel.clone(),
+        };
+        let plan = TurnExecutor::default()
+            .execute_with_tools_and_steering(
+                &agent,
+                &registry,
+                &ctx(),
+                cancel,
+                None,
+                &[test_def("memory", true)],
+                false,
+                None,
+                None,
+                queue.clone(),
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Cancelled);
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -582,5 +1766,7 @@ mod tests {
         assert_eq!(request.system_prompt, MINIMAL_SYSTEM_PROMPT);
         assert_eq!(request.history, context.history);
         assert_eq!(request.user_text, context.user_text);
+        assert!(request.steered_messages.is_empty());
+        assert!(request.steer_queue.is_empty());
     }
 }

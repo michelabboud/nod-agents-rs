@@ -5,17 +5,40 @@
 //! only redacts service-error text; it has no kind classification, so
 //! the mapping lives here with truth-table tests below.
 //!
-//! Slice 1 is text-only and non-streaming: history is flattened into
+//! Slice 1 was text-only and non-streaming: history flattened into
 //! the single completion prompt (`{role}: {text}` lines, then the
-//! latest user text). The multi-message wire shape arrives with
-//! streaming/tools in Slice 4.
+//! latest user text). Slice 4 adds the multi-message tool-call path
+//! (`complete_with_tools` in `llm.rs`): a step whose request carries
+//! tool definitions or accumulated `tool_exchange` entries maps to
+//! per-API message/tool wire shapes, and the response maps back to
+//! port `ToolCall`s. Text-only steps keep the Slice 1 path.
+//! Exposure mapping follows upstream Pi rules: tools the runtime
+//! marked deferred (`deferred_namespace` set, including every
+//! `mcp__*` expansion) stay off the wire until loaded; when any are
+//! deferred, the `nod_tool_search` definition joins the direct set
+//! so the model can load them. Streaming remains out (spike gate).
+//!
+//! Steering: the executor drains the turn's `SteerQueue` between
+//! steps (upstream `nextMessages` → `session.steer`, gated by the
+//! stop check) and the texts ride the next step's request as
+//! `steered_messages`. Both wire paths here forward them as user
+//! messages after the tool exchange: the multi-message path as
+//! `ChatMessage::user` entries, the flattened text path as
+//! trailing `user: ...` lines. No production producer pushes yet
+//! (the session layer lands in slice 5); the forwarding contract
+//! is pinned by the tests below.
 
 use async_trait::async_trait;
 use nod_ports::{
-    Agent, AgentError, AgentOutcome, ModelFailure, ModelFailureKind, TurnRequest, Usage,
+    Agent, AgentError, AgentOutcome, ModelFailure, ModelFailureKind, ToolCall, ToolDef,
+    ToolExchange, TurnRequest, Usage,
 };
+use serde_json::json;
 
-use crate::llm::{ChatClient, CompletionRequest, ProviderError};
+use crate::llm::{
+    ChatClient, ChatCompletionRequest, ChatMessage, CompletionRequest, FinishReason, ProviderError,
+    ToolCallReq, ToolChoice,
+};
 
 /// Production `Agent` bound to one connection's wire API, base URL,
 /// credential, and model id. Built per turn by `nod-server`
@@ -52,9 +75,10 @@ impl ChatClientAgent {
 /// Flatten a turn request into the single-prompt completion shape:
 /// chronological `{role}: {text}` history lines followed by the
 /// latest user message. With no history the prompt is the user text
-/// alone.
+/// alone. Steered messages drained before this step follow as
+/// trailing `user: ...` lines, in arrival order.
 pub fn build_completion_request(request: &TurnRequest, model: &str) -> CompletionRequest {
-    let prompt = if request.history.is_empty() {
+    let mut prompt = if request.history.is_empty() {
         request.user_text.clone()
     } else {
         let mut prompt = String::new();
@@ -68,12 +92,226 @@ pub fn build_completion_request(request: &TurnRequest, model: &str) -> Completio
         prompt.push_str(&request.user_text);
         prompt
     };
+    for steered in &request.steered_messages {
+        if !prompt.is_empty() {
+            prompt.push('\n');
+        }
+        prompt.push_str("user: ");
+        prompt.push_str(&steered.text);
+    }
     CompletionRequest {
         system: request.system_prompt.clone(),
         prompt,
         model: model.to_string(),
         schema: None,
         images: Vec::new(),
+    }
+}
+
+/// The `nod_tool_search` definition (upstream Pi tool-search
+/// extension, renamed): loads deferred tools by search query. The
+/// server-side executor answers it through the integrations
+/// `SEARCH_TOOLS` surface.
+pub fn tool_search_definition() -> ToolDef {
+    ToolDef {
+        name: "nod_tool_search".to_string(),
+        description: "Load deferred tools by a search query or exact tool name. \
+                      Returns the loaded tool definitions and any namespace guides."
+            .to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string" },
+                "limit": { "type": "number" },
+            },
+            "required": ["query"],
+        }),
+        eager: true,
+        parallel: false,
+        early: false,
+        read_only: true,
+        companions: Vec::new(),
+        deferred_namespace: None,
+        deferred_guide: None,
+    }
+}
+
+/// The `codemode` definition (upstream Pi extension): compose tool
+/// calls in a short script. Execution stays behind the server tool
+/// registry; this is only the model-facing definition.
+pub fn codemode_definition() -> ToolDef {
+    ToolDef {
+        name: "codemode".to_string(),
+        description: "Run a short script that composes the available tool calls. \
+                      Prefer direct tool calls for single actions."
+            .to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": { "code": { "type": "string" } },
+            "required": ["code"],
+        }),
+        eager: false,
+        parallel: false,
+        early: false,
+        read_only: false,
+        companions: Vec::new(),
+        deferred_namespace: None,
+        deferred_guide: None,
+    }
+}
+
+/// Partition port tool definitions into wire-direct and deferred
+/// sets. The runtime `bind` mapper already encoded the upstream
+/// exposure decision in `deferred_namespace`; a deferred tool the
+/// executor has since loaded arrives with that field cleared and
+/// goes direct. When deferred tools exist, `nod_tool_search` joins
+/// the direct set (upstream registers it exactly then).
+pub fn partition_tools(tools: &[ToolDef]) -> (Vec<ToolDef>, Vec<ToolDef>) {
+    let mut direct: Vec<ToolDef> = Vec::new();
+    let mut deferred: Vec<ToolDef> = Vec::new();
+    for tool in tools {
+        if tool.is_deferred() {
+            deferred.push(tool.clone());
+        } else {
+            direct.push(tool.clone());
+        }
+    }
+    if !deferred.is_empty() && !direct.iter().any(|tool| tool.name == "nod_tool_search") {
+        direct.push(tool_search_definition());
+    }
+    (direct, deferred)
+}
+
+fn port_tools_to_wire(direct: &[ToolDef]) -> Vec<crate::llm::ToolDef> {
+    direct
+        .iter()
+        .map(|tool| {
+            crate::llm::ToolDef::new(
+                tool.name.clone(),
+                tool.description.clone(),
+                tool.parameters.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Build the multi-message tool-call request for one step: history
+/// as user/assistant messages, the latest user text (when non-empty;
+/// later loop steps pass it empty), then each accumulated tool
+/// exchange as assistant tool calls followed by tool results, and
+/// finally this step's steered messages as user messages (they
+/// arrived after the tool results, upstream `session.steer`).
+pub fn build_chat_completion_request(request: &TurnRequest, model: &str) -> ChatCompletionRequest {
+    let mut messages: Vec<ChatMessage> = Vec::new();
+    for message in &request.history {
+        if message.role == "assistant" {
+            messages.push(ChatMessage::assistant(message.text.clone(), Vec::new()));
+        } else {
+            messages.push(ChatMessage::user(message.text.clone()));
+        }
+    }
+    if !request.user_text.is_empty() {
+        messages.push(ChatMessage::user(request.user_text.clone()));
+    }
+    for exchange in &request.tool_exchange {
+        match exchange {
+            ToolExchange::AssistantCalls(calls) => {
+                messages.push(ChatMessage::assistant(
+                    "",
+                    calls
+                        .iter()
+                        .map(|call| ToolCallReq {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                        })
+                        .collect(),
+                ));
+            }
+            ToolExchange::Results(results) => {
+                for result in results {
+                    messages.push(ChatMessage::tool_result(
+                        result.tool_call_id.clone(),
+                        result.name.clone(),
+                        result.content.clone(),
+                        result.is_error,
+                    ));
+                }
+            }
+        }
+    }
+    for steered in &request.steered_messages {
+        messages.push(ChatMessage::user(steered.text.clone()));
+    }
+    let (direct, _deferred) = partition_tools(&request.tools);
+    ChatCompletionRequest {
+        system: request.system_prompt.clone(),
+        messages,
+        model: model.to_string(),
+        tools: port_tools_to_wire(&direct),
+        tool_choice: ToolChoice::Auto,
+    }
+}
+
+/// Whether this step must use the tool-call wire path (as opposed
+/// to the Slice 1 flattened single-prompt path).
+pub fn step_needs_tools(request: &TurnRequest) -> bool {
+    !request.tools.is_empty() || !request.tool_exchange.is_empty()
+}
+
+fn usage_of(usage: &crate::llm::CompletionUsage) -> Usage {
+    Usage {
+        input_tokens: Some(usage.input_tokens),
+        output_tokens: Some(usage.output_tokens),
+    }
+}
+
+/// Map a tool-call response onto the port outcome. Tool calls make
+/// the step end in dispatch, not final text; any text alongside
+/// them is preserved for the executor.
+fn outcome_from_chat_response(response: crate::llm::ChatCompletionResponse) -> AgentOutcome {
+    let tool_calls: Vec<ToolCall> = response
+        .tool_calls
+        .iter()
+        .map(|call| ToolCall {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        })
+        .collect();
+    let has_calls = !tool_calls.is_empty() || response.finish_reason == FinishReason::ToolCalls;
+    AgentOutcome {
+        status: nod_ports::AgentOutcomeStatus::Succeeded,
+        assistant_text: if response.text.is_empty() {
+            None
+        } else {
+            Some(response.text)
+        },
+        failure: None,
+        usage: Some(usage_of(&response.usage)),
+        tool_calls: if has_calls { tool_calls } else { Vec::new() },
+        waiting: None,
+    }
+}
+
+/// Provider error on the tool-call path: malformed tool-call
+/// arguments classify `invalid_tool_calls`; a provider rejecting
+/// the tools payload itself (400 mentioning tools) classifies
+/// `tools_unsupported`. Everything else keeps the HTTP/network
+/// classification.
+fn agent_error_for_tools(error: ProviderError) -> AgentError {
+    match error {
+        ProviderError::Decode { .. } => {
+            AgentError::Provider(ModelFailure::simple(ModelFailureKind::InvalidToolCalls))
+        }
+        ProviderError::Http {
+            status: 400,
+            detail,
+        } if detail.to_lowercase().contains("tool") => AgentError::Provider(ModelFailure::new(
+            ModelFailureKind::ToolsUnsupported,
+            Some(400),
+        )),
+        other => agent_error_for(other),
     }
 }
 
@@ -149,6 +387,20 @@ impl Agent for ChatClientAgent {
         if request.cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
+        if step_needs_tools(&request) {
+            let completion = build_chat_completion_request(&request, &self.model);
+            let result = tokio::select! {
+                biased;
+                _ = request.cancel.cancelled() => {
+                    return Err(AgentError::Cancelled);
+                }
+                result = self.client.complete_with_tools(&completion) => result,
+            };
+            return match result {
+                Ok(response) => Ok(outcome_from_chat_response(response)),
+                Err(error) => Err(agent_error_for_tools(error)),
+            };
+        }
         let completion = build_completion_request(&request, &self.model);
         let result = tokio::select! {
             biased;
@@ -172,6 +424,8 @@ impl Agent for ChatClientAgent {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use nod_ports::HistoryMessage;
 
     use super::*;
@@ -186,7 +440,215 @@ mod tests {
             history,
             user_text: user_text.to_string(),
             cancel: tokio_util::sync::CancellationToken::new(),
+            tools: Vec::new(),
+            tool_exchange: Vec::new(),
+            steered_messages: Vec::new(),
+            steer_queue: nod_ports::agent::SteerQueue::new(),
         }
+    }
+
+    fn tool_def(name: &str, deferred: bool) -> ToolDef {
+        ToolDef {
+            deferred_namespace: deferred.then(|| "nod".to_string()),
+            ..ToolDef::new(name, "desc")
+        }
+    }
+
+    #[test]
+    fn partition_defers_marked_tools_and_adds_tool_search_once() {
+        let tools = vec![tool_def("apps", false), tool_def("mcp__mail__send", true)];
+        let (direct, deferred) = partition_tools(&tools);
+        assert_eq!(deferred.len(), 1);
+        assert!(direct.iter().any(|tool| tool.name == "apps"));
+        assert!(direct.iter().any(|tool| tool.name == "nod_tool_search"));
+        assert!(!direct.iter().any(|tool| tool.name == "mcp__mail__send"));
+        let (direct2, deferred2) = partition_tools(&[tool_def("apps", false)]);
+        assert_eq!(direct2.len(), 1);
+        assert!(deferred2.is_empty());
+        assert_eq!(tool_search_definition().name, "nod_tool_search");
+        assert_eq!(codemode_definition().name, "codemode");
+    }
+
+    #[test]
+    fn chat_request_maps_history_user_and_tool_exchange_in_order() {
+        let mut req = request(vec![HistoryMessage::user("earlier")], "now?");
+        req.tools = vec![tool_def("apps", false)];
+        req.tool_exchange = vec![
+            ToolExchange::AssistantCalls(vec![ToolCall {
+                id: "c1".to_string(),
+                name: "apps".to_string(),
+                arguments: json!({ "action": "SEARCH_TOOLS" }),
+            }]),
+            ToolExchange::Results(vec![nod_ports::ToolResult {
+                tool_call_id: "c1".to_string(),
+                name: "apps".to_string(),
+                content: "found".to_string(),
+                is_error: false,
+            }]),
+        ];
+        let built = build_chat_completion_request(&req, "m1");
+        assert_eq!(built.tools.len(), 1);
+        assert_eq!(built.tools[0].name, "apps");
+        assert_eq!(built.messages.len(), 4);
+        assert!(matches!(&built.messages[1], ChatMessage::User(text) if text == "now?"));
+        assert!(
+            matches!(&built.messages[2], ChatMessage::Assistant { tool_calls, .. } if tool_calls.len() == 1)
+        );
+        assert!(matches!(
+            &built.messages[3],
+            ChatMessage::Tool {
+                is_error: false,
+                ..
+            }
+        ));
+        assert!(step_needs_tools(&req));
+        assert!(!step_needs_tools(&request(vec![], "hi")));
+    }
+
+    #[test]
+    fn chat_request_forwards_steered_messages_after_tool_exchange() {
+        let mut req = request(vec![HistoryMessage::user("earlier")], "now?");
+        req.tools = vec![tool_def("apps", false)];
+        req.tool_exchange = vec![
+            ToolExchange::AssistantCalls(vec![ToolCall {
+                id: "c1".to_string(),
+                name: "apps".to_string(),
+                arguments: json!({ "action": "SEARCH_TOOLS" }),
+            }]),
+            ToolExchange::Results(vec![nod_ports::ToolResult {
+                tool_call_id: "c1".to_string(),
+                name: "apps".to_string(),
+                content: "found".to_string(),
+                is_error: false,
+            }]),
+        ];
+        req.steered_messages = vec![
+            nod_ports::agent::SteeredMessage::new("also check flights"),
+            nod_ports::agent::SteeredMessage::new("and hotels"),
+        ];
+        let built = build_chat_completion_request(&req, "m1");
+        // history, user text, calls, results, then the two steered
+        // user messages in arrival order.
+        assert_eq!(built.messages.len(), 6);
+        assert!(matches!(
+            &built.messages[4],
+            ChatMessage::User(text) if text == "also check flights"
+        ));
+        assert!(matches!(
+            &built.messages[5],
+            ChatMessage::User(text) if text == "and hotels"
+        ));
+    }
+
+    #[test]
+    fn flattened_request_forwards_steered_messages_as_user_lines() {
+        let mut req = request(vec![HistoryMessage::assistant("earlier reply")], "now?");
+        req.steered_messages = vec![nod_ports::agent::SteeredMessage::new("also check flights")];
+        let built = build_completion_request(&req, "m1");
+        assert_eq!(
+            built.prompt,
+            "assistant: earlier reply\nuser: now?\nuser: also check flights"
+        );
+        // No steered messages: the Slice 1 prompt is unchanged.
+        let plain = build_completion_request(&request(vec![], "hi"), "m1");
+        assert_eq!(plain.prompt, "hi");
+    }
+
+    /// One-shot fake LLM server on a real TCP listener: captures the
+    /// request body and answers one canned HTTP response.
+    async fn serve_once(
+        status_line: &str,
+        payload: String,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<String>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_writer = Arc::clone(&captured);
+        let status_line = status_line.to_string();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let read = socket.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&buffer).to_string();
+                if let Some(split) = text.find("\r\n\r\n") {
+                    let headers = &text[..split];
+                    let content_length: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    if buffer.len() >= split + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            *captured_writer.lock().unwrap() = String::from_utf8_lossy(&buffer).to_string();
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+        });
+        (base, captured, handle)
+    }
+
+    #[tokio::test]
+    async fn tool_step_over_fake_server_returns_port_tool_calls() {
+        let payload = json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": { "content": null, "tool_calls": [{
+                    "id": "call_9", "type": "function",
+                    "function": { "name": "apps", "arguments": "{\"action\":\"SEARCH_TOOLS\",\"args\":{\"query\":\"mail\"}}" },
+                }] },
+            }],
+            "usage": { "prompt_tokens": 11, "completion_tokens": 7 },
+        })
+        .to_string();
+        let (base, captured, handle) = serve_once("200 OK", payload).await;
+        let agent = ChatClientAgent::new("openai-completions", &base, "k", None, "m1".into());
+        let mut req = request(vec![], "find mail tools");
+        req.tools = vec![tool_def("apps", false)];
+        let outcome = agent.run_turn(req).await.unwrap();
+        handle.await.unwrap();
+        assert_eq!(outcome.tool_calls.len(), 1);
+        assert_eq!(outcome.tool_calls[0].name, "apps");
+        assert_eq!(outcome.tool_calls[0].arguments["args"]["query"], "mail");
+        assert_eq!(outcome.usage.unwrap().input_tokens, Some(11));
+        let sent = captured.lock().unwrap().clone();
+        assert!(
+            sent.contains("\"tools\""),
+            "request must carry tools: {sent}"
+        );
+        assert!(sent.contains("apps"), "request must name the tool: {sent}");
+    }
+
+    #[tokio::test]
+    async fn tool_step_provider_rejecting_tools_maps_to_tools_unsupported() {
+        let payload =
+            json!({ "error": { "message": "tools are not supported by this model" } }).to_string();
+        let (base, _captured, handle) = serve_once("400 Bad Request", payload).await;
+        let agent = ChatClientAgent::new("openai-completions", &base, "k", None, "m1".into());
+        let mut req = request(vec![], "hi");
+        req.tools = vec![tool_def("apps", false)];
+        let error = agent.run_turn(req).await.unwrap_err();
+        handle.await.unwrap();
+        assert_eq!(error.failure().kind, ModelFailureKind::ToolsUnsupported);
     }
 
     #[test]

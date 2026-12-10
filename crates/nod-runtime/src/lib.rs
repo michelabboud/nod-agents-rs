@@ -9,14 +9,31 @@
 //! the write.
 
 pub mod executor;
+pub mod guard;
 pub mod registry;
+pub mod tools;
 
 pub use executor::{
-    HISTORY_LIMIT, MINIMAL_SYSTEM_PROMPT, SettlePlan, SettleStatus, TURN_EVENT_STARTED,
-    TURN_MAX_WALL_CLOCK, TurnContext, TurnExecutor, build_turn_request, execute_turn,
-    recent_history, select_history, terminal_turn_event,
+    DEFAULT_MAX_TOOL_ROUNDS, HISTORY_LIMIT, MINIMAL_SYSTEM_PROMPT, SettlePlan, SettleStatus,
+    TURN_EVENT_STARTED, TURN_MAX_WALL_CLOCK, TurnContext, TurnExecutor, build_step_request,
+    build_turn_request, execute_turn, recent_history, select_history, terminal_turn_event,
+};
+pub use guard::{
+    ADMISSION_BLOCKED_MESSAGE, AdmissionGate, COMMAND_OUTPUT_CHARS, DELEGATE_MAX_STEPS,
+    DELEGATE_SPENT_MESSAGE, DELIMITED_TOOLS, DelegateStopCap, FAILURE_CUTOFF, ORDERED_TOOLS,
+    TIME_ANNOTATED_TOOLS, TOOL_OUTPUT_INLINE_CHARS, TOOL_OUTPUT_SPILL_PREVIEW_CHARS, ToolProgress,
+    bound_output, command_output, delimit_untrusted, format_tool_result, is_counted_failure,
+    is_delimited_tool, is_invalid_tool_call_error, is_ordered_tool, is_repeated_tool_failure,
+    is_time_annotated_tool, neutralise_untrusted,
 };
 pub use registry::{RegisteredTurn, TurnRegistry};
+pub use tools::{
+    CONFIRMATION_NOTICE, EARLY_TOOLS, McpServerDef, McpToolDef, PARALLEL_TOOLS, PARENT_ONLY_TOOLS,
+    PROACTIVITY_MEMORY_ACTIONS, PROACTIVITY_TOOLS, ToolBindOptions, ToolDispatch,
+    ToolDispatchContext, ToolRegistry, UnavailableToolRegistry, bind_tool_defs, builtin_tool_defs,
+    mcp_namespaces, mcp_tool_defs, mcp_tool_names, parse_mcp_tool_name, schema_validation_errors,
+    validate_tool_arguments, without_schema_patterns,
+};
 
 /// The fence token a running turn carries. A write is allowed only while
 /// the turn's current token still equals the token it started with;

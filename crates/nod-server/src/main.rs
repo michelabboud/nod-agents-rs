@@ -28,24 +28,32 @@ fn build_memory_curator(
 /// Built after the integrations service exists, mirroring
 /// `build_memory_curator`; the caller sweeps interrupted
 /// `executing` rows before publishing the `Arc`.
+fn build_trust(
+    state: &nod_server::AppState,
+    pool: sqlx::PgPool,
+    owner_id: String,
+) -> std::sync::Arc<nod_server::trust::Trust> {
+    let review: std::sync::Arc<dyn nod_ports::ReviewModel> =
+        std::sync::Arc::new(ModelsReviewModel {
+            models: state.models.clone().expect("models service"),
+        });
+    std::sync::Arc::new(nod_server::trust::Trust {
+        pool,
+        owner_id,
+        review: std::sync::Arc::new(nod_server::trust::TrustReview {
+            review,
+            decisions: None,
+        }),
+    })
+}
+
 fn build_approvals(
     state: &nod_server::AppState,
     pool: sqlx::PgPool,
     owner_id: String,
     integrations: std::sync::Arc<nod_server::integrations::Integrations>,
 ) -> nod_server::approvals::Approvals {
-    let review: std::sync::Arc<dyn nod_ports::ReviewModel> =
-        std::sync::Arc::new(ModelsReviewModel {
-            models: state.models.clone().expect("models service"),
-        });
-    let trust = std::sync::Arc::new(nod_server::trust::Trust {
-        pool: pool.clone(),
-        owner_id: owner_id.clone(),
-        review: std::sync::Arc::new(nod_server::trust::TrustReview {
-            review,
-            decisions: None,
-        }),
-    });
+    let trust = build_trust(state, pool.clone(), owner_id.clone());
     let mut service = nod_server::approvals::Approvals::new(pool, owner_id);
     service.executor = Some(std::sync::Arc::new(
         nod_server::approvals::RoutingExecutor {
@@ -162,6 +170,12 @@ async fn run() -> anyhow::Result<()> {
     // service + vault keys exist (`build_approvals` below);
     // nothing reads `state.approvals` before routes serve.
     state.data_root.clone_from(&config.data_root);
+    // Kept for the Slice 4 tool registry built beside the worker
+    // below: discovered catalog expansion needs the same transport
+    // the integrations executor drives.
+    let mut discovered_transport_for_tools: Option<
+        std::sync::Arc<dyn nod_ports::DiscoveredTransport>,
+    > = None;
     if let Some(pool) = &pool {
         let inner: std::sync::Arc<dyn nod_ports::CredentialKeyStore> =
             if has_env_key || config.desktop {
@@ -403,7 +417,8 @@ async fn run() -> anyhow::Result<()> {
         )
         .map_err(|error| anyhow::anyhow!("{error:?}"))
         .context("create integrations")?
-        .with_discovered(discovered_transport, discovered_oauth);
+        .with_discovered(discovered_transport.clone(), discovered_oauth);
+        discovered_transport_for_tools = Some(discovered_transport);
         let integrations_service = std::sync::Arc::new(integrations_value);
         integrations_service
             .ready()
@@ -424,7 +439,8 @@ async fn run() -> anyhow::Result<()> {
         if let Err(error) = approvals_service.sweep_executing().await {
             anyhow::bail!("sweep interrupted approvals: {error}");
         }
-        state.approvals = Some(std::sync::Arc::new(approvals_service));
+        let approvals_arc = std::sync::Arc::new(approvals_service);
+        state.approvals = Some(approvals_arc.clone());
         nod_server::analytics::sync_from_settings(
             &analytics_service,
             state.traces.as_deref(),
@@ -514,8 +530,36 @@ async fn run() -> anyhow::Result<()> {
         state.turn_registry = Some(registry.clone());
         turn_registry = Some(registry.clone());
         let agent_factory = nod_server::thread::production_agent_factory(state.models.clone());
+        // Phase 4 Slice 4 tool registry: apps/MCP dispatch through
+        // the approvals producer onto the integrations execute
+        // surface, discovered catalogs expanded over the shared
+        // `DiscoveredTransport`, web fetch over `public_web`. A
+        // catalog build failure logs and leaves tools unwired
+        // (fail-closed unavailable results) instead of blocking
+        // startup; the text loop keeps serving.
+        let built_tools = match nod_server::thread::build_tool_registry(
+            pool,
+            &config.owner_id,
+            state.approvals.clone(),
+            Some(build_trust(&state, pool.clone(), config.owner_id.clone())),
+            discovered_transport_for_tools.clone(),
+            state.memory.clone(),
+            state.learned_skills.clone(),
+        )
+        .await
+        {
+            Ok(built) => Some(built),
+            Err(error) => {
+                tracing::error!(
+                    event = "tool_registry_build_failed",
+                    error = %error,
+                    "tool registry build failed; model tools stay unavailable"
+                );
+                None
+            }
+        };
         let worker_shutdown = shutdown.clone();
-        tokio::spawn(nod_server::thread::run_worker_with_approvals(
+        tokio::spawn(nod_server::thread::run_worker_with_tools(
             pool.clone(),
             config.owner_id.clone(),
             state.events.clone(),
@@ -524,6 +568,7 @@ async fn run() -> anyhow::Result<()> {
             registry.clone(),
             agent_factory,
             state.approvals.clone(),
+            built_tools,
         ));
         let sweep_shutdown = shutdown.clone();
         tokio::spawn(nod_server::thread::run_sweep_loop(

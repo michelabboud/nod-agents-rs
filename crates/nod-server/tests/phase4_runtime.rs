@@ -5,11 +5,13 @@
 //! No live model calls: scripted fake `Agent`s only, injected
 //! through the same `execute_claimed` entry the worker calls.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use nod_ports::{
-    Agent, AgentError, AgentOutcome, HistoryMessage, ModelFailure, ModelFailureKind, TurnRequest,
+    Agent, AgentError, AgentOutcome, HistoryMessage, ModelFailure, ModelFailureKind, ToolCall,
+    ToolDef, ToolExchange, ToolResult, TurnRequest, WaitingOutcome, WaitingReason,
 };
 use nod_runtime::registry::TurnRegistry;
 use nod_server::events::EventBus;
@@ -2334,4 +2336,457 @@ async fn discovered_binding_mismatch_is_not_run_409() {
         .await
         .expect_err("vault unwired must fail closed");
     assert!(after.not_run, "pre-dispatch failure is notRun: {after:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 Slice 4: model-facing tool loop (plan §1 Slice 4 Tier 2).
+// Every turn runs through the production `execute_claimed_with_tools`
+// wiring: scripted tool-calling fake `Agent` steps plus the landed
+// `ServerToolRegistry` (apps/MCP dispatch over `Approvals::request`;
+// the fake `RecordingActionExecutor` above stands in for the Slice 3
+// integrations executor). Drift from the plan sketch: the landed
+// entry takes a concrete `BuiltToolRegistry`, not a `dyn ToolRegistry`
+// seam, so the "fake registry" is the production registry backed by
+// fake approvals/trust slots.
+
+/// One captured model step: accumulated tool exchanges in, exposed
+/// tool names.
+type ScriptedStep = (Vec<ToolExchange>, Vec<String>);
+
+struct ScriptedAgent {
+    outcomes: Arc<Mutex<VecDeque<AgentOutcome>>>,
+    steps: Arc<Mutex<Vec<ScriptedStep>>>,
+}
+
+#[async_trait::async_trait]
+impl Agent for ScriptedAgent {
+    async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+        self.steps.lock().expect("steps lock").push((
+            request.tool_exchange.clone(),
+            request.tools.iter().map(|tool| tool.name.clone()).collect(),
+        ));
+        Ok(self
+            .outcomes
+            .lock()
+            .expect("outcomes lock")
+            .pop_front()
+            .unwrap_or_else(|| {
+                AgentOutcome::failed(ModelFailure::simple(ModelFailureKind::Unknown))
+            }))
+    }
+}
+
+fn scripted_agent(outcomes: Vec<AgentOutcome>) -> (Arc<dyn Agent>, Arc<Mutex<Vec<ScriptedStep>>>) {
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let agent = ScriptedAgent {
+        outcomes: Arc::new(Mutex::new(outcomes.into())),
+        steps: steps.clone(),
+    };
+    (Arc::new(agent), steps)
+}
+
+fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
+    ToolCall {
+        id: id.to_string(),
+        name: name.to_string(),
+        arguments,
+    }
+}
+
+/// Production registry shape with only the slots each scenario wires.
+fn built_registry(
+    approvals: Option<Arc<nod_server::approvals::Approvals>>,
+) -> thread::BuiltToolRegistry {
+    let mut apps = ToolDef::new("apps", "Run a connected-app action");
+    apps.parallel = true;
+    let mut web_search = ToolDef::new("web_search", "Search the web");
+    web_search.read_only = true;
+    thread::BuiltToolRegistry {
+        registry: Arc::new(thread::ServerToolRegistry {
+            approvals,
+            trust: None,
+            mcp_targets: HashMap::new(),
+            memory: None,
+            learned_skills: None,
+        }),
+        defs: vec![apps, web_search],
+    }
+}
+
+async fn execute_tools_turn(
+    pool: &PgPool,
+    owner: &str,
+    claimed: &ClaimedTurn,
+    agent: Arc<dyn Agent>,
+    approvals: Option<Arc<nod_server::approvals::Approvals>>,
+    built: thread::BuiltToolRegistry,
+) -> (thread::ExecuteOutcome, Arc<TurnRegistry>) {
+    let (registry, events, wake, shutdown) = harness();
+    let outcome = thread::execute_claimed_with_tools(
+        pool,
+        owner,
+        claimed,
+        Some(agent),
+        registry.as_ref(),
+        &events,
+        &wake,
+        &shutdown,
+        approvals,
+        Some(built),
+    )
+    .await
+    .expect("execute claimed with tools");
+    (outcome, registry)
+}
+
+fn step_results(step: &ScriptedStep) -> Vec<ToolResult> {
+    step.0
+        .iter()
+        .flat_map(|exchange| match exchange {
+            ToolExchange::Results(results) => results.clone(),
+            ToolExchange::AssistantCalls(_) => Vec::new(),
+        })
+        .collect()
+}
+
+/// (status, waiting_reason, fence_token, lease cleared, unfinished).
+async fn slice4_turn_row(
+    pool: &PgPool,
+    turn_id: Uuid,
+) -> (String, Option<String>, i32, bool, bool) {
+    sqlx::query_as(
+        "SELECT status, waiting_reason, fence_token, \
+         lease_expires_at IS NULL, finished_at IS NULL FROM turns WHERE id = $1",
+    )
+    .bind(turn_id)
+    .fetch_one(pool)
+    .await
+    .expect("read turn row")
+}
+
+/// (type, summary, detail) rows for one turn, insertion order.
+async fn turn_events_of(pool: &PgPool, turn_id: Uuid) -> Vec<(String, String, Option<String>)> {
+    sqlx::query_as(
+        "SELECT type, summary, detail FROM turn_events WHERE turn_id = $1 \
+         ORDER BY created_at, id",
+    )
+    .bind(turn_id)
+    .fetch_all(pool)
+    .await
+    .expect("read turn events")
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn tool_loop_result_feeds_next_model_step() {
+    let (pool, owner) = setup("slice4-feeds-next").await;
+    let (_thread_id, claimed) = submit_and_claim(&pool, &owner, "find the send tool").await;
+    // `SEARCH_TOOLS` through `apps` is the always-allowed path: the
+    // approvals producer executes inline via the fake executor and
+    // the value becomes the next step's tool result.
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut service = nod_server::approvals::Approvals::new(pool.clone(), owner.clone());
+    service.executor = Some(Arc::new(RecordingActionExecutor {
+        calls: calls.clone(),
+        failure: None,
+    }));
+    let service = Arc::new(service);
+    let (agent, steps) = scripted_agent(vec![
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c1",
+                "apps",
+                json!({ "action": "SEARCH_TOOLS", "args": { "query": "gmail send" } }),
+            )],
+            None,
+        ),
+        AgentOutcome::succeeded("Found it via the search tool.", None),
+    ]);
+
+    let (outcome, registry) = execute_tools_turn(
+        &pool,
+        &owner,
+        &claimed,
+        agent,
+        Some(service.clone()),
+        built_registry(Some(service)),
+    )
+    .await;
+
+    assert!(outcome.settled && !outcome.requeued);
+    assert_eq!(status_of(&pool, claimed.id).await, "succeeded");
+    assert_eq!(
+        assistant_texts(&pool, &owner, claimed.id).await,
+        vec!["Found it via the search tool.".to_string()]
+    );
+    assert_eq!(
+        calls.lock().expect("executor lock").clone(),
+        vec![("SEARCH_TOOLS".to_string(), json!({ "query": "gmail send" }))]
+    );
+    let steps = steps.lock().expect("steps lock").clone();
+    assert_eq!(steps.len(), 2, "tool result fed a second model step");
+    assert!(steps[0].0.is_empty(), "first step carries no exchanges");
+    assert!(steps[0].1.contains(&"apps".to_string()));
+    let results = step_results(&steps[1]);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].tool_call_id, "c1");
+    assert_eq!(results[0].name, "apps");
+    assert!(!results[0].is_error, "result: {}", results[0].content);
+    assert!(
+        results[0].content.contains("\"done\":true"),
+        "executor value reached the model: {}",
+        results[0].content
+    );
+    let events = turn_events_of(&pool, claimed.id).await;
+    assert!(events.contains(&(
+        "tool_start".to_string(),
+        "apps".to_string(),
+        Some("c1".to_string())
+    )));
+    assert!(events.contains(&(
+        "tool_complete".to_string(),
+        "apps".to_string(),
+        Some("c1".to_string())
+    )));
+    assert!(
+        registry.live_fences().is_empty(),
+        "unregistered after settle"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn tool_loop_approval_waiting_settle_holds_pending_call() {
+    let (pool, owner) = setup("slice4-approval-waiting").await;
+    let (_thread_id, claimed) = submit_and_claim(&pool, &owner, "send draft d7").await;
+    // Agent-level pause (the executor's waiting-outcome source): the
+    // segment must settle `waiting`, never auto-continue, and the
+    // held call id must land in the persisted waiting event. The
+    // landed settle persists no pending-call JSON column, so the
+    // fenced `agent_waiting` detail is the held-call evidence.
+    let held = tool_call(
+        "hold-1",
+        "apps",
+        json!({ "action": "GMAIL_SEND", "args": { "id": "d7" } }),
+    );
+    let blocked = tool_call(
+        "c2",
+        "apps",
+        json!({ "action": "GMAIL_SEND", "args": { "id": "d8" } }),
+    );
+    let (agent, steps) = scripted_agent(vec![AgentOutcome::waiting(
+        WaitingOutcome {
+            reason: WaitingReason::Approval,
+            message: Some("Approve sending draft d7?".to_string()),
+            browser_handoff: false,
+            pending_call: Some(held),
+            blocked_calls: vec![blocked],
+        },
+        None,
+    )]);
+
+    let (outcome, registry) =
+        execute_tools_turn(&pool, &owner, &claimed, agent, None, built_registry(None)).await;
+
+    assert!(outcome.settled && !outcome.requeued);
+    let (status, waiting_reason, fence_token, lease_cleared, unfinished) =
+        slice4_turn_row(&pool, claimed.id).await;
+    assert_eq!(status, "waiting");
+    assert_eq!(waiting_reason.as_deref(), Some("approval"));
+    assert_eq!(fence_token, claimed.fence_token + 1);
+    assert!(lease_cleared && unfinished, "waiting keeps no lease/finish");
+    assert_eq!(
+        assistant_texts(&pool, &owner, claimed.id).await,
+        vec!["Approve sending draft d7?".to_string()]
+    );
+    assert_eq!(
+        steps.lock().expect("steps lock").len(),
+        1,
+        "a paused segment never runs another model step"
+    );
+    let events = turn_events_of(&pool, claimed.id).await;
+    assert!(
+        events.contains(&(
+            "agent_waiting".to_string(),
+            "approval".to_string(),
+            Some("hold-1".to_string())
+        )),
+        "held pending call persisted in waiting event: {events:?}"
+    );
+    assert!(
+        registry.live_fences().is_empty(),
+        "unregistered after settle"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn tool_loop_app_confirmation_waits_with_pending_approval() {
+    let (pool, owner) = setup("slice4-app-confirmation").await;
+    let (_thread_id, claimed) = submit_and_claim(&pool, &owner, "send draft d8").await;
+    let turn_id = claimed.id;
+    // No trust slot: the `apps` action is not allowed, so the
+    // approvals producer persists a pending approval and returns
+    // Pending — the `appConfirmation` sentinel path. The executor
+    // seeded by the fake must never run, and the second call of the
+    // step is blocked behind the owner ask.
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut service = nod_server::approvals::Approvals::new(pool.clone(), owner.clone());
+    service.executor = Some(Arc::new(RecordingActionExecutor {
+        calls: calls.clone(),
+        failure: None,
+    }));
+    let service = Arc::new(service);
+    let (agent, steps) = scripted_agent(vec![AgentOutcome::tool_calls(
+        vec![
+            tool_call(
+                "c1",
+                "apps",
+                json!({ "action": "GMAIL_SEND", "args": { "id": "d8" } }),
+            ),
+            tool_call(
+                "c2",
+                "apps",
+                json!({ "action": "GMAIL_SEND", "args": { "id": "d9" } }),
+            ),
+        ],
+        None,
+    )]);
+
+    let (outcome, registry) = execute_tools_turn(
+        &pool,
+        &owner,
+        &claimed,
+        agent,
+        Some(service.clone()),
+        built_registry(Some(service)),
+    )
+    .await;
+
+    assert!(outcome.settled && !outcome.requeued);
+    let (status, waiting_reason, fence_token, lease_cleared, unfinished) =
+        slice4_turn_row(&pool, turn_id).await;
+    assert_eq!(status, "waiting");
+    assert_eq!(waiting_reason.as_deref(), Some("approval"));
+    assert_eq!(fence_token, claimed.fence_token + 1);
+    assert!(lease_cleared && unfinished, "waiting keeps no lease/finish");
+    assert!(
+        calls.lock().expect("executor lock").is_empty(),
+        "the confirmed action did not execute"
+    );
+    assert_eq!(
+        steps.lock().expect("steps lock").len(),
+        1,
+        "appConfirmation never auto-continues"
+    );
+    // Held state server-side: exactly one pending approval carrying
+    // the first call's action and args; the blocked second call of
+    // the step produced none.
+    let pending: Vec<(String, serde_json::Value, String)> = sqlx::query_as(
+        "SELECT action, args, status FROM approvals \
+         WHERE turn_id = $1 AND status = 'pending'",
+    )
+    .bind(turn_id)
+    .fetch_all(&pool)
+    .await
+    .expect("read pending approvals");
+    assert_eq!(
+        pending,
+        vec![(
+            "GMAIL_SEND".to_string(),
+            json!({ "id": "d8" }),
+            "pending".to_string()
+        )]
+    );
+    let events = turn_events_of(&pool, turn_id).await;
+    assert!(events.contains(&(
+        "agent_waiting".to_string(),
+        "approval".to_string(),
+        Some("c1".to_string())
+    )));
+    assert!(
+        events
+            .iter()
+            .all(|(_, _, detail)| detail.as_deref() != Some("c2")),
+        "blocked call c2 never started: {events:?}"
+    );
+    // The only assistant row is the confirmation question the
+    // approvals chain persisted; the waiting settle adds none.
+    assert_eq!(assistant_texts(&pool, &owner, turn_id).await.len(), 1);
+    let (waiting_rows,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM messages WHERE owner_id = $1 AND stream_id = $2")
+            .bind(&owner)
+            .bind(format!("waiting:{turn_id}"))
+            .fetch_one(&pool)
+            .await
+            .expect("count waiting rows");
+    assert_eq!(waiting_rows, 0);
+    assert!(
+        registry.live_fences().is_empty(),
+        "unregistered after settle"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn tool_loop_failure_event_and_error_result_feed_next_step() {
+    let (pool, owner) = setup("slice4-tool-failure").await;
+    let (_thread_id, claimed) = submit_and_claim(&pool, &owner, "search Oslo flights").await;
+    // Production fail-closed dispatch: `web_search` has no provider
+    // wired in this build, so the registry answers a model-visible
+    // failure instead of executing anything.
+    let (agent, steps) = scripted_agent(vec![
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c1",
+                "web_search",
+                json!({ "query": "Oslo flights" }),
+            )],
+            None,
+        ),
+        AgentOutcome::succeeded(
+            "No web search is wired, so here is what I know already.",
+            None,
+        ),
+    ]);
+
+    let (outcome, registry) =
+        execute_tools_turn(&pool, &owner, &claimed, agent, None, built_registry(None)).await;
+
+    assert!(outcome.settled && !outcome.requeued);
+    assert_eq!(status_of(&pool, claimed.id).await, "succeeded");
+    assert_eq!(
+        assistant_texts(&pool, &owner, claimed.id).await,
+        vec!["No web search is wired, so here is what I know already.".to_string()]
+    );
+    let steps = steps.lock().expect("steps lock").clone();
+    assert_eq!(steps.len(), 2, "the failure fed a second model step");
+    let results = step_results(&steps[1]);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].tool_call_id, "c1");
+    assert_eq!(results[0].name, "web_search");
+    assert!(results[0].is_error, "error result: {}", results[0].content);
+    assert!(
+        results[0].content.contains("web_search is unavailable"),
+        "model-visible error reached the next step: {}",
+        results[0].content
+    );
+    let events = turn_events_of(&pool, claimed.id).await;
+    assert!(events.contains(&(
+        "tool_start".to_string(),
+        "web_search".to_string(),
+        Some("c1".to_string())
+    )));
+    assert!(
+        events.iter().any(|(event_type, summary, detail)| {
+            event_type == "tool_failed"
+                && detail.as_deref() == Some("c1")
+                && summary.contains("web_search is unavailable")
+        }),
+        "tool_failed event persisted fenced: {events:?}"
+    );
+    assert!(
+        registry.live_fences().is_empty(),
+        "unregistered after settle"
+    );
 }
