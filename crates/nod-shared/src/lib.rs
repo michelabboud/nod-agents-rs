@@ -6,6 +6,12 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod speech;
+
+pub use speech::{
+    SPEECH_VOICES, SpeechVoice, SpeechVoiceEngine, SpeechVoiceSource, is_speech_voice_id,
+};
+
 /// `GET /api/health` response. The original runs `SELECT 1` and returns
 /// `{ ok: true }`; failure is a non-200 response, never `{ ok: false }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

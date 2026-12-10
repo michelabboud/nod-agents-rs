@@ -1,0 +1,1808 @@
+//! Cloud speech providers (port of upstream `src/providers/speech.ts`,
+//! `openai/speech.ts`, `elevenlabs/speech.ts`, `openrouter/speech.ts`):
+//! OpenAI TTS+STT, ElevenLabs direct TTS+STT+voice catalog, and the two
+//! OpenRouter factories (TTS, STT-only).
+//!
+//! Wire invariants shared by all three vendors (plan §6.1): redirects
+//! are errors (never followed), every response is fully buffered under
+//! a hard size cap (no streaming anywhere), per-call timeouts race the
+//! caller's `CancellationToken`, and usage is reported exactly once per
+//! operation from a `measured`-style finally path. Vendor error
+//! wrapping differs and is preserved per provider: OpenAI and the
+//! OpenRouter STT factory propagate errors as-is; ElevenLabs and
+//! OpenRouter TTS preserve typed provider errors and wrap everything
+//! else as a generation/transcription failure.
+//!
+//! Identity headers upstream adds via the unvendored `nodFetch` are
+//! not reproduced (plan V-attribution): requests go through the
+//! injected `reqwest::Client` exactly as `llm.rs` does.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+use async_trait::async_trait;
+use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
+
+use nod_ports::{
+    GeneratedAudio, SpeechAudioInput, SpeechProvider, SpeechProviderError, SpeechResult,
+    SpeechSynthesisOptions, SpeechUsageEvent, SpeechUsageOperation, SpeechUsagePricing,
+    SpeechUsageReporter, SpeechUsageStatus,
+};
+use nod_shared::speech::{SPEECH_VOICES, SpeechVoice, SpeechVoiceEngine, SpeechVoiceSource};
+
+use crate::model_error::{ServiceErrorInfo, model_error_text, service_error};
+use crate::telegram::shorten;
+
+/// `appPages['/settings/voice']` literal (plan V-apppage-1, resolved
+/// from upstream `src/shared/app-pages.json`).
+const VOICE_SETTINGS_PAGE: &str = "Settings > Voice & audio";
+
+const STT_TIMEOUT: Duration = Duration::from_secs(120);
+const TTS_TIMEOUT: Duration = Duration::from_secs(120);
+const OPENAI_TTS_TIMEOUT: Duration = Duration::from_secs(600);
+const VOICES_TIMEOUT: Duration = Duration::from_secs(15);
+const STT_RESPONSE_LIMIT: usize = 1024 * 1024;
+const TTS_RESPONSE_LIMIT: usize = 50 * 1024 * 1024;
+const VOICES_PAGE_LIMIT: usize = 2 * 1024 * 1024;
+const ERROR_BODY_LIMIT: usize = 16_384;
+const DETAIL_FIELDS: &[&str] = &["message", "type", "code", "status", "param"];
+
+/// Client construction copies `ChatClient` (`llm.rs`): redirects are
+/// failures, never followed (upstream `redirect: 'error'`).
+fn default_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default()
+}
+
+fn check_cancelled(token: &CancellationToken) -> SpeechResult<()> {
+    if token.is_cancelled() {
+        Err(SpeechProviderError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// Map a reqwest failure: caller cancellation wins, otherwise a plain
+/// message with any secret redacted (upstream fetch errors carry no
+/// typed status; vendor wrappers re-phrase them where upstream does).
+fn network_error(
+    error: reqwest::Error,
+    token: &CancellationToken,
+    secrets: &[&str],
+) -> SpeechProviderError {
+    if token.is_cancelled() {
+        return SpeechProviderError::Cancelled;
+    }
+    SpeechProviderError::message(model_error_text(&error.to_string(), secrets))
+}
+
+async fn send_request(
+    request: reqwest::RequestBuilder,
+    token: &CancellationToken,
+    secrets: &[&str],
+) -> SpeechResult<reqwest::Response> {
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => Err(SpeechProviderError::Cancelled),
+        sent = request.send() => sent.map_err(|error| network_error(error, token, secrets)),
+    }
+}
+
+/// Append one chunk under the hard cap (pure core of the buffered
+/// reader; upstream throws as soon as the running size exceeds it).
+fn append_chunk(buffer: &mut Vec<u8>, chunk: &[u8], limit: usize) -> SpeechResult<()> {
+    if buffer.len() + chunk.len() > limit {
+        return Err(SpeechProviderError::message(
+            "The speech response is too large.",
+        ));
+    }
+    buffer.extend_from_slice(chunk);
+    Ok(())
+}
+
+fn take_chars(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+fn is_json_content_type(response: &reqwest::Response) -> bool {
+    let Some(value) = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let media = value.split(';').next().unwrap_or("").trim().to_lowercase();
+    let Some((media_type, subtype)) = media.split_once('/') else {
+        return false;
+    };
+    let _ = media_type;
+    if subtype == "json" {
+        return true;
+    }
+    // `[\w.-]+\+json`
+    match subtype.strip_suffix("+json") {
+        Some(prefix) => {
+            !prefix.is_empty()
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        }
+        None => false,
+    }
+}
+
+/// Buffered error-body read + `service_error` construction (upstream
+/// `modelServiceError`, `src/providers/model-error.ts:34-90`): only a
+/// JSON error body contributes detail, read at most 16,384 bytes;
+/// anything else falls back to the status text.
+async fn model_service_error(
+    response: &mut reqwest::Response,
+    service: &str,
+    secrets: &[&str],
+    token: &CancellationToken,
+) -> ServiceErrorInfo {
+    let status = response.status().as_u16();
+    let status_text = response
+        .status()
+        .canonical_reason()
+        .unwrap_or_default()
+        .to_string();
+    let body = if is_json_content_type(response) {
+        let mut collected: Vec<u8> = Vec::new();
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = token.cancelled() => None,
+                next = response.chunk() => next.unwrap_or_default(),
+            };
+            match chunk {
+                Some(chunk) => {
+                    if collected.len() + chunk.len() > ERROR_BODY_LIMIT {
+                        break;
+                    }
+                    collected.extend_from_slice(&chunk);
+                }
+                None => break,
+            }
+        }
+        serde_json::from_slice::<Value>(&collected).ok()
+    } else {
+        None
+    };
+    service_error(
+        service,
+        status,
+        &status_text,
+        body.as_ref(),
+        secrets,
+        DETAIL_FIELDS,
+    )
+}
+
+/// Port of upstream `readSpeechResponse` (`src/providers/speech.ts`):
+/// non-OK responses map through the exact §7 wording into a typed
+/// `Provider` error; OK responses are buffered whole under `limit`,
+/// oversize surfacing as the plain too-large message. The caller's
+/// token races every read.
+pub(crate) async fn read_speech_response(
+    mut response: reqwest::Response,
+    limit: usize,
+    provider: &str,
+    secrets: &[&str],
+    token: &CancellationToken,
+) -> SpeechResult<Vec<u8>> {
+    let status = response.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        if code == 401 || code == 403 {
+            // Body is dropped unread, as upstream cancels it.
+            return Err(SpeechProviderError::provider(if code == 401 {
+                format!("{provider} needs to be reconnected. Open {VOICE_SETTINGS_PAGE}.")
+            } else {
+                format!(
+                    "{provider} did not allow this audio request. \
+                     Check the connection’s speech permissions."
+                )
+            }));
+        }
+        let failure = model_service_error(&mut response, provider, secrets, token).await;
+        return Err(SpeechProviderError::provider(match code {
+            429 => match &failure.reason {
+                Some(reason) => format!(
+                    "{provider} rate-limited this request: {}",
+                    shorten(reason, 300)
+                ),
+                None => format!("{provider} rate-limited this request."),
+            },
+            402 => format!("{} Check its credits.", failure.message),
+            _ => failure.message.clone(),
+        }));
+    }
+    let mut buffer: Vec<u8> = Vec::new();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(SpeechProviderError::Cancelled),
+            next = response.chunk() => next.map_err(|error| network_error(error, token, secrets))?,
+        };
+        match chunk {
+            Some(chunk) => append_chunk(&mut buffer, &chunk, limit)?,
+            None => return Ok(buffer),
+        }
+    }
+}
+
+/// `Content-Type` before any `;` parameter, trimmed (upstream
+/// `headers.get('content-type')?.split(';')[0].trim()`).
+fn content_type_is(response: &reqwest::Response, expected: &str) -> bool {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.split(';').next().unwrap_or("").trim() == expected)
+        .unwrap_or(false)
+}
+
+fn file_part(audio: &SpeechAudioInput) -> SpeechResult<reqwest::multipart::Part> {
+    reqwest::multipart::Part::bytes(audio.bytes.clone())
+        .file_name(audio.name.clone())
+        .mime_str(&audio.mime_type)
+        .map_err(|error| SpeechProviderError::message(error.to_string()))
+}
+
+/// The `measured` wrapper core: builds the starting usage event,
+/// times the operation, and reports exactly once — `cancelled`
+/// whenever the caller token fired, else the outcome. Vendor error
+/// re-wrapping stays at the call sites (it differs per vendor).
+struct UsageTimer {
+    event: SpeechUsageEvent,
+    started: Instant,
+    token: CancellationToken,
+    report: Option<SpeechUsageReporter>,
+}
+
+impl UsageTimer {
+    fn new(
+        provider: &str,
+        operation: SpeechUsageOperation,
+        model: String,
+        token: CancellationToken,
+        report: Option<SpeechUsageReporter>,
+    ) -> Self {
+        Self {
+            event: SpeechUsageEvent::new(
+                uuid::Uuid::new_v4().to_string(),
+                provider,
+                operation,
+                model,
+            ),
+            started: Instant::now(),
+            token,
+            report,
+        }
+    }
+
+    fn finish(self, succeeded: bool) {
+        let Self {
+            mut event,
+            started,
+            token,
+            report,
+        } = self;
+        if token.is_cancelled() {
+            event.status = SpeechUsageStatus::Cancelled;
+        } else if succeeded {
+            event.status = SpeechUsageStatus::Succeeded;
+        }
+        event.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if let Some(report) = report {
+            report(event);
+        }
+    }
+}
+
+/// ElevenLabs/OpenRouter-TTS error mapping (upstream `measured`
+/// catch): cancellation wins, typed provider errors pass through,
+/// everything else becomes the vendor's plain failure message.
+fn wrap_failure(
+    error: SpeechProviderError,
+    token: &CancellationToken,
+    fallback: &str,
+) -> SpeechProviderError {
+    if token.is_cancelled() {
+        return SpeechProviderError::Cancelled;
+    }
+    match error {
+        SpeechProviderError::Provider { .. } | SpeechProviderError::Cancelled => error,
+        _ => SpeechProviderError::message(fallback.to_string()),
+    }
+}
+
+fn finite_nonnegative(usage: Option<&Value>, field: &str) -> Option<f64> {
+    usage?
+        .get(field)
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+// ---------------------------------------------------------------------
+// OpenAI (upstream `src/providers/openai/speech.ts`)
+// ---------------------------------------------------------------------
+
+/// OpenAI credential snapshot (upstream `SpeechConnection`,
+/// `speech.ts:11`): key plus optional data-residency region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAiConnection {
+    pub key: String,
+    pub region: Option<String>,
+}
+
+impl OpenAiConnection {
+    pub fn new(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            region: None,
+        }
+    }
+}
+
+/// OpenAI region ids (upstream `openAIRegions`, `shared/models.ts:53-65`;
+/// mirrors the server list in `models.rs`). A region outside this list
+/// is never interpolated into a hostname.
+const OPENAI_REGIONS: &[&str] = &[
+    "global", "eu", "us", "au", "ca", "in", "jp", "sg", "kr", "ae", "gb",
+];
+
+const OPENAI_TTS1_VOICES: &[&str] = &[
+    "openai:alloy",
+    "openai:ash",
+    "openai:coral",
+    "openai:echo",
+    "openai:fable",
+    "openai:onyx",
+    "openai:nova",
+    "openai:sage",
+    "openai:shimmer",
+];
+
+fn openai_voices_for_model(speech_model: &str) -> Vec<SpeechVoice> {
+    let restrict = speech_model == "tts-1" || speech_model == "tts-1-hd";
+    SPEECH_VOICES
+        .iter()
+        .filter(|voice| matches!(voice.engine, SpeechVoiceEngine::OpenAI))
+        .filter(|voice| !restrict || OPENAI_TTS1_VOICES.contains(&voice.id.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Hand-checked equivalent of `/^gpt-4o-mini-transcribe(-\d{4}-\d{2}-\d{2})?$/`.
+fn is_gpt4o_mini_transcribe(model: &str) -> bool {
+    let Some(suffix) = model.strip_prefix("gpt-4o-mini-transcribe") else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return true;
+    }
+    let Some(date) = suffix.strip_prefix('-') else {
+        return false;
+    };
+    let bytes = date.as_bytes();
+    bytes.len() == 10
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            4 | 7 => *byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
+/// OpenAI STT usage pricing (upstream `speech.ts:118-150`), verbatim:
+/// duration billing for `gpt-transcribe`/`whisper-1`, token billing
+/// for the gpt-4o transcribe family. Returns
+/// `(cost, pricing, input_tokens, output_tokens)`.
+fn openai_transcription_usage(
+    model: &str,
+    usage: Option<&Value>,
+) -> (Option<f64>, SpeechUsagePricing, Option<u64>, Option<u64>) {
+    let usage_type = usage.and_then(|u| u.get("type")).and_then(Value::as_str);
+    if usage_type == Some("duration") {
+        if let Some(seconds) = finite_nonnegative(usage, "seconds")
+            && (model == "gpt-transcribe" || model == "whisper-1")
+        {
+            let rate = if model == "gpt-transcribe" {
+                0.0045
+            } else {
+                0.006
+            };
+            return (
+                Some(seconds / 60.0 * rate),
+                SpeechUsagePricing::SdkEstimate,
+                None,
+                None,
+            );
+        }
+        return (None, SpeechUsagePricing::Unavailable, None, None);
+    }
+    if usage_type == Some("tokens") {
+        let (Some(input), Some(output)) = (
+            finite_nonnegative(usage, "input_tokens"),
+            finite_nonnegative(usage, "output_tokens"),
+        ) else {
+            return (None, SpeechUsagePricing::Unavailable, None, None);
+        };
+        let details = usage.and_then(|u| u.get("input_token_details"));
+        let audio = finite_nonnegative(details, "audio_tokens");
+        let text = finite_nonnegative(details, "text_tokens");
+        let mini = is_gpt4o_mini_transcribe(model);
+        let priced = (mini || model == "gpt-4o-transcribe" || model == "gpt-4o-transcribe-diarize")
+            && audio.is_some()
+            && text.is_some();
+        let cost = if priced {
+            Some(
+                (audio.unwrap() * if mini { 3.0 } else { 6.0 }
+                    + text.unwrap() * if mini { 1.25 } else { 2.5 }
+                    + output * if mini { 5.0 } else { 10.0 })
+                    / 1e6,
+            )
+        } else {
+            None
+        };
+        return (
+            cost,
+            if cost.is_some() {
+                SpeechUsagePricing::SdkEstimate
+            } else {
+                SpeechUsagePricing::Unavailable
+            },
+            Some(input as u64),
+            Some(output as u64),
+        );
+    }
+    (None, SpeechUsagePricing::Unavailable, None, None)
+}
+
+/// OpenAI speech provider (`id() == "openai"`). Construction mirrors
+/// upstream `createOpenAISpeechProvider` options (`speech.ts:13-20`),
+/// with synchronous snapshot-backed credential access (plan §9.1).
+pub struct OpenAiSpeechProvider {
+    connection: Arc<dyn Fn() -> Option<OpenAiConnection> + Send + Sync>,
+    configured_predicate: Arc<dyn Fn() -> bool + Send + Sync>,
+    speech_model: String,
+    transcription_model: String,
+    default_voice: String,
+    voices: Vec<SpeechVoice>,
+    http: reqwest::Client,
+    base_url_override: Option<String>,
+}
+
+impl OpenAiSpeechProvider {
+    pub fn new(
+        connection: Arc<dyn Fn() -> Option<OpenAiConnection> + Send + Sync>,
+        configured: Arc<dyn Fn() -> bool + Send + Sync>,
+        speech_model: Option<String>,
+        transcription_model: Option<String>,
+        voice: Option<String>,
+    ) -> Self {
+        let speech_model = speech_model
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| "gpt-4o-mini-tts".to_string());
+        let voices = openai_voices_for_model(&speech_model);
+        let default_voice = format!(
+            "openai:{}",
+            voice
+                .filter(|voice| !voice.is_empty())
+                .unwrap_or_else(|| "coral".to_string())
+        );
+        Self {
+            connection,
+            configured_predicate: configured,
+            transcription_model: transcription_model
+                .filter(|model| !model.is_empty())
+                .unwrap_or_else(|| "gpt-transcribe".to_string()),
+            speech_model,
+            default_voice,
+            voices,
+            http: default_http_client(),
+            base_url_override: None,
+        }
+    }
+
+    /// Inject a prebuilt client (ChatClient `with_http_client` pattern).
+    pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
+        self.http = http;
+        self
+    }
+
+    /// Override the API base URL (telegram `with_api_url` pattern);
+    /// used by stub-server tests in place of region resolution.
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url_override = Some(base_url.into().trim_end_matches('/').to_string());
+        self
+    }
+
+    fn connection(&self) -> SpeechResult<(String, String)> {
+        let connection = (self.connection)().filter(|connection| !connection.key.is_empty());
+        let Some(connection) = connection else {
+            return Err(SpeechProviderError::not_configured(
+                "Speech is not configured.",
+            ));
+        };
+        if let Some(base) = &self.base_url_override {
+            return Ok((connection.key, base.clone()));
+        }
+        let base = match connection.region.as_deref() {
+            None | Some("global") => "https://api.openai.com/v1".to_string(),
+            Some(region) if OPENAI_REGIONS.contains(&region) => {
+                format!("https://{region}.api.openai.com/v1")
+            }
+            Some(_) => {
+                return Err(SpeechProviderError::message("Choose an OpenAI API region."));
+            }
+        };
+        Ok((connection.key, base))
+    }
+
+    /// Upstream `openAIRequestError`: generic service wording, never
+    /// the buffered reader's reconnect phrasing (plan E1).
+    async fn request_error(
+        response: &mut reqwest::Response,
+        key: &str,
+        token: &CancellationToken,
+    ) -> SpeechProviderError {
+        let failure = model_service_error(response, "OpenAI API request", &[key], token).await;
+        SpeechProviderError::provider(failure.message)
+    }
+}
+
+#[async_trait]
+impl SpeechProvider for OpenAiSpeechProvider {
+    fn id(&self) -> &str {
+        "openai"
+    }
+
+    fn configured(&self) -> bool {
+        (self.configured_predicate)()
+    }
+
+    fn voices(&self) -> Vec<SpeechVoice> {
+        self.voices.clone()
+    }
+
+    fn default_voice(&self) -> Option<String> {
+        Some(self.default_voice.clone())
+    }
+
+    async fn transcribe(
+        &self,
+        audio: SpeechAudioInput,
+        signal: CancellationToken,
+        report: Option<SpeechUsageReporter>,
+    ) -> SpeechResult<String> {
+        check_cancelled(&signal)?;
+        let model = self.transcription_model.clone();
+        let mut timer = UsageTimer::new(
+            "openai",
+            SpeechUsageOperation::Transcribe,
+            model.clone(),
+            signal.clone(),
+            report,
+        );
+        let result: SpeechResult<String> = async {
+            let mut form = reqwest::multipart::Form::new()
+                .text("model", model.clone())
+                .text("response_format", "json");
+            if model == "gpt-transcribe" || model == "gpt-4o-transcribe-diarize" {
+                form = form.text("chunking_strategy", "auto");
+            }
+            let form = form.part("file", file_part(&audio)?);
+            let (key, base) = self.connection()?;
+            let request = self
+                .http
+                .post(format!("{base}/audio/transcriptions"))
+                .timeout(STT_TIMEOUT)
+                .header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
+                .multipart(form);
+            let mut response = send_request(request, &signal, &[&key]).await?;
+            if !response.status().is_success() {
+                return Err(Self::request_error(&mut response, &key, &signal).await);
+            }
+            let bytes =
+                read_speech_response(response, STT_RESPONSE_LIMIT, "OpenAI", &[], &signal).await?;
+            let parsed: Value = serde_json::from_slice(&bytes)
+                .map_err(|error| SpeechProviderError::message(error.to_string()))?;
+            let (cost, pricing, input_tokens, output_tokens) =
+                openai_transcription_usage(model.as_str(), parsed.get("usage"));
+            timer.event.cost_usd = cost;
+            timer.event.pricing = pricing;
+            timer.event.input_tokens = input_tokens;
+            timer.event.output_tokens = output_tokens;
+            match parsed.get("text").and_then(Value::as_str) {
+                Some(text) => Ok(text.to_string()),
+                None => Err(SpeechProviderError::message("Voice transcription failed.")),
+            }
+        }
+        .await;
+        let succeeded = result.is_ok();
+        timer.finish(succeeded);
+        result
+    }
+
+    async fn synthesize(
+        &self,
+        text: &str,
+        signal: CancellationToken,
+        report: Option<SpeechUsageReporter>,
+        options: SpeechSynthesisOptions,
+    ) -> SpeechResult<GeneratedAudio> {
+        check_cancelled(&signal)?;
+        let selected_id = options
+            .voice
+            .clone()
+            .unwrap_or_else(|| self.default_voice.clone());
+        let Some(selected) = self.voices.iter().find(|voice| voice.id == selected_id) else {
+            return Err(SpeechProviderError::not_configured(
+                "That voice is unavailable.",
+            ));
+        };
+        let wire_voice = selected
+            .id
+            .split(':')
+            .nth(1)
+            .unwrap_or(selected.id.as_str())
+            .to_string();
+        let model = self.speech_model.clone();
+        let mut timer = UsageTimer::new(
+            "openai",
+            SpeechUsageOperation::Synthesize,
+            model.clone(),
+            signal.clone(),
+            report,
+        );
+        let result: SpeechResult<GeneratedAudio> = async {
+            let (key, base) = self.connection()?;
+            check_cancelled(&signal)?;
+            let body = serde_json::json!({
+                "model": model.as_str(),
+                "input": text,
+                "voice": wire_voice.as_str(),
+                "response_format": "opus",
+            });
+            let request = self
+                .http
+                .post(format!("{base}/audio/speech"))
+                .timeout(OPENAI_TTS_TIMEOUT)
+                .header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
+                .json(&body);
+            let mut response = send_request(request, &signal, &[&key]).await?;
+            if !response.status().is_success() {
+                return Err(Self::request_error(&mut response, &key, &signal).await);
+            }
+            // No Content-Type validation for OpenAI TTS (upstream).
+            let bytes =
+                read_speech_response(response, TTS_RESPONSE_LIMIT, "OpenAI", &[], &signal).await?;
+            if model == "tts-1" || model == "tts-1-hd" {
+                let chars = text.chars().count() as f64;
+                timer.event.cost_usd =
+                    Some(chars * if model == "tts-1" { 15.0 } else { 30.0 } / 1e6);
+                timer.event.pricing = SpeechUsagePricing::SdkEstimate;
+            }
+            check_cancelled(&signal)?;
+            Ok(GeneratedAudio {
+                bytes,
+                mime_type: "audio/ogg".to_string(),
+                file_name: "reply.ogg".to_string(),
+            })
+        }
+        .await;
+        let succeeded = result.is_ok();
+        timer.finish(succeeded);
+        result
+    }
+}
+
+// ---------------------------------------------------------------------
+// ElevenLabs direct (upstream `src/providers/elevenlabs/speech.ts`)
+// ---------------------------------------------------------------------
+
+const ELEVENLABS_VOICES_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct ElevenLabsCache {
+    voices: Vec<SpeechVoice>,
+    catalog_key: Option<String>,
+    loaded_at: Option<Instant>,
+    load_generation: u64,
+    catalog_generation: u64,
+}
+
+/// `^[A-Za-z0-9_-]{1,64}$`, hand-checked (no regex dependency).
+fn valid_elevenlabs_voice_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Upstream description derivation (`speech.ts:67-76`): trimmed
+/// description, else `descriptive · accent` labels, else
+/// `"Multilingual"`; slices are 240 chars (Rust char count; upstream
+/// slices UTF-16 code units — plan V-truncate-1).
+fn elevenlabs_description(
+    description: Option<&str>,
+    labels: Option<&Map<String, Value>>,
+) -> String {
+    let trimmed = description.unwrap_or("").trim();
+    if !trimmed.is_empty() {
+        return take_chars(trimmed, 240);
+    }
+    let parts: Vec<&str> = ["descriptive", "accent"]
+        .iter()
+        .filter_map(|key| {
+            labels
+                .and_then(|labels| labels.get(*key))
+                .and_then(Value::as_str)
+        })
+        .filter(|part| !part.is_empty())
+        .collect();
+    let joined = parts.join(" · ");
+    if joined.is_empty() {
+        "Multilingual".to_string()
+    } else {
+        take_chars(&joined, 240)
+    }
+}
+
+/// Per-voice page schema (`speech.ts:12-17`): invalid entries are
+/// skipped by the caller, never fatal.
+fn parse_elevenlabs_voice(entry: &Value) -> Option<SpeechVoice> {
+    let object = entry.as_object()?;
+    let voice_id = object.get("voice_id")?.as_str()?;
+    if !valid_elevenlabs_voice_id(voice_id) {
+        return None;
+    }
+    let name = object.get("name")?.as_str()?.trim();
+    if name.is_empty() || name.chars().count() > 120 {
+        return None;
+    }
+    let description = match object.get("description") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let text = value.as_str()?;
+            if text.chars().count() > 4000 {
+                return None;
+            }
+            Some(text)
+        }
+    };
+    let labels = match object.get("labels") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let map = value.as_object()?;
+            for label in map.values() {
+                let text = label.as_str()?;
+                if text.chars().count() > 500 {
+                    return None;
+                }
+            }
+            Some(map)
+        }
+    };
+    Some(SpeechVoice {
+        id: format!("elevenlabs-direct:{voice_id}"),
+        name: name.to_string(),
+        description: elevenlabs_description(description, labels),
+        engine: SpeechVoiceEngine::ElevenLabs,
+        language: None,
+        source: SpeechVoiceSource::ElevenLabs,
+    })
+}
+
+/// ElevenLabs direct speech provider (`id() == "elevenlabs"`). Auth
+/// is the `xi-api-key` header on every call, never Bearer.
+pub struct ElevenLabsSpeechProvider {
+    api_key: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    configured_predicate: Arc<dyn Fn() -> bool + Send + Sync>,
+    http: reqwest::Client,
+    base_url: String,
+    cache: Mutex<ElevenLabsCache>,
+}
+
+impl ElevenLabsSpeechProvider {
+    /// Mirrors upstream `createElevenLabsSpeechProvider` options
+    /// (`speech.ts:99-103`).
+    pub fn new(
+        api_key: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+        configured: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            api_key,
+            configured_predicate: configured,
+            http: default_http_client(),
+            base_url: "https://api.elevenlabs.io".to_string(),
+            cache: Mutex::new(ElevenLabsCache::default()),
+        }
+    }
+
+    pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
+        self.http = http;
+        self
+    }
+
+    /// Override the API base URL (stub-server tests).
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    fn lock_cache(&self) -> MutexGuard<'_, ElevenLabsCache> {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Upstream `key()` (`speech.ts:119-129`): fetch per call; a
+    /// missing key clears the cached catalog.
+    fn fetch_key(&self, token: &CancellationToken) -> SpeechResult<String> {
+        check_cancelled(token)?;
+        let value = (self.api_key)().filter(|key| !key.is_empty());
+        check_cancelled(token)?;
+        match value {
+            Some(key) => Ok(key),
+            None => {
+                let mut cache = self.lock_cache();
+                cache.voices.clear();
+                cache.catalog_key = None;
+                Err(SpeechProviderError::not_configured(
+                    "ElevenLabs is not connected.",
+                ))
+            }
+        }
+    }
+
+    /// Upstream `refresh()` (`speech.ts:130-148`): reload when forced,
+    /// on key change, or after the 300 s TTL; generation counters stop
+    /// a stale concurrent load from overwriting a newer catalog.
+    async fn refresh(&self, token: &CancellationToken, force: bool) -> SpeechResult<String> {
+        let value = self.fetch_key(token)?;
+        let generation = {
+            let mut cache = self.lock_cache();
+            let stale = cache
+                .loaded_at
+                .map(|loaded_at| loaded_at.elapsed() > ELEVENLABS_VOICES_TTL)
+                .unwrap_or(true);
+            if force || cache.catalog_key.as_deref() != Some(value.as_str()) || stale {
+                cache.load_generation += 1;
+                let generation = cache.load_generation;
+                if cache.catalog_key.as_deref() != Some(value.as_str()) {
+                    cache.voices.clear();
+                    cache.catalog_key = None;
+                }
+                Some(generation)
+            } else {
+                None
+            }
+        };
+        if let Some(generation) = generation {
+            let loaded = self.read_voices(&value, token).await?;
+            if self.fetch_key(token)? != value {
+                return Err(SpeechProviderError::message(
+                    "The ElevenLabs connection changed.",
+                ));
+            }
+            let mut cache = self.lock_cache();
+            if cache.catalog_key.as_deref() != Some(value.as_str())
+                || generation > cache.catalog_generation
+            {
+                cache.voices = loaded;
+                cache.catalog_key = Some(value.clone());
+                cache.catalog_generation = generation;
+                cache.loaded_at = Some(Instant::now());
+            }
+        }
+        Ok(value)
+    }
+
+    /// Outer voice-catalog error mapping (`speech.ts:88-96`):
+    /// cancellation wins, typed provider errors keep their message,
+    /// everything else becomes the generic connection message. The
+    /// typed connection errors are carried as `Provider` here — the
+    /// server needs only message + 400 (plan §6.3).
+    async fn read_voices(
+        &self,
+        key: &str,
+        token: &CancellationToken,
+    ) -> SpeechResult<Vec<SpeechVoice>> {
+        match self.read_voices_inner(key, token).await {
+            Ok(voices) => Ok(voices),
+            Err(error) => {
+                if token.is_cancelled() {
+                    Err(SpeechProviderError::Cancelled)
+                } else if error.is_provider() {
+                    Err(error)
+                } else {
+                    Err(SpeechProviderError::provider(
+                        "ElevenLabs voices could not be loaded. Try again.",
+                    ))
+                }
+            }
+        }
+    }
+
+    async fn read_voices_inner(
+        &self,
+        key: &str,
+        token: &CancellationToken,
+    ) -> SpeechResult<Vec<SpeechVoice>> {
+        let deadline = Instant::now() + VOICES_TIMEOUT;
+        let mut voices: Vec<SpeechVoice> = Vec::new();
+        let mut positions: HashMap<String, usize> = HashMap::new();
+        let mut seen_tokens: HashSet<String> = HashSet::new();
+        let mut next: Option<String> = None;
+        for page in 0..10 {
+            check_cancelled(token)?;
+            let remaining = deadline.checked_duration_since(Instant::now());
+            let Some(remaining) = remaining.filter(|d| !d.is_zero()) else {
+                return Err(SpeechProviderError::message("Invalid voice pagination."));
+            };
+            let mut url = url::Url::parse(&format!("{}/v2/voices", self.base_url))
+                .map_err(|error| SpeechProviderError::message(error.to_string()))?;
+            url.query_pairs_mut()
+                .append_pair("page_size", "100")
+                .append_pair("include_total_count", "false");
+            if let Some(token_value) = &next {
+                url.query_pairs_mut()
+                    .append_pair("next_page_token", token_value);
+            }
+            let request = self
+                .http
+                .get(url)
+                .timeout(remaining)
+                .header("xi-api-key", key);
+            let response = send_request(request, token, &[key]).await?;
+            let status = response.status().as_u16();
+            if status == 401 || status == 403 {
+                return Err(SpeechProviderError::provider(if status == 401 {
+                    "ElevenLabs didn’t accept this API key. Check it and try again."
+                } else {
+                    "Give this ElevenLabs API key Voices read access, then try again."
+                }));
+            }
+            let bytes =
+                read_speech_response(response, VOICES_PAGE_LIMIT, "ElevenLabs", &[key], token)
+                    .await?;
+            let parsed: Value = serde_json::from_slice(&bytes)
+                .map_err(|error| SpeechProviderError::message(error.to_string()))?;
+            let page_object = parsed
+                .as_object()
+                .ok_or_else(|| SpeechProviderError::message("Invalid ElevenLabs voices page."))?;
+            let entries = page_object
+                .get("voices")
+                .and_then(Value::as_array)
+                .ok_or_else(|| SpeechProviderError::message("Invalid ElevenLabs voices page."))?;
+            let max_entries = if page == 0 { 500 } else { 100 };
+            let has_more = page_object
+                .get("has_more")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| SpeechProviderError::message("Invalid ElevenLabs voices page."))?;
+            let next_page_token = match page_object.get("next_page_token") {
+                None | Some(Value::Null) => None,
+                Some(value) => {
+                    let text = value.as_str().ok_or_else(|| {
+                        SpeechProviderError::message("Invalid ElevenLabs voices page.")
+                    })?;
+                    if text.is_empty() || text.chars().count() > 2048 {
+                        return Err(SpeechProviderError::message(
+                            "Invalid ElevenLabs voices page.",
+                        ));
+                    }
+                    Some(text.to_string())
+                }
+            };
+            if entries.len() > max_entries {
+                return Err(SpeechProviderError::message(
+                    "Invalid ElevenLabs voices page.",
+                ));
+            }
+            for entry in entries {
+                if let Some(voice) = parse_elevenlabs_voice(entry) {
+                    match positions.get(&voice.id) {
+                        Some(&index) => voices[index] = voice,
+                        None => {
+                            positions.insert(voice.id.clone(), voices.len());
+                            voices.push(voice);
+                        }
+                    }
+                }
+            }
+            if !has_more {
+                if voices.is_empty() {
+                    return Err(SpeechProviderError::provider(
+                        "Add a voice in ElevenLabs, then try again.",
+                    ));
+                }
+                return Ok(voices);
+            }
+            match next_page_token {
+                None => break,
+                Some(token_value) if seen_tokens.contains(&token_value) => break,
+                Some(token_value) => {
+                    seen_tokens.insert(token_value.clone());
+                    next = Some(token_value);
+                }
+            }
+        }
+        Err(SpeechProviderError::message("Invalid voice pagination."))
+    }
+
+    /// Upstream `checkResponse` (`speech.ts:110-118`) for TTS/STT.
+    fn check_response(status: u16, operation: SpeechUsageOperation) -> SpeechResult<()> {
+        if status != 401 && status != 403 {
+            return Ok(());
+        }
+        Err(SpeechProviderError::provider(if status == 401 {
+            format!(
+                "ElevenLabs did not accept this API key. \
+                 Reconnect ElevenLabs in {VOICE_SETTINGS_PAGE}."
+            )
+        } else {
+            let permission = match operation {
+                SpeechUsageOperation::Synthesize => "Text to speech",
+                SpeechUsageOperation::Transcribe => "Speech to text",
+            };
+            format!("Give this ElevenLabs API key {permission} permission, then try again.")
+        }))
+    }
+}
+
+#[async_trait]
+impl SpeechProvider for ElevenLabsSpeechProvider {
+    fn id(&self) -> &str {
+        "elevenlabs"
+    }
+
+    fn configured(&self) -> bool {
+        (self.configured_predicate)()
+    }
+
+    fn voices(&self) -> Vec<SpeechVoice> {
+        if !self.configured() {
+            return Vec::new();
+        }
+        self.lock_cache().voices.clone()
+    }
+
+    fn default_voice(&self) -> Option<String> {
+        if !self.configured() {
+            return None;
+        }
+        self.lock_cache()
+            .voices
+            .first()
+            .map(|voice| voice.id.clone())
+    }
+
+    async fn refresh_voices(&self, signal: CancellationToken, force: bool) -> SpeechResult<()> {
+        if self.configured() {
+            self.refresh(&signal, force).await?;
+        } else {
+            let mut cache = self.lock_cache();
+            cache.voices.clear();
+            cache.catalog_key = None;
+        }
+        Ok(())
+    }
+
+    async fn synthesize(
+        &self,
+        text: &str,
+        signal: CancellationToken,
+        report: Option<SpeechUsageReporter>,
+        options: SpeechSynthesisOptions,
+    ) -> SpeechResult<GeneratedAudio> {
+        // Refresh/catalog/key checks happen before the measured
+        // wrapper upstream, so their errors are not re-wrapped.
+        let authorization = self.refresh(&signal, false).await?;
+        let catalog = self.lock_cache().voices.clone();
+        let selected_id = options
+            .voice
+            .clone()
+            .or_else(|| catalog.first().map(|voice| voice.id.clone()));
+        let Some(selected_id) =
+            selected_id.filter(|id| catalog.iter().any(|voice| &voice.id == id))
+        else {
+            return Err(SpeechProviderError::not_configured(
+                "That voice is unavailable.",
+            ));
+        };
+        let voice_id = selected_id
+            .strip_prefix("elevenlabs-direct:")
+            .unwrap_or(selected_id.as_str())
+            .to_string();
+        if self.fetch_key(&signal)? != authorization {
+            return Err(SpeechProviderError::message(
+                "The ElevenLabs connection changed.",
+            ));
+        }
+        let timer = UsageTimer::new(
+            "elevenlabs",
+            SpeechUsageOperation::Synthesize,
+            "eleven_v4".to_string(),
+            signal.clone(),
+            report,
+        );
+        let result: SpeechResult<GeneratedAudio> = async {
+            let body = serde_json::json!({ "text": text, "model_id": "eleven_v4" });
+            let request = self
+                .http
+                .post(format!(
+                    "{}/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128",
+                    self.base_url
+                ))
+                .timeout(TTS_TIMEOUT)
+                .header("xi-api-key", &authorization)
+                .json(&body);
+            let response = send_request(request, &signal, &[&authorization]).await?;
+            Self::check_response(response.status().as_u16(), SpeechUsageOperation::Synthesize)?;
+            if response.status().is_success() && !content_type_is(&response, "audio/mpeg") {
+                return Err(SpeechProviderError::message("Invalid audio response."));
+            }
+            let bytes = read_speech_response(
+                response,
+                TTS_RESPONSE_LIMIT,
+                "ElevenLabs",
+                &[&authorization],
+                &signal,
+            )
+            .await?;
+            if bytes.is_empty() {
+                return Err(SpeechProviderError::message("Invalid audio response."));
+            }
+            Ok(GeneratedAudio {
+                bytes,
+                mime_type: "audio/mpeg".to_string(),
+                file_name: "reply.mp3".to_string(),
+            })
+        }
+        .await;
+        let result = match result {
+            Ok(_audio) if signal.is_cancelled() => Err(SpeechProviderError::Cancelled),
+            other => other,
+        };
+        let succeeded = result.is_ok();
+        let result =
+            result.map_err(|error| wrap_failure(error, &signal, "Speech generation failed."));
+        timer.finish(succeeded);
+        result
+    }
+
+    async fn transcribe(
+        &self,
+        audio: SpeechAudioInput,
+        signal: CancellationToken,
+        report: Option<SpeechUsageReporter>,
+    ) -> SpeechResult<String> {
+        let authorization = self.fetch_key(&signal)?;
+        let timer = UsageTimer::new(
+            "elevenlabs",
+            SpeechUsageOperation::Transcribe,
+            "scribe_v2".to_string(),
+            signal.clone(),
+            report,
+        );
+        let result: SpeechResult<String> = async {
+            let form = reqwest::multipart::Form::new()
+                .text("model_id", "scribe_v2")
+                .text("tag_audio_events", "false")
+                .text("diarize", "false")
+                .text("timestamps_granularity", "none")
+                .part("file", file_part(&audio)?);
+            let request = self
+                .http
+                .post(format!("{}/v1/speech-to-text", self.base_url))
+                .timeout(STT_TIMEOUT)
+                .header("xi-api-key", &authorization)
+                .multipart(form);
+            let response = send_request(request, &signal, &[&authorization]).await?;
+            Self::check_response(response.status().as_u16(), SpeechUsageOperation::Transcribe)?;
+            let bytes = read_speech_response(
+                response,
+                STT_RESPONSE_LIMIT,
+                "ElevenLabs",
+                &[&authorization],
+                &signal,
+            )
+            .await?;
+            let parsed: Value = serde_json::from_slice(&bytes)
+                .map_err(|error| SpeechProviderError::message(error.to_string()))?;
+            let text = parsed
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| SpeechProviderError::message("Invalid ElevenLabs transcription."))?;
+            // Schema cap: text ≤100,000 chars (upstream Zod `.max` on
+            // JS string length; Rust counts chars — plan V-truncate-1).
+            if text.chars().count() > 100_000 {
+                return Err(SpeechProviderError::message(
+                    "Invalid ElevenLabs transcription.",
+                ));
+            }
+            Ok(text.to_string())
+        }
+        .await;
+        let result = match result {
+            Ok(_text) if signal.is_cancelled() => Err(SpeechProviderError::Cancelled),
+            other => other,
+        };
+        let succeeded = result.is_ok();
+        let result =
+            result.map_err(|error| wrap_failure(error, &signal, "Voice transcription failed."));
+        timer.finish(succeeded);
+        result
+    }
+}
+
+// ---------------------------------------------------------------------
+// OpenRouter (upstream `src/providers/openrouter/speech.ts`)
+// ---------------------------------------------------------------------
+
+fn openrouter_voices() -> Vec<SpeechVoice> {
+    SPEECH_VOICES
+        .iter()
+        .filter(|voice| {
+            matches!(voice.engine, SpeechVoiceEngine::ElevenLabs)
+                || matches!(voice.engine, SpeechVoiceEngine::Kokoro)
+        })
+        .cloned()
+        .collect()
+}
+
+/// OpenRouter TTS model/voice resolution (upstream `speech.ts:26-41`):
+/// a selected voice pins the model by engine; otherwise the configured
+/// speech model (or the ElevenLabs default) and the configured/default
+/// wire voice apply.
+fn openrouter_tts_resolution(
+    voices: &[SpeechVoice],
+    requested: Option<&str>,
+    configured_model: Option<&str>,
+    configured_voice: Option<&str>,
+) -> SpeechResult<(String, String)> {
+    let selected = requested.and_then(|id| voices.iter().find(|voice| voice.id == id));
+    if requested.is_some() && selected.is_none() {
+        return Err(SpeechProviderError::not_configured(
+            "That voice is unavailable.",
+        ));
+    }
+    let model = match selected {
+        Some(voice) if matches!(voice.engine, SpeechVoiceEngine::Kokoro) => {
+            "hexgrad/kokoro-82m".to_string()
+        }
+        Some(_) => "elevenlabs/eleven-v4-turbo".to_string(),
+        None => configured_model
+            .filter(|model| !model.is_empty())
+            .unwrap_or("elevenlabs/eleven-v4-turbo")
+            .to_string(),
+    };
+    let wire_voice = match selected {
+        Some(voice) => voice
+            .id
+            .split(':')
+            .nth(1)
+            .unwrap_or(voice.id.as_str())
+            .to_string(),
+        None => match configured_voice {
+            Some(voice) => voice.to_string(),
+            None => {
+                if model == "hexgrad/kokoro-82m" {
+                    "af_heart".to_string()
+                } else {
+                    "sarah".to_string()
+                }
+            }
+        },
+    };
+    Ok((model, wire_voice))
+}
+
+/// OpenRouter TTS provider (`id() == "openrouter"`, no transcribe).
+pub struct OpenRouterSpeechProvider {
+    api_key: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    configured_predicate: Arc<dyn Fn() -> bool + Send + Sync>,
+    speech_model: Option<String>,
+    voice: Option<String>,
+    voices: Vec<SpeechVoice>,
+    http: reqwest::Client,
+    base_url: String,
+}
+
+impl OpenRouterSpeechProvider {
+    /// Mirrors upstream `createOpenRouterSpeechProvider` options
+    /// (`speech.ts:8-14`); composition passes only credential access,
+    /// with model/voice overridable via the setters below.
+    pub fn new(
+        api_key: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+        configured: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            api_key,
+            configured_predicate: configured,
+            speech_model: None,
+            voice: None,
+            voices: openrouter_voices(),
+            http: default_http_client(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+        }
+    }
+
+    pub fn with_speech_model(mut self, speech_model: Option<String>) -> Self {
+        self.speech_model = speech_model;
+        self
+    }
+
+    pub fn with_voice(mut self, voice: Option<String>) -> Self {
+        self.voice = voice;
+        self
+    }
+
+    pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
+        self.http = http;
+        self
+    }
+
+    /// Override the API base URL (stub-server tests).
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+}
+
+#[async_trait]
+impl SpeechProvider for OpenRouterSpeechProvider {
+    fn id(&self) -> &str {
+        "openrouter"
+    }
+
+    fn configured(&self) -> bool {
+        (self.configured_predicate)()
+    }
+
+    fn voices(&self) -> Vec<SpeechVoice> {
+        self.voices.clone()
+    }
+
+    fn default_voice(&self) -> Option<String> {
+        let kokoro = self.speech_model.as_deref() == Some("hexgrad/kokoro-82m");
+        let prefix = if kokoro { "kokoro" } else { "elevenlabs" };
+        let voice = self
+            .voice
+            .clone()
+            .unwrap_or_else(|| if kokoro { "af_heart" } else { "sarah" }.to_string());
+        Some(format!("{prefix}:{voice}"))
+    }
+
+    async fn synthesize(
+        &self,
+        text: &str,
+        signal: CancellationToken,
+        report: Option<SpeechUsageReporter>,
+        options: SpeechSynthesisOptions,
+    ) -> SpeechResult<GeneratedAudio> {
+        check_cancelled(&signal)?;
+        let (model, wire_voice) = openrouter_tts_resolution(
+            &self.voices,
+            options.voice.as_deref(),
+            self.speech_model.as_deref(),
+            self.voice.as_deref(),
+        )?;
+        let key = (self.api_key)().filter(|key| !key.is_empty());
+        let Some(key) = key else {
+            return Err(SpeechProviderError::not_configured(
+                "Speech is not configured.",
+            ));
+        };
+        check_cancelled(&signal)?;
+        let timer = UsageTimer::new(
+            "openrouter",
+            SpeechUsageOperation::Synthesize,
+            model.clone(),
+            signal.clone(),
+            report,
+        );
+        let result: SpeechResult<GeneratedAudio> = async {
+            let body = serde_json::json!({
+                "model": model.as_str(),
+                "input": text,
+                "voice": wire_voice.as_str(),
+                "response_format": "mp3",
+            });
+            let request = self
+                .http
+                .post(format!("{}/audio/speech", self.base_url))
+                .timeout(TTS_TIMEOUT)
+                .header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
+                .json(&body);
+            let response = send_request(request, &signal, &[&key]).await?;
+            // No non-OK pre-check: the buffered reader maps every
+            // status (401/403 get reconnect wording here, unlike OpenAI).
+            if response.status().is_success() && !content_type_is(&response, "audio/mpeg") {
+                return Err(SpeechProviderError::message("Invalid audio response."));
+            }
+            let bytes =
+                read_speech_response(response, TTS_RESPONSE_LIMIT, "OpenRouter", &[&key], &signal)
+                    .await?;
+            if bytes.is_empty() {
+                return Err(SpeechProviderError::message("Invalid audio response."));
+            }
+            check_cancelled(&signal)?;
+            Ok(GeneratedAudio {
+                bytes,
+                mime_type: "audio/mpeg".to_string(),
+                file_name: "reply.mp3".to_string(),
+            })
+        }
+        .await;
+        let result = match result {
+            Ok(_audio) if signal.is_cancelled() => Err(SpeechProviderError::Cancelled),
+            other => other,
+        };
+        let succeeded = result.is_ok();
+        let result =
+            result.map_err(|error| wrap_failure(error, &signal, "Speech generation failed."));
+        timer.finish(succeeded);
+        result
+    }
+}
+
+/// Safe non-negative integer token count (upstream
+/// `Number.isSafeInteger(x) && x >= 0`).
+fn safe_token_count(value: Option<&Value>) -> Option<u64> {
+    let number = value.and_then(Value::as_f64)?;
+    if number.fract() == 0.0 && (0.0..9_007_199_254_740_992.0).contains(&number) {
+        Some(number as u64)
+    } else {
+        None
+    }
+}
+
+/// OpenRouter STT-only provider (`id() == "openrouter"`; upstream
+/// partial factory `{configured, transcribe}`). `synthesize` is the
+/// trait's not-supported default and the router never calls it.
+pub struct OpenRouterTranscriptionProvider {
+    api_key: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    configured_predicate: Arc<dyn Fn() -> bool + Send + Sync>,
+    model: Option<String>,
+    http: reqwest::Client,
+    base_url: String,
+}
+
+impl OpenRouterTranscriptionProvider {
+    /// Mirrors upstream `createOpenRouterTranscriptionProvider`
+    /// options (`speech.ts:90-95`).
+    pub fn new(
+        api_key: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+        configured: Arc<dyn Fn() -> bool + Send + Sync>,
+        model: Option<String>,
+    ) -> Self {
+        Self {
+            api_key,
+            configured_predicate: configured,
+            model,
+            http: default_http_client(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+        }
+    }
+
+    pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
+        self.http = http;
+        self
+    }
+
+    /// Override the API base URL (stub-server tests).
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+}
+
+#[async_trait]
+impl SpeechProvider for OpenRouterTranscriptionProvider {
+    fn id(&self) -> &str {
+        "openrouter"
+    }
+
+    fn configured(&self) -> bool {
+        (self.configured_predicate)()
+    }
+
+    fn transcription_configured(&self) -> bool {
+        (self.configured_predicate)()
+    }
+
+    async fn synthesize(
+        &self,
+        _text: &str,
+        _signal: CancellationToken,
+        _report: Option<SpeechUsageReporter>,
+        _options: SpeechSynthesisOptions,
+    ) -> SpeechResult<GeneratedAudio> {
+        Err(SpeechProviderError::message(
+            "Speech synthesis is not supported by this provider.",
+        ))
+    }
+
+    async fn transcribe(
+        &self,
+        audio: SpeechAudioInput,
+        signal: CancellationToken,
+        report: Option<SpeechUsageReporter>,
+    ) -> SpeechResult<String> {
+        check_cancelled(&signal)?;
+        let key = (self.api_key)().filter(|key| !key.is_empty());
+        let Some(key) = key else {
+            return Err(SpeechProviderError::not_configured(
+                "Voice transcription is not configured.",
+            ));
+        };
+        check_cancelled(&signal)?;
+        let model = self
+            .model
+            .clone()
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| "openai/gpt-transcribe".to_string());
+        let mut timer = UsageTimer::new(
+            "openrouter",
+            SpeechUsageOperation::Transcribe,
+            model.clone(),
+            signal.clone(),
+            report,
+        );
+        // Finally-only reporting upstream: errors propagate as-is.
+        let result: SpeechResult<String> = async {
+            let form = reqwest::multipart::Form::new()
+                .text("model", model.clone())
+                .text("response_format", "json")
+                .part("file", file_part(&audio)?);
+            let request = self
+                .http
+                .post(format!("{}/audio/transcriptions", self.base_url))
+                .timeout(STT_TIMEOUT)
+                .header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
+                .multipart(form);
+            let response = send_request(request, &signal, &[&key]).await?;
+            let bytes =
+                read_speech_response(response, STT_RESPONSE_LIMIT, "OpenRouter", &[&key], &signal)
+                    .await?;
+            let parsed: Value = serde_json::from_slice(&bytes)
+                .map_err(|error| SpeechProviderError::message(error.to_string()))?;
+            let text = parsed
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| SpeechProviderError::message("Voice transcription failed."))?;
+            let counts = parsed.get("usage");
+            if let Some(cost) = finite_nonnegative(counts, "cost") {
+                timer.event.cost_usd = Some(cost);
+                timer.event.pricing = SpeechUsagePricing::Reported;
+            }
+            if let Some(tokens) = counts.and_then(|u| safe_token_count(u.get("input_tokens"))) {
+                timer.event.input_tokens = Some(tokens);
+            }
+            if let Some(tokens) = counts.and_then(|u| safe_token_count(u.get("output_tokens"))) {
+                timer.event.output_tokens = Some(tokens);
+            }
+            check_cancelled(&signal)?;
+            Ok(text.to_string())
+        }
+        .await;
+        let succeeded = result.is_ok();
+        timer.finish(succeeded);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn append_chunk_enforces_limit() {
+        let mut buffer: Vec<u8> = Vec::new();
+        append_chunk(&mut buffer, b"12345", 5).unwrap();
+        let err = append_chunk(&mut buffer, b"6", 5).expect_err("over limit");
+        assert_eq!(err.message_text(), "The speech response is too large.");
+        assert!(matches!(err, SpeechProviderError::Message(_)));
+        assert_eq!(buffer, b"12345", "overflowing chunk is not appended");
+    }
+
+    #[test]
+    fn tts1_voice_filter_restricts_to_nine() {
+        let all = openai_voices_for_model("gpt-4o-mini-tts");
+        assert_eq!(all.len(), 13);
+        assert!(all.iter().all(|v| v.id.starts_with("openai:")));
+
+        for model in ["tts-1", "tts-1-hd"] {
+            let voices = openai_voices_for_model(model);
+            let ids: Vec<&str> = voices.iter().map(|v| v.id.as_str()).collect();
+            assert_eq!(ids.len(), 9, "{model}");
+            assert!(ids.contains(&"openai:coral"));
+            assert!(!ids.contains(&"openai:verse"), "{model} excludes verse");
+            assert!(!ids.contains(&"openai:marin"), "{model} excludes marin");
+        }
+    }
+
+    #[test]
+    fn mini_transcribe_model_match_boundaries() {
+        assert!(is_gpt4o_mini_transcribe("gpt-4o-mini-transcribe"));
+        assert!(is_gpt4o_mini_transcribe(
+            "gpt-4o-mini-transcribe-2025-03-20"
+        ));
+        assert!(!is_gpt4o_mini_transcribe(
+            "gpt-4o-mini-transcribe-2025-3-20"
+        ));
+        assert!(!is_gpt4o_mini_transcribe("gpt-4o-mini-transcribe-x"));
+        assert!(!is_gpt4o_mini_transcribe("gpt-4o-mini-transcribex"));
+        assert!(!is_gpt4o_mini_transcribe("gpt-4o-transcribe"));
+    }
+
+    #[test]
+    fn openai_duration_cost_formulas() {
+        let usage = json!({"type": "duration", "seconds": 120.0});
+        let (cost, pricing, _, _) = openai_transcription_usage("gpt-transcribe", Some(&usage));
+        assert_eq!(pricing, SpeechUsagePricing::SdkEstimate);
+        assert!((cost.unwrap() - 2.0 * 0.0045).abs() < 1e-12);
+
+        let (cost, pricing, _, _) = openai_transcription_usage("whisper-1", Some(&usage));
+        assert_eq!(pricing, SpeechUsagePricing::SdkEstimate);
+        assert!((cost.unwrap() - 2.0 * 0.006).abs() < 1e-12);
+
+        // Other models get no duration cost.
+        let (cost, pricing, _, _) = openai_transcription_usage("gpt-4o-transcribe", Some(&usage));
+        assert_eq!(cost, None);
+        assert_eq!(pricing, SpeechUsagePricing::Unavailable);
+
+        // Negative seconds are not finite-nonnegative.
+        let bad = json!({"type": "duration", "seconds": -5.0});
+        let (cost, _, _, _) = openai_transcription_usage("gpt-transcribe", Some(&bad));
+        assert_eq!(cost, None);
+    }
+
+    #[test]
+    fn openai_token_cost_formulas() {
+        let usage = json!({
+            "type": "tokens",
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "input_token_details": {"audio_tokens": 80, "text_tokens": 20}
+        });
+        // Mini rates 3 / 1.25 / 5 per 1M.
+        let (cost, pricing, input, output) =
+            openai_transcription_usage("gpt-4o-mini-transcribe-2025-03-20", Some(&usage));
+        assert_eq!(pricing, SpeechUsagePricing::SdkEstimate);
+        assert_eq!(input, Some(100));
+        assert_eq!(output, Some(10));
+        assert!((cost.unwrap() - (80.0 * 3.0 + 20.0 * 1.25 + 10.0 * 5.0) / 1e6).abs() < 1e-12);
+
+        // Full rates 6 / 2.5 / 10 per 1M.
+        let (cost, _, _, _) = openai_transcription_usage("gpt-4o-transcribe-diarize", Some(&usage));
+        assert!((cost.unwrap() - (80.0 * 6.0 + 20.0 * 2.5 + 10.0 * 10.0) / 1e6).abs() < 1e-12);
+
+        // Tokens recorded without a priced model family.
+        let (cost, pricing, input, _) = openai_transcription_usage("whisper-1", Some(&usage));
+        assert_eq!(cost, None);
+        assert_eq!(pricing, SpeechUsagePricing::Unavailable);
+        assert_eq!(input, Some(100));
+    }
+
+    #[test]
+    fn elevenlabs_description_fallbacks() {
+        assert_eq!(
+            elevenlabs_description(Some("  Warm voice  "), None),
+            "Warm voice"
+        );
+        let labels = json!({"descriptive": "Deep", "accent": "British"})
+            .as_object()
+            .cloned();
+        assert_eq!(
+            elevenlabs_description(Some("   "), labels.as_ref()),
+            "Deep · British"
+        );
+        assert_eq!(elevenlabs_description(None, None), "Multilingual");
+        let long = "x".repeat(300);
+        assert_eq!(
+            elevenlabs_description(Some(&long), None).chars().count(),
+            240
+        );
+    }
+
+    #[test]
+    fn elevenlabs_voice_entry_validation() {
+        let valid = json!({
+            "voice_id": "abc-XYZ_123",
+            "name": "  Sarah  ",
+            "description": "Warm",
+            "labels": {"accent": "American"}
+        });
+        let voice = parse_elevenlabs_voice(&valid).expect("valid entry");
+        assert_eq!(voice.id, "elevenlabs-direct:abc-XYZ_123");
+        assert_eq!(voice.name, "Sarah");
+        assert_eq!(voice.description, "Warm");
+        assert!(matches!(voice.engine, SpeechVoiceEngine::ElevenLabs));
+        assert!(matches!(voice.source, SpeechVoiceSource::ElevenLabs));
+        assert_eq!(voice.language, None);
+
+        for invalid in [
+            json!({"voice_id": "bad id!", "name": "X"}),
+            json!({"voice_id": "", "name": "X"}),
+            json!({"voice_id": "ok", "name": "   "}),
+            json!({"voice_id": "ok", "name": "x".repeat(121)}),
+            json!({"voice_id": "ok", "name": "X", "description": 5}),
+            json!({"voice_id": "ok", "name": "X", "labels": {"a": 5}}),
+            json!({"voice_id": "ok", "name": "X", "labels": {"a": "y".repeat(501)}}),
+            json!({"name": "X"}),
+        ] {
+            assert!(
+                parse_elevenlabs_voice(&invalid).is_none(),
+                "must skip: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn openrouter_resolution_matrix() {
+        let voices = openrouter_voices();
+        assert_eq!(voices.len(), 21, "4 elevenlabs presets + 17 kokoro");
+        // Kokoro voice pins kokoro model + suffix.
+        let (model, voice) =
+            openrouter_tts_resolution(&voices, Some("kokoro:jf_alpha"), None, None).unwrap();
+        assert_eq!(
+            (model.as_str(), voice.as_str()),
+            ("hexgrad/kokoro-82m", "jf_alpha")
+        );
+        // ElevenLabs voice pins turbo model + suffix.
+        let (model, voice) =
+            openrouter_tts_resolution(&voices, Some("elevenlabs:brian"), None, None).unwrap();
+        assert_eq!(
+            (model.as_str(), voice.as_str()),
+            ("elevenlabs/eleven-v4-turbo", "brian")
+        );
+        // No voice: configured model/voice win.
+        let (model, voice) =
+            openrouter_tts_resolution(&voices, None, Some("hexgrad/kokoro-82m"), Some("zm_yunxi"))
+                .unwrap();
+        assert_eq!(
+            (model.as_str(), voice.as_str()),
+            ("hexgrad/kokoro-82m", "zm_yunxi")
+        );
+        // No voice, no config: elevenlabs defaults.
+        let (model, voice) = openrouter_tts_resolution(&voices, None, None, None).unwrap();
+        assert_eq!(
+            (model.as_str(), voice.as_str()),
+            ("elevenlabs/eleven-v4-turbo", "sarah")
+        );
+        // Kokoro model configured without voice: af_heart default.
+        let (model, voice) =
+            openrouter_tts_resolution(&voices, None, Some("hexgrad/kokoro-82m"), None).unwrap();
+        assert_eq!(
+            (model.as_str(), voice.as_str()),
+            ("hexgrad/kokoro-82m", "af_heart")
+        );
+        // Unknown explicit voice errors.
+        let err = openrouter_tts_resolution(&voices, Some("openai:coral"), None, None)
+            .expect_err("openai voice not in openrouter catalog");
+        assert_eq!(err.message_text(), "That voice is unavailable.");
+    }
+
+    #[test]
+    fn safe_token_counts_require_safe_integers() {
+        assert_eq!(safe_token_count(Some(&json!(42))), Some(42));
+        assert_eq!(safe_token_count(Some(&json!(0))), Some(0));
+        assert_eq!(safe_token_count(Some(&json!(-1))), None);
+        assert_eq!(safe_token_count(Some(&json!(1.5))), None);
+        assert_eq!(safe_token_count(Some(&json!("42"))), None);
+        assert_eq!(safe_token_count(None), None);
+    }
+}

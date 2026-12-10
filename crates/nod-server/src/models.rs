@@ -2240,6 +2240,84 @@ impl Models {
         self.light_model(&cache)
     }
 
+    /// Speech credential resolution (upstream `apiKeyConnection`,
+    /// models.ts:667-678): connected `api_key` rows for the provider
+    /// (OpenRouter also accepts `oauth` method rows), preferring the
+    /// selected connection, else the sole candidate. Snapshot-backed
+    /// and synchronous so speech `configured()` checks never touch
+    /// the database.
+    fn speech_connection(&self, provider: &str) -> Option<ModelRecord> {
+        let cache = self.cache.read().unwrap();
+        let candidates: Vec<&ModelRecord> = cache
+            .rows
+            .iter()
+            .map(|row| &row.record)
+            .filter(|record| {
+                record.provider == provider
+                    && record.status == "connected"
+                    && (record.method == "api_key"
+                        || (provider == "openrouter" && record.method == "oauth"))
+            })
+            .collect();
+        let selected_id = cache.selection.as_ref().map(|s| s.connection_id);
+        if let Some(id) = selected_id
+            && let Some(record) = candidates.iter().find(|r| r.id == id)
+        {
+            return Some((*record).clone());
+        }
+        match candidates.as_slice() {
+            [only] => Some((*only).clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether a speech-usable connection exists (upstream
+    /// `hasApiKey`). Presence only; never logs credential material.
+    pub fn speech_has_api_key(&self, provider: &str) -> bool {
+        self.speech_connection(provider).is_some()
+    }
+
+    /// Speech API key for `openai`/`openrouter`/`elevenlabs`
+    /// (upstream `apiKey`): only an `api_key`-type credential yields
+    /// a key. An OpenRouter `oauth` row counts for
+    /// `speech_has_api_key` but yields no key here, exactly as
+    /// upstream `apiCredential` filters on credential type.
+    pub fn speech_api_key(&self, provider: &str) -> Option<String> {
+        let record = self.speech_connection(provider)?;
+        let credential = record.credential.as_ref()?;
+        if credential.get("type").and_then(Value::as_str) != Some("api_key") {
+            return None;
+        }
+        credential
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+            .map(str::to_string)
+    }
+
+    /// OpenAI speech connection (upstream `apiCredential('openai')`):
+    /// key plus region when the stored region is in the known list.
+    /// An unlisted region is dropped, never interpolated into a
+    /// hostname.
+    pub fn speech_openai_connection(&self) -> Option<(String, Option<String>)> {
+        let record = self.speech_connection("openai")?;
+        let credential = record.credential.as_ref()?;
+        if credential.get("type").and_then(Value::as_str) != Some("api_key") {
+            return None;
+        }
+        let key = credential
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())?
+            .to_string();
+        let region = credential
+            .get("region")
+            .and_then(Value::as_str)
+            .filter(|region| OPENAI_REGIONS.iter().any(|(id, _)| id == region))
+            .map(str::to_string);
+        Some((key, region))
+    }
+
     async fn models_dev_snapshot(&self) -> Option<Value> {
         fetch_models_dev().await.ok()
     }
@@ -4765,6 +4843,130 @@ mod tests {
             false,
             "http://127.0.0.1:8080".to_string(),
         ))
+    }
+
+    fn speech_record(
+        provider: &str,
+        method: &str,
+        status: &str,
+        credential: Option<Value>,
+    ) -> ModelRow {
+        ModelRow {
+            record: ModelRecord {
+                id: Uuid::new_v4(),
+                provider: provider.to_string(),
+                method: method.to_string(),
+                label: String::new(),
+                status: status.to_string(),
+                models: Vec::new(),
+                managed: false,
+                credential,
+                request_failures: Value::Null,
+            },
+            credential_tag: None,
+            key_ending: None,
+            issue: None,
+            retry: Map::new(),
+        }
+    }
+
+    // T-cred-1 (pure half): selected connection wins, sole candidate
+    // fallback, OpenAI region surfacing/validation, oauth rows count
+    // for presence but yield no speech key (upstream apiCredential
+    // type filter), absent provider has no key.
+    #[tokio::test]
+    async fn speech_key_accessors_resolve_selected_then_sole() {
+        let models = test_models();
+        assert!(!models.speech_has_api_key("openai"));
+        assert_eq!(models.speech_api_key("elevenlabs"), None);
+        assert_eq!(models.speech_openai_connection(), None);
+
+        let first = speech_record(
+            "openai",
+            "api_key",
+            "connected",
+            Some(json!({ "type": "api_key", "key": "sk-first", "region": "eu" })),
+        );
+        let second = speech_record(
+            "openai",
+            "api_key",
+            "connected",
+            Some(json!({ "type": "api_key", "key": "sk-second", "region": "evil.example" })),
+        );
+        let first_id = first.record.id;
+        let second_id = second.record.id;
+        {
+            let mut cache = models.cache.write().unwrap();
+            cache.rows = vec![first, second];
+            cache.selection = Some(Selection {
+                connection_id: first_id,
+                model_id: "m".to_string(),
+                effort: "auto".to_string(),
+            });
+        }
+        assert!(models.speech_has_api_key("openai"));
+        assert_eq!(
+            models.speech_openai_connection(),
+            Some(("sk-first".to_string(), Some("eu".to_string())))
+        );
+        // Two candidates and no usable selection: no key (upstream
+        // refuses to guess between connections).
+        {
+            let mut cache = models.cache.write().unwrap();
+            cache.selection = None;
+        }
+        assert_eq!(models.speech_api_key("openai"), None);
+        // Selection pointing at the second row (bad region dropped).
+        {
+            let mut cache = models.cache.write().unwrap();
+            cache.selection = Some(Selection {
+                connection_id: second_id,
+                model_id: "m".to_string(),
+                effort: "auto".to_string(),
+            });
+        }
+        assert_eq!(
+            models.speech_openai_connection(),
+            Some(("sk-second".to_string(), None))
+        );
+        // Disconnected rows never count.
+        {
+            let mut cache = models.cache.write().unwrap();
+            for row in &mut cache.rows {
+                row.record.status = "reconnect".to_string();
+            }
+        }
+        assert!(!models.speech_has_api_key("openai"));
+
+        // OpenRouter oauth: presence yes, key no (type filter).
+        let oauth = speech_record(
+            "openrouter",
+            "oauth",
+            "connected",
+            Some(json!({ "type": "oauth", "access": "tok-1" })),
+        );
+        {
+            let mut cache = models.cache.write().unwrap();
+            cache.rows = vec![oauth];
+            cache.selection = None;
+        }
+        assert!(models.speech_has_api_key("openrouter"));
+        assert_eq!(models.speech_api_key("openrouter"), None);
+        // ElevenLabs xi-api-key lives in the same api_key shape.
+        let el = speech_record(
+            "elevenlabs",
+            "api_key",
+            "connected",
+            Some(json!({ "type": "api_key", "key": "el-key" })),
+        );
+        {
+            let mut cache = models.cache.write().unwrap();
+            cache.rows = vec![el];
+        }
+        assert_eq!(
+            models.speech_api_key("elevenlabs"),
+            Some("el-key".to_string())
+        );
     }
 
     // T17: strict margins, boundary-exact.

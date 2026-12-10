@@ -4243,3 +4243,484 @@ async fn models_oauth_flow() {
         .expect("poll after close");
     assert_eq!(poll["error"], "Sign-in expired. Start a new connection.");
 }
+
+// ---------------------------------------------------------------------------
+// Speech surface (checkpoint/1.19.0 Phase 2, plan §8/§11). Fake
+// providers run ungated against a pool-less state; the preferences
+// round-trip needs the disposable database.
+
+mod speech_fake {
+    use nod_server::speech::CancellationToken;
+    use nod_server::speech::{
+        GeneratedAudio, SpeechAudioInput, SpeechProvider, SpeechProviderError,
+        SpeechSynthesisOptions, SpeechUsageReporter,
+    };
+    use nod_shared::speech::{SpeechVoice, SpeechVoiceEngine, SpeechVoiceSource};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    pub struct FakeSpeechState {
+        pub synth_texts: Arc<Mutex<Vec<String>>>,
+        pub refresh_error: Arc<Mutex<Option<SpeechProviderError>>>,
+        pub gate: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    pub struct FakeSpeech {
+        pub id: &'static str,
+        pub configured: bool,
+        pub voices: Vec<SpeechVoice>,
+        pub default_voice: Option<String>,
+        pub state: FakeSpeechState,
+    }
+
+    pub fn voice(id: &str) -> SpeechVoice {
+        SpeechVoice {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+            engine: SpeechVoiceEngine::OpenAI,
+            language: None,
+            source: SpeechVoiceSource::OpenAI,
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SpeechProvider for FakeSpeech {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn configured(&self) -> bool {
+            self.configured
+        }
+        fn voices(&self) -> Vec<SpeechVoice> {
+            self.voices.clone()
+        }
+        fn default_voice(&self) -> Option<String> {
+            self.default_voice.clone()
+        }
+        async fn refresh_voices(
+            &self,
+            _token: CancellationToken,
+            _force: bool,
+        ) -> Result<(), SpeechProviderError> {
+            match &*self.state.refresh_error.lock().unwrap() {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            }
+        }
+        async fn synthesize(
+            &self,
+            text: &str,
+            _token: CancellationToken,
+            _report: Option<SpeechUsageReporter>,
+            _options: SpeechSynthesisOptions,
+        ) -> Result<GeneratedAudio, SpeechProviderError> {
+            self.state
+                .synth_texts
+                .lock()
+                .unwrap()
+                .push(text.to_string());
+            if let Some(gate) = &self.state.gate {
+                gate.notified().await;
+            }
+            Ok(GeneratedAudio {
+                bytes: vec![7, 8, 9],
+                mime_type: "audio/ogg".to_string(),
+                file_name: "reply.ogg".to_string(),
+            })
+        }
+        async fn transcribe(
+            &self,
+            _audio: SpeechAudioInput,
+            _token: CancellationToken,
+            _report: Option<SpeechUsageReporter>,
+        ) -> Result<String, SpeechProviderError> {
+            Ok("transcribed text".to_string())
+        }
+    }
+
+    /// Service over fakes: OpenAI + OpenRouter TTS + ElevenLabs
+    /// configured (OpenRouter STT unconfigured), EL voices first.
+    pub fn service(state: &FakeSpeechState) -> std::sync::Arc<nod_server::speech::SpeechService> {
+        let elevenlabs = FakeSpeech {
+            id: "elevenlabs",
+            configured: true,
+            voices: vec![voice("elevenlabs-direct:abc")],
+            default_voice: Some("elevenlabs-direct:abc".to_string()),
+            state: state.clone(),
+        };
+        let openrouter_tts = FakeSpeech {
+            id: "openrouter",
+            configured: true,
+            voices: vec![voice("kokoro:af_heart")],
+            default_voice: Some("elevenlabs:sarah".to_string()),
+            state: state.clone(),
+        };
+        let openai = FakeSpeech {
+            id: "openai",
+            configured: true,
+            voices: vec![voice("openai:coral")],
+            default_voice: Some("openai:coral".to_string()),
+            state: state.clone(),
+        };
+        let openrouter_stt = FakeSpeech {
+            id: "openrouter",
+            configured: false,
+            voices: Vec::new(),
+            default_voice: None,
+            state: state.clone(),
+        };
+        std::sync::Arc::new(nod_server::speech::SpeechService::new(
+            nod_server::speech::SpeechRouter::new(
+                std::sync::Arc::new(openai),
+                std::sync::Arc::new(openrouter_tts),
+                std::sync::Arc::new(openrouter_stt),
+                std::sync::Arc::new(elevenlabs),
+            ),
+        ))
+    }
+}
+
+fn speech_state() -> (nod_server::AppState, speech_fake::FakeSpeechState) {
+    let state = speech_fake::FakeSpeechState::default();
+    let mut app_state = nod_server::AppState::new(
+        None,
+        nod_shared::Configuration::default(),
+        std::path::PathBuf::from("dist/web"),
+    );
+    app_state.speech = Some(speech_fake::service(&state));
+    (app_state, state)
+}
+
+async fn speech_call(
+    app: &axum::Router,
+    method: axum::http::Method,
+    uri: &str,
+    body: Option<&str>,
+) -> (axum::http::StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    use axum::body::Body;
+    use tower::ServiceExt;
+    let mut builder = axum::http::Request::builder().method(method).uri(uri);
+    if body.is_some() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let request = builder
+        .body(Body::from(body.unwrap_or_default().to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+// T-route-1: unauthenticated requests never reach the handlers.
+#[tokio::test]
+async fn speech_routes_require_auth() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use tower::ServiceExt;
+
+    let (mut state, _) = speech_state();
+    state.auth.access_key = Some("test-access-key".to_string());
+    state.auth.port = 8080;
+    state.auth.hosts = vec!["127.0.0.1:8080".to_string()];
+    let app = nod_server::router(state);
+
+    let denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("http://127.0.0.1:8080/api/speech")
+                .header("host", "127.0.0.1:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+    let allowed = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("http://127.0.0.1:8080/api/speech")
+                .header("host", "127.0.0.1:8080")
+                .header("cookie", "nod-access-8080=test-access-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), StatusCode::OK);
+}
+
+// T-route-2 + T-route-4: GET shape, voices order, default priority,
+// refresh degradation (typed message kept, untyped generic).
+#[tokio::test]
+async fn speech_get_shape_and_refresh_degradation() {
+    use axum::http::{Method, StatusCode};
+    let (state, fake_state) = speech_state();
+    let app = nod_server::router(state);
+
+    let (status, headers, bytes) = speech_call(&app, Method::GET, "/api/speech", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["transcription"], true);
+    assert_eq!(body["synthesis"], true);
+    let voice_ids: Vec<&str> = body["voices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert_eq!(
+        voice_ids,
+        ["elevenlabs-direct:abc", "kokoro:af_heart", "openai:coral"]
+    );
+    assert_eq!(body["defaultVoice"], "elevenlabs:sarah");
+    assert_eq!(body["speechVoice"], serde_json::Value::Null);
+    assert_eq!(body["speechReply"], "auto");
+    assert!(body.get("voicesError").is_none());
+    assert!(body.get("local").is_none());
+    assert!(body.get("transcriptionFormat").is_none());
+
+    *fake_state.refresh_error.lock().unwrap() =
+        Some(nod_server::speech::SpeechProviderError::Provider {
+            message: "ElevenLabs did not accept this API key.".to_string(),
+        });
+    let (status, _, bytes) = speech_call(&app, Method::GET, "/api/speech", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body["voicesError"],
+        "ElevenLabs did not accept this API key."
+    );
+
+    *fake_state.refresh_error.lock().unwrap() = Some(
+        nod_server::speech::SpeechProviderError::Message("boom".to_string()),
+    );
+    let (status, _, bytes) =
+        speech_call(&app, Method::POST, "/api/speech/voices/refresh", Some("{}")).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body["voicesError"],
+        "ElevenLabs voices could not be loaded. Try again."
+    );
+}
+
+// T-route-3: strict bodies reject unknown fields / wrong types.
+#[tokio::test]
+async fn speech_strict_bodies_rejected() {
+    use axum::http::{Method, StatusCode};
+    let (state, _) = speech_state();
+    let app = nod_server::router(state);
+    for (uri, body) in [
+        ("/api/speech/voices/refresh", r#"{"bogus":1}"#),
+        ("/api/speech/prepare", r#"{"locale":123}"#),
+        ("/api/speech/prepare", r#"{"inputOnly":"yes"}"#),
+        ("/api/speech/prepare", r#"{"unknown":true}"#),
+        ("/api/speech/preview", "{}"),
+        ("/api/speech/preview", r#"{"voice":123}"#),
+        ("/api/speech/preview", r#"{"voice":null,"extra":1}"#),
+    ] {
+        let (status, _, bytes) = speech_call(&app, Method::POST, uri, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"], "Check the supplied values.", "{uri} {body}");
+    }
+}
+
+// T-route-6: prepare cloud-only branch.
+#[tokio::test]
+async fn speech_prepare_cloud_only() {
+    use axum::http::{Method, StatusCode};
+    let (state, _) = speech_state();
+    let app = nod_server::router(state);
+    let (status, _, bytes) = speech_call(
+        &app,
+        Method::POST,
+        "/api/speech/prepare",
+        Some(r#"{"inputOnly":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body, serde_json::json!({ "transcription": true }));
+
+    for body in [r#"{"inputOnly":false}"#, "{}"] {
+        let (status, _, bytes) =
+            speech_call(&app, Method::POST, "/api/speech/prepare", Some(body)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"], "On-device audio is unavailable.");
+    }
+}
+
+// T-route-5: preview unknown voice, single-flight 409, success
+// bytes+MIME+no-store, locale greeting reaches the provider.
+#[tokio::test]
+async fn speech_preview_flow() {
+    use axum::http::{Method, StatusCode};
+    let (state, fake_state) = speech_state();
+    let app = nod_server::router(state);
+
+    let (status, _, bytes) = speech_call(
+        &app,
+        Method::POST,
+        "/api/speech/preview",
+        Some(r#"{"voice":"openai:nope"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["error"], "Choose an available voice.");
+
+    let (status, headers, bytes) = speech_call(
+        &app,
+        Method::POST,
+        "/api/speech/preview",
+        Some(r#"{"voice":"openai:coral","locale":"pt-BR"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, vec![7, 8, 9]);
+    assert_eq!(headers.get("content-type").unwrap(), "audio/ogg");
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    {
+        let texts = fake_state.synth_texts.lock().unwrap();
+        assert_eq!(
+            texts.last().unwrap(),
+            "Olá, sou o nod. Esta é a minha voz. Em que posso ajudar?"
+        );
+    }
+
+    // Single-flight: hold the first preview inside the fake, then a
+    // concurrent preview must 409.
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let gated_fake = speech_fake::FakeSpeechState {
+        gate: Some(gate.clone()),
+        ..Default::default()
+    };
+    let mut gated_app_state = nod_server::AppState::new(
+        None,
+        nod_shared::Configuration::default(),
+        std::path::PathBuf::from("dist/web"),
+    );
+    gated_app_state.speech = Some(speech_fake::service(&gated_fake));
+    let gated_app = nod_server::router(gated_app_state);
+    let first_app = gated_app.clone();
+    let first = tokio::spawn(async move {
+        speech_call(
+            &first_app,
+            Method::POST,
+            "/api/speech/preview",
+            Some(r#"{"voice":"openai:coral"}"#),
+        )
+        .await
+    });
+    for _ in 0..200 {
+        if !gated_fake.synth_texts.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        !gated_fake.synth_texts.lock().unwrap().is_empty(),
+        "first preview should reach the provider"
+    );
+    let (status, _, bytes) = speech_call(
+        &gated_app,
+        Method::POST,
+        "/api/speech/preview",
+        Some(r#"{"voice":"openai:coral"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["error"], "A voice preview is already playing.");
+    gate.notify_one();
+    let (status, _, _) = first.await.expect("first preview task");
+    assert_eq!(status, StatusCode::OK);
+}
+
+// T-set-1 (HTTP half): speechVoice validation round-trips through
+// PATCH /api/preferences and shows in GET /api/speech.
+#[tokio::test]
+#[ignore = "requires disposable Postgres via TEST_DATABASE_URL"]
+async fn speech_preferences_round_trip() {
+    use axum::http::{Method, StatusCode};
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    let owner = format!("speech-prefs-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .expect("initialize schema");
+
+    let fake_state = speech_fake::FakeSpeechState::default();
+    let mut state = nod_server::AppState::new(
+        Some(pool),
+        nod_shared::Configuration::default(),
+        std::path::PathBuf::from("dist/web"),
+    );
+    state.owner_id.clone_from(&owner);
+    state.speech = Some(speech_fake::service(&fake_state));
+    let app = nod_server::router(state);
+
+    let (status, _, bytes) = speech_call(
+        &app,
+        Method::PATCH,
+        "/api/preferences",
+        Some(r#"{"speechVoice":"openai:coral","speechReply":"voice"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let prefs: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(prefs["speechVoice"], "openai:coral");
+    assert_eq!(prefs["speechReply"], "voice");
+
+    let (status, _, bytes) = speech_call(&app, Method::GET, "/api/speech", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["speechVoice"], "openai:coral");
+    assert_eq!(body["speechReply"], "voice");
+
+    // Prepare with a saved non-local voice: cloud branch serves.
+    let (status, _, _) = speech_call(
+        &app,
+        Method::POST,
+        "/api/speech/prepare",
+        Some(r#"{"inputOnly":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    for bad in [
+        r#"{"speechVoice":"bogus:voice"}"#,
+        r#"{"speechVoice":"elevenlabs-direct:"}"#,
+        r#"{"speechReply":"loud"}"#,
+    ] {
+        let (status, _, _) = speech_call(&app, Method::PATCH, "/api/preferences", Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    let (status, _, bytes) = speech_call(
+        &app,
+        Method::PATCH,
+        "/api/preferences",
+        Some(r#"{"speechVoice":null}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let prefs: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(prefs["speechVoice"], serde_json::Value::Null);
+}

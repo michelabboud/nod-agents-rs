@@ -13,6 +13,7 @@ pub mod integration_identity;
 pub mod integrations;
 pub mod key_store;
 pub mod proactivity;
+pub mod speech;
 
 pub use channel_settings::{
     ChannelLinkStatus, ChannelProvider, ChannelSetupConfiguration, ChannelSetupFailure,
@@ -35,4 +36,9 @@ pub use key_store::{CredentialKeyStore, KeyStoreError, parse_credential_key};
 pub use proactivity::{
     ObservationBatch, ObservationCursorExpired, ObservationQuery, ObservationRecord,
     ObservationSource,
+};
+pub use speech::{
+    GeneratedAudio, SpeechAudioInput, SpeechProvider, SpeechProviderError, SpeechResult,
+    SpeechSynthesisOptions, SpeechUsageCategory, SpeechUsageEvent, SpeechUsageOperation,
+    SpeechUsagePricing, SpeechUsageReporter, SpeechUsageStatus,
 };

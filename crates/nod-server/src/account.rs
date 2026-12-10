@@ -392,6 +392,12 @@ pub fn apply_preferences_patch(
                 if trimmed.chars().count() > 128 {
                     return Err("speechVoice must be at most 128 characters.".to_string());
                 }
+                // Upstream refines by isSpeechVoiceId (static catalog
+                // or elevenlabs-direct:<1-64 chars>); a saved voice
+                // must stay resolvable by the speech router.
+                if !nod_shared::speech::is_speech_voice_id(trimmed) {
+                    return Err("speechVoice must be a known voice.".to_string());
+                }
                 next.speech_voice = Some(trimmed.to_string());
             }
         }
@@ -742,6 +748,45 @@ mod tests {
         assert_eq!(patched.quiet_start, "23:15");
         assert_eq!(patched.time_zone.as_deref(), Some("Europe/Paris"));
         assert_eq!(patched.speech_reply, "auto");
+
+        // T-set-1 (pure half): speechVoice must be a known voice id
+        // (static catalog or elevenlabs-direct:<1-64>), <=128 chars,
+        // nullable to clear; speechReply enum round-trips.
+        let voiced = apply_preferences_patch(
+            &current,
+            &json!({ "speechVoice": "openai:coral", "speechReply": "voice" }),
+        )
+        .unwrap();
+        assert_eq!(voiced.speech_voice.as_deref(), Some("openai:coral"));
+        assert_eq!(voiced.speech_reply, "voice");
+        let direct = apply_preferences_patch(
+            &current,
+            &json!({ "speechVoice": "elevenlabs-direct:Abc-123_X" }),
+        )
+        .unwrap();
+        assert_eq!(
+            direct.speech_voice.as_deref(),
+            Some("elevenlabs-direct:Abc-123_X")
+        );
+        assert!(
+            apply_preferences_patch(&current, &json!({ "speechVoice": "bogus:voice" })).is_err()
+        );
+        assert!(
+            apply_preferences_patch(&current, &json!({ "speechVoice": "x".repeat(129) })).is_err()
+        );
+        assert!(
+            apply_preferences_patch(&current, &json!({ "speechVoice": "elevenlabs-direct:" }))
+                .is_err()
+        );
+        assert!(
+            apply_preferences_patch(
+                &current,
+                &json!({ "speechVoice": format!("elevenlabs-direct:{}", "a".repeat(65)) })
+            )
+            .is_err()
+        );
+        let cleared = apply_preferences_patch(&voiced, &json!({ "speechVoice": null })).unwrap();
+        assert_eq!(cleared.speech_voice, None);
 
         assert!(apply_preferences_patch(&current, &json!({ "quietStart": "24:00" })).is_err());
         assert!(apply_preferences_patch(&current, &json!({ "quietEnd": "8:00" })).is_err());

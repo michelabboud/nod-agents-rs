@@ -402,6 +402,15 @@ async fn run() -> anyhow::Result<()> {
             ),
         ));
     }
+    // Speech (checkpoint/1.19.0 Phase 2): vendor providers over
+    // the model connections, assembled even without a database or
+    // Models so the /api/speech routes are never half-registered;
+    // credential getters answer None until connections exist.
+    state.speech = Some(nod_server::speech::build_service(
+        state.models.clone(),
+        pool.clone(),
+        config.owner_id.clone(),
+    ));
     state.burst_coalesce_ms = config.burst_coalesce_ms;
     state.privacy_notice.clone_from(&config.privacy_notice);
     state.rate_limit_enabled = !config.disable_rate_limit;

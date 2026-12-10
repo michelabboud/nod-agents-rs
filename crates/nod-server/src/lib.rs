@@ -40,6 +40,7 @@ pub mod personal_data;
 pub mod redaction;
 pub mod schedule_ideas;
 pub mod schedules;
+pub mod speech;
 pub mod task_classification;
 pub mod tasks;
 pub mod thread;
@@ -97,6 +98,7 @@ pub struct AppState {
     pub memory: Option<Arc<memory::MemoryService>>,
     pub learned_skills: Option<Arc<crate::learned_skills::LearnedSkills>>,
     pub schedules: Option<Arc<schedules::Schedules>>,
+    pub speech: Option<Arc<speech::SpeechService>>,
     pub tasks: Option<Arc<tasks::Tasks>>,
     pub schedule_ideas: Option<Arc<schedule_ideas::ScheduleIdeas>>,
     pub task_classification: Option<Arc<task_classification::TaskClassification>>,
@@ -130,6 +132,7 @@ impl AppState {
             memory: None,
             learned_skills: None,
             schedules: None,
+            speech: None,
             tasks: None,
             schedule_ideas: None,
             task_classification: None,
@@ -818,6 +821,7 @@ pub fn router(state: AppState) -> Router {
         .merge(feedback::routes())
         .merge(channel_settings::routes())
         .merge(integrations::routes())
+        .merge(speech::routes())
         .merge(
             Router::new()
                 .route(
