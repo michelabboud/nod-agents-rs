@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.27.0): core PostgreSQL schema, local access (file
+(checkpoint/1.28.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -111,9 +111,9 @@ execute exactly once through the trusted worker (integrations
 binding-asserted token fetch and transport dispatch, with
 `notRun` failures settling `expired` before dispatch and
 post-dispatch failures settling `uncertain`), and resume turns
-continue from the fixed outcome prompt; computer, browser, vault,
-and personal action families fail closed `notRun` until their
-slices wire handlers. Turns now load context from a native session
+continue from the fixed outcome prompt; the remaining computer
+and personal management action families fail closed `notRun`
+until their slices wire handlers. Turns now load context from a native session
 log: one append-only blob per `session_id` in `private_objects`
 under CAS, seeded from Postgres when absent, while Postgres
 `turns`/`messages` remain the product record. Opening a log repairs
@@ -186,10 +186,35 @@ seams: the SSRF loopback proxy stays container-side next to
 Chromium (the host URL gate is enforced client-side), and handoff
 streaming endpoints, the payments browser adapter, `browser_run`
 snippets, and container assets are deferred to follow-up Slice 8
-parts. Remaining work: Phase 3e-3g provider
+parts. Phase 4 Slice 9 lands the workspace sandbox core: the
+`Workspace` port over a `docker exec` subprocess client (no
+Bollard; the transport decision is recorded in the workspace
+transport module) driving the in-container Python supervisor
+with byte caps, cancel frames, SIGTERM-to-SIGKILL escalation,
+descendant-tree kill, and a stop-check recovery that latches
+the workspace unavailable when process death cannot be proved.
+Artifact reads and writes go through the container `O_NOFOLLOW`
+programs with identity-pinned chunked reads and atomic writes,
+and connected CLIs run as a separate Unix user. Confirmed
+`NOD_workspace_command` approvals replay exactly once through
+the approvals chain with workspace path confinement (escapes,
+backslashes, NULs, and host drive paths are rejected before
+any exec), and the pure-validation `NOD_vault_allow` handler
+is always wired; with no workspace container configured
+(`NOD_WORKSPACE_CONTAINER` unset or unavailable) sandbox
+execution fails closed without blocking server startup.
+Recorded seams: the sandbox tool decorator
+(`WorkspaceToolRegistry`) is implemented and unit-tested but
+not yet composed into the live thread registry, so until that
+follow-up lands model sandbox calls reach the server registry
+and fail closed unavailable while confirmed workspace-command
+replays already run through approvals; and this verification
+ran against fake transports and fake workspaces only — no
+real Docker workspace container was exercised, so a
+live-container smoke run remains outstanding. Remaining work: Phase 3e-3g provider
 edges (discovered/direct apps service),
 the remaining Phase 4 native runtime slices,
-workspace commands, Phase 5 web serving and desktop,
+Phase 5 web serving and desktop,
 and Phase 6 evals plus self-host release. The plan is in
 [docs/05-migration-plan.md](docs/05-migration-plan.md).
 

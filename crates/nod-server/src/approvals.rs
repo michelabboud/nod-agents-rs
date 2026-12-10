@@ -262,6 +262,371 @@ impl ActionExecutor for BrowserApprovalExecutor {
     }
 }
 
+/// Confirmed `NOD_vault_allow` execution (Slice 9 Part B;
+/// upstream `vaultAccess.allow`, `vault-access.ts`): validates
+/// the approved `{origin, kind?, itemId?}` args strictly,
+/// canonicalizes the origin, and returns the approved message.
+/// Execution itself stays in vault fill — approving access
+/// never enters a credential ("No credential entry has run").
+/// Malformed args or an origin that fails canonicalization
+/// fail closed as `NotRun` (row settles `expired`). Wired
+/// into [`RoutingExecutor::vault`] unconditionally: the
+/// handler is pure validation over the Part A vault crypto
+/// module and needs no key store or engine.
+pub struct VaultApprovalExecutor;
+
+#[async_trait::async_trait]
+impl ActionExecutor for VaultApprovalExecutor {
+    async fn execute(
+        &self,
+        action: &str,
+        args: &Value,
+        context: &ExecContext,
+    ) -> Result<Value, ExecFailure> {
+        if action != "NOD_vault_allow" {
+            return Err(ExecFailure::NotRun(format!(
+                "VaultApprovalExecutor only runs NOD_vault_allow actions ({action}). The action did not run."
+            )));
+        }
+        if let Some(message) = proactive_refusal(action, context.proactive) {
+            return Err(ExecFailure::NotRun(message));
+        }
+        let not_run = |what: &str| {
+            ExecFailure::NotRun(format!(
+                "Invalid {what} in approval snapshot. The action did not run."
+            ))
+        };
+        let Some(object) = args.as_object() else {
+            return Err(not_run("vault approval args"));
+        };
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "origin" | "kind" | "itemId"))
+        {
+            return Err(not_run("vault approval args"));
+        }
+        let origin = object
+            .get("origin")
+            .and_then(Value::as_str)
+            .filter(|origin| !origin.is_empty() && origin.len() <= 2048)
+            .ok_or_else(|| not_run("vault approval origin"))?;
+        if let Some(kind) = object.get("kind")
+            && kind.as_str() != Some("sign_in")
+        {
+            return Err(not_run("vault approval kind"));
+        }
+        if let Some(item_id) = object.get("itemId")
+            && item_id.as_str().is_none_or(|id| id.len() > 100)
+        {
+            return Err(not_run("vault approval itemId"));
+        }
+        let exact = crate::vault::credential_origin(origin)
+            .map_err(|error| ExecFailure::NotRun(format!("{error} The action did not run.")))?;
+        let host = url::Url::parse(&exact)
+            .map(|url| url.host_str().unwrap_or("").to_string())
+            .unwrap_or_default();
+        Ok(json!({
+            "allowed": true,
+            "website": exact,
+            "message": format!(
+                "Access to {host} is approved. No credential entry has run. \
+                 Take a fresh snapshot and call the tool again."
+            ),
+        }))
+    }
+}
+
+fn workspace_exec_error(error: nod_ports::WorkspaceError) -> ExecFailure {
+    let message = error.to_string();
+    // Mirror `browser_exec_error`: proven-not-run failures
+    // (binding mismatches, no engine) settle `expired`; a
+    // command whose stop cannot be confirmed stays `Failed`
+    // (uncertain) exactly like an uncertain browser action.
+    let nothing_ran =
+        error.not_run || matches!(error.code, nod_ports::WorkspaceErrorCode::Unavailable);
+    if nothing_ran {
+        if message.contains("did not run") {
+            ExecFailure::NotRun(message)
+        } else {
+            ExecFailure::NotRun(format!("{message} The action did not run."))
+        }
+    } else {
+        ExecFailure::Failed(message)
+    }
+}
+
+/// Write `bytes` to an already-confined absolute `path` over
+/// `exec` (upstream sandbox `writeWorkspaceFile` shape):
+/// parent `mkdir -p`, chunked stdin into a UUID temp file in
+/// the target directory, then an atomic replace that refuses
+/// to overwrite a directory and preserves an existing file's
+/// mode. Failures clean up the temp file best-effort.
+async fn write_workspace_bytes(
+    session: &Arc<dyn nod_ports::WorkspaceSession>,
+    path: &str,
+    text: &str,
+    cancel: &CancellationToken,
+) -> Result<(), ExecFailure> {
+    let quote = nod_runtime::executor::shell_quote;
+    let exec = |script: String, input: Option<String>| {
+        let session = session.clone();
+        let cancel = cancel.clone();
+        async move {
+            session
+                .exec(
+                    &script,
+                    &nod_ports::WorkspaceExecOptions {
+                        input,
+                        ..Default::default()
+                    },
+                    cancel,
+                )
+                .await
+                .map_err(workspace_exec_error)
+        }
+    };
+    let parent = path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("/");
+    let parent = if parent.is_empty() { "/" } else { parent };
+    let mkdir = exec(format!("mkdir -p -- {}", quote(parent)), None).await?;
+    if mkdir.exit_code != 0 {
+        return Err(ExecFailure::Failed(format!(
+            "Could not create {parent}. The workspace write did not complete."
+        )));
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let temporary = format!("{parent}/.{name}.{}.tmp", Uuid::new_v4());
+    // Chunk stdin at char boundaries (exec input is text);
+    // empty content still creates the temp file exactly once.
+    let step = 512 * 1024;
+    let mut chunks: Vec<&str> = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let mut end = (offset + step).min(text.len());
+        while end < text.len() && !text.is_char_boundary(end) {
+            end += 1;
+        }
+        chunks.push(&text[offset..end]);
+        offset = end;
+        if offset >= text.len() {
+            break;
+        }
+    }
+    if chunks.is_empty() {
+        chunks.push("");
+    }
+    for (index, chunk) in chunks.iter().enumerate() {
+        let script = if index == 0 {
+            format!("cat > {}", quote(&temporary))
+        } else {
+            format!("cat >> {}", quote(&temporary))
+        };
+        let written = exec(script, Some((*chunk).to_string())).await;
+        let failed = match &written {
+            Ok(result) => result.exit_code != 0,
+            Err(_) => true,
+        };
+        if failed {
+            let _ = exec(format!("rm -f -- {}", quote(&temporary)), None).await;
+            return match written {
+                Ok(_) => Err(ExecFailure::Failed(format!(
+                    "Could not write {path}. The workspace write did not complete."
+                ))),
+                Err(error) => Err(error),
+            };
+        }
+    }
+    let replace = format!(
+        "[ ! -d {path_q} ] && {{ [ ! -e {path_q} ] || chmod --reference={path_q} {temp_q} 2>/dev/null; mv -f -- {temp_q} {path_q}; }}",
+        path_q = quote(path),
+        temp_q = quote(&temporary),
+    );
+    let replaced = exec(replace, None).await?;
+    if replaced.exit_code != 0 {
+        let _ = exec(format!("rm -f -- {}", quote(&temporary)), None).await;
+        return Err(ExecFailure::Failed(format!(
+            "Could not write {path}. The workspace write did not complete."
+        )));
+    }
+    Ok(())
+}
+
+/// Confirmed `NOD_workspace_command` replay (Slice 9 Part B;
+/// upstream trust-policy action for exact sandbox commands):
+/// re-confines the approved snapshot (`tool`, `command` /
+/// `path` + `content` / edits, optional `cwd` and
+/// `timeoutSeconds`) under the thread's workspace session and
+/// only then executes it over `exec`. Any confinement escape,
+/// malformed snapshot, or stale edit target fails closed as
+/// `NotRun` (`workspace_target_changed` for stale bindings) so
+/// the row settles `expired`, never retried. Wired into
+/// [`RoutingExecutor::personal`]; every other `NOD_*`
+/// management action keeps the fail-closed `NotRun` default
+/// until the personal-service slice wires `manage` (upstream
+/// semantics for those families are not pinned to Rust
+/// services in this slice's research).
+pub struct WorkspaceApprovalExecutor {
+    pub workspace: Arc<dyn nod_ports::Workspace>,
+    /// Host workspace root (`<data_root>/workspaces`); `open`
+    /// requires the exact `<root>/<threadId>` binding (Part A).
+    pub workspace_root: std::path::PathBuf,
+}
+
+#[async_trait::async_trait]
+impl ActionExecutor for WorkspaceApprovalExecutor {
+    async fn execute(
+        &self,
+        action: &str,
+        args: &Value,
+        context: &ExecContext,
+    ) -> Result<Value, ExecFailure> {
+        if action != "NOD_workspace_command" {
+            return Err(ExecFailure::NotRun(format!(
+                "No executor is wired for Nod management actions ({action}). The action did not run."
+            )));
+        }
+        if let Some(message) = proactive_refusal(action, context.proactive) {
+            return Err(ExecFailure::NotRun(message));
+        }
+        let not_run = |what: &str| {
+            ExecFailure::NotRun(format!(
+                "Invalid {what} in approval snapshot. The action did not run."
+            ))
+        };
+        let tool = args.get("tool").and_then(Value::as_str).unwrap_or("bash");
+        if !matches!(tool, "bash" | "write" | "edit") {
+            return Err(not_run("workspace command tool"));
+        }
+        let cancel = CancellationToken::new();
+        let thread_id = context.thread_id.to_string();
+        let workspace_path = self.workspace_root.join(&thread_id);
+        let session = self
+            .workspace
+            .open(&thread_id, &workspace_path, cancel.clone())
+            .await
+            .map_err(workspace_exec_error)?;
+        let base = session.path().to_string();
+        let confine = |path: &str| {
+            nod_runtime::executor::confine_workspace_path(&base, path).map_err(|message| {
+                ExecFailure::NotRun(format!(
+                    "workspace_target_changed: {message} The action did not run."
+                ))
+            })
+        };
+        match tool {
+            "bash" => {
+                let command = args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .filter(|command| !command.is_empty())
+                    .ok_or_else(|| not_run("workspace command"))?;
+                let cwd = match args.get("cwd").and_then(Value::as_str) {
+                    Some(cwd) => confine(cwd)?,
+                    None => base.clone(),
+                };
+                let seconds = args
+                    .get("timeoutSeconds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(3540)
+                    .max(1);
+                let script = format!(
+                    "cd -- {} || exit 1\nexport RTK_TELEMETRY_DISABLED=1\n{}",
+                    nod_runtime::executor::shell_quote(&cwd),
+                    command
+                );
+                let options = nod_ports::WorkspaceExecOptions {
+                    timeout_ms: Some((seconds + 30) * 1000),
+                    session_notice: true,
+                    ..Default::default()
+                };
+                let result = session
+                    .exec(&script, &options, cancel)
+                    .await
+                    .map_err(workspace_exec_error)?;
+                let mut output = String::from_utf8_lossy(&result.stdout).into_owned();
+                output.push_str(&String::from_utf8_lossy(&result.stderr));
+                Ok(json!({ "exitCode": result.exit_code, "output": output }))
+            }
+            "write" => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| not_run("workspace write path"))?;
+                let confined = confine(path)?;
+                let content = args
+                    .get("content")
+                    .or_else(|| args.get("text"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| not_run("workspace write content"))?;
+                write_workspace_bytes(&session, &confined, content, &cancel).await?;
+                Ok(json!({ "exitCode": 0, "output": "", "path": confined }))
+            }
+            _ => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| not_run("workspace edit path"))?;
+                let confined = confine(path)?;
+                let edits: Vec<(String, String)> =
+                    if let Some(list) = args.get("edits").and_then(Value::as_array) {
+                        let mut parsed = Vec::new();
+                        for edit in list {
+                            let old = edit
+                                .get("oldText")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| not_run("workspace edit oldText"))?;
+                            let new = edit
+                                .get("newText")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| not_run("workspace edit newText"))?;
+                            parsed.push((old.to_string(), new.to_string()));
+                        }
+                        parsed
+                    } else {
+                        let old = args
+                            .get("oldText")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| not_run("workspace edit oldText"))?;
+                        let new = args
+                            .get("newText")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| not_run("workspace edit newText"))?;
+                        vec![(old.to_string(), new.to_string())]
+                    };
+                let options = nod_ports::WorkspaceExecOptions {
+                    timeout_ms: Some(600_000),
+                    ..Default::default()
+                };
+                let read = session
+                    .exec(
+                        &format!("cat -- {}", nod_runtime::executor::shell_quote(&confined)),
+                        &options,
+                        cancel.clone(),
+                    )
+                    .await
+                    .map_err(workspace_exec_error)?;
+                if read.exit_code != 0 {
+                    return Err(ExecFailure::Failed(format!(
+                        "File not found or not readable: {path}"
+                    )));
+                }
+                let mut text = String::from_utf8_lossy(&read.stdout).into_owned();
+                for (old, new) in &edits {
+                    if text.matches(old.as_str()).count() != 1 {
+                        return Err(ExecFailure::NotRun(
+                            "workspace_target_changed: the edit text no longer matches \
+                             exactly once. The action did not run."
+                                .to_string(),
+                        ));
+                    }
+                    text = text.replacen(old, new, 1);
+                }
+                write_workspace_bytes(&session, &confined, &text, &cancel).await?;
+                Ok(json!({ "exitCode": 0, "output": "", "path": confined }))
+            }
+        }
+    }
+}
+
 /// Preflight revalidation before a snapshot runs (upstream
 /// `preflight` hook: file freshness, schedule revision, ...).
 #[async_trait::async_trait]
@@ -3332,5 +3697,270 @@ mod tests {
             other => panic!("expected proactive refusal, got {other:?}"),
         }
         assert!(acts.lock().unwrap().is_empty());
+    }
+
+    // -- Slice 9 Part B: vault allow + workspace command replay. --
+
+    #[tokio::test]
+    async fn vault_handler_approves_without_entering_a_credential() {
+        let handler = VaultApprovalExecutor;
+        let result = handler
+            .execute(
+                "NOD_vault_allow",
+                &json!({"origin": "https://Example.com/login", "kind": "sign_in"}),
+                &test_context(false),
+            )
+            .await;
+        // Origin carries a path: canonicalization refuses it
+        // closed (upstream `credentialOrigin` is origin-only).
+        match result {
+            Err(ExecFailure::NotRun(message)) => {
+                assert!(message.contains("did not run"), "{message}");
+            }
+            other => panic!("expected not-run for path origin, got {other:?}"),
+        }
+        let result = handler
+            .execute(
+                "NOD_vault_allow",
+                &json!({"origin": "https://example.com", "kind": "sign_in", "itemId": "login-1"}),
+                &test_context(false),
+            )
+            .await
+            .expect("valid vault allow approves");
+        assert_eq!(result["allowed"], json!(true));
+        assert_eq!(result["website"], json!("https://example.com"));
+        assert!(
+            result["message"]
+                .as_str()
+                .unwrap()
+                .contains("No credential entry has run"),
+            "{result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_handler_rejects_malformed_snapshots_not_run() {
+        let handler = VaultApprovalExecutor;
+        for args in [
+            json!({"kind": "sign_in"}),
+            json!({"origin": "http://example.com"}),
+            json!({"origin": "https://example.com", "kind": "other"}),
+            json!({"origin": "https://example.com", "extra": 1}),
+            json!({"origin": 42}),
+        ] {
+            match handler
+                .execute("NOD_vault_allow", &args, &test_context(false))
+                .await
+            {
+                Err(ExecFailure::NotRun(message)) => {
+                    assert!(message.contains("did not run"), "{args}: {message}");
+                }
+                other => panic!("expected not-run for {args}, got {other:?}"),
+            }
+        }
+    }
+
+    struct FakeApprovalSession {
+        path: String,
+        stdout: Vec<u8>,
+        execs: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl nod_ports::WorkspaceSession for FakeApprovalSession {
+        fn path(&self) -> &str {
+            &self.path
+        }
+
+        fn instructions(&self) -> &str {
+            "fake workspace"
+        }
+
+        async fn exec(
+            &self,
+            command: &str,
+            _options: &nod_ports::WorkspaceExecOptions,
+            _cancel: CancellationToken,
+        ) -> nod_ports::WorkspaceResult<nod_ports::WorkspaceExecResult> {
+            self.execs.lock().unwrap().push(command.to_string());
+            Ok(nod_ports::WorkspaceExecResult {
+                exit_code: 0,
+                stdout: self.stdout.clone(),
+                stderr: Vec::new(),
+            })
+        }
+
+        async fn run_connected_cli(
+            &self,
+            _cli: &nod_ports::ConnectedCli,
+            _args: &[String],
+            _environment: &std::collections::BTreeMap<String, String>,
+            _timeout_seconds: Option<u64>,
+            _cancel: CancellationToken,
+        ) -> nod_ports::WorkspaceResult<nod_ports::ConnectedCliResult> {
+            Err(nod_ports::WorkspaceError::unavailable("fake session"))
+        }
+
+        fn available(&self) -> bool {
+            true
+        }
+    }
+
+    struct FakeApprovalWorkspace {
+        session: Arc<FakeApprovalSession>,
+    }
+
+    #[async_trait::async_trait]
+    impl nod_ports::Workspace for FakeApprovalWorkspace {
+        fn available(&self) -> bool {
+            true
+        }
+
+        fn connected_cli_available(&self) -> bool {
+            false
+        }
+
+        async fn open(
+            &self,
+            _thread_id: &str,
+            _workspace_path: &std::path::Path,
+            _cancel: CancellationToken,
+        ) -> nod_ports::WorkspaceResult<Arc<dyn nod_ports::WorkspaceSession>> {
+            Ok(self.session.clone())
+        }
+
+        async fn read_artifact(
+            &self,
+            _thread_id: &str,
+            _path: &str,
+            _max_bytes: usize,
+            _purpose: Option<nod_ports::ArtifactPurpose>,
+            _cancel: CancellationToken,
+        ) -> nod_ports::WorkspaceResult<Vec<u8>> {
+            Err(nod_ports::WorkspaceError::unavailable("fake workspace"))
+        }
+
+        async fn write_artifact(
+            &self,
+            _thread_id: &str,
+            _path: &str,
+            _bytes: &[u8],
+            _cancel: CancellationToken,
+        ) -> nod_ports::WorkspaceResult<()> {
+            Err(nod_ports::WorkspaceError::unavailable("fake workspace"))
+        }
+
+        async fn dispose(&self, _cancel: CancellationToken) -> nod_ports::WorkspaceResult<()> {
+            Ok(())
+        }
+    }
+
+    fn fake_approval_workspace(
+        stdout: &[u8],
+    ) -> (
+        Arc<dyn nod_ports::Workspace>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let execs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = Arc::new(FakeApprovalSession {
+            path: "/workspace/thread-1".to_string(),
+            stdout: stdout.to_vec(),
+            execs: execs.clone(),
+        });
+        (Arc::new(FakeApprovalWorkspace { session }), execs)
+    }
+
+    #[tokio::test]
+    async fn workspace_handler_executes_confined_bash_once() {
+        let (workspace, execs) = fake_approval_workspace(b"file.txt\n");
+        let handler = WorkspaceApprovalExecutor {
+            workspace,
+            workspace_root: std::path::PathBuf::from("/workspaces"),
+        };
+        let result = handler
+            .execute(
+                "NOD_workspace_command",
+                &json!({"tool": "bash", "command": "ls"}),
+                &test_context(false),
+            )
+            .await
+            .expect("confined bash executes");
+        assert_eq!(result["exitCode"], json!(0));
+        assert_eq!(result["output"], json!("file.txt\n"));
+        let recorded = execs.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            recorded[0].contains("cd -- '/workspace/thread-1'"),
+            "command runs inside the thread workspace: {}",
+            recorded[0]
+        );
+        assert!(recorded[0].contains("\nls"), "{}", recorded[0]);
+    }
+
+    #[tokio::test]
+    async fn workspace_handler_refuses_escape_and_stale_edit_without_exec() {
+        let (workspace, execs) = fake_approval_workspace(b"hello hello\n");
+        let handler = WorkspaceApprovalExecutor {
+            workspace,
+            workspace_root: std::path::PathBuf::from("/workspaces"),
+        };
+        match handler
+            .execute(
+                "NOD_workspace_command",
+                &json!({"tool": "bash", "command": "cat /etc/passwd", "cwd": "/etc"}),
+                &test_context(false),
+            )
+            .await
+        {
+            Err(ExecFailure::NotRun(message)) => {
+                assert!(message.contains("did not run"), "{message}");
+            }
+            other => panic!("expected not-run escape refusal, got {other:?}"),
+        }
+        match handler
+            .execute(
+                "NOD_workspace_command",
+                &json!({"tool": "edit", "path": "a.txt", "oldText": "hello", "newText": "bye"}),
+                &test_context(false),
+            )
+            .await
+        {
+            Err(ExecFailure::NotRun(message)) => {
+                assert!(message.contains("workspace_target_changed"), "{message}");
+            }
+            other => panic!("expected not-run stale edit refusal, got {other:?}"),
+        }
+        // Only the edit's read ran; nothing wrote or escaped.
+        let recorded = execs.lock().unwrap().clone();
+        assert!(
+            recorded.iter().all(|script| script.starts_with("cat -- ")),
+            "{recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_handler_keeps_other_management_actions_fail_closed() {
+        let (workspace, execs) = fake_approval_workspace(b"");
+        let handler = WorkspaceApprovalExecutor {
+            workspace,
+            workspace_root: std::path::PathBuf::from("/workspaces"),
+        };
+        match handler
+            .execute(
+                "NOD_schedule_create",
+                &json!({"title": "x"}),
+                &test_context(false),
+            )
+            .await
+        {
+            Err(ExecFailure::NotRun(message)) => {
+                assert!(
+                    message.contains("No executor is wired for Nod management actions"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected fail-closed personal action, got {other:?}"),
+        }
+        assert!(execs.lock().unwrap().is_empty());
     }
 }

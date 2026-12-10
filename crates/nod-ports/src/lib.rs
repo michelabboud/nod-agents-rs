@@ -28,14 +28,20 @@ pub use channel_settings::{
     valid_telegram_secret, valid_telegram_user_id,
 };
 pub use computer::{
-    BROWSER_CHUNK_BYTES, BROWSER_FILE_BYTES, BROWSER_IMAGE_BYTES, BROWSER_REQUEST_BYTES,
-    BROWSER_RESPONSE_BYTES, BrowserAction, BrowserActionKind, BrowserControl, BrowserDownloadInput,
-    BrowserError, BrowserErrorCode, BrowserObservation, BrowserPage, BrowserPoint, BrowserResult,
-    BrowserUploadInput, BrowserViewFrame, CardDestinations, CardDetails, CardEntry,
-    CardExpiryField, CardFields, Computer, CredentialInput, CredentialKind, CredentialSelector,
-    CredentialSubmission, DownloadedFile, Expectations, HandoffInput, LoadState, MouseButton,
-    MouseEvent, PageSubmits, ScreenState, ScreenStatus, ScrollDirection, SubmissionStatus,
-    TypedLogin,
+    ARTIFACT_CHUNK_BYTES, ARTIFACT_WRITE_CHUNK_BYTES, ArtifactPurpose, BROWSER_CHUNK_BYTES,
+    BROWSER_FILE_BYTES, BROWSER_IMAGE_BYTES, BROWSER_REQUEST_BYTES, BROWSER_RESPONSE_BYTES,
+    BrowserAction, BrowserActionKind, BrowserControl, BrowserDownloadInput, BrowserError,
+    BrowserErrorCode, BrowserObservation, BrowserPage, BrowserPoint, BrowserResult,
+    BrowserUploadInput, BrowserViewFrame, CLI_INSTALL_TIMEOUT_MS,
+    CONNECTED_CLI_DEFAULT_TIMEOUT_SECONDS, CardDestinations, CardDetails, CardEntry,
+    CardExpiryField, CardFields, CliSource, Computer, ConnectedCli, ConnectedCliResult,
+    CredentialInput, CredentialKind, CredentialSelector, CredentialSubmission, DownloadedFile,
+    Expectations, HandoffInput, LOCAL_FILES_BATCH, LOCAL_FILES_READ_BYTES, LOCAL_FILES_WRITE_BYTES,
+    LoadState, LocalFilesAction, MouseButton, MouseEvent, PageSubmits, ScreenState, ScreenStatus,
+    ScrollDirection, SubmissionStatus, TypedLogin, WORKSPACE_DEFAULT_MAX_BYTES,
+    WORKSPACE_DEFAULT_TIMEOUT_MS, WORKSPACE_MIN_TIMEOUT_MS, WORKSPACE_REQUEST_BYTES, Workspace,
+    WorkspaceError, WorkspaceErrorCode, WorkspaceExecOptions, WorkspaceExecResult, WorkspaceResult,
+    WorkspaceSession, is_local_files_action,
 };
 pub use decisions::{
     DecisionChoice, DecisionModel, DecisionQuestion, DecisionRequest, DecisionSelection, ForModel,

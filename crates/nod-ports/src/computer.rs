@@ -840,6 +840,386 @@ pub trait Computer: Send + Sync {
     async fn dispose(&self, signal: CancellationToken) -> BrowserResult<()>;
 }
 
+// ---- Workspace port (Slice 9, upstream `ports/computer.ts:193-241`) ------
+//
+// Intent types only. The `nod-providers` workspace client maps these
+// onto per-command `docker exec` processes running the Python
+// supervisor inside the `nod-workspace` container. `LOCAL_FILES_*`
+// (owner-computer surface) is **not** executed through this port:
+// plan Slice 9 keeps it behind the existing `localFiles` seams in
+// `nod-server` (desktop-only, owner opt-in); only its action
+// vocabulary is pinned below so callers route, never execute here.
+
+/// Supervisor request-line cap: one JSON line, at most 1 MiB
+/// (upstream `command.ts` request guard).
+pub const WORKSPACE_REQUEST_BYTES: usize = 1024 * 1024;
+/// Default `exec` timeout (upstream `index.ts` session exec).
+pub const WORKSPACE_DEFAULT_TIMEOUT_MS: u64 = 600_000;
+/// Minimum enforced `exec` timeout (upstream clamps to 1 s).
+pub const WORKSPACE_MIN_TIMEOUT_MS: u64 = 1_000;
+/// Connected-CLI install step budget (upstream `cliInstallTimeoutMs`).
+pub const CLI_INSTALL_TIMEOUT_MS: u64 = 600_000;
+/// Default connected-CLI run budget in seconds (upstream session).
+pub const CONNECTED_CLI_DEFAULT_TIMEOUT_SECONDS: u64 = 3_540;
+/// Artifact read chunk (upstream `artifactChunk`).
+pub const ARTIFACT_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+/// Artifact write chunk, raw bytes per helper call (upstream).
+pub const ARTIFACT_WRITE_CHUNK_BYTES: usize = 512 * 1024;
+/// Default transport output cap per command (upstream 16 MiB).
+pub const WORKSPACE_DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Owner-computer read cap (`LOCAL_FILES_READ`, upstream 256 KiB).
+pub const LOCAL_FILES_READ_BYTES: usize = 256 * 1024;
+/// Owner-computer write cap (`LOCAL_FILES_WRITE`, upstream 1 MiB).
+pub const LOCAL_FILES_WRITE_BYTES: usize = 1024 * 1024;
+/// Owner-computer batch cap (move/trash, upstream 200).
+pub const LOCAL_FILES_BATCH: usize = 200;
+
+/// Workspace failure codes. `not_run` marks failures proven before
+/// dispatch (bad paths, fail-closed, confinement) so approvals
+/// settle `expired`; `uncertain` marks failures where process death
+/// could not be proven until the stop-check ran (supervision latch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorkspaceErrorCode {
+    InvalidPath,
+    InvalidThread,
+    PathEscapes,
+    Symlink,
+    Missing,
+    NotFile,
+    IsDirectory,
+    NotDirectory,
+    TooLarge,
+    Changed,
+    NoSpace,
+    Permission,
+    ReadOnly,
+    NameTooLong,
+    MissingBase,
+    Cancelled,
+    Timeout,
+    InstallTimeout,
+    OutputLimit,
+    ConnectionClosed,
+    InvalidRequest,
+    Failed,
+    Uncertain,
+    Unavailable,
+}
+
+impl WorkspaceErrorCode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::InvalidPath => "workspace_invalid_path",
+            Self::InvalidThread => "workspace_invalid_thread",
+            Self::PathEscapes => "workspace_path_escapes",
+            Self::Symlink => "workspace_symlink",
+            Self::Missing => "workspace_missing",
+            Self::NotFile => "workspace_not_file",
+            Self::IsDirectory => "workspace_is_directory",
+            Self::NotDirectory => "workspace_not_directory",
+            Self::TooLarge => "workspace_too_large",
+            Self::Changed => "workspace_changed",
+            Self::NoSpace => "workspace_no_space",
+            Self::Permission => "workspace_permission",
+            Self::ReadOnly => "workspace_read_only",
+            Self::NameTooLong => "workspace_name_too_long",
+            Self::MissingBase => "workspace_missing_base",
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "workspace_timeout",
+            Self::InstallTimeout => "workspace_install_timeout",
+            Self::OutputLimit => "workspace_output_limit",
+            Self::ConnectionClosed => "workspace_connection_closed",
+            Self::InvalidRequest => "workspace_invalid_request",
+            Self::Failed => "workspace_failed",
+            Self::Uncertain => "workspace_uncertain",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Typed workspace failure (mirror of `BrowserError` shape).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceError {
+    pub code: WorkspaceErrorCode,
+    pub detail: Option<String>,
+    pub not_run: bool,
+    pub uncertain: bool,
+}
+
+impl WorkspaceError {
+    pub fn new(code: WorkspaceErrorCode) -> Self {
+        Self {
+            code,
+            detail: None,
+            not_run: false,
+            uncertain: false,
+        }
+    }
+
+    pub fn with_detail(code: WorkspaceErrorCode, detail: impl Into<String>) -> Self {
+        Self {
+            detail: Some(detail.into()),
+            ..Self::new(code)
+        }
+    }
+
+    /// Proven before dispatch: nothing ran on the workspace.
+    pub fn not_run(code: WorkspaceErrorCode, detail: impl Into<String>) -> Self {
+        Self {
+            not_run: true,
+            ..Self::with_detail(code, detail)
+        }
+    }
+
+    /// Fail-closed "no workspace here": nothing spawned or sent.
+    pub fn unavailable(detail: impl Into<String>) -> Self {
+        Self::not_run(WorkspaceErrorCode::Unavailable, detail)
+    }
+
+    /// Death unproven: the supervision layer must run the
+    /// stop-check (and latch on failure) before reuse.
+    pub fn uncertain(detail: impl Into<String>) -> Self {
+        Self {
+            uncertain: true,
+            ..Self::with_detail(WorkspaceErrorCode::Uncertain, detail)
+        }
+    }
+
+    pub fn cancelled(detail: impl Into<String>) -> Self {
+        Self::with_detail(WorkspaceErrorCode::Cancelled, detail)
+    }
+}
+
+impl fmt::Display for WorkspaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.detail {
+            Some(detail) => write!(f, "{}: {}", self.code.as_str(), detail),
+            None => write!(f, "{}", self.code.as_str()),
+        }
+    }
+}
+
+impl std::error::Error for WorkspaceError {}
+
+pub type WorkspaceResult<T> = Result<T, WorkspaceError>;
+
+/// Connected-CLI install source (upstream `CliSource`). The URL
+/// `sha256` pin is optional upstream (the supervisor computes and
+/// records the digest when absent); Slice 9 keeps parity and relies
+/// on the sealed per-CLI install tree plus one-shot temp home.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CliSource {
+    Npm {
+        npm: String,
+    },
+    Pypi {
+        pypi: String,
+    },
+    Url {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+    },
+}
+
+/// One saved connected CLI path (upstream `ConnectedCli`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectedCli {
+    pub id: String,
+    pub command: String,
+    pub source: CliSource,
+}
+
+/// Connected-CLI run result (upstream `ConnectedCliResult`).
+/// `output` is stdout+stderr concatenated as UTF-8 (lossy).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConnectedCliResult {
+    pub exit_code: i32,
+    pub output: String,
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
+}
+
+/// Options for `WorkspaceSession::exec` (upstream
+/// `WorkspaceExecOptions`; `signal` travels separately as a
+/// `CancellationToken`). `on_data`, when set, receives every output
+/// chunk live **and** output is still collected (capped) for the
+/// result — a Rust superset of upstream's stream-only exec return.
+pub type WorkspaceDataSink = std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+#[derive(Default)]
+pub struct WorkspaceExecOptions {
+    pub input: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub max_bytes: Option<usize>,
+    /// Session-notice flag (upstream `notices`); carried for parity,
+    /// no transport effect in the docker core.
+    pub session_notice: bool,
+    pub on_data: Option<WorkspaceDataSink>,
+}
+
+impl fmt::Debug for WorkspaceExecOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceExecOptions")
+            .field("input", &self.input)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("max_bytes", &self.max_bytes)
+            .field("session_notice", &self.session_notice)
+            .field("on_data", &self.on_data.as_ref().map(|_| "<fn>"))
+            .finish()
+    }
+}
+
+/// Collected `exec` result. Upstream returns only the exit code
+/// (bytes go to `onData`); the Rust core also returns the capped
+/// collected streams so callers that need them need no second pass.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkspaceExecResult {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Why an artifact is being read (upstream `readArtifact` purpose).
+/// The docker core treats both purposes identically today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactPurpose {
+    Attachment,
+    Publication,
+}
+
+/// Owner-computer file actions (upstream `localFileSchemas`). Pinned
+/// for routing only: execution stays behind the `localFiles` seams
+/// in `nod-server` (Slice 9 OUT clause) and must never dispatch
+/// through the workspace container port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LocalFilesAction {
+    List,
+    Read,
+    Import,
+    CreateFolder,
+    Move,
+    Trash,
+    Write,
+    Edit,
+    Export,
+    KeepOut,
+}
+
+impl LocalFilesAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::List => "LOCAL_FILES_LIST",
+            Self::Read => "LOCAL_FILES_READ",
+            Self::Import => "LOCAL_FILES_IMPORT",
+            Self::CreateFolder => "LOCAL_FILES_CREATE_FOLDER",
+            Self::Move => "LOCAL_FILES_MOVE",
+            Self::Trash => "LOCAL_FILES_TRASH",
+            Self::Write => "LOCAL_FILES_WRITE",
+            Self::Edit => "LOCAL_FILES_EDIT",
+            Self::Export => "LOCAL_FILES_EXPORT",
+            Self::KeepOut => "LOCAL_FILES_KEEP_OUT",
+        }
+    }
+
+    pub fn from_wire_str(value: &str) -> Option<Self> {
+        Some(match value {
+            "LOCAL_FILES_LIST" => Self::List,
+            "LOCAL_FILES_READ" => Self::Read,
+            "LOCAL_FILES_IMPORT" => Self::Import,
+            "LOCAL_FILES_CREATE_FOLDER" => Self::CreateFolder,
+            "LOCAL_FILES_MOVE" => Self::Move,
+            "LOCAL_FILES_TRASH" => Self::Trash,
+            "LOCAL_FILES_WRITE" => Self::Write,
+            "LOCAL_FILES_EDIT" => Self::Edit,
+            "LOCAL_FILES_EXPORT" => Self::Export,
+            "LOCAL_FILES_KEEP_OUT" => Self::KeepOut,
+            _ => return None,
+        })
+    }
+}
+
+/// True for every `LOCAL_FILES_*` wire action name.
+pub fn is_local_files_action(value: &str) -> bool {
+    LocalFilesAction::from_wire_str(value).is_some()
+}
+
+/// One task workspace inside the container (upstream
+/// `WorkspaceSession`). `path` is the in-container absolute path
+/// (`/workspace/<threadId>`). Implementations are fail-closed and
+/// supervision-latched: after an unprovable death the session (and
+/// its workspace) reports unavailable until process death is proven
+/// stopped or the process restarts.
+#[async_trait]
+pub trait WorkspaceSession: Send + Sync {
+    fn path(&self) -> &str;
+    fn instructions(&self) -> &str;
+    fn available(&self) -> bool;
+
+    async fn exec(
+        &self,
+        script: &str,
+        options: &WorkspaceExecOptions,
+        signal: CancellationToken,
+    ) -> WorkspaceResult<WorkspaceExecResult>;
+
+    /// Run a saved connected CLI as its own Unix user. Default:
+    /// unavailable (upstream makes the method optional; only
+    /// workspaces wired with a connected-command runner expose it).
+    async fn run_connected_cli(
+        &self,
+        _cli: &ConnectedCli,
+        _args: &[String],
+        _environment: &std::collections::BTreeMap<String, String>,
+        _timeout_seconds: Option<u64>,
+        _signal: CancellationToken,
+    ) -> WorkspaceResult<ConnectedCliResult> {
+        Err(WorkspaceError::unavailable(
+            "connected CLIs are not available in this workspace",
+        ))
+    }
+}
+
+/// The workspace port (upstream `Workspace`). `open` is synchronous
+/// upstream; here it validates the thread/workspace-root binding
+/// and returns the session handle.
+#[async_trait]
+pub trait Workspace: Send + Sync {
+    fn connected_cli_available(&self) -> bool;
+    fn available(&self) -> bool;
+
+    async fn open(
+        &self,
+        thread_id: &str,
+        workspace_path: &std::path::Path,
+        signal: CancellationToken,
+    ) -> WorkspaceResult<std::sync::Arc<dyn WorkspaceSession>>;
+
+    async fn read_artifact(
+        &self,
+        thread_id: &str,
+        path: &str,
+        max_bytes: usize,
+        purpose: Option<ArtifactPurpose>,
+        signal: CancellationToken,
+    ) -> WorkspaceResult<Vec<u8>>;
+
+    async fn write_artifact(
+        &self,
+        thread_id: &str,
+        path: &str,
+        bytes: &[u8],
+        signal: CancellationToken,
+    ) -> WorkspaceResult<()>;
+
+    /// Poison the in-process handle only; the container itself is
+    /// never stopped or removed by the server (operator/compose
+    /// owns container lifecycle, upstream parity).
+    async fn dispose(&self, signal: CancellationToken) -> WorkspaceResult<()>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,5 +1332,58 @@ mod tests {
             ..CredentialInput::default()
         };
         assert!(!format!("{cred:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn workspace_types_serde_and_local_files_vocabulary() {
+        let cli = ConnectedCli {
+            id: "123e4567-e89b-12d3-a456-426614174000".into(),
+            command: "mycli".into(),
+            source: CliSource::Url {
+                url: "https://example.com/mycli".into(),
+                sha256: None,
+            },
+        };
+        let value = serde_json::to_value(&cli).unwrap();
+        assert_eq!(value["command"], "mycli");
+        assert_eq!(value["source"]["url"], "https://example.com/mycli");
+        assert!(value["source"].get("sha256").is_none());
+        let back: ConnectedCli = serde_json::from_value(value).unwrap();
+        assert_eq!(back, cli);
+
+        let npm = ConnectedCli {
+            source: CliSource::Npm {
+                npm: "pkg@1".into(),
+            },
+            ..cli
+        };
+        let value = serde_json::to_value(&npm).unwrap();
+        assert_eq!(value["source"]["npm"], "pkg@1");
+
+        for action in [
+            LocalFilesAction::List,
+            LocalFilesAction::Read,
+            LocalFilesAction::Import,
+            LocalFilesAction::CreateFolder,
+            LocalFilesAction::Move,
+            LocalFilesAction::Trash,
+            LocalFilesAction::Write,
+            LocalFilesAction::Edit,
+            LocalFilesAction::Export,
+            LocalFilesAction::KeepOut,
+        ] {
+            assert_eq!(
+                LocalFilesAction::from_wire_str(action.as_str()),
+                Some(action)
+            );
+            assert!(is_local_files_action(action.as_str()));
+        }
+        assert!(!is_local_files_action("LOCAL_FILES_NOPE"));
+        assert!(!is_local_files_action("CONNECTED_CLI"));
+
+        let un = WorkspaceError::unavailable("off");
+        assert!(un.not_run && !un.uncertain);
+        let unc = WorkspaceError::uncertain("lost");
+        assert!(unc.uncertain && !unc.not_run);
     }
 }

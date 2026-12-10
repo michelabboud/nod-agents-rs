@@ -24,6 +24,7 @@ pub mod settings;
 pub mod speech;
 pub mod telegram;
 pub mod whatsapp;
+pub mod workspace;
 
 pub use agent::{
     ChatClientAgent, agent_error_for, build_completion_request, kind_for_http, model_failure_for,

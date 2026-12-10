@@ -4204,6 +4204,14 @@ async fn post_json(
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
 async fn telegram_webhook_message_creates_turn_and_links_inbox() {
     let (pool, owner) = setup("slice7-telegram").await;
+    // The webhook source_id below is a fixed test constant and
+    // inbox dedupe is global, so clear any row a previous run on
+    // this disposable database left behind.
+    sqlx::query("DELETE FROM channel_inbox WHERE source_id = $1")
+        .bind("channel:telegram:123456:424242:77")
+        .execute(&pool)
+        .await
+        .expect("clear stale inbox row");
     let state = channel_test_state(&pool, &owner).await;
     let app = router(state);
     let update = json!({
@@ -4959,4 +4967,267 @@ async fn browser_changed_page_after_approval_fails_closed_expired() {
 
     assert_eq!(approval_status(&pool, approval_id).await, "expired");
     assert!(acts.lock().expect("browser computer lock").is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 Slice 9 Part B: sandbox dispatch + vault/workspace approvals.
+// The fake `Workspace` stands in for the Part A docker-exec client:
+// no Docker is involved. A confirmed `NOD_workspace_command`
+// snapshot replays through `RoutingExecutor.personal`
+// (`WorkspaceApprovalExecutor`) exactly once, confined to the
+// thread workspace; an escape snapshot settles `expired` without
+// reaching `exec`. A confirmed `NOD_vault_allow` completes with
+// the approved message and never enters a credential; an
+// uncanonicalizable origin settles `expired`.
+
+struct FakeWorkspaceSession {
+    path: String,
+    stdout: Vec<u8>,
+    execs: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl nod_ports::WorkspaceSession for FakeWorkspaceSession {
+    fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn instructions(&self) -> &str {
+        "fake workspace"
+    }
+
+    async fn exec(
+        &self,
+        command: &str,
+        _options: &nod_ports::WorkspaceExecOptions,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::WorkspaceResult<nod_ports::WorkspaceExecResult> {
+        self.execs
+            .lock()
+            .expect("workspace exec lock")
+            .push(command.to_string());
+        Ok(nod_ports::WorkspaceExecResult {
+            exit_code: 0,
+            stdout: self.stdout.clone(),
+            stderr: Vec::new(),
+        })
+    }
+
+    async fn run_connected_cli(
+        &self,
+        _cli: &nod_ports::ConnectedCli,
+        _args: &[String],
+        _environment: &BTreeMap<String, String>,
+        _timeout_seconds: Option<u64>,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::WorkspaceResult<nod_ports::ConnectedCliResult> {
+        Err(nod_ports::WorkspaceError::unavailable("fake session"))
+    }
+
+    fn available(&self) -> bool {
+        true
+    }
+}
+
+struct FakeWorkspace {
+    session: Arc<FakeWorkspaceSession>,
+}
+
+#[async_trait::async_trait]
+impl nod_ports::Workspace for FakeWorkspace {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn connected_cli_available(&self) -> bool {
+        false
+    }
+
+    async fn open(
+        &self,
+        _thread_id: &str,
+        _workspace_path: &std::path::Path,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::WorkspaceResult<Arc<dyn nod_ports::WorkspaceSession>> {
+        Ok(self.session.clone())
+    }
+
+    async fn read_artifact(
+        &self,
+        _thread_id: &str,
+        _path: &str,
+        _max_bytes: usize,
+        _purpose: Option<nod_ports::ArtifactPurpose>,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::WorkspaceResult<Vec<u8>> {
+        Err(nod_ports::WorkspaceError::unavailable("fake workspace"))
+    }
+
+    async fn write_artifact(
+        &self,
+        _thread_id: &str,
+        _path: &str,
+        _bytes: &[u8],
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::WorkspaceResult<()> {
+        Err(nod_ports::WorkspaceError::unavailable("fake workspace"))
+    }
+
+    async fn dispose(
+        &self,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::WorkspaceResult<()> {
+        Ok(())
+    }
+}
+
+fn fake_workspace(stdout: &[u8]) -> (Arc<dyn nod_ports::Workspace>, Arc<Mutex<Vec<String>>>) {
+    let execs = Arc::new(Mutex::new(Vec::new()));
+    let session = Arc::new(FakeWorkspaceSession {
+        path: "/workspace/thread-1".to_string(),
+        stdout: stdout.to_vec(),
+        execs: execs.clone(),
+    });
+    (Arc::new(FakeWorkspace { session }), execs)
+}
+
+fn workspace_approvals_service(
+    pool: PgPool,
+    owner: String,
+    workspace: Arc<dyn nod_ports::Workspace>,
+) -> Arc<nod_server::approvals::Approvals> {
+    let mut service = nod_server::approvals::Approvals::new(pool, owner);
+    service.executor = Some(Arc::new(nod_server::approvals::RoutingExecutor {
+        vault: Some(Arc::new(nod_server::approvals::VaultApprovalExecutor)),
+        personal: Some(Arc::new(nod_server::approvals::WorkspaceApprovalExecutor {
+            workspace,
+            workspace_root: PathBuf::from("/workspaces"),
+        })),
+        ..Default::default()
+    }));
+    Arc::new(service)
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn workspace_confirmed_bash_executes_once_confined_through_approvals() {
+    let (pool, owner) = setup("slice9-workspace-executes").await;
+    let (workspace, execs) = fake_workspace(b"file.txt\n");
+    let service = workspace_approvals_service(pool.clone(), owner.clone(), workspace);
+    let (thread_id, approval_id) = seed_pending_approval(
+        &pool,
+        &owner,
+        &service,
+        "NOD_workspace_command",
+        json!({"tool": "bash", "command": "ls"}),
+    )
+    .await;
+    assert!(
+        execs.lock().expect("workspace exec lock").is_empty(),
+        "nothing reaches the workspace before confirmation"
+    );
+
+    accept_approval(&pool, &service, thread_id, approval_id, true).await;
+    assert_eq!(approval_status(&pool, approval_id).await, "confirmed");
+    let seen: Arc<Mutex<Vec<CapturedCall>>> = Arc::new(Mutex::new(Vec::new()));
+    let resume_id = execute_resume_through_worker(&pool, &owner, thread_id, &service, &seen).await;
+
+    assert_eq!(approval_status(&pool, approval_id).await, "completed");
+    assert_eq!(status_of(&pool, resume_id).await, "succeeded");
+    let recorded = execs.lock().expect("workspace exec lock").clone();
+    assert_eq!(recorded.len(), 1);
+    assert!(
+        recorded[0].contains("cd -- '/workspace/thread-1'"),
+        "shell runs confined to the thread workspace: {}",
+        recorded[0]
+    );
+    let captured = seen.lock().expect("capture lock").clone();
+    assert!(
+        captured[0].1.contains("file.txt"),
+        "resume prompt carries the command output: {}",
+        captured[0].1
+    );
+    // Executing again is a no-op: the command ran exactly once.
+    assert!(
+        service
+            .execute_confirmed(resume_id)
+            .await
+            .expect("second execute_confirmed")
+            .is_none()
+    );
+    assert_eq!(execs.lock().expect("workspace exec lock").len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn workspace_escape_attempt_settles_expired_without_exec() {
+    let (pool, owner) = setup("slice9-workspace-escape").await;
+    let (workspace, execs) = fake_workspace(b"root:x:0:0\n");
+    let service = workspace_approvals_service(pool.clone(), owner.clone(), workspace);
+    let (thread_id, approval_id) = seed_pending_approval(
+        &pool,
+        &owner,
+        &service,
+        "NOD_workspace_command",
+        json!({"tool": "bash", "command": "cat /etc/passwd", "cwd": "/etc"}),
+    )
+    .await;
+
+    accept_approval(&pool, &service, thread_id, approval_id, true).await;
+    let seen: Arc<Mutex<Vec<CapturedCall>>> = Arc::new(Mutex::new(Vec::new()));
+    execute_resume_through_worker(&pool, &owner, thread_id, &service, &seen).await;
+
+    assert_eq!(approval_status(&pool, approval_id).await, "expired");
+    assert!(
+        execs.lock().expect("workspace exec lock").is_empty(),
+        "escape attempt never reaches exec"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn vault_allow_approval_gates_without_credential_entry() {
+    let (pool, owner) = setup("slice9-vault-allow").await;
+    let (workspace, _execs) = fake_workspace(b"");
+    let service = workspace_approvals_service(pool.clone(), owner.clone(), workspace);
+
+    // Valid origin: completes with the approved message; no
+    // credential entry has run (upstream `vaultAccess.allow`).
+    let (thread_id, approval_id) = seed_pending_approval(
+        &pool,
+        &owner,
+        &service,
+        "NOD_vault_allow",
+        json!({"origin": "https://example.com", "kind": "sign_in"}),
+    )
+    .await;
+    accept_approval(&pool, &service, thread_id, approval_id, true).await;
+    let seen: Arc<Mutex<Vec<CapturedCall>>> = Arc::new(Mutex::new(Vec::new()));
+    execute_resume_through_worker(&pool, &owner, thread_id, &service, &seen).await;
+    assert_eq!(approval_status(&pool, approval_id).await, "completed");
+    let captured = seen.lock().expect("capture lock").clone();
+    assert!(
+        captured[0].1.contains("No credential entry has run"),
+        "resume prompt carries the vault allow message: {}",
+        captured[0].1
+    );
+
+    // Non-HTTPS origin: canonicalization refuses it closed.
+    // A fresh owner seeds the second scenario (one active thread
+    // per owner is a DB-level invariant).
+    let (pool, owner) = setup("slice9-vault-allow-rejected").await;
+    let (workspace, _execs) = fake_workspace(b"");
+    let service = workspace_approvals_service(pool.clone(), owner.clone(), workspace);
+    let (thread_id, approval_id) = seed_pending_approval(
+        &pool,
+        &owner,
+        &service,
+        "NOD_vault_allow",
+        json!({"origin": "http://example.com"}),
+    )
+    .await;
+    accept_approval(&pool, &service, thread_id, approval_id, true).await;
+    let seen: Arc<Mutex<Vec<CapturedCall>>> = Arc::new(Mutex::new(Vec::new()));
+    execute_resume_through_worker(&pool, &owner, thread_id, &service, &seen).await;
+    assert_eq!(approval_status(&pool, approval_id).await, "expired");
 }

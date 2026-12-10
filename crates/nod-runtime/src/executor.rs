@@ -1309,6 +1309,242 @@ impl ToolRegistry for BrowserToolRegistry {
     }
 }
 
+/// Sandbox tools that commit workspace state (upstream Pi
+/// `bash`/`write`/`edit` over `WorkspaceSession::exec`). They
+/// never run directly here: dispatch delegates them to the
+/// inner registry, whose server side routes the
+/// `NOD_workspace_command` approval snapshot through trust +
+/// owner confirmation first (Slice 9 Part B mirrors the Slice 8
+/// browser committing delegation). `read` is the only
+/// read-only sandbox tool and runs directly against the
+/// workspace session.
+pub const SANDBOX_COMMITTING_TOOLS: &[&str] = &["bash", "write", "edit"];
+
+/// Every model-facing sandbox tool bound over the workspace.
+pub const SANDBOX_TOOLS: &[&str] = &["read", "bash", "write", "edit"];
+
+pub fn sandbox_is_committing_tool(name: &str) -> bool {
+    SANDBOX_COMMITTING_TOOLS.contains(&name)
+}
+
+/// Fail-closed dispatch result when no workspace is wired
+/// (missing container): model-visible, never a fake success.
+fn workspace_engine_unavailable(tool_name: &str) -> ToolDispatch {
+    ToolDispatch::failed(format!(
+        "Workspace is unavailable for {tool_name}: no workspace container is wired. \
+         The action did not run."
+    ))
+}
+
+fn workspace_engine_failed(error: &nod_ports::WorkspaceError) -> ToolDispatch {
+    let message = error.to_string();
+    let nothing_ran =
+        error.not_run || matches!(error.code, nod_ports::WorkspaceErrorCode::Unavailable);
+    if nothing_ran && !message.contains("did not run") {
+        ToolDispatch::failed(format!("{message} The action did not run."))
+    } else {
+        ToolDispatch::failed(message)
+    }
+}
+
+/// POSIX single-quote a shell argument (upstream sandbox
+/// `quote`). Shared with the server-side workspace-command
+/// approval executor so both layers quote identically.
+pub fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Confine a model-supplied workspace path under `base`
+/// (plan Slice 9 invariants, upstream `workspaceFile`
+/// host-side check): rejects empty paths, NUL, backslashes,
+/// Windows drive/host paths, and any lexical escape above
+/// `base`. Absolute paths inside `base` pass; a leading `@`
+/// (Pi read shorthand) is stripped. Returns the normalized
+/// absolute POSIX path. Symlink components are rejected by
+/// the Part A artifact channel; sandbox `cat` here follows
+/// upstream behavior for everyday tools (recorded decision:
+/// keep the upstream split, tighten only lexical escapes at
+/// this layer).
+pub fn confine_workspace_path(base: &str, path: &str) -> Result<String, String> {
+    let path = path.strip_prefix('@').unwrap_or(path);
+    if path.is_empty() {
+        return Err("A workspace file path is required.".to_string());
+    }
+    if path.contains('\0') || path.contains('\\') {
+        return Err(format!(
+            "Workspace path '{path}' is invalid: backslashes and NUL bytes are not allowed."
+        ));
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!(
+            "That path ({path}) is on the Windows host, not in the private Linux workspace. \
+             Use the files tool to access files on the owner's computer."
+        ));
+    }
+    let base = base.trim_end_matches('/');
+    let base = if base.is_empty() { "/" } else { base };
+    let joined = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("{base}/{path}")
+    };
+    let base_depth = base.split('/').filter(|part| !part.is_empty()).count();
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.len() <= base_depth {
+                    return Err("Files must stay within the task workspace.".to_string());
+                }
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let resolved = format!("/{}", parts.join("/"));
+    if base != "/" && resolved != base && !resolved.starts_with(&format!("{base}/")) {
+        return Err("Files must stay within the task workspace.".to_string());
+    }
+    Ok(resolved)
+}
+
+/// `ToolRegistry` decorator for the sandbox family (Slice 9
+/// Part B): `read` runs against the injected Part A
+/// `Workspace` port (session opened per dispatch for the
+/// turn's thread); committing `bash`/`write`/`edit` delegate
+/// to `inner` (the server registry, which owns the
+/// `NOD_workspace_command` approvals snapshot); `share_file`
+/// and every other tool delegate untouched (artifact
+/// publishing stays server-side). With no workspace wired,
+/// `read` fails closed and committing tools still delegate,
+/// mirroring `BrowserToolRegistry`.
+pub struct WorkspaceToolRegistry {
+    pub inner: Arc<dyn ToolRegistry>,
+    pub workspace: Option<Arc<dyn nod_ports::Workspace>>,
+    /// Host workspace root (`<data_root>/workspaces`); `open`
+    /// requires the exact `<root>/<threadId>` binding (Part A).
+    pub workspace_root: std::path::PathBuf,
+}
+
+impl WorkspaceToolRegistry {
+    pub fn new(
+        inner: Arc<dyn ToolRegistry>,
+        workspace: Option<Arc<dyn nod_ports::Workspace>>,
+        workspace_root: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            inner,
+            workspace,
+            workspace_root,
+        }
+    }
+
+    async fn open_session(
+        &self,
+        ctx: &ToolDispatchContext,
+    ) -> Result<Arc<dyn nod_ports::WorkspaceSession>, ToolDispatch> {
+        let Some(workspace) = &self.workspace else {
+            return Err(workspace_engine_unavailable("read"));
+        };
+        let thread_id = ctx.thread_id.to_string();
+        let workspace_path = self.workspace_root.join(&thread_id);
+        workspace
+            .open(&thread_id, &workspace_path, ctx.cancel.clone())
+            .await
+            .map_err(|error| workspace_engine_failed(&error))
+    }
+
+    async fn dispatch_read(
+        &self,
+        call: &nod_ports::ToolCall,
+        ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        let Some(path) = call
+            .arguments
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .filter(|path| !path.is_empty())
+        else {
+            return ToolDispatch::failed(
+                "read requires a path string. The action did not run.".to_string(),
+            );
+        };
+        let session = match self.open_session(ctx).await {
+            Ok(session) => session,
+            Err(dispatch) => return dispatch,
+        };
+        let confined = match confine_workspace_path(session.path(), path) {
+            Ok(confined) => confined,
+            Err(message) => {
+                return ToolDispatch::failed(format!("{message} The action did not run."));
+            }
+        };
+        let script = format!("cat -- {}", shell_quote(&confined));
+        let options = nod_ports::WorkspaceExecOptions {
+            timeout_ms: Some(600_000),
+            ..Default::default()
+        };
+        let result = match session.exec(&script, &options, ctx.cancel.clone()).await {
+            Ok(result) => result,
+            Err(error) => return workspace_engine_failed(&error),
+        };
+        if result.exit_code != 0 {
+            return ToolDispatch::failed(format!(
+                "File not found or not readable: {path}. The action did not run."
+            ));
+        }
+        let text = String::from_utf8_lossy(&result.stdout).into_owned();
+        // Pi `read` paging: `offset` is a 1-based line start,
+        // `limit` caps the returned lines.
+        let offset = call
+            .arguments
+            .get("offset")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1)
+            .saturating_sub(1) as usize;
+        let limit = call
+            .arguments
+            .get("limit")
+            .and_then(serde_json::Value::as_u64)
+            .map(|limit| limit as usize);
+        let lines: Vec<&str> = text.lines().collect();
+        let end = match limit {
+            Some(limit) => (offset + limit).min(lines.len()),
+            None => lines.len(),
+        };
+        let sliced = if offset >= lines.len() {
+            String::new()
+        } else {
+            lines[offset..end].join("\n")
+        };
+        ToolDispatch::completed(sliced)
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolRegistry for WorkspaceToolRegistry {
+    async fn dispatch(
+        &self,
+        call: &nod_ports::ToolCall,
+        ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        match call.name.as_str() {
+            "read" => self.dispatch_read(call, ctx).await,
+            // Committing sandbox tools route through the inner
+            // registry's `NOD_workspace_command` approval
+            // snapshot (trust + owner confirmation) before any
+            // workspace mutation; the confirmed replay runs in
+            // the server approvals `personal` slot.
+            name if sandbox_is_committing_tool(name) => self.inner.dispatch(call, ctx).await,
+            // `share_file` publishes through server-side
+            // artifact storage, not workspace exec.
+            _ => self.inner.dispatch(call, ctx).await,
+        }
+    }
+}
+
 /// Run one turn with the default 30-minute wall clock and no
 /// lease-loss signal.
 pub async fn execute_turn(
@@ -2837,5 +3073,241 @@ mod tests {
             .await;
         assert_eq!(plan.status, SettleStatus::Succeeded);
         assert_eq!(computer.acts.lock().unwrap().len(), 1);
+    }
+
+    // -- Slice 9 Part B: WorkspaceToolRegistry sandbox dispatch. --
+
+    type RecordedExecs = Arc<Mutex<Vec<String>>>;
+
+    struct FakeSession {
+        path: String,
+        stdout: Vec<u8>,
+        exit_code: i32,
+        execs: RecordedExecs,
+    }
+
+    #[async_trait::async_trait]
+    impl nod_ports::WorkspaceSession for FakeSession {
+        fn path(&self) -> &str {
+            &self.path
+        }
+
+        fn instructions(&self) -> &str {
+            "fake workspace"
+        }
+
+        fn available(&self) -> bool {
+            true
+        }
+
+        async fn exec(
+            &self,
+            command: &str,
+            _options: &nod_ports::WorkspaceExecOptions,
+            _cancel: CancellationToken,
+        ) -> nod_ports::WorkspaceResult<nod_ports::WorkspaceExecResult> {
+            self.execs.lock().unwrap().push(command.to_string());
+            Ok(nod_ports::WorkspaceExecResult {
+                exit_code: self.exit_code,
+                stdout: self.stdout.clone(),
+                stderr: Vec::new(),
+            })
+        }
+
+        async fn run_connected_cli(
+            &self,
+            _cli: &nod_ports::ConnectedCli,
+            _args: &[String],
+            _environment: &std::collections::BTreeMap<String, String>,
+            _timeout_seconds: Option<u64>,
+            _cancel: CancellationToken,
+        ) -> nod_ports::WorkspaceResult<nod_ports::ConnectedCliResult> {
+            Err(nod_ports::WorkspaceError::unavailable("fake session"))
+        }
+    }
+
+    struct FakeWorkspace {
+        session: Arc<FakeSession>,
+    }
+
+    #[async_trait::async_trait]
+    impl nod_ports::Workspace for FakeWorkspace {
+        fn available(&self) -> bool {
+            true
+        }
+
+        fn connected_cli_available(&self) -> bool {
+            false
+        }
+
+        async fn open(
+            &self,
+            _thread_id: &str,
+            _workspace_path: &std::path::Path,
+            _cancel: CancellationToken,
+        ) -> nod_ports::WorkspaceResult<Arc<dyn nod_ports::WorkspaceSession>> {
+            Ok(self.session.clone())
+        }
+
+        async fn read_artifact(
+            &self,
+            _thread_id: &str,
+            _path: &str,
+            _max_bytes: usize,
+            _purpose: Option<nod_ports::ArtifactPurpose>,
+            _cancel: CancellationToken,
+        ) -> nod_ports::WorkspaceResult<Vec<u8>> {
+            Err(nod_ports::WorkspaceError::unavailable("fake workspace"))
+        }
+
+        async fn write_artifact(
+            &self,
+            _thread_id: &str,
+            _path: &str,
+            _bytes: &[u8],
+            _cancel: CancellationToken,
+        ) -> nod_ports::WorkspaceResult<()> {
+            Err(nod_ports::WorkspaceError::unavailable("fake workspace"))
+        }
+
+        async fn dispose(&self, _cancel: CancellationToken) -> nod_ports::WorkspaceResult<()> {
+            Ok(())
+        }
+    }
+
+    fn fake_workspace(
+        stdout: &[u8],
+        exit_code: i32,
+    ) -> (Arc<dyn nod_ports::Workspace>, RecordedExecs) {
+        let execs: RecordedExecs = Arc::new(Mutex::new(Vec::new()));
+        let session = Arc::new(FakeSession {
+            path: "/workspace/thread-1".to_string(),
+            stdout: stdout.to_vec(),
+            exit_code,
+            execs: execs.clone(),
+        });
+        (Arc::new(FakeWorkspace { session }), execs)
+    }
+
+    #[tokio::test]
+    async fn workspace_read_runs_confined_cat_on_session() {
+        let (workspace, execs) = fake_workspace(b"line one\nline two\n", 0);
+        let inner = Arc::new(FakeRegistry::new(HashMap::new()));
+        let registry = WorkspaceToolRegistry::new(
+            inner.clone(),
+            Some(workspace),
+            std::path::PathBuf::from("/workspaces"),
+        );
+        let (ctx, _) = browser_dispatch_ctx();
+        let call = tool_call_args("c1", "read", serde_json::json!({"path": "notes/a.txt"}));
+        assert_eq!(
+            registry.dispatch(&call, &ctx).await,
+            ToolDispatch::completed("line one\nline two")
+        );
+        assert_eq!(
+            execs.lock().unwrap().clone(),
+            vec!["cat -- '/workspace/thread-1/notes/a.txt'".to_string()]
+        );
+        assert!(inner.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn workspace_read_rejects_escape_without_exec() {
+        let (workspace, execs) = fake_workspace(b"secret", 0);
+        let registry = WorkspaceToolRegistry::new(
+            Arc::new(FakeRegistry::new(HashMap::new())),
+            Some(workspace),
+            std::path::PathBuf::from("/workspaces"),
+        );
+        let (ctx, _) = browser_dispatch_ctx();
+        for path in ["../secret.txt", "/etc/passwd", "a\\b.txt", "C:\\notes.txt"] {
+            let call = tool_call_args("c1", "read", serde_json::json!({"path": path}));
+            match registry.dispatch(&call, &ctx).await {
+                ToolDispatch::Failed(message) => {
+                    assert!(message.contains("did not run"), "{path}: {message}");
+                }
+                other => panic!("expected confined rejection for {path}, got {other:?}"),
+            }
+        }
+        assert!(execs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn workspace_committing_tools_delegate_to_inner_without_exec() {
+        let (workspace, execs) = fake_workspace(b"", 0);
+        let inner = Arc::new(FakeRegistry::new(HashMap::from([
+            ("bash".to_string(), ToolDispatch::AppConfirmation),
+            ("write".to_string(), ToolDispatch::AppConfirmation),
+            ("edit".to_string(), ToolDispatch::AppConfirmation),
+        ])));
+        let registry = WorkspaceToolRegistry::new(
+            inner.clone(),
+            Some(workspace),
+            std::path::PathBuf::from("/workspaces"),
+        );
+        let (ctx, _) = browser_dispatch_ctx();
+        for (name, args) in [
+            ("bash", serde_json::json!({"command": "ls"})),
+            (
+                "write",
+                serde_json::json!({"path": "a.txt", "content": "x"}),
+            ),
+            (
+                "edit",
+                serde_json::json!({"path": "a.txt", "oldText": "x", "newText": "y"}),
+            ),
+        ] {
+            let call = tool_call_args("c1", name, args);
+            assert_eq!(
+                registry.dispatch(&call, &ctx).await,
+                ToolDispatch::AppConfirmation,
+                "{name} delegates to the approvals chain"
+            );
+        }
+        assert_eq!(
+            inner.calls.lock().unwrap().clone(),
+            vec!["bash".to_string(), "write".to_string(), "edit".to_string()]
+        );
+        assert!(execs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn workspace_read_fails_closed_without_workspace() {
+        let registry = WorkspaceToolRegistry::new(
+            Arc::new(FakeRegistry::new(HashMap::new())),
+            None,
+            std::path::PathBuf::from("/workspaces"),
+        );
+        let (ctx, _) = browser_dispatch_ctx();
+        let call = tool_call_args("c1", "read", serde_json::json!({"path": "a.txt"}));
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(message) => {
+                assert!(message.contains("did not run"), "{message}");
+            }
+            other => panic!("expected fail-closed Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn workspace_path_confinement_truth_table() {
+        let base = "/workspace/thread-1";
+        assert_eq!(
+            confine_workspace_path(base, "a.txt").unwrap(),
+            "/workspace/thread-1/a.txt"
+        );
+        assert_eq!(
+            confine_workspace_path(base, "/workspace/thread-1/a.txt").unwrap(),
+            "/workspace/thread-1/a.txt"
+        );
+        assert_eq!(
+            confine_workspace_path(base, "sub/../a.txt").unwrap(),
+            "/workspace/thread-1/a.txt"
+        );
+        assert!(confine_workspace_path(base, "..").is_err());
+        assert!(confine_workspace_path(base, "a/../../b").is_err());
+        assert!(confine_workspace_path(base, "/workspace/other").is_err());
+        assert!(confine_workspace_path(base, "").is_err());
+        assert!(confine_workspace_path(base, "a\0b").is_err());
+        assert!(confine_workspace_path(base, "a\\b").is_err());
     }
 }

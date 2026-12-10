@@ -66,14 +66,69 @@ async fn build_browser_engine(
     }
 }
 
+/// Construct the workspace from settings (Phase 4 Slice 9
+/// Part B bootstrap): `NOD_WORKSPACE_CONTAINER` (falling back
+/// to the upstream `WORKSPACE_CONTAINER`; the
+/// `nod-workspace[-suffix]` container name, Part A validates
+/// the allowlist) selects the Part A docker-exec workspace
+/// client. No container configured, an invalid name, or a
+/// client that cannot initialize all resolve to `None`
+/// (fail-closed default, logged): sandbox `read` and
+/// confirmed `NOD_workspace_command` replays then answer
+/// unavailable/`NotRun` and nothing executes, without
+/// blocking server startup.
+async fn build_workspace_engine(
+    data_root: std::path::PathBuf,
+) -> Option<std::sync::Arc<dyn nod_ports::Workspace>> {
+    let container = std::env::var("NOD_WORKSPACE_CONTAINER")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            std::env::var("WORKSPACE_CONTAINER")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        });
+    let Some(container) = container else {
+        tracing::info!(
+            event = "workspace_engine_unconfigured",
+            "no workspace container configured (NOD_WORKSPACE_CONTAINER unset); sandbox tools fail closed"
+        );
+        return None;
+    };
+    let mut config = nod_providers::workspace::WorkspaceConfig::new(data_root.join("workspaces"));
+    config.container = Some(container.clone());
+    match nod_providers::workspace::DockerWorkspace::from_config(Some(config)) {
+        Ok(client) => {
+            tracing::info!(
+                event = "workspace_engine_ready",
+                container = %container,
+                "workspace client ready"
+            );
+            Some(std::sync::Arc::new(client) as std::sync::Arc<dyn nod_ports::Workspace>)
+        }
+        Err(error) => {
+            tracing::warn!(
+                event = "workspace_engine_unavailable",
+                container = %container,
+                error = %error,
+                "workspace client unavailable; sandbox tools fail closed"
+            );
+            None
+        }
+    }
+}
+
 /// Approvals ports over the real services (Phase 4
 /// Slice 3): the integrations executor behind the shared
 /// routing executor's `apps` handler, the Slice 8 browser
-/// replay handler when an engine is configured (computer/
-/// vault/personal families fail closed `NotRun` until
-/// their slices wire handlers), the deterministic
-/// presenter, and the trust-backed answer interpreter +
-/// repeat classifier over the configured review model.
+/// replay handler when an engine is configured, the
+/// Slice 9 vault-allow handler (pure validation, always
+/// wired) and workspace-command replay handler when a
+/// workspace is configured (other `NOD_*` management
+/// families keep failing closed `NotRun`), the
+/// deterministic presenter, and the trust-backed answer
+/// interpreter + repeat classifier over the configured
+/// review model.
 /// Built after the integrations service exists, mirroring
 /// `build_memory_curator`; the caller sweeps interrupted
 /// `executing` rows before publishing the `Arc`.
@@ -102,6 +157,8 @@ fn build_approvals(
     owner_id: String,
     integrations: std::sync::Arc<nod_server::integrations::Integrations>,
     browser_engine: Option<std::sync::Arc<dyn nod_ports::Computer>>,
+    workspace_engine: Option<std::sync::Arc<dyn nod_ports::Workspace>>,
+    workspace_root: std::path::PathBuf,
 ) -> nod_server::approvals::Approvals {
     let trust = build_trust(state, pool.clone(), owner_id.clone());
     let mut service = nod_server::approvals::Approvals::new(pool, owner_id);
@@ -113,6 +170,23 @@ fn build_approvals(
             browser: browser_engine.map(|engine| {
                 std::sync::Arc::new(nod_server::approvals::BrowserApprovalExecutor {
                     computer: engine,
+                }) as std::sync::Arc<dyn nod_server::approvals::ActionExecutor>
+            }),
+            // Slice 9 Part B: `NOD_vault_allow` upstream
+            // `allow()` is pure validation (no credential
+            // entry), so the vault slot is always wired.
+            vault: Some(std::sync::Arc::new(
+                nod_server::approvals::VaultApprovalExecutor,
+            )),
+            // Slice 9 Part B: confirmed `NOD_workspace_command`
+            // replays land in the `personal` slot; every other
+            // `NOD_*` management action still fails closed
+            // `NotRun` inside the handler until the personal
+            // service slice wires `manage`.
+            personal: workspace_engine.map(|engine| {
+                std::sync::Arc::new(nod_server::approvals::WorkspaceApprovalExecutor {
+                    workspace: engine,
+                    workspace_root: workspace_root.clone(),
                 }) as std::sync::Arc<dyn nod_server::approvals::ActionExecutor>
             }),
             ..Default::default()
@@ -530,12 +604,22 @@ async fn run() -> anyhow::Result<()> {
         // the pre-runtime wiring did.
         let browser_engine = build_browser_engine(config.data_root.clone()).await;
         state.browser.clone_from(&browser_engine);
+        // Slice 9 Part B: workspace engine beside the browser
+        // engine (same fail-closed `None` default). There is
+        // no `AppState.workspace` slot yet (Part A follow-up);
+        // the engine flows into the approvals `personal` slot
+        // here and must later also compose the sandbox tool
+        // decorator at the thread registry (see the
+        // `build_tool_registry` site below).
+        let workspace_engine = build_workspace_engine(config.data_root.clone()).await;
         let approvals_service = build_approvals(
             &state,
             pool.clone(),
             config.owner_id.clone(),
             integrations_service.clone(),
             browser_engine,
+            workspace_engine,
+            config.data_root.join("workspaces"),
         );
         if let Err(error) = approvals_service.sweep_executing().await {
             anyhow::bail!("sweep interrupted approvals: {error}");
@@ -661,7 +745,24 @@ async fn run() -> anyhow::Result<()> {
         )
         .await
         {
-            Ok(built) => Some(built),
+            Ok(built) => {
+                // Slice 9 Part B composition note: the
+                // sandbox decorator (`WorkspaceToolRegistry`
+                // in `nod-runtime::executor`) cannot wrap
+                // `built.registry` here yet —
+                // `BuiltToolRegistry.registry` is still the
+                // concrete `Arc<ServerToolRegistry>` in
+                // `thread.rs`, and the workspace engine built
+                // above is not threaded into
+                // `build_tool_registry`. Composing it (with
+                // the browser decorator, same widening) is a
+                // Part A `thread.rs` follow-up; until then
+                // model sandbox calls reach the server
+                // registry and fail closed `unavailable`,
+                // while confirmed workspace-command replays
+                // already run through approvals above.
+                Some(built)
+            }
             Err(error) => {
                 tracing::error!(
                     event = "tool_registry_build_failed",
