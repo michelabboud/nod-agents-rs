@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.33.0): core PostgreSQL schema, local access (file
+(checkpoint/1.34.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -299,6 +299,35 @@ because gpui-macros 0.3.0 uses `str::trim_prefix`, stabilized in
 pick the pin up automatically. No windowed run is claimed here:
 opening the window against a live server remains an owner-run
 manual smoke test.
+GPUI slice 2 (checkpoint/1.34.0) lands bundled local-server launch
+for the desktop shell: in local mode the GPUI view spawns the
+sibling `nod-server` binary (exe-sibling by default, overridable
+with `NOD_SERVER_BIN`) via the new `crates/nod-desktop/src/launch.rs`
+core — a persisted owner UUID under the profile root
+(`NOD_DATA_ROOT` override, else the platform default), a probed
+loopback port (never 0), a per-launch 43-character desktop token
+held in memory only and redacted from debug output, and the
+desktop-contract child environment (`NOD_DESKTOP=true`,
+`NOD_HOST=127.0.0.1`, matching `NOD_PUBLIC_URL`, absolute
+`NOD_DATA_ROOT`/`NOD_WEB_ROOT` with the web shell staged beside
+the binary at `dist/web`, `NODE_ENV=production`, working
+directory set to the profile root so a stray developer `.env`
+cannot leak in, and any inherited `NOD_AUTH_TOKEN` stripped).
+Readiness is the server health poll (`GET /api/health` answering
+`ok: true`, so the database must answer too) with prompt failure
+on early child exit, surfacing the captured output tail; quit
+terminates the child (SIGTERM grace, then kill) and dropping the
+process guard does the same as a backstop. The GPUI state machine
+gains `StartingServer`/`ServerFailed` states with a single-flight
+background launch and retry relaunch; remote mode (saved config
+or env bearer token) spawns nothing. `DATABASE_URL` is passed
+through from the desktop process environment when set — embedded
+PostgreSQL provisioning is not part of this slice, so local mode
+without a database cannot become ready. Launch behaviour is
+covered against a stub server (spawn, health/session/state,
+token rejection, early exit, never-ready timeout, shutdown and
+drop); a real-database bundled launch and the windowed GUI run
+remain owner-run manual smokes and are not claimed here.
 [EVAL LINE — integrator fills from the recorded report before applying:
 manual live-model eval subset run on <date>, scenarios <list/link>,
 result <pass/fail per scenario>, recorded at <link>; trust corpus
@@ -347,7 +376,8 @@ Recorded seams carried forward from Phase 4:
 Remaining work: Phase 3e-3g provider
 edges (discovered/direct apps service),
 Phase 5 desktop (web serving landed in slice 1; GPUI shell landed
-in slice 3, windowed smoke still owner-run),
+in slice 3 and bundled local-server launch in GPUI slice 2,
+windowed and real-database smokes still owner-run),
 and Phase 6 evals plus self-host release. The recorded seams above
 carry forward into those phases. The plan is in
 [docs/05-migration-plan.md](docs/05-migration-plan.md).

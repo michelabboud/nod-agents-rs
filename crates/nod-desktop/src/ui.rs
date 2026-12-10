@@ -18,7 +18,8 @@
 //! refetch-on-event in this slice.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
@@ -31,8 +32,12 @@ use gpui::{
 };
 use gpui_platform::application;
 
-use crate::client::{ApprovalState, ClientError, MessageRole, NodClient, StateResponse};
-use crate::state::{AppState, AppStatus};
+use crate::client::{ApprovalState, Auth, ClientError, MessageRole, NodClient, StateResponse};
+use crate::launch::ServerProcess;
+use crate::state::{
+    AppState, AppStatus, ConfigError, ModeChoice, ModeEnv, Platform, SavedConfig,
+    default_config_path, parse_saved_config, resolve_mode, saved_config_to_json,
+};
 
 actions!(
     nod_desktop,
@@ -832,27 +837,54 @@ async fn boot(client: &NodClient) -> BootOutcome {
 }
 
 pub struct ChatView {
-    client: NodClient,
+    /// `None` until a local launch succeeds (or forever in a failed
+    /// config seed, where Retry re-resolves). Every async entry
+    /// point guards on this, so pre-launch UI actions are no-ops.
+    client: Option<NodClient>,
+    /// Launch mode chosen at startup; retry dispatches on it.
+    mode: ModeChoice,
+    /// Shared owner slot for the spawned local server. The master
+    /// clone lives in [`run`]'s closure (app lifetime); this view
+    /// holds a clone so a successful relaunch can deposit the new
+    /// process (dropping the previous one kills its child).
+    server_slot: Arc<Mutex<Option<ServerProcess>>>,
     runtime: Arc<tokio::runtime::Runtime>,
     state: AppState,
     input: Entity<TextInput>,
     _input_observer: Subscription,
     _poll_task: Option<Task<()>>,
     refreshing: bool,
+    launching: bool,
     loading_older: bool,
 }
 
 impl ChatView {
     pub fn new(client: NodClient, cx: &mut Context<Self>) -> Self {
-        Self::build(client, AppState::new(), true, cx)
+        Self::build(
+            Some(client),
+            ModeChoice::Local,
+            Arc::new(Mutex::new(None)),
+            AppState::new(),
+            true,
+            cx,
+        )
     }
 
     fn with_initial_state(client: NodClient, state: AppState, cx: &mut Context<Self>) -> Self {
-        Self::build(client, state, false, cx)
+        Self::build(
+            Some(client),
+            ModeChoice::Local,
+            Arc::new(Mutex::new(None)),
+            state,
+            false,
+            cx,
+        )
     }
 
     fn build(
-        client: NodClient,
+        client: Option<NodClient>,
+        mode: ModeChoice,
+        server_slot: Arc<Mutex<Option<ServerProcess>>>,
         state: AppState,
         start_background: bool,
         cx: &mut Context<Self>,
@@ -873,18 +905,26 @@ impl ChatView {
                 this.state.set_draft(content);
             }
         });
+        let needs_local_launch = matches!(mode, ModeChoice::Local) && client.is_none();
         let mut view = Self {
             client,
+            mode,
+            server_slot,
             runtime,
             state,
             input,
             _input_observer: input_observer,
             _poll_task: None,
             refreshing: false,
+            launching: false,
             loading_older: false,
         };
         if start_background {
-            view.refresh_all(cx);
+            if needs_local_launch {
+                view.launch_local(cx);
+            } else {
+                view.refresh_all(cx);
+            }
             let poll_task = cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(POLL_INTERVAL).await;
@@ -926,13 +966,95 @@ impl ChatView {
         }
     }
 
+    /// Spawns (or respawns) the bundled local server via the launch
+    /// core and waits for health readiness, single-flight. Success
+    /// deposits the process in the shared slot (replacing — and
+    /// thereby stopping — any previous child), installs its client,
+    /// and boots; failure lands in `ServerFailed` with the launch
+    /// error's token-free reason (stderr tail included by the
+    /// launch core on early exit), mirrored to stderr.
+    fn launch_local(&mut self, cx: &mut Context<Self>) {
+        if self.launching {
+            return;
+        }
+        self.launching = true;
+        self.state.begin_start();
+        let handle = self.handle();
+        let server_slot = Arc::clone(&self.server_slot);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { handle.block_on(crate::launch::launch_local()) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.launching = false;
+                match result {
+                    Ok(launched) => {
+                        if let Ok(mut slot) = server_slot.lock() {
+                            *slot = Some(launched.process);
+                        }
+                        view.client = Some(launched.client);
+                        view.mode = ModeChoice::Local;
+                        view.state.begin_connect();
+                        view.refresh_all(cx);
+                    }
+                    Err(e) => {
+                        eprintln!("nod-desktop: local server failed to start: {e}");
+                        view.state
+                            .fail_start(format!("Local server failed to start: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Sidebar Retry/Refresh dispatch: relaunch after a local
+    /// launch failure; re-resolve env/file config when no client
+    /// exists yet (the user may have fixed the file); otherwise a
+    /// plain re-probe of the connected server.
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        if self.state.server_failed_message().is_some() {
+            self.launch_local(cx);
+            return;
+        }
+        if self.client.is_none() {
+            let seed = resolve_seed();
+            self.mode = seed.mode.clone();
+            if seed.state.is_starting_server() {
+                self.state.begin_start();
+                self.launch_local(cx);
+                return;
+            }
+            match seed.client {
+                Some(client) => {
+                    self.client = Some(client);
+                    self.state.begin_connect();
+                    self.refresh_all(cx);
+                }
+                None => {
+                    if let AppStatus::Error(message) = seed.state.status().clone() {
+                        self.state.fail(message);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        self.refresh_all(cx);
+    }
+
     /// Full gate sequence: session, configuration, state.
     fn refresh_all(&mut self, cx: &mut Context<Self>) {
         if self.refreshing {
             return;
         }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         self.refreshing = true;
-        let client = self.client.clone();
         let handle = self.handle();
         cx.spawn(async move |this, cx| {
             let outcome = cx
@@ -965,7 +1087,9 @@ impl ChatView {
         let Some((text, client_message_id)) = self.state.take_draft_for_send() else {
             return;
         };
-        let client = self.client.clone();
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let handle = self.handle();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -996,8 +1120,10 @@ impl ChatView {
         let Some(cursor) = self.state.older_cursor().map(|s| s.to_string()) else {
             return;
         };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         self.loading_older = true;
-        let client = self.client.clone();
         let handle = self.handle();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1017,7 +1143,9 @@ impl ChatView {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
-        let client = self.client.clone();
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let handle = self.handle();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1038,6 +1166,8 @@ impl ChatView {
     fn status_text(&self) -> String {
         match self.state.status() {
             AppStatus::Connecting => "Connecting…".to_string(),
+            AppStatus::StartingServer => "Starting server…".to_string(),
+            AppStatus::ServerFailed(_) => "Server failed to start".to_string(),
             AppStatus::Ready => {
                 if self.state.is_sending() {
                     "Sending…".to_string()
@@ -1053,6 +1183,12 @@ impl ChatView {
         let mut lines = Vec::new();
         if let AppStatus::Error(message) = self.state.status() {
             lines.push(message.clone());
+        }
+        if let Some(message) = self.state.server_failed_message() {
+            lines.push(message.to_string());
+        }
+        if self.state.is_starting_server() {
+            lines.push("Starting the local Nod server…".to_string());
         }
         if self.state.needs_onboarding() {
             lines.push("Finish Nod setup in your browser, then reopen this window.".to_string());
@@ -1074,8 +1210,10 @@ impl ChatView {
         if self.refreshing {
             return;
         }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         self.refreshing = true;
-        let client = self.client.clone();
         let handle = self.handle();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1105,8 +1243,9 @@ impl Render for ChatView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let visible = self.state.visible_messages();
         let status_color = match self.state.status() {
-            AppStatus::Error(_) => rgb(0xf38ba8),
+            AppStatus::Error(_) | AppStatus::ServerFailed(_) => rgb(0xf38ba8),
             AppStatus::Ready => rgb(0xa6e3a1),
+            AppStatus::StartingServer => rgb(0xf9e2af),
             AppStatus::Connecting => rgb(TEXT_MUTED),
         };
 
@@ -1169,6 +1308,45 @@ impl Render for ChatView {
             Some(id) => format!("Conversation {}", short_id(&id.to_string())),
             None => "No conversation yet".to_string(),
         };
+        // While the local server starts, the sidebar button is inert;
+        // after a launch/config failure it retries the launch;
+        // otherwise it refreshes the connected server.
+        let needs_retry = self.state.server_failed_message().is_some()
+            || (self.client.is_none() && matches!(self.state.status(), AppStatus::Error(_)));
+        let sidebar_button = if self.state.is_starting_server() {
+            div()
+                .id("refresh-button")
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgb(BG_USER_MSG))
+                .text_color(rgb(TEXT_MUTED))
+                .child("Starting…")
+        } else if needs_retry {
+            div()
+                .id("retry-button")
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgb(BG_USER_MSG))
+                .text_color(rgb(TEXT_PRIMARY))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(BORDER)))
+                .on_click(cx.listener(|this, _, _, cx| this.retry(cx)))
+                .child("Retry server")
+        } else {
+            div()
+                .id("refresh-button")
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgb(BG_USER_MSG))
+                .text_color(rgb(TEXT_PRIMARY))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(BORDER)))
+                .on_click(cx.listener(|this, _, _, cx| this.refresh_all(cx)))
+                .child("Refresh")
+        };
         let sidebar = div()
             .w(px(232.))
             .flex()
@@ -1193,19 +1371,7 @@ impl Render for ChatView {
                     .text_color(rgb(TEXT_MUTED))
                     .child(format!("{} messages", visible.len())),
             )
-            .child(
-                div()
-                    .id("refresh-button")
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(BG_USER_MSG))
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BORDER)))
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_all(cx)))
-                    .child("Refresh"),
-            )
+            .child(sidebar_button)
             .child(div().flex_1())
             .child(
                 div()
@@ -1380,10 +1546,33 @@ impl Render for ChatView {
     }
 }
 
-/// Opens the single chat window for `client` and runs the GPUI app
+/// Everything the chat view needs, resolved before the window
+/// opens: the client when one exists (remote mode, or never in
+/// local mode), the chosen mode, the shared server-owner slot, the
+/// seeded state, and whether background work starts at once.
+pub struct RunSeed {
+    pub client: Option<NodClient>,
+    pub mode: ModeChoice,
+    pub server: Arc<Mutex<Option<ServerProcess>>>,
+    pub state: AppState,
+    pub start_background: bool,
+}
+
+/// Opens the single chat window for `seed` and runs the GPUI app
 /// until the window quits. Keybindings mirror the GPUI core input
-/// example plus Enter-to-send in the compose field.
-pub fn run(client: NodClient) {
+/// example plus Enter-to-send in the compose field. The master
+/// server-owner slot lives in the `application().run` closure (app
+/// lifetime); after the app quits the child is shut down explicitly
+/// (`ServerProcess::shutdown`; its `Drop` is the panic backstop).
+pub fn run(seed: RunSeed) {
+    let RunSeed {
+        client,
+        mode,
+        server,
+        state,
+        start_background,
+    } = seed;
+    let server_slot = Arc::clone(&server);
     application().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("enter", SubmitMessage, Some("TextInput")),
@@ -1411,7 +1600,16 @@ pub fn run(client: NodClient) {
                 ..Default::default()
             },
             move |window, cx| {
-                let view = cx.new(|cx| ChatView::new(client.clone(), cx));
+                let view = cx.new(|cx| {
+                    ChatView::build(
+                        client.clone(),
+                        mode.clone(),
+                        Arc::clone(&server),
+                        state.clone(),
+                        start_background,
+                        cx,
+                    )
+                });
                 let input_handle = view.read(cx).input.read(cx).focus_handle.clone();
                 window.focus(&input_handle, cx);
                 view
@@ -1420,29 +1618,178 @@ pub fn run(client: NodClient) {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+    if let Ok(mut slot) = server_slot.lock()
+        && let Some(mut process) = slot.take()
+        && let Err(e) = process.shutdown()
+    {
+        eprintln!("nod-desktop: {e}");
+    }
 }
 
-/// Builds a client from the environment and runs the window.
-/// `NOD_DESKTOP_URL` (default `http://127.0.0.1:8080`) is the server
-/// base URL; `NOD_DESKTOP_TOKEN` is sent as a Bearer credential.
-/// With no token set a placeholder is used, which only works
-/// against an auth-disabled dev server — set a real token for any
-/// authenticated server. Local-mode server spawning (per-launch
-/// desktop token) is an integration follow-up; the window opens
-/// either way and surfaces connection errors in its banner.
-pub fn run_from_env() {
-    let url =
-        std::env::var("NOD_DESKTOP_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
-    let token =
-        std::env::var("NOD_DESKTOP_TOKEN").unwrap_or_else(|_| "nod-desktop-dev-token".to_string());
-    let client = match NodClient::new(&url, crate::client::Auth::Bearer(token)) {
-        Ok(client) => client,
+fn current_platform() -> Platform {
+    if cfg!(target_os = "linux") {
+        Platform::Linux
+    } else if cfg!(target_os = "macos") {
+        Platform::MacOs
+    } else if cfg!(target_os = "windows") {
+        Platform::Windows
+    } else {
+        Platform::Other
+    }
+}
+
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// Saved-config path: `NOD_DESKTOP_CONFIG` override when set,
+/// else the platform default (`state::default_config_path`).
+fn saved_config_path() -> PathBuf {
+    if let Some(path) = env_value("NOD_DESKTOP_CONFIG") {
+        return PathBuf::from(path.trim());
+    }
+    default_config_path(
+        current_platform(),
+        env_value("XDG_CONFIG_HOME").as_deref(),
+        env_value("HOME").as_deref(),
+        env_value("APPDATA").as_deref(),
+    )
+}
+
+/// Reads and parses the saved config. A missing file is `Ok(None)`;
+/// a malformed or unreadable file is a typed error naming the path
+/// (surfaced in the window, never silently ignored).
+fn load_saved_config(path: &Path) -> Result<Option<SavedConfig>, ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(json) => parse_saved_config(&json).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(ConfigError::Io(format!("{}: {e}", path.display()))),
+    }
+}
+
+/// Writes the saved config, creating the parent directory `0700`
+/// and the file `0600` on Unix (the file holds the remote token).
+/// Only used by tests in this slice; a settings UI that calls it
+/// lands later.
+#[allow(dead_code)]
+fn save_saved_config(path: &Path, config: &SavedConfig) -> Result<(), ConfigError> {
+    let json = saved_config_to_json(config)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| ConfigError::Io(format!("{}: {e}", parent.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
+        file.write_all(json.as_bytes())
+            .and_then(|()| file.write_all(b"\n"))
+            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, format!("{json}\n"))
+            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
+    }
+    Ok(())
+}
+
+fn error_seed(
+    server: Arc<Mutex<Option<ServerProcess>>>,
+    mode: ModeChoice,
+    message: String,
+) -> RunSeed {
+    eprintln!("nod-desktop: {message}");
+    let mut state = AppState::new();
+    state.fail(message);
+    RunSeed {
+        client: None,
+        mode,
+        server,
+        state,
+        start_background: false,
+    }
+}
+
+/// Resolves mode + client for this launch. Never fails: config and
+/// client-construction errors become an `Error`-seeded window whose
+/// Retry re-resolves (the file may have been fixed meanwhile).
+/// Local mode seeds `StartingServer` with no client; the view's
+/// launch task spawns the bundled server (see `launch_local`).
+fn resolve_seed() -> RunSeed {
+    let server = Arc::new(Mutex::new(None));
+    let path = saved_config_path();
+    let saved = match load_saved_config(&path) {
+        Ok(saved) => saved,
         Err(e) => {
-            eprintln!("nod-desktop: {e}");
-            std::process::exit(2);
+            return error_seed(
+                server,
+                ModeChoice::Local,
+                format!("{e} (config file: {})", path.display()),
+            );
         }
     };
-    run(client);
+    let env = ModeEnv {
+        mode: env_value("NOD_DESKTOP_MODE"),
+        url: env_value("NOD_DESKTOP_URL"),
+        token: env_value("NOD_DESKTOP_TOKEN"),
+    };
+    let mode = match resolve_mode(&env, saved.as_ref()) {
+        Ok(mode) => mode,
+        Err(e) => return error_seed(server, ModeChoice::Local, e.to_string()),
+    };
+    match &mode {
+        ModeChoice::Local => {
+            let mut state = AppState::new();
+            state.begin_start();
+            RunSeed {
+                client: None,
+                mode,
+                server,
+                state,
+                start_background: true,
+            }
+        }
+        ModeChoice::Remote(connection) => {
+            match NodClient::new(
+                connection.url(),
+                Auth::Bearer(connection.token().to_string()),
+            ) {
+                Ok(client) => RunSeed {
+                    client: Some(client),
+                    mode,
+                    server,
+                    state: AppState::new(),
+                    start_background: true,
+                },
+                Err(e) => error_seed(server, mode, e.to_string()),
+            }
+        }
+    }
+}
+
+/// Resolves the launch mode from env + saved config and runs the
+/// window. Local mode (the default) spawns the bundled server via
+/// `crate::launch` with a per-launch desktop token, then boots
+/// against it; remote mode uses the saved/env URL + Bearer token
+/// and spawns nothing. Any resolution failure still opens the
+/// window with the reason in its banner and a Retry button.
+pub fn run_from_env() {
+    run(resolve_seed());
 }
 
 #[cfg(test)]
@@ -1572,5 +1919,76 @@ mod tests {
         assert!(state.needs_onboarding());
         assert_eq!(state.llm_ready(), Some(false));
         assert!(state.is_connecting());
+    }
+
+    #[gpui::test]
+    fn starting_and_failed_server_chrome_follow_state(cx: &mut TestAppContext) {
+        let mut starting = AppState::new();
+        starting.begin_start();
+        let view = cx.new(|cx| ChatView::with_initial_state(test_client(), starting, cx));
+        let (text, banner) = view.read_with(cx, |view, _| {
+            (view.status_text(), view.banner_lines().join("\n"))
+        });
+        assert_eq!(text, "Starting server…");
+        assert!(
+            banner.contains("Starting the local Nod server"),
+            "banner: {banner}"
+        );
+
+        let mut failed = AppState::new();
+        failed.fail_start("Local server failed to start: exited (code 3): boom");
+        let view = cx.new(|cx| ChatView::with_initial_state(test_client(), failed, cx));
+        let (text, banner) = view.read_with(cx, |view, _| {
+            (view.status_text(), view.banner_lines().join("\n"))
+        });
+        assert_eq!(text, "Server failed to start");
+        assert!(
+            banner.contains("Local server failed to start: exited (code 3): boom"),
+            "banner must carry the launch reason incl. stderr tail: {banner}"
+        );
+    }
+
+    #[test]
+    fn saved_config_file_roundtrip_and_missing_is_none() {
+        let unique = format!(
+            "nod-desktop-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let path = dir.join("nod-desktop").join("config.json");
+        // Missing file resolves to no saved config.
+        assert_eq!(load_saved_config(&path).unwrap(), None);
+
+        let config = SavedConfig::Remote {
+            url: "https://nod.example.com".to_string(),
+            token: "A".repeat(43),
+        };
+        save_saved_config(&path, &config).unwrap();
+        assert_eq!(load_saved_config(&path).unwrap(), Some(config.clone()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(file_mode & 0o777, 0o600, "config file must be 0600");
+            let dir_mode = std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(dir_mode & 0o777, 0o700, "config dir must be 0700");
+        }
+
+        // Malformed file is a typed error, not a silent default.
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(matches!(
+            load_saved_config(&path),
+            Err(ConfigError::Malformed(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
