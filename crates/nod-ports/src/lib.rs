@@ -6,6 +6,7 @@
 //! traits and on `nod-shared` contract types only. Cargo's dependency
 //! graph enforces what `scripts/check-architecture.mjs` enforces upstream.
 
+pub mod agent;
 pub mod channel_settings;
 pub mod decisions;
 pub mod discovered;
@@ -15,6 +16,10 @@ pub mod key_store;
 pub mod proactivity;
 pub mod speech;
 
+pub use agent::{
+    Agent, AgentError, AgentOutcome, AgentOutcomeStatus, HistoryMessage, ModelFailure,
+    ModelFailureKind, TurnRequest, Usage,
+};
 pub use channel_settings::{
     ChannelLinkStatus, ChannelProvider, ChannelSetupConfiguration, ChannelSetupFailure,
     ChannelSetupSummary, ChannelSetupVerifier, LINK_STATES, SetupFailureReason,

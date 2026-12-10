@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.19.0): core PostgreSQL schema, local access (file
+(checkpoint/1.20.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -81,16 +81,18 @@ store, hardened vault file-store/CAS grant semantics, and the
 cloud speech providers (OpenAI, OpenRouter, and ElevenLabs
 transcription/synthesis over buffered raw HTTP, with the speech
 settings service, voice catalog, router, and usage ledger).
-Claimed turns currently settle
-with an explicit "agent runtime not yet ported (Phase 4)" message —
-never a fake success. Scheduler dispatch likewise defers until the
-runtime lands. Configuration is read only in the composition root,
+Claimed web-chat turns now execute through the native runtime
+(text-only `Agent` port, fenced settle, lease heartbeat, one
+read-only retry) and settle with the model's reply; with no model
+configured they fail closed with an explicit unavailable message —
+never a fake success. Scheduler dispatch still defers until the
+task runtime lands (next Phase 4 slice). Configuration is read only in the composition root,
 exactly as the original reads environment only in
 `src/server/composition.ts`. Remaining work: Phase 3e-3g provider
 edges (discovered/direct apps service, the
 audio-message intake route and on-device local speech),
 the live channel
-transports and inbound routing with Phase 4, Phase 4 native runtime,
+transports and inbound routing with Phase 4, the remaining Phase 4 native runtime slices,
 browser and workspace commands, Phase 5 web serving and desktop,
 and Phase 6 evals plus self-host release. The plan is in
 [docs/05-migration-plan.md](docs/05-migration-plan.md).

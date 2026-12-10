@@ -9,3 +9,7 @@ description = "Agent turn loop, tools and prompt assembly (port of src/runtime).
 [dependencies]
 nod-shared = { path = "../nod-shared" }
 nod-ports = { path = "../nod-ports" }
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+uuid.workspace = true

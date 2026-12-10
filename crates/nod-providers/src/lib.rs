@@ -5,6 +5,7 @@
 //! Postgres, Docker/Bollard, browser, Composio, chat, speech and
 //! telemetry providers; see `docs/04-rust-crate-selection.md`.
 
+pub mod agent;
 pub mod composio;
 pub mod composio_activity;
 pub mod composio_files;
@@ -23,6 +24,9 @@ pub mod speech;
 pub mod telegram;
 pub mod whatsapp;
 
+pub use agent::{
+    ChatClientAgent, agent_error_for, build_completion_request, kind_for_http, model_failure_for,
+};
 pub use format::{telegram_text, whatsapp_text};
 pub use key_stores::EnvironmentKeyStore;
 pub use llm::{ChatClient, ProviderError};

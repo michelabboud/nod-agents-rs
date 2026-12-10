@@ -109,6 +109,10 @@ pub struct AppState {
     pub feedback: Option<Arc<feedback::FeedbackService>>,
     pub channel_settings: Option<Arc<channel_settings::ChannelSettings>>,
     pub integrations: Option<Arc<integrations::Integrations>>,
+    /// Live turn registry (Phase 4 Slice 1): the stop endpoint needs
+    /// it to abort in-process executors, not only DB-cancel their
+    /// turns. The worker/sweep loops capture the same `Arc` directly.
+    pub turn_registry: Option<Arc<nod_runtime::registry::TurnRegistry>>,
 }
 
 impl AppState {
@@ -143,6 +147,7 @@ impl AppState {
             feedback: None,
             channel_settings: None,
             integrations: None,
+            turn_registry: None,
         }
     }
 
@@ -672,9 +677,13 @@ async fn dismiss_interaction(
 
 async fn stop_chat(State(state): State<AppState>) -> ApiResult<Value> {
     let pool = state.require_pool()?;
-    let cancelled = thread::stop_thread(pool, &state.owner_id)
-        .await
-        .map_err(|e| ApiError::internal("stop_thread", e))?;
+    // DB cancel plus registry abort in the same operation (plan
+    // §2.2 item 4): the fence bump fences the executor out, the
+    // token cancel stops its in-flight model call.
+    let cancelled =
+        thread::stop_thread_with_registry(pool, &state.owner_id, state.turn_registry.as_deref())
+            .await
+            .map_err(|e| ApiError::internal("stop_thread", e))?;
     state.events.refresh();
     Ok(Json(json!({ "cancelled": cancelled })))
 }

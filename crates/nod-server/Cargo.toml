@@ -14,6 +14,7 @@ path = "src/main.rs"
 nod-shared = { path = "../nod-shared" }
 nod-ports = { path = "../nod-ports" }
 nod-providers = { path = "../nod-providers" }
+nod-runtime = { path = "../nod-runtime" }
 serde.workspace = true
 serde_json.workspace = true
 unicode-normalization.workspace = true

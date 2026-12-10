@@ -429,10 +429,17 @@ async fn run() -> anyhow::Result<()> {
     };
 
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Phase 4 Slice 1 turn registry: one `Arc` shared by the drain
+    // worker, the lease sweep, and the stop endpoint (`AppState`).
+    let mut turn_registry: Option<std::sync::Arc<nod_runtime::registry::TurnRegistry>> = None;
     if let Some(pool) = &pool {
         nod_server::db::initialize_database(pool, &config.owner_id)
             .await
             .context("initialize database")?;
+        let registry = std::sync::Arc::new(nod_runtime::registry::TurnRegistry::new());
+        state.turn_registry = Some(registry.clone());
+        turn_registry = Some(registry.clone());
+        let agent_factory = nod_server::thread::production_agent_factory(state.models.clone());
         let worker_shutdown = shutdown.clone();
         tokio::spawn(nod_server::thread::run_worker(
             pool.clone(),
@@ -440,6 +447,8 @@ async fn run() -> anyhow::Result<()> {
             state.events.clone(),
             state.wake.clone(),
             worker_shutdown,
+            registry.clone(),
+            agent_factory,
         ));
         let sweep_shutdown = shutdown.clone();
         tokio::spawn(nod_server::thread::run_sweep_loop(
@@ -449,6 +458,7 @@ async fn run() -> anyhow::Result<()> {
             state.events.clone(),
             state.wake.clone(),
             sweep_shutdown,
+            registry,
         ));
         // Phase 2 slice G: tasks/schedules over the in-schema job
         // store. The turn runtime port is Phase 4 — until then every
@@ -660,10 +670,19 @@ async fn run() -> anyhow::Result<()> {
     }
     tracing::info!(%origin, "listening");
 
-    axum::serve(listener, app)
+    let served = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("serve HTTP")?;
+        .await;
+    // Shutdown (plan §3.3, pin 12): signal every loop to stop and
+    // cancel all registered turn tokens. An executor that has not
+    // settled by process exit is abandoned here and failed as
+    // stranded by `fail_stranded_at_startup` on the next boot —
+    // the same outcome the pre-runtime loops already had.
+    shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(registry) = &turn_registry {
+        registry.cancel_all();
+    }
+    served.context("serve HTTP")?;
     Ok(())
 }
 

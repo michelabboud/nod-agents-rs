@@ -9,6 +9,21 @@ use nod_server::thread::{self, IntakeError};
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
+/// Scripted model fake for the Slice 1 intake flow: always replies
+/// with the fixed text, so the placeholder assertion inverts to a
+/// real completed reply (plan §2.4).
+struct FixedReplyAgent(&'static str);
+
+#[async_trait::async_trait]
+impl nod_ports::Agent for FixedReplyAgent {
+    async fn run_turn(
+        &self,
+        _request: nod_ports::TurnRequest,
+    ) -> Result<nod_ports::AgentOutcome, nod_ports::AgentError> {
+        Ok(nod_ports::AgentOutcome::succeeded(self.0, None))
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
 async fn intake_claim_settle_and_replay() {
@@ -91,18 +106,45 @@ async fn intake_claim_settle_and_replay() {
         .expect("second claim succeeds");
     assert!(again.is_empty());
 
-    // Stub execution settles fenced: failed + failure message present.
-    assert!(
-        thread::execute_claimed_stub(&pool, &owner, &claimed[0])
-            .await
-            .expect("stub execution settles")
-    );
+    // Real runtime execution settles fenced: succeeded + the fake
+    // model's reply (the Phase 4 placeholder assertion inverted,
+    // plan §2.4; placeholder text is asserted only on the
+    // unconfigured path in phase4_runtime).
+    let registry = nod_runtime::registry::TurnRegistry::new();
+    let events = nod_server::events::EventBus::new();
+    let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+    let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fixed = || {
+        Some(std::sync::Arc::new(FixedReplyAgent("phase1 real reply"))
+            as std::sync::Arc<dyn nod_ports::Agent>)
+    };
+    let executed = thread::execute_claimed(
+        &pool,
+        &owner,
+        &claimed[0],
+        fixed(),
+        &registry,
+        &events,
+        &wake,
+        &shutdown,
+    )
+    .await
+    .expect("runtime execution settles");
+    assert!(executed.settled);
     // Fenced out on a second settle attempt with the stale token.
-    assert!(
-        !thread::execute_claimed_stub(&pool, &owner, &claimed[0])
-            .await
-            .expect("second settle is a no-op")
-    );
+    let again = thread::execute_claimed(
+        &pool,
+        &owner,
+        &claimed[0],
+        fixed(),
+        &registry,
+        &events,
+        &wake,
+        &shutdown,
+    )
+    .await
+    .expect("second settle is a no-op");
+    assert!(!again.settled && !again.requeued);
 
     let (thread_id2, messages) = thread::state_messages(&pool, &owner)
         .await
@@ -111,7 +153,7 @@ async fn intake_claim_settle_and_replay() {
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].text, "hello phase1");
     assert_eq!(messages[1].role, "assistant");
-    assert!(messages[1].text.contains("Phase 4"));
+    assert_eq!(messages[1].text, "phase1 real reply");
 
     // Stop cancels a freshly queued turn.
     let queued = thread::submit_user_message(&pool, &owner, "stop me", None, None, 0)

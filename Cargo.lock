@@ -1572,6 +1572,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -1608,8 +1609,12 @@ dependencies = [
 name = "nod-runtime"
 version = "0.5.0"
 dependencies = [
+ "async-trait",
  "nod-ports",
  "nod-shared",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -1627,6 +1632,7 @@ dependencies = [
  "libc",
  "nod-ports",
  "nod-providers",
+ "nod-runtime",
  "nod-shared",
  "publicsuffix",
  "regex",

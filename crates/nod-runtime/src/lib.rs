@@ -8,6 +8,16 @@
 //! and a monotonic `fence_token`, so a Stop or an expired lease refuses
 //! the write.
 
+pub mod executor;
+pub mod registry;
+
+pub use executor::{
+    HISTORY_LIMIT, MINIMAL_SYSTEM_PROMPT, SettlePlan, SettleStatus, TURN_EVENT_STARTED,
+    TURN_MAX_WALL_CLOCK, TurnContext, TurnExecutor, build_turn_request, execute_turn,
+    recent_history, select_history, terminal_turn_event,
+};
+pub use registry::{RegisteredTurn, TurnRegistry};
+
 /// The fence token a running turn carries. A write is allowed only while
 /// the turn's current token still equals the token it started with;
 /// stopping the turn or letting its lease expire advances the stored

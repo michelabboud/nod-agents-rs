@@ -1,30 +1,130 @@
 //! Thread/turn core (port of `src/server/thread.ts` Phase 1a slice):
-//! transactional intake, the bounded claim rule, the fenced settlement
-//! stub, stop, and the worker loop.
+//! transactional intake, the bounded claim rule, fenced settlement,
+//! stop, and the worker loop.
 //!
 //! Semantics replicated from upstream (verified against `thread.ts`):
 //! one active thread per owner; intake under the `thread:{owner}` lock
 //! with idempotent replay; burst coalescing via `start_after`; claim of
 //! at most one queued turn per session where any future-queued turn
 //! blocks its whole session; lease 60 s with `fence_token` incremented
-//! on claim and again on settle. Execution itself is still the Phase 4
-//! agent runtime: claimed turns currently settle as failed with an
-//! explicit "runtime not yet ported" message — visible to the owner,
-//! never a silent fake success.
+//! on claim and again on settle.
+//!
+//! Phase 4 Slice 1 replaces the settlement stub with the real runtime:
+//! a claimed turn is registered in the in-process turn registry,
+//! executed by the `nod-runtime` executor against the `Agent` port,
+//! heartbeated against its lease, and settled succeeded/failed/
+//! cancelled/requeued under the turn fence (plan §2.2 item 5, §2.3).
+//! With no model configured (`agent=None`) the turn still fails closed
+//! with `AGENT_UNAVAILABLE_TEXT` — visible to the owner, never a
+//! silent fake success.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use nod_ports::{Agent, HistoryMessage, ModelFailureKind};
+use nod_runtime::executor::{
+    HISTORY_LIMIT, SettleStatus, TurnContext, TurnExecutor, terminal_turn_event,
+};
+use nod_runtime::registry::TurnRegistry;
 use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
 use thiserror::Error;
 use time::OffsetDateTime;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::events::EventBus;
 
+pub use nod_runtime::TurnFence;
+
 pub const AGENT_UNAVAILABLE_TEXT: &str = "The agent runtime is not available in this build yet (Rust migration, Phase 4). Your message was saved and no actions were taken.";
+
+/// User-visible text for a classified model failure (plan §2.3 rule
+/// 5). Slice 1 keeps one honest line for every failure kind; the
+/// upstream `present()` advice variants land with later slices.
+pub const MODEL_FAILURE_TEXT: &str = "The model could not complete that request. Try again.";
+
+/// Lease heartbeat interval (upstream `turnHeartbeatMs`, research-turn
+/// §1.3.2): a live executor renews its 60 s lease four times over.
+pub const LEASE_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Outcome of one `execute_claimed` run. `settled` means this call
+/// performed the terminal fenced settle; `requeued` means the
+/// transient-failure retry path re-queued the turn instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExecuteOutcome {
+    pub settled: bool,
+    pub requeued: bool,
+}
+
+/// Per-turn agent resolution: `Some` builds the production agent for
+/// the currently selected model, `None` is the unconfigured fail-closed
+/// path. Resolved per turn so selection/credential changes apply
+/// without a restart (plan §2.2 items 2 and 6).
+pub type AgentFactory = Arc<dyn Fn() -> Option<Arc<dyn Agent>> + Send + Sync>;
+
+/// Production agent factory over the `Models` service: single current
+/// selection (the curator's accessor pattern, plan §2.2 item 2 pin 8),
+/// credentials read from the cached connection row and never crossing
+/// into `nod-runtime` types. Returns `None` until a connected model
+/// with a usable credential and wire spec exists.
+pub fn production_agent_factory(models: Option<Arc<crate::models::Models>>) -> AgentFactory {
+    Arc::new(move || {
+        let models = models.as_ref()?;
+        let cache = models.snapshot();
+        let selection = cache
+            .selection
+            .clone()
+            .or_else(|| models.light_selection_now())?;
+        let row = cache
+            .rows
+            .iter()
+            .find(|row| row.record.id == selection.connection_id)?;
+        if row.record.status != "connected" {
+            return None;
+        }
+        let definition = row
+            .record
+            .models
+            .iter()
+            .find(|model| model.id() == selection.model_id)?;
+        let credential = row.record.credential.as_ref()?;
+        let api_key = credential
+            .get("key")
+            .and_then(serde_json::Value::as_str)
+            .filter(|key| !key.is_empty())
+            .or_else(|| credential.get("access").and_then(serde_json::Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        if api_key.is_empty() {
+            return None;
+        }
+        let spec = &definition.spec;
+        let api = spec
+            .get("api")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("openai-completions");
+        let base_url = spec
+            .get("baseUrl")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if base_url.is_empty() {
+            return None;
+        }
+        let workspace_id = credential
+            .get("workspaceId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        Some(Arc::new(nod_providers::ChatClientAgent::new(
+            api,
+            base_url,
+            &api_key,
+            workspace_id,
+            definition.id().to_string(),
+        )) as Arc<dyn Agent>)
+    })
+}
 
 #[derive(Debug, Error)]
 pub enum IntakeError {
@@ -35,6 +135,10 @@ pub enum IntakeError {
     #[error("database operation failed: {0}")]
     Db(#[from] sqlx::Error),
 }
+
+/// Row shape for `load_turn_context`'s turn re-read:
+/// `(thread_id, session_id, message_id, prompt, retry_count, status, fence_token)`.
+type TurnContextRow = (Uuid, Uuid, Option<Uuid>, String, i32, String, i32);
 
 #[derive(Debug, Clone)]
 pub struct ClaimedTurn {
@@ -362,23 +466,129 @@ pub async fn claim_turns(
     Ok(claimed)
 }
 
-/// Settle a claimed turn as failed with the Phase-4 placeholder message.
-/// Fenced exactly like upstream settlement: only while still `running`
-/// with the claimed fence token; bumps the fence again so the finished
-/// executor can never write afterwards. Returns false when fenced out.
-pub async fn execute_claimed_stub(
+/// Load the executor context for a claimed turn (plan §2.2 item 5):
+/// re-reads the turn row and refuses (returns `None`) unless it is
+/// still `running` under the claimed fence. History is the last 30
+/// visible user/assistant messages of the thread, chronological,
+/// excluding the turn's source message and any row already produced
+/// by this turn; `user_text` is the source message text (falling back
+/// to the turn prompt for message-less turns).
+pub async fn load_turn_context(
     pool: &PgPool,
     owner_id: &str,
     claimed: &ClaimedTurn,
+) -> Result<Option<TurnContext>, sqlx::Error> {
+    let row: Option<TurnContextRow> = sqlx::query_as(
+        "SELECT thread_id, session_id, message_id, prompt, retry_count, status, fence_token \
+         FROM turns WHERE id = $1 AND owner_id = $2",
+    )
+    .bind(claimed.id)
+    .bind(owner_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((thread_id, session_id, message_id, prompt, retry_count, status, fence_token)) = row
+    else {
+        return Ok(None);
+    };
+    if status != "running"
+        || fence_token != claimed.fence_token
+        || !TurnFence::new(i64::from(fence_token)).allows_write(i64::from(fence_token))
+    {
+        return Ok(None);
+    }
+
+    let source: Option<(String, OffsetDateTime)> = match message_id {
+        Some(id) => {
+            sqlx::query_as("SELECT text, created_at FROM messages WHERE id = $1 AND owner_id = $2")
+                .bind(id)
+                .bind(owner_id)
+                .fetch_optional(pool)
+                .await?
+        }
+        None => None,
+    };
+    let (user_text, source_created_at) = match &source {
+        Some((text, created_at)) => (text.clone(), Some(*created_at)),
+        None => (prompt.clone(), None),
+    };
+
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT role, text FROM messages \
+         WHERE owner_id = $1 AND thread_id = $2 AND hidden_at IS NULL \
+           AND role IN ('user', 'assistant') \
+           AND (turn_id IS NULL OR turn_id <> $3) \
+           AND ($4::uuid IS NULL OR id <> $4) \
+           AND ($5::timestamptz IS NULL OR created_at < $5 \
+                OR (created_at = $5 AND id < $4)) \
+         ORDER BY created_at DESC, id DESC LIMIT $6",
+    )
+    .bind(owner_id)
+    .bind(thread_id)
+    .bind(claimed.id)
+    .bind(message_id)
+    .bind(source_created_at)
+    .bind(HISTORY_LIMIT as i64)
+    .fetch_all(pool)
+    .await?;
+    let mut history: Vec<HistoryMessage> = rows
+        .into_iter()
+        .map(|(role, text)| HistoryMessage { role, text })
+        .collect();
+    history.reverse();
+
+    let owner_message_count: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM messages WHERE owner_id = $1 AND turn_id = $2 AND role = 'user'",
+    )
+    .bind(owner_id)
+    .bind(claimed.id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(Some(TurnContext {
+        turn_id: claimed.id,
+        thread_id,
+        session_id,
+        fence_token,
+        history,
+        user_text,
+        owner_message_count: usize::try_from(owner_message_count.0).unwrap_or(0),
+        retry_count,
+    }))
+}
+
+/// One-transaction fenced terminal settle (plan §2.2 item 5): only
+/// while still `running` with the claimed fence; bumps the fence
+/// again, clears the lease, inserts the terminal `turn_events` row
+/// (`final`/`cancelled`), and inserts at most one assistant row under
+/// a deterministic stream id (`assistant:{turn_id}` on success,
+/// `failure:{turn_id}` on failure — the only prior local convention;
+/// plan pin 9). Returns `false` with no writes when fenced out.
+pub async fn settle_turn(
+    pool: &PgPool,
+    owner_id: &str,
+    claimed: &ClaimedTurn,
+    status: &str,
+    error_text: Option<&str>,
+    assistant_text: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
+    let settle_status = match status {
+        "succeeded" => SettleStatus::Succeeded,
+        "failed" => SettleStatus::Failed,
+        "cancelled" => SettleStatus::Cancelled,
+        _ => return Ok(false),
+    };
+    let (event_type, summary) =
+        terminal_turn_event(settle_status).expect("terminal statuses have turn events");
+
     let mut tx = pool.begin().await?;
     let updated: Option<(Uuid,)> = sqlx::query_as(
-        "UPDATE turns SET status = 'failed', error = $1, finished_at = now(), \
+        "UPDATE turns SET status = $1, error = $2, finished_at = now(), \
          lease_expires_at = NULL, fence_token = fence_token + 1 \
-         WHERE id = $2 AND owner_id = $3 AND status = 'running' AND fence_token = $4 \
+         WHERE id = $3 AND owner_id = $4 AND status = 'running' AND fence_token = $5 \
          RETURNING id",
     )
-    .bind(AGENT_UNAVAILABLE_TEXT)
+    .bind(status)
+    .bind(error_text)
     .bind(claimed.id)
     .bind(owner_id)
     .bind(claimed.fence_token)
@@ -388,44 +598,302 @@ pub async fn execute_claimed_stub(
         tx.commit().await?;
         return Ok(false);
     }
-    sqlx::query(
-        "INSERT INTO turn_events(id, turn_id, type, summary) VALUES($1, $2, 'final', 'failed')",
-    )
-    .bind(Uuid::new_v4())
-    .bind(claimed.id)
-    .execute(tx.as_mut())
-    .await?;
-
-    let stream_id = format!("failure:{}", claimed.id);
-    let exists: (bool,) = sqlx::query_as(
-        "SELECT EXISTS(SELECT 1 FROM messages WHERE owner_id = $1 AND stream_id = $2)",
-    )
-    .bind(owner_id)
-    .bind(&stream_id)
-    .fetch_one(tx.as_mut())
-    .await?;
-    if !exists.0 {
-        sqlx::query(
-            "INSERT INTO messages(id, owner_id, role, text, thread_id, turn_id, stream_id) \
-             VALUES($1, $2, 'assistant', $3, $4, $5, $6)",
-        )
+    sqlx::query("INSERT INTO turn_events(id, turn_id, type, summary) VALUES($1, $2, $3, $4)")
         .bind(Uuid::new_v4())
-        .bind(owner_id)
-        .bind(AGENT_UNAVAILABLE_TEXT)
-        .bind(claimed.thread_id)
         .bind(claimed.id)
-        .bind(&stream_id)
+        .bind(event_type)
+        .bind(summary)
         .execute(tx.as_mut())
         .await?;
+
+    if let Some(text) = assistant_text {
+        let stream_id = match status {
+            "failed" => format!("failure:{}", claimed.id),
+            "succeeded" => format!("assistant:{}", claimed.id),
+            _ => String::new(),
+        };
+        if !stream_id.is_empty() {
+            let exists: (bool,) = sqlx::query_as(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE owner_id = $1 AND stream_id = $2)",
+            )
+            .bind(owner_id)
+            .bind(&stream_id)
+            .fetch_one(tx.as_mut())
+            .await?;
+            if !exists.0 {
+                sqlx::query(
+                    "INSERT INTO messages(id, owner_id, role, text, thread_id, turn_id, stream_id) \
+                     VALUES($1, $2, 'assistant', $3, $4, $5, $6)",
+                )
+                .bind(Uuid::new_v4())
+                .bind(owner_id)
+                .bind(text)
+                .bind(claimed.thread_id)
+                .bind(claimed.id)
+                .bind(&stream_id)
+                .execute(tx.as_mut())
+                .await?;
+            }
+        }
     }
     tx.commit().await?;
     Ok(true)
 }
 
+/// Machine-readable `turns.error` for a classified model failure:
+/// the upstream kind spelling plus the HTTP status when present.
+fn failure_error_text(failure: Option<nod_ports::ModelFailure>) -> String {
+    match failure {
+        Some(failure) => match failure.status {
+            Some(status) => format!("{} ({status})", failure.kind.as_str()),
+            None => failure.kind.as_str().to_string(),
+        },
+        None => ModelFailureKind::Unknown.as_str().to_string(),
+    }
+}
+
+/// Lease heartbeat for one executing turn: renews `lease_expires_at`
+/// every 20 s only while the fence still matches; on fence loss it
+/// cancels `lease_lost` so the executor settles interrupted instead
+/// of racing a newer owner of the turn.
+async fn lease_heartbeat(
+    pool: PgPool,
+    owner_id: String,
+    turn_id: Uuid,
+    fence_token: i32,
+    lease_lost: CancellationToken,
+    done: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = done.cancelled() => return,
+            _ = tokio::time::sleep(LEASE_HEARTBEAT_INTERVAL) => {}
+        }
+        let renewed = sqlx::query(
+            "UPDATE turns SET lease_expires_at = now() + interval '60 seconds' \
+             WHERE id = $1 AND owner_id = $2 AND status = 'running' AND fence_token = $3",
+        )
+        .bind(turn_id)
+        .bind(&owner_id)
+        .bind(fence_token)
+        .execute(&pool)
+        .await;
+        match renewed {
+            Ok(result) if result.rows_affected() > 0 => {}
+            _ => {
+                lease_lost.cancel();
+                return;
+            }
+        }
+    }
+}
+
+/// Execute one claimed turn through the real runtime (plan §2.2
+/// item 5): registers the turn, inserts the fenced `started` event,
+/// heartbeats the lease, runs the executor against `agent`, and
+/// settles per the plan's outcome rules (§2.3) — including the one
+/// read-only retry requeue with its delayed wake. `agent=None` takes
+/// the fail-closed placeholder path. Publishes `refresh()` after a
+/// settle or requeue (Slice 1 is refresh-only delivery, plan §3.2).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_claimed(
+    pool: &PgPool,
+    owner_id: &str,
+    claimed: &ClaimedTurn,
+    agent: Option<Arc<dyn Agent>>,
+    registry: &TurnRegistry,
+    events: &EventBus,
+    wake: &Arc<Notify>,
+    shutdown: &Arc<AtomicBool>,
+) -> Result<ExecuteOutcome, sqlx::Error> {
+    let cancel = registry.register(claimed.id, claimed.thread_id, claimed.fence_token);
+    let outcome = execute_claimed_registered(
+        pool, owner_id, claimed, agent, cancel, events, wake, shutdown,
+    )
+    .await;
+    registry.unregister(claimed.id, claimed.fence_token);
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_claimed_registered(
+    pool: &PgPool,
+    owner_id: &str,
+    claimed: &ClaimedTurn,
+    agent: Option<Arc<dyn Agent>>,
+    cancel: CancellationToken,
+    events: &EventBus,
+    wake: &Arc<Notify>,
+    shutdown: &Arc<AtomicBool>,
+) -> Result<ExecuteOutcome, sqlx::Error> {
+    let Some(ctx) = load_turn_context(pool, owner_id, claimed).await? else {
+        return Ok(ExecuteOutcome::default());
+    };
+
+    // Fenced `started` row: written only while this claim still owns
+    // the running turn.
+    let started = sqlx::query(
+        "INSERT INTO turn_events(id, turn_id, type, summary) \
+         SELECT $1, $2, $3, $3 WHERE EXISTS( \
+           SELECT 1 FROM turns WHERE id = $2 AND owner_id = $4 \
+             AND status = 'running' AND fence_token = $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(claimed.id)
+    .bind(nod_runtime::executor::TURN_EVENT_STARTED)
+    .bind(owner_id)
+    .bind(claimed.fence_token)
+    .execute(pool)
+    .await?;
+    if started.rows_affected() == 0 {
+        return Ok(ExecuteOutcome::default());
+    }
+
+    let Some(agent) = agent else {
+        let settled = settle_turn(
+            pool,
+            owner_id,
+            claimed,
+            "failed",
+            Some(AGENT_UNAVAILABLE_TEXT),
+            Some(AGENT_UNAVAILABLE_TEXT),
+        )
+        .await?;
+        if settled {
+            events.refresh();
+        }
+        return Ok(ExecuteOutcome {
+            settled,
+            requeued: false,
+        });
+    };
+
+    let lease_lost = CancellationToken::new();
+    let heartbeat_done = CancellationToken::new();
+    let heartbeat = tokio::spawn(lease_heartbeat(
+        pool.clone(),
+        owner_id.to_string(),
+        claimed.id,
+        claimed.fence_token,
+        lease_lost.clone(),
+        heartbeat_done.clone(),
+    ));
+    let plan = TurnExecutor::default()
+        .execute(agent.as_ref(), &ctx, cancel, Some(lease_lost))
+        .await;
+    heartbeat_done.cancel();
+    heartbeat.abort();
+    let _ = heartbeat.await;
+
+    let failure = plan.failure;
+    let mut outcome = ExecuteOutcome::default();
+    match plan.status {
+        SettleStatus::Succeeded => {
+            let text = plan.assistant_text.unwrap_or_default();
+            outcome.settled = settle_turn(
+                pool,
+                owner_id,
+                claimed,
+                "succeeded",
+                None,
+                Some(text.as_str()),
+            )
+            .await?;
+        }
+        SettleStatus::Cancelled => {
+            outcome.settled = settle_turn(pool, owner_id, claimed, "cancelled", None, None).await?;
+        }
+        SettleStatus::Interrupted => {
+            outcome.settled = settle_turn(
+                pool,
+                owner_id,
+                claimed,
+                "failed",
+                Some(INTERRUPTED_TEXT),
+                Some(interruption_text(false, false)),
+            )
+            .await?;
+        }
+        SettleStatus::Failed => {
+            let error_text = failure_error_text(failure);
+            outcome.settled = settle_turn(
+                pool,
+                owner_id,
+                claimed,
+                "failed",
+                Some(error_text.as_str()),
+                Some(MODEL_FAILURE_TEXT),
+            )
+            .await?;
+        }
+        SettleStatus::Retry => {
+            let kind = failure.map_or(ModelFailureKind::Unknown, |f| f.kind);
+            let retry_allowed = read_only_retry_allowed(
+                FailureClass::Model,
+                Some(kind.as_str()),
+                false,
+                false,
+                ctx.owner_message_count,
+                ctx.retry_count,
+                kind == ModelFailureKind::ContextTooLarge,
+                kind == ModelFailureKind::OutputLimit,
+                false,
+            );
+            let mut requeued_at = None;
+            if retry_allowed {
+                requeued_at = requeue_read_only_retry(
+                    pool,
+                    owner_id,
+                    ctx.thread_id,
+                    ctx.turn_id,
+                    Some(claimed.fence_token),
+                    &failure_error_text(failure),
+                )
+                .await?;
+            }
+            match requeued_at {
+                Some(at) => {
+                    schedule_delayed_wake(at, wake.clone(), shutdown.clone());
+                    outcome.requeued = true;
+                }
+                None => {
+                    let error_text = failure_error_text(failure);
+                    outcome.settled = settle_turn(
+                        pool,
+                        owner_id,
+                        claimed,
+                        "failed",
+                        Some(error_text.as_str()),
+                        Some(MODEL_FAILURE_TEXT),
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+    if outcome.settled || outcome.requeued {
+        events.refresh();
+    }
+    Ok(outcome)
+}
+
 /// Cancel queued/running/waiting turns for the active thread
-/// (upstream `stopThread` DB half; in-process abort lands with the
-/// Phase 4 executor registry).
+/// (upstream `stopThread` DB half).
 pub async fn stop_thread(pool: &PgPool, owner_id: &str) -> Result<u64, sqlx::Error> {
+    stop_thread_with_registry(pool, owner_id, None).await
+}
+
+/// `stop_thread` plus the registry half (plan §2.2 item 4): after the
+/// DB cancel commits, every registered executor token for the thread
+/// is cancelled so an in-process model call aborts instead of
+/// finishing into a fenced-out settle. DB-first ordering matters:
+/// the fence bump guarantees the executor can never write even if
+/// its provider call returns late.
+pub async fn stop_thread_with_registry(
+    pool: &PgPool,
+    owner_id: &str,
+    registry: Option<&TurnRegistry>,
+) -> Result<u64, sqlx::Error> {
     let thread_id = active_thread(pool, owner_id).await?;
     let mut tx = pool.begin().await?;
     lock_thread(&mut tx, owner_id).await?;
@@ -439,6 +907,9 @@ pub async fn stop_thread(pool: &PgPool, owner_id: &str) -> Result<u64, sqlx::Err
     .execute(tx.as_mut())
     .await?;
     tx.commit().await?;
+    if let Some(registry) = registry {
+        registry.cancel_thread(thread_id);
+    }
     Ok(result.rows_affected())
 }
 
@@ -560,12 +1031,10 @@ pub async fn fail_stranded_at_startup(pool: &PgPool, owner_id: &str) -> Result<u
 }
 
 /// Lease sweep (upstream `sweepExpiredTurns`, thread.ts:1994-2024).
-/// Live in-process executors (with a matching fence) renew their lease;
-/// everyone else expired is failed as interrupted with the paused or
-/// closed/restarted cause depending on local presence. Until the
-/// Phase 4 executor registry exists, `live_fences` is empty and every
-/// expired lease fails — the same outcome upstream reaches whenever
-/// the executor is not registered live.
+/// Live in-process executors (with a matching fence, snapshot from
+/// the turn registry by `run_sweep_loop`) renew their lease; everyone
+/// else expired is failed as interrupted with the paused or
+/// closed/restarted cause depending on local presence.
 pub async fn sweep_expired_turns(
     pool: &PgPool,
     owner_id: &str,
@@ -747,8 +1216,8 @@ pub async fn requeue_read_only_retry(
 
 /// Delayed wake (upstream `scheduleDelayedWake`): wakes beyond 10 s get
 /// no timer (the 5-minute reconcile is their safety net). The
-/// per-thread timer-replacement map lands with the Phase 4 executor
-/// registry; wakes here are idempotent claim nudges.
+/// per-thread timer-replacement map is deferred work (Slice 2);
+/// wakes here are idempotent claim nudges.
 pub fn schedule_delayed_wake(at: OffsetDateTime, wake: Arc<Notify>, shutdown: Arc<AtomicBool>) {
     let delay = at - OffsetDateTime::now_utc();
     if delay > time::Duration::seconds(10) {
@@ -779,6 +1248,7 @@ pub async fn run_sweep_loop(
     events: EventBus,
     wake: Arc<Notify>,
     shutdown: Arc<AtomicBool>,
+    registry: Arc<TurnRegistry>,
 ) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
     interval.tick().await; // skip immediate tick (upstream first fire <=5 min)
@@ -787,9 +1257,8 @@ pub async fn run_sweep_loop(
         if shutdown.load(Ordering::SeqCst) {
             return;
         }
-        match sweep_expired_turns(&pool, &owner_id, desktop, &std::collections::HashMap::new())
-            .await
-        {
+        let live_fences = registry.live_fences();
+        match sweep_expired_turns(&pool, &owner_id, desktop, &live_fences).await {
             Ok(swept) if swept > 0 => events.refresh(),
             Ok(_) => {}
             Err(error) => tracing::error!(
@@ -810,15 +1279,22 @@ pub async fn run_sweep_loop(
     }
 }
 
-/// Drain worker loop: claim per the bounded rule, settle through the
-/// stub executor, refresh clients. Polls every 500 ms (upstream pg-boss
-/// polling interval) and wakes immediately on intake notification.
+/// Drain worker loop: claim per the bounded rule, execute through
+/// the real runtime (`execute_claimed` publishes `refresh()` after
+/// settle/requeue). Polls every 500 ms (upstream pg-boss polling
+/// interval) and wakes immediately on intake notification. The agent
+/// is resolved per claimed turn through `agent_factory`; `None` is
+/// the unconfigured fail-closed path. Each claimed turn executes in
+/// its own task; the claim rule bounds concurrency to one running
+/// turn per session.
 pub async fn run_worker(
     pool: PgPool,
     owner_id: String,
     events: EventBus,
     wake: Arc<Notify>,
     shutdown: Arc<AtomicBool>,
+    registry: Arc<TurnRegistry>,
+    agent_factory: AgentFactory,
 ) {
     // Startup (upstream startThreadWorkers): fail stranded running
     // turns first, then claim. Errors are logged with cause, never
@@ -842,16 +1318,39 @@ pub async fn run_worker(
         match active_thread(&pool, &owner_id).await {
             Ok(thread_id) => match claim_turns(&pool, &owner_id, thread_id).await {
                 Ok(claimed) if !claimed.is_empty() => {
-                    for turn in &claimed {
-                        match execute_claimed_stub(&pool, &owner_id, turn).await {
-                            Ok(_) => events.refresh(),
-                            Err(error) => tracing::error!(
-                                event = "turn_execution_failed",
-                                turn_id = %turn.id,
-                                error = %error,
-                                "turn execution failed"
-                            ),
-                        }
+                    // One task per claimed turn: a slow model call in
+                    // one session must not block other sessions'
+                    // turns. The claim rule still bounds concurrency
+                    // to one running turn per session.
+                    for turn in claimed {
+                        let agent = agent_factory();
+                        let task_pool = pool.clone();
+                        let task_owner = owner_id.clone();
+                        let task_events = events.clone();
+                        let task_wake = wake.clone();
+                        let task_shutdown = shutdown.clone();
+                        let task_registry = registry.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = execute_claimed(
+                                &task_pool,
+                                &task_owner,
+                                &turn,
+                                agent,
+                                task_registry.as_ref(),
+                                &task_events,
+                                &task_wake,
+                                &task_shutdown,
+                            )
+                            .await
+                            {
+                                tracing::error!(
+                                    event = "turn_execution_failed",
+                                    turn_id = %turn.id,
+                                    error = %error,
+                                    "turn execution failed"
+                                );
+                            }
+                        });
                     }
                     continue;
                 }
