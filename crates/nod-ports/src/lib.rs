@@ -6,9 +6,15 @@
 //! traits and on `nod-shared` contract types only. Cargo's dependency
 //! graph enforces what `scripts/check-architecture.mjs` enforces upstream.
 
+pub mod channel_settings;
 pub mod decisions;
 pub mod key_store;
 
+pub use channel_settings::{
+    ChannelLinkStatus, ChannelProvider, ChannelSetupConfiguration, ChannelSetupFailure,
+    ChannelSetupSummary, ChannelSetupVerifier, SetupFailureReason, LINK_STATES,
+    valid_telegram_secret, valid_telegram_user_id,
+};
 pub use decisions::{
     DecisionChoice, DecisionModel, DecisionQuestion, DecisionRequest, DecisionSelection, ForModel,
     ReviewModel,
