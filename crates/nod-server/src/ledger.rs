@@ -1170,6 +1170,325 @@ pub async fn trust_read(pool: &PgPool, owner_id: &str) -> Result<Value, sqlx::Er
     Ok(view)
 }
 
+// ---- usage forecasts (ledger.ts usageForecastColumns and readers) ----
+
+pub const TOKEN_KEYS: [&str; 5] = ["input", "output", "cacheRead", "cacheWrite", "cacheWrite1h"];
+const TOKEN_DETAILS: [&str; 5] = [
+    "inputTokens",
+    "outputTokens",
+    "cacheReadTokens",
+    "cacheWriteTokens",
+    "cacheWrite1hTokens",
+];
+
+fn token_columns_sql() -> Vec<String> {
+    TOKEN_DETAILS
+        .iter()
+        .map(|key| format!("(m.details->>'{key}')::float8"))
+        .collect()
+}
+
+/// Builds the shared forecast column list. Thresholds travel as one
+/// float8[] parameter at `first_parameter` (upstream binds each
+/// threshold separately; band values are identical).
+fn usage_forecast_columns(
+    first_parameter: usize,
+    include_plan_estimates: bool,
+    threshold_count: usize,
+) -> String {
+    let tokens = token_columns_sql();
+    let forecast_agent = "m.details->>'category'='agent'";
+    let cost_with_plan = "COALESCE(m.cost_usd,(m.details->>'estimateUsd')::float8)";
+    let needs_cost = format!(
+        "(m.details->>'category' IS DISTINCT FROM 'agent' OR COALESCE(GREATEST({}),0)=0)",
+        tokens.join(",")
+    );
+    let unpriced_zero = format!(
+        "({needs_cost} AND {} AND m.details->>'pricing' IS DISTINCT FROM 'reported')",
+        unpriced_usage("m.")
+    );
+    let other = "m.details->>'category' IS DISTINCT FROM 'agent'";
+    let agent_cost = if include_plan_estimates {
+        cost_with_plan.to_string()
+    } else {
+        "m.cost_usd".to_string()
+    };
+    let sum = |column: &str, filter: &str| {
+        format!("COALESCE(sum({column}) FILTER (WHERE {filter}),0)::float8")
+    };
+    let mut base: Vec<String> = TOKEN_KEYS
+        .iter()
+        .zip(tokens.iter())
+        .map(|(key, column)| format!("{} AS \"{key}\"", sum(column, forecast_agent)))
+        .collect();
+    let input_expr = [tokens[0].clone(), tokens[2].clone(), tokens[3].clone()]
+        .iter()
+        .map(|column| format!("COALESCE({column},0)"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let bands: Vec<String> = (0..threshold_count)
+        .map(|index| {
+            let threshold = format!("(${first_parameter}::float8[])[{}]", index + 1);
+            let above = format!("{forecast_agent} AND {input_expr}>{threshold}");
+            format!(
+                "ARRAY[{threshold},{}]",
+                tokens
+                    .iter()
+                    .map(|column| sum(column, &above))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
+        .collect();
+    let other_coverage = if include_plan_estimates {
+        String::new()
+    } else {
+        format!(
+            ", count(*) FILTER (WHERE ({needs_cost} AND {cost_with_plan} IS NULL \
+             AND (COALESCE(m.details->>'status','succeeded') NOT IN ('failed','cancelled') \
+               OR GREATEST({})>0)) OR {unpriced_zero})>0 AS unpriced",
+            tokens.join(",")
+        )
+    };
+    base.push(format!(
+        "{} AS \"agentUsd\"",
+        sum(&agent_cost, forecast_agent)
+    ));
+    base.push(format!("{} AS \"otherUsd\"", sum(cost_with_plan, other)));
+    base.push(
+        "COALESCE(array_agg(DISTINCT m.details->>'model') FILTER (WHERE \
+         m.details->>'category'='agent' AND m.details->>'model' IS NOT NULL),'{}') AS models"
+            .to_string(),
+    );
+    base.push(format!(
+        "COALESCE(array_agg(DISTINCT CASE WHEN {agent_cost} IS NOT NULL THEN m.details->>'pricingSignature' END) \
+         FILTER (WHERE {forecast_agent} AND GREATEST({})>0),'{{}}') AS \"pricingSignatures\"",
+        tokens.join(",")
+    ));
+    format!(
+        "{},\n        to_jsonb(ARRAY[{}]::float8[]) AS \"tokensAbove\"{}",
+        base.join(",\n        "),
+        bands.join(","),
+        other_coverage
+    )
+}
+
+type UsageRow = (
+    f64,
+    f64,
+    f64,
+    f64,
+    f64,
+    f64,
+    f64,
+    Vec<String>,
+    Vec<Option<String>>,
+    Value,
+);
+
+fn usage_from_row(row: &UsageRow, unpriced: bool) -> crate::schedules::WorkUsage {
+    let mut tokens_above: Vec<(f64, Vec<f64>)> = Vec::new();
+    if let Some(bands) = row.9.as_array() {
+        for band in bands {
+            if let Some(items) = band.as_array()
+                && let Some((threshold, rest)) = items.split_first()
+                && let Some(threshold) = threshold.as_f64()
+            {
+                tokens_above.push((threshold, rest.iter().filter_map(Value::as_f64).collect()));
+            }
+        }
+    }
+    crate::schedules::WorkUsage {
+        input: row.0,
+        output: row.1,
+        cache_read: row.2,
+        cache_write: row.3,
+        cache_write_1h: Some(row.4),
+        agent_usd: row.5,
+        other_usd: row.6,
+        models: row.7.clone(),
+        pricing_signatures: Some(row.8.clone()),
+        tokens_above: Some(tokens_above),
+        unpriced,
+        recorded_usd: None,
+        work: None,
+    }
+}
+
+/// ledger.ts `sessionUsage`: per-session forecast usage rows.
+pub async fn session_usage(
+    pool: &PgPool,
+    owner_id: &str,
+    session_ids: &[Uuid],
+    thresholds: &[f64],
+) -> Result<std::collections::HashMap<String, crate::schedules::WorkUsage>, sqlx::Error> {
+    let mut out = std::collections::HashMap::new();
+    if session_ids.is_empty() {
+        return Ok(out);
+    }
+    let unique: Vec<Uuid> = {
+        let mut seen = std::collections::HashSet::new();
+        session_ids
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .collect()
+    };
+    let columns = usage_forecast_columns(3, false, thresholds.len());
+    type SessionUsageRow = (
+        Uuid,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        Vec<String>,
+        Vec<Option<String>>,
+        Value,
+        bool,
+    );
+    let rows: Vec<SessionUsageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT u.session_id AS \"sessionId\",{columns} \
+         FROM model_usage m JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id \
+         WHERE m.owner_id=$1 AND u.session_id=ANY($2::uuid[]) GROUP BY u.session_id"
+    )))
+    .bind(owner_id)
+    .bind(&unique)
+    .bind(thresholds)
+    .fetch_all(pool)
+    .await?;
+    for (session_id, i, o, cr, cw, cw1, agent, other, models, sigs, above, unpriced) in rows {
+        let row: UsageRow = (i, o, cr, cw, cw1, agent, other, models, sigs, above);
+        out.insert(session_id.to_string(), usage_from_row(&row, unpriced));
+    }
+    Ok(out)
+}
+
+/// ledger.ts `sessionCosts`: recorded cost per session, null unless
+/// every usage row has a recorded cost.
+pub async fn session_costs(
+    pool: &PgPool,
+    owner_id: &str,
+    session_ids: &[Uuid],
+) -> Result<std::collections::HashMap<String, Option<f64>>, sqlx::Error> {
+    let mut out = std::collections::HashMap::new();
+    if session_ids.is_empty() {
+        return Ok(out);
+    }
+    let unique: Vec<Uuid> = {
+        let mut seen = std::collections::HashSet::new();
+        session_ids
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .collect()
+    };
+    let rows: Vec<(Uuid, Option<f64>)> = sqlx::query_as(
+        "SELECT u.session_id AS \"sessionId\", \
+         CASE WHEN count(m.cost_usd)=count(*) THEN sum(m.cost_usd)::float8 END AS \"costUsd\" \
+         FROM model_usage m JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id \
+         WHERE m.owner_id=$1 AND u.session_id=ANY($2::uuid[]) GROUP BY u.session_id",
+    )
+    .bind(owner_id)
+    .bind(&unique)
+    .fetch_all(pool)
+    .await?;
+    for (session_id, cost) in rows {
+        out.insert(session_id.to_string(), cost);
+    }
+    Ok(out)
+}
+
+/// ledger.ts `recentTurnUsage`: priced recent-turn samples.
+pub async fn recent_turn_usage(
+    pool: &PgPool,
+    owner_id: &str,
+    turn_id: Option<Uuid>,
+    project_at_api_rates: bool,
+    thresholds: &[f64],
+) -> Result<Vec<crate::schedules::WorkUsage>, sqlx::Error> {
+    let columns = usage_forecast_columns(3, true, thresholds.len());
+    let tokens = token_columns_sql();
+    let forecast_agent = "m.details->>'category'='agent'";
+    let cost_with_plan = "COALESCE(m.cost_usd,(m.details->>'estimateUsd')::float8)";
+    let needs_cost = format!(
+        "(m.details->>'category' IS DISTINCT FROM 'agent' OR COALESCE(GREATEST({}),0)=0)",
+        tokens.join(",")
+    );
+    let unpriced_zero = format!(
+        "({needs_cost} AND {} AND m.details->>'pricing' IS DISTINCT FROM 'reported')",
+        unpriced_usage("m.")
+    );
+    let sample_cost = if project_at_api_rates {
+        cost_with_plan.to_string()
+    } else {
+        "m.cost_usd".to_string()
+    };
+    let zero_with_tokens = if project_at_api_rates {
+        format!(
+            " OR (sum({sample_cost})=0 AND bool_or({forecast_agent} AND GREATEST({})>0))",
+            tokens.join(",")
+        )
+    } else {
+        String::new()
+    };
+    let priced = format!(
+        "count({sample_cost})=count(*) AND (sum({sample_cost})>0{zero_with_tokens}) \
+         AND count(*) FILTER (WHERE {unpriced_zero})=0"
+    );
+    type RecentUsageRow = (
+        f64,
+        bool,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        Vec<String>,
+        Vec<Option<String>>,
+        Value,
+    );
+    let rows: Vec<RecentUsageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "WITH priced AS ( \
+      SELECT m.turn_id,(u.source IN ('task','schedule') OR u.task_id IS NOT NULL) AS work, \
+        row_number() OVER (PARTITION BY u.source IN ('task','schedule') OR u.task_id IS NOT NULL \
+          ORDER BY max(m.created_at) DESC,m.turn_id DESC) AS position \
+      FROM model_usage m JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id \
+      WHERE m.owner_id=$1 AND u.status='succeeded' GROUP BY m.turn_id,u.source,u.task_id \
+      HAVING {priced} \
+    ), recent AS (SELECT turn_id,work FROM priced WHERE position<=20), \
+    candidates AS ( \
+      SELECT turn_id,work FROM recent \
+      UNION ALL SELECT $2::uuid,false WHERE NOT EXISTS (SELECT 1 FROM recent) \
+    ) \
+    SELECT sum({sample_cost})::float8 AS \"recordedUsd\",bool_or(c.work) AS work,{columns} \
+    FROM model_usage m JOIN candidates c ON c.turn_id=m.turn_id \
+    WHERE m.owner_id=$1 GROUP BY m.turn_id \
+    HAVING {priced}"
+    )))
+    .bind(owner_id)
+    .bind(turn_id)
+    .bind(thresholds)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(recorded_usd, work, i, o, cr, cw, cw1, agent, other, models, sigs, above)| {
+                let row: UsageRow = (i, o, cr, cw, cw1, agent, other, models, sigs, above);
+                let mut usage = usage_from_row(&row, false);
+                usage.recorded_usd = Some(recorded_usd);
+                usage.work = Some(work);
+                usage
+            },
+        )
+        .collect())
+}
+
 // ---------------------------------------------------------------------------
 // HTTP routes.
 // ---------------------------------------------------------------------------

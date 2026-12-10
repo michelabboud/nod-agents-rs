@@ -118,6 +118,20 @@ async fn run() -> anyhow::Result<()> {
         state.vault_keys = Some(std::sync::Arc::new(
             nod_server::vault::CheckedKeyStore::new(inner, pool.clone(), config.owner_id.clone()),
         ));
+        // Model connections (Phase 3a): store/selection/pricing over
+        // the stored catalog. Catalog acquisition (key connect,
+        // OAuth) lands with the Phase 3b provider clients.
+        let models_service = std::sync::Arc::new(nod_server::models::Models::new(
+            pool.clone(),
+            config.owner_id.clone(),
+            state.vault_keys.clone(),
+            state.events.clone(),
+        ));
+        models_service
+            .initialize()
+            .await
+            .context("initialize models")?;
+        state.models = Some(models_service);
         // Browser fill/present/resume ports land with the Phase 4
         // computer-use port; until then payment creation and entry
         // fail closed through the unavailable implementations.
@@ -195,11 +209,19 @@ async fn run() -> anyhow::Result<()> {
         // burning retries).
         let runtime: std::sync::Arc<dyn nod_server::tasks::TaskRuntime> =
             std::sync::Arc::new(nod_server::tasks::UnavailableTaskRuntime);
-        let tasks_service = std::sync::Arc::new(nod_server::tasks::Tasks::new(
+        let mut task_ports = nod_server::tasks::TaskPorts::default();
+        if let Some(models_service) = &state.models {
+            let models_for_tasks = models_service.clone();
+            task_ports.validate_model = Some(std::sync::Arc::new(move |value| {
+                models_for_tasks.validate_choice_now(value)
+            }));
+        }
+        let tasks_service = std::sync::Arc::new(nod_server::tasks::Tasks::with_ports(
             pool.clone(),
             config.owner_id.clone(),
             runtime.clone(),
             state.events.clone(),
+            task_ports,
         ));
         state.tasks = Some(tasks_service);
         let mut schedule_ports = nod_server::schedules::SchedulePorts {
@@ -209,6 +231,23 @@ async fn run() -> anyhow::Result<()> {
             ..Default::default()
         };
         schedule_ports.approvals.clone_from(&state.approvals);
+        if let Some(models_service) = &state.models {
+            let models_for_schedules = models_service.clone();
+            schedule_ports.validate_model = Some(std::sync::Arc::new(move |value| {
+                models_for_schedules.validate_choice_now(value)
+            }));
+            schedule_ports.work_pricing = Some(std::sync::Arc::new(ModelsWorkPricing(
+                models_service.clone(),
+            )));
+            let ledger_ports = std::sync::Arc::new(LedgerSchedulePorts {
+                pool: pool.clone(),
+                owner_id: config.owner_id.clone(),
+                models: models_service.clone(),
+            });
+            schedule_ports.session_costs = Some(ledger_ports.clone());
+            schedule_ports.session_usage = Some(ledger_ports.clone());
+            schedule_ports.recent_usage = Some(ledger_ports);
+        }
         let schedules_service = std::sync::Arc::new(nod_server::schedules::Schedules::with_ports(
             pool.clone(),
             config.owner_id.clone(),
@@ -477,6 +516,80 @@ impl nod_server::task_classification::ConsentPort for DisabledConsent {
             revision: None,
             aborted: false,
         }
+    }
+}
+
+/// Schedules pricing port over the Phase 3a model service.
+struct ModelsWorkPricing(std::sync::Arc<nod_server::models::Models>);
+
+impl nod_server::schedules::WorkPricingPort for ModelsWorkPricing {
+    fn work_pricing(
+        &self,
+        own: Option<&serde_json::Value>,
+    ) -> Option<nod_server::schedules::WorkPrice> {
+        let own_selection = own.and_then(nod_server::models::Selection::from_value);
+        self.0.pricing_schedule_now(own_selection.as_ref())
+    }
+
+    fn model_paused(&self, model: Option<&serde_json::Value>) -> bool {
+        let selection = model.and_then(nod_server::models::Selection::from_value);
+        self.0.paused_schedule_now(selection.as_ref())
+    }
+}
+
+/// Ledger-backed schedules cost ports; thresholds come from the
+/// stored model catalogs.
+struct LedgerSchedulePorts {
+    pool: sqlx::PgPool,
+    owner_id: String,
+    models: std::sync::Arc<nod_server::models::Models>,
+}
+
+#[async_trait::async_trait]
+impl nod_server::schedules::SessionCostsPort for LedgerSchedulePorts {
+    async fn session_costs(
+        &self,
+        session_ids: &[uuid::Uuid],
+    ) -> Result<std::collections::HashMap<String, Option<f64>>, String> {
+        nod_server::ledger::session_costs(&self.pool, &self.owner_id, session_ids)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[async_trait::async_trait]
+impl nod_server::schedules::SessionUsagePort for LedgerSchedulePorts {
+    async fn session_usage(
+        &self,
+        session_ids: &[uuid::Uuid],
+    ) -> Result<std::collections::HashMap<String, nod_server::schedules::WorkUsage>, String> {
+        nod_server::ledger::session_usage(
+            &self.pool,
+            &self.owner_id,
+            session_ids,
+            &self.models.pricing_thresholds().await,
+        )
+        .await
+        .map_err(|error| error.to_string())
+    }
+}
+
+#[async_trait::async_trait]
+impl nod_server::schedules::RecentUsagePort for LedgerSchedulePorts {
+    async fn recent_turn_usage(
+        &self,
+        turn_id: Option<uuid::Uuid>,
+        project_at_api_rates: bool,
+    ) -> Result<Vec<nod_server::schedules::WorkUsage>, String> {
+        nod_server::ledger::recent_turn_usage(
+            &self.pool,
+            &self.owner_id,
+            turn_id,
+            project_at_api_rates,
+            &self.models.pricing_thresholds().await,
+        )
+        .await
+        .map_err(|error| error.to_string())
     }
 }
 

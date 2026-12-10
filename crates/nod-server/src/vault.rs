@@ -1891,10 +1891,24 @@ pub async fn grant_put(
     id: &str,
     value: &str,
 ) -> VaultResult<()> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|e| VaultError::new(500, &e.to_string()))?;
+    grant_put_on(&mut conn, keys, owner_id, id, value).await
+}
+
+pub async fn grant_put_on(
+    conn: &mut sqlx::PgConnection,
+    keys: &CheckedKeyStore,
+    owner_id: &str,
+    id: &str,
+    value: &str,
+) -> VaultResult<()> {
     let key = vault_key(keys).await?;
     let sealed = seal_text(&key, &grant_binding(owner_id, id), value);
     let affected = sqlx::query(
-        "INSERT INTO vault_app_grants(id,owner_id,ciphertext) VALUES($1,$2,$3) \
+        "INSERT INTO vault_app_grants(id,owner_id,ciphertext) VALUES($1::uuid,$2,$3) \
          ON CONFLICT(id) DO UPDATE SET ciphertext=excluded.ciphertext,version=vault_app_grants.version+1,updated_at=now() \
          WHERE vault_app_grants.owner_id=$4 RETURNING id",
     )
@@ -1902,7 +1916,7 @@ pub async fn grant_put(
     .bind(owner_id)
     .bind(&sealed)
     .bind(owner_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(|e| VaultError::new(500, &e.to_string()))?;
     if affected.is_none() {
@@ -1918,22 +1932,35 @@ pub async fn grant_read(
     owner_id: &str,
     id: &str,
 ) -> VaultResult<Option<String>> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|e| VaultError::new(500, &e.to_string()))?;
+    grant_read_on(&mut conn, keys, owner_id, id).await
+}
+
+pub async fn grant_read_on(
+    conn: &mut sqlx::PgConnection,
+    keys: &CheckedKeyStore,
+    owner_id: &str,
+    id: &str,
+) -> VaultResult<Option<String>> {
     let key = vault_key(keys).await?;
     let row = sqlx::query(
-        "SELECT ciphertext FROM vault_app_grants WHERE id=$1 AND owner_id=$2 AND (expires_at IS NULL OR expires_at>now())",
+        "SELECT ciphertext FROM vault_app_grants WHERE id=$1::uuid AND owner_id=$2 AND (expires_at IS NULL OR expires_at>now())",
     )
     .bind(id)
     .bind(owner_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(|e| VaultError::new(500, &e.to_string()))?;
     let Some(row) = row else {
         let _ = sqlx::query(
-            "DELETE FROM vault_app_grants WHERE id=$1 AND owner_id=$2 AND expires_at IS NOT NULL AND expires_at<=now()",
+            "DELETE FROM vault_app_grants WHERE id=$1::uuid AND owner_id=$2 AND expires_at IS NOT NULL AND expires_at<=now()",
         )
         .bind(id)
         .bind(owner_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await;
         return Ok(None);
     };
@@ -1944,10 +1971,22 @@ pub async fn grant_read(
 }
 
 pub async fn grant_remove(pool: &PgPool, owner_id: &str, id: &str) -> VaultResult<()> {
-    sqlx::query("DELETE FROM vault_app_grants WHERE id=$1 AND owner_id=$2")
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|e| VaultError::new(500, &e.to_string()))?;
+    grant_remove_on(&mut conn, owner_id, id).await
+}
+
+pub async fn grant_remove_on(
+    conn: &mut sqlx::PgConnection,
+    owner_id: &str,
+    id: &str,
+) -> VaultResult<()> {
+    sqlx::query("DELETE FROM vault_app_grants WHERE id=$1::uuid AND owner_id=$2")
         .bind(id)
         .bind(owner_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .map_err(|e| VaultError::new(500, &e.to_string()))?;
     Ok(())

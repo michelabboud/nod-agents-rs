@@ -3267,3 +3267,339 @@ async fn schedules_tasks_flow() {
         .expect("router tasks");
     assert_eq!(response.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn models_flow() {
+    use nod_server::events::EventBus;
+    use nod_server::models::{ModelDefinition, Models, Selection};
+    use nod_server::schedules::{
+        RecentUsagePort, SchedulePorts, Schedules, SessionCostsPort, SessionUsagePort, WorkPrice,
+        WorkPricingPort,
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    struct TestPricing(Arc<Models>);
+    impl WorkPricingPort for TestPricing {
+        fn work_pricing(&self, own: Option<&serde_json::Value>) -> Option<WorkPrice> {
+            let own_selection = own.and_then(Selection::from_value);
+            self.0.pricing_schedule_now(own_selection.as_ref())
+        }
+        fn model_paused(&self, model: Option<&serde_json::Value>) -> bool {
+            let selection = model.and_then(Selection::from_value);
+            self.0.paused_schedule_now(selection.as_ref())
+        }
+    }
+
+    struct TestLedgerPorts {
+        pool: sqlx::PgPool,
+        owner: String,
+        models: Arc<Models>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionCostsPort for TestLedgerPorts {
+        async fn session_costs(
+            &self,
+            ids: &[Uuid],
+        ) -> Result<std::collections::HashMap<String, Option<f64>>, String> {
+            nod_server::ledger::session_costs(&self.pool, &self.owner, ids)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SessionUsagePort for TestLedgerPorts {
+        async fn session_usage(
+            &self,
+            ids: &[Uuid],
+        ) -> Result<std::collections::HashMap<String, nod_server::schedules::WorkUsage>, String>
+        {
+            nod_server::ledger::session_usage(
+                &self.pool,
+                &self.owner,
+                ids,
+                &self.models.pricing_thresholds().await,
+            )
+            .await
+            .map_err(|error| error.to_string())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RecentUsagePort for TestLedgerPorts {
+        async fn recent_turn_usage(
+            &self,
+            turn_id: Option<Uuid>,
+            project: bool,
+        ) -> Result<Vec<nod_server::schedules::WorkUsage>, String> {
+            nod_server::ledger::recent_turn_usage(
+                &self.pool,
+                &self.owner,
+                turn_id,
+                project,
+                &self.models.pricing_thresholds().await,
+            )
+            .await
+            .map_err(|error| error.to_string())
+        }
+    }
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    let owner = format!("models-test-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .expect("initialize schema");
+
+    let keys = Arc::new(nod_server::vault::CheckedKeyStore::new(
+        Arc::new(nod_server::vault::EnvKeyStore {
+            value: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_string()),
+        }),
+        pool.clone(),
+        owner.clone(),
+    ));
+    let models = Arc::new(Models::new(
+        pool.clone(),
+        owner.clone(),
+        Some(keys.clone()),
+        EventBus::new(),
+    ));
+    models.initialize().await.expect("initialize models");
+
+    let connection_id = Uuid::new_v4();
+    let definitions = json!([
+        {
+            "choice": {"id":"gpt-test","name":"GPT Test","efforts":["low","medium","high"],"images":true},
+            "spec": {"provider":"openai","api":"openai-responses","cost":{"input":2.5,"output":15,"cacheRead":0.25,"cacheWrite":3,"tiers":[{"inputTokensAbove":272000,"input":5,"output":22.5}]}}
+        },
+        {
+            "choice": {"id":"gpt-mini","name":"Mini","efforts":["low","medium"]},
+            "spec": {"provider":"openai","cost":{"input":0.4,"output":1.6}}
+        },
+        {
+            "choice": {"id":"gpt-6-luna","name":"Luna","efforts":["low","medium"]},
+            "spec": {"provider":"openai","cost":{"input":0.2,"output":0.8}}
+        }
+    ]);
+    sqlx::query(
+        "INSERT INTO model_connections(id,owner_id,provider,method,label,status,models,managed) \
+         VALUES($1,$2,'openai','api_key','OpenAI','connected',$3,false)",
+    )
+    .bind(connection_id)
+    .bind(&owner)
+    .bind(&definitions)
+    .execute(&pool)
+    .await
+    .expect("insert connection");
+    nod_server::vault::grant_put(
+        &pool,
+        &keys,
+        &owner,
+        &connection_id.to_string(),
+        &json!({"type":"api_key","key":"sk-test-1234567890"}).to_string(),
+    )
+    .await
+    .expect("seal credential");
+    models.reload().await.expect("reload models");
+
+    let view = models.view().await.expect("view");
+    assert_eq!(view["connections"].as_array().unwrap().len(), 1);
+    let first_model = &view["connections"][0]["models"][0];
+    assert_eq!(first_model["pricing"]["input"], 2.5);
+    assert_eq!(
+        first_model["pricing"]["tiers"][0]["inputTokensAbove"],
+        272000
+    );
+    assert_eq!(view["connections"][0]["keyEnding"], "7890");
+
+    let choice = |model_id: &str, effort: &str| json!({"connectionId": connection_id.to_string(), "modelId": model_id, "effort": effort});
+    models
+        .validate_choice(&choice("gpt-test", "medium"))
+        .await
+        .expect("validate ok");
+    let invalid = models
+        .validate_choice(&choice("gpt-test", "max"))
+        .await
+        .expect_err("effort not offered");
+    assert_eq!(invalid.status, 400);
+    let invalid = models
+        .validate_choice(&choice("nope", "medium"))
+        .await
+        .expect_err("unknown model");
+    assert_eq!(invalid.status, 400);
+
+    models
+        .select(&choice("gpt-test", "high"))
+        .await
+        .expect("select gpt-test");
+    let view = models.view().await.expect("view after select");
+    assert_eq!(view["selection"]["modelId"], "gpt-test");
+    assert_eq!(
+        view["light"]["modelId"], "gpt-6-luna",
+        "light model is the provider memory model"
+    );
+    assert_eq!(view["light"]["effort"], "low");
+
+    let thresholds = models.pricing_thresholds().await;
+    assert_eq!(thresholds, vec![272000.0]);
+
+    let pricing = models
+        .pricing_schedule_now(None)
+        .expect("schedule pricing from selection");
+    assert_eq!(pricing.model_id, "gpt-test");
+    assert_eq!(pricing.pricing["input"], 2.5);
+    assert!(!pricing.plan);
+
+    // Paused: retry in the future for the credential tag.
+    let tag = nod_server::models::credential_tag(Some(
+        &json!({"type":"api_key","key":"sk-test-1234567890"}),
+    ))
+    .expect("credential tag");
+    let retry_at =
+        (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64 + 3_600_000;
+    sqlx::query(
+        "UPDATE model_connections SET request_failures=$3 WHERE id=$1 AND owner_id=$2",
+    )
+    .bind(connection_id)
+    .bind(&owner)
+    .bind(json!({"gpt-test": {"credentialTag": tag, "retryAt": retry_at, "reason": "rate limited"}}))
+    .execute(&pool)
+    .await
+    .expect("set retry");
+    models.reload().await.expect("reload after retry");
+    assert!(
+        models.paused_schedule_now(None),
+        "selection paused while its retry is in the future and no usable backup exists"
+    );
+    sqlx::query("UPDATE model_connections SET request_failures='{}' WHERE id=$1 AND owner_id=$2")
+        .bind(connection_id)
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .expect("clear retry");
+    models.reload().await.expect("reload after clear");
+    assert!(!models.paused_schedule_now(None));
+
+    // Usage rows drive ledger forecasts and schedules monthly costs.
+    let submit = thread::submit_user_message(&pool, &owner, "usage turn", None, None, 0)
+        .await
+        .expect("submit usage turn");
+    let claimed = thread::claim_turns(&pool, &owner, submit.thread_id)
+        .await
+        .expect("claim usage turn");
+    let turn = claimed
+        .into_iter()
+        .find(|turn| turn.id == submit.turn_id)
+        .expect("claimed usage turn");
+    sqlx::query(
+        "UPDATE turns SET status='succeeded',started_at=now(),finished_at=now() WHERE id=$1",
+    )
+    .bind(turn.id)
+    .execute(&pool)
+    .await
+    .expect("settle usage turn");
+    let definition = ModelDefinition::from_value(&definitions[0]);
+    let pricing_value = nod_server::models::model_pricing(&definition).expect("pricing value");
+    let signature =
+        nod_server::schedules::pricing_signature(&pricing_value, None).expect("pricing signature");
+    let usage_id = format!("usage-{}", Uuid::new_v4());
+    let details = json!({
+        "category": "agent",
+        "model": "gpt-test",
+        "provider": "openai",
+        "inputTokens": 100000,
+        "outputTokens": 1000,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0,
+        "pricing": "api",
+        "pricingSignature": signature,
+        "status": "succeeded"
+    });
+    sqlx::query(
+        "INSERT INTO model_usage(id,owner_id,turn_id,details,cost_usd) VALUES($1,$2,$3,$4,$5)",
+    )
+    .bind(&usage_id)
+    .bind(&owner)
+    .bind(turn.id)
+    .bind(&details)
+    .bind(0.265)
+    .execute(&pool)
+    .await
+    .expect("insert usage");
+
+    let usage = nod_server::ledger::session_usage(
+        &pool,
+        &owner,
+        &[submit.thread_id],
+        &models.pricing_thresholds().await,
+    )
+    .await
+    .expect("session usage");
+    let forecast = usage
+        .get(&submit.thread_id.to_string())
+        .expect("forecast for session");
+    assert_eq!(forecast.input, 100000.0);
+    assert!((forecast.agent_usd - 0.265).abs() < 1e-9);
+    assert!(!forecast.unpriced);
+    assert_eq!(forecast.models, vec!["gpt-test".to_string()]);
+    let costs = nod_server::ledger::session_costs(&pool, &owner, &[submit.thread_id])
+        .await
+        .expect("session costs");
+    assert_eq!(costs[&submit.thread_id.to_string()], Some(0.265));
+
+    // Schedules with wired ports forecast monthly cost from the
+    // recent-turn sample (daily cadence ≈ 30 runs/month).
+    let ledger_ports = Arc::new(TestLedgerPorts {
+        pool: pool.clone(),
+        owner: owner.clone(),
+        models: models.clone(),
+    });
+    let models_for_validate = models.clone();
+    let ports = SchedulePorts {
+        session_costs: Some(ledger_ports.clone()),
+        session_usage: Some(ledger_ports.clone()),
+        recent_usage: Some(ledger_ports),
+        work_pricing: Some(Arc::new(TestPricing(models.clone()))),
+        validate_model: Some(Arc::new(move |value| {
+            models_for_validate.validate_choice_now(value)
+        })),
+        ..Default::default()
+    };
+    let schedules = Schedules::with_ports(
+        pool.clone(),
+        owner.clone(),
+        Arc::new(nod_server::tasks::UnavailableTaskRuntime),
+        EventBus::new(),
+        ports,
+    );
+    let created = schedules
+        .create(
+            &json!({
+                "title": "Daily forecast",
+                "prompt": "Check things",
+                "cron": "0 9 * * *",
+                "timeZone": "UTC",
+                "model": choice("gpt-test", "medium")
+            }),
+            None,
+        )
+        .await
+        .expect("create schedule with own model");
+    let run_usd = created["runUsd"].as_f64().expect("runUsd forecast");
+    assert!(
+        (run_usd - 0.265).abs() < 1e-9,
+        "runUsd should reuse the recorded sample cost, got {run_usd}"
+    );
+    let monthly_usd = created["monthlyUsd"].as_f64().expect("monthlyUsd forecast");
+    assert!(
+        (monthly_usd - run_usd * 30.0).abs() < 1e-6,
+        "daily cadence forecasts ~30 runs: monthly {monthly_usd} vs run {run_usd}"
+    );
+}

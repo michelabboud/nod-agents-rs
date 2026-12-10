@@ -25,6 +25,7 @@ pub mod memory_lint;
 pub mod memory_ops;
 pub mod memory_recall;
 pub mod memory_tree;
+pub mod models;
 pub mod objects;
 pub mod payments;
 pub mod schedule_ideas;
@@ -88,6 +89,7 @@ pub struct AppState {
     pub tasks: Option<Arc<tasks::Tasks>>,
     pub schedule_ideas: Option<Arc<schedule_ideas::ScheduleIdeas>>,
     pub task_classification: Option<Arc<task_classification::TaskClassification>>,
+    pub models: Option<Arc<models::Models>>,
 }
 
 impl AppState {
@@ -114,6 +116,7 @@ impl AppState {
             tasks: None,
             schedule_ideas: None,
             task_classification: None,
+            models: None,
         }
     }
 
@@ -775,6 +778,7 @@ pub fn router(state: AppState) -> Router {
         .merge(schedules::routes())
         .merge(tasks::routes())
         .merge(schedule_ideas::routes())
+        .merge(models::routes())
         .merge(payments::routes())
         .merge(memory::routes())
         .merge(learned_skills::routes())
