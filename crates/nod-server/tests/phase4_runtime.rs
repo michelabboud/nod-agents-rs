@@ -9,6 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use nod_ports::agent::{SummarizeRequest, Summarizer};
 use nod_ports::{
     Agent, AgentError, AgentOutcome, HistoryMessage, ModelFailure, ModelFailureKind, ToolCall,
     ToolDef, ToolExchange, ToolResult, TurnRequest, WaitingOutcome, WaitingReason,
@@ -2788,5 +2789,488 @@ async fn tool_loop_failure_event_and_error_result_feed_next_step() {
     assert!(
         registry.live_fences().is_empty(),
         "unregistered after settle"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 Slice 5: sessions, compaction, checkpoints, steer producer.
+// Tier 2 flows drive the production entries (`execute_claimed_with_*`,
+// chat submit) against the `private_objects` session log.
+
+/// Summarizer stub: fixed result, records call count.
+struct StubSummarizer {
+    result: Result<String, ModelFailure>,
+    calls: Arc<Mutex<usize>>,
+}
+
+#[async_trait::async_trait]
+impl Summarizer for StubSummarizer {
+    async fn summarize(
+        &self,
+        _request: SummarizeRequest,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<String, ModelFailure> {
+        *self.calls.lock().expect("summarizer lock") += 1;
+        self.result.clone()
+    }
+}
+
+async fn session_blob_text(pool: &PgPool, owner: &str, session_id: Uuid) -> String {
+    let key = thread::session_object_key(session_id);
+    let blob = nod_server::objects::read_object(pool, owner, &key, 64 * 1024 * 1024)
+        .await
+        .expect("read session blob")
+        .expect("session blob exists");
+    String::from_utf8_lossy(&blob.0).into_owned()
+}
+
+/// One plain text turn through submit+claim+execute.
+async fn execute_text_turn(
+    pool: &PgPool,
+    owner: &str,
+    text: &str,
+    reply: &str,
+) -> (Uuid, ClaimedTurn) {
+    let (thread_id, claimed) = submit_and_claim(pool, owner, text).await;
+    let (registry, events, wake, shutdown) = harness();
+    let agent: Arc<dyn Agent> = Arc::new(FixedAgent(reply.to_string()));
+    let outcome = thread::execute_claimed(
+        pool,
+        owner,
+        &claimed,
+        Some(agent),
+        &registry,
+        &events,
+        &wake,
+        &shutdown,
+    )
+    .await
+    .expect("execute text turn");
+    assert!(outcome.settled, "text turn settled");
+    (thread_id, claimed)
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn steer_during_tool_run_reaches_next_step_without_second_turn() {
+    let (pool, owner) = setup("slice5-steer").await;
+    let (thread_id, claimed) = submit_and_claim(&pool, &owner, "first task").await;
+
+    struct SteerGateAgent {
+        entered: Arc<AtomicBool>,
+        released: Arc<AtomicBool>,
+        steered_seen: Arc<Mutex<Vec<String>>>,
+        calls: Arc<Mutex<usize>>,
+    }
+    #[async_trait::async_trait]
+    impl Agent for SteerGateAgent {
+        async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+            let index = {
+                let mut calls = self.calls.lock().expect("calls lock");
+                let index = *calls;
+                *calls += 1;
+                index
+            };
+            self.steered_seen
+                .lock()
+                .expect("steered lock")
+                .extend(request.steered_messages.iter().map(|m| m.text.clone()));
+            if index == 0 {
+                self.entered
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                while !self.released.load(std::sync::atomic::Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                return Ok(AgentOutcome::tool_calls(
+                    vec![tool_call(
+                        "c1",
+                        "apps",
+                        json!({ "action": "SEARCH_TOOLS", "args": { "query": "gmail" } }),
+                    )],
+                    None,
+                ));
+            }
+            Ok(AgentOutcome::succeeded("done with steer", None))
+        }
+    }
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let released = Arc::new(AtomicBool::new(false));
+    let steered_seen = Arc::new(Mutex::new(Vec::new()));
+    let agent: Arc<dyn Agent> = Arc::new(SteerGateAgent {
+        entered: entered.clone(),
+        released: released.clone(),
+        steered_seen: steered_seen.clone(),
+        calls: Arc::new(Mutex::new(0)),
+    });
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut service = nod_server::approvals::Approvals::new(pool.clone(), owner.clone());
+    service.executor = Some(Arc::new(RecordingActionExecutor {
+        calls: calls.clone(),
+        failure: None,
+    }));
+    let service = Arc::new(service);
+
+    let (registry, events, wake, shutdown) = harness();
+    let exec_pool = pool.clone();
+    let exec_owner = owner.clone();
+    let exec_claimed = claimed.clone();
+    let exec_registry = registry.clone();
+    let exec_events = events.clone();
+    let exec_wake = wake.clone();
+    let exec_shutdown = shutdown.clone();
+    let handle = tokio::spawn(async move {
+        thread::execute_claimed_with_tools(
+            &exec_pool,
+            &exec_owner,
+            &exec_claimed,
+            Some(agent),
+            &exec_registry,
+            &exec_events,
+            &exec_wake,
+            &exec_shutdown,
+            Some(service.clone()),
+            Some(built_registry(Some(service))),
+        )
+        .await
+    });
+    for _ in 0..200 {
+        if entered.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        entered.load(std::sync::atomic::Ordering::SeqCst),
+        "step 1 entered"
+    );
+
+    // Follow-up chat submit while the tool turn runs: steers it.
+    let follow_up =
+        thread::submit_user_message(&pool, &owner, "also add the calendar invite", None, None, 0)
+            .await
+            .expect("steered submit");
+    assert!(follow_up.steered, "follow-up steered the running turn");
+    assert_eq!(follow_up.turn_id, claimed.id);
+    let (turn_count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM turns WHERE owner_id = $1 AND thread_id = $2")
+            .bind(&owner)
+            .bind(thread_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count turns");
+    assert_eq!(turn_count, 1, "steer inserted no second turn");
+
+    released.store(true, std::sync::atomic::Ordering::SeqCst);
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), handle)
+        .await
+        .expect("executor finishes")
+        .expect("executor task panics")
+        .expect("execute claimed with tools");
+    assert!(outcome.settled && !outcome.requeued);
+    assert_eq!(status_of(&pool, claimed.id).await, "succeeded");
+    assert_eq!(
+        steered_seen.lock().expect("steered lock").clone(),
+        vec!["also add the calendar invite".to_string()],
+        "steered text reached the second model step"
+    );
+    let events = turn_events_of(&pool, claimed.id).await;
+    assert!(
+        events.contains(&(
+            "steered".to_string(),
+            "also add the calendar invite".to_string(),
+            None
+        )),
+        "steered turn event persisted: {events:?}"
+    );
+    let (user_rows,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM messages WHERE owner_id = $1 AND turn_id = $2 AND role = 'user'",
+    )
+    .bind(&owner)
+    .bind(claimed.id)
+    .fetch_one(&pool)
+    .await
+    .expect("count user rows");
+    assert_eq!(
+        user_rows, 2,
+        "source + steered rows bound to the running turn"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn compaction_persists_summary_and_later_turns_use_it() {
+    let (pool, owner) = setup("slice5-compact").await;
+    let long_user = format!("please file this: {}", "x".repeat(600));
+    let long_reply = format!(
+        "filed under src/reports/q3-final.md decision ship Friday {}",
+        "y".repeat(600)
+    );
+    let (thread_id, _first) = execute_text_turn(&pool, &owner, &long_user, &long_reply).await;
+    execute_text_turn(&pool, &owner, "and remind me tomorrow", "reminder set").await;
+
+    let summary = "Summary preserving src/reports/q3-final.md and decision ship Friday.";
+    let summarizer = Arc::new(StubSummarizer {
+        result: Ok(summary.to_string()),
+        calls: Arc::new(Mutex::new(0)),
+    });
+    let sessions = thread::SessionRuntime {
+        summarizer: Some(summarizer.clone() as Arc<dyn Summarizer>),
+        context_window: Some(128),
+    };
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (_t, third_claim) = submit_and_claim(&pool, &owner, "third question").await;
+    let (registry, events, wake, shutdown) = harness();
+    let capturing: Arc<dyn Agent> = Arc::new(CapturingAgent { seen: seen.clone() });
+    let outcome = thread::execute_claimed_with_sessions(
+        &pool,
+        &owner,
+        &third_claim,
+        Some(capturing),
+        &registry,
+        &events,
+        &wake,
+        &shutdown,
+        None,
+        None,
+        sessions,
+    )
+    .await
+    .expect("execute compacting turn");
+    assert!(outcome.settled);
+    assert_eq!(*summarizer.calls.lock().expect("summarizer lock"), 1);
+
+    {
+        let seen = seen.lock().expect("capture lock");
+        assert_eq!(seen.len(), 1);
+        let (history, _user) = &seen[0];
+        assert_eq!(history[0].role, "system");
+        assert!(
+            history[0].text.contains("src/reports/q3-final.md"),
+            "summary preserved the exact path: {}",
+            history[0].text
+        );
+        assert!(
+            history.iter().any(|m| m.text == "and remind me tomorrow"),
+            "recent entry kept: {history:?}"
+        );
+        assert!(
+            !history.iter().any(|m| m.text.contains("xxxx")),
+            "summarised entry gone from context"
+        );
+    }
+
+    let blob = session_blob_text(&pool, &owner, thread_id).await;
+    assert!(
+        blob.contains("\"kind\":\"compaction\""),
+        "compaction entry persisted in the session blob"
+    );
+
+    // Later turn replays the persisted summary.
+    let seen4 = Arc::new(Mutex::new(Vec::new()));
+    let (_t4, fourth_claim) = submit_and_claim(&pool, &owner, "fourth question").await;
+    let (registry4, events4, wake4, shutdown4) = harness();
+    let capturing4: Arc<dyn Agent> = Arc::new(CapturingAgent {
+        seen: seen4.clone(),
+    });
+    let outcome4 = thread::execute_claimed(
+        &pool,
+        &owner,
+        &fourth_claim,
+        Some(capturing4),
+        &registry4,
+        &events4,
+        &wake4,
+        &shutdown4,
+    )
+    .await
+    .expect("execute later turn");
+    assert!(outcome4.settled);
+    let seen4 = seen4.lock().expect("capture lock");
+    assert_eq!(seen4[0].0[0].role, "system");
+    assert!(seen4[0].0[0].text.contains("src/reports/q3-final.md"));
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn compaction_fallback_saves_context_and_serves_recovery() {
+    let (pool, owner) = setup("slice5-compact-fallback").await;
+    execute_text_turn(
+        &pool,
+        &owner,
+        &format!("long context please {}", "z".repeat(600)),
+        &format!("long answer {}", "w".repeat(600)),
+    )
+    .await;
+
+    let summarizer = Arc::new(StubSummarizer {
+        result: Err(ModelFailure::simple(ModelFailureKind::OutputLimit)),
+        calls: Arc::new(Mutex::new(0)),
+    });
+    let sessions = thread::SessionRuntime {
+        summarizer: Some(summarizer as Arc<dyn Summarizer>),
+        context_window: Some(128),
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (_t, claimed) = submit_and_claim(&pool, &owner, "next question").await;
+    let (registry, events, wake, shutdown) = harness();
+    let capturing: Arc<dyn Agent> = Arc::new(CapturingAgent { seen: seen.clone() });
+    let outcome = thread::execute_claimed_with_sessions(
+        &pool,
+        &owner,
+        &claimed,
+        Some(capturing),
+        &registry,
+        &events,
+        &wake,
+        &shutdown,
+        None,
+        None,
+        sessions,
+    )
+    .await
+    .expect("execute fallback turn");
+    assert!(
+        outcome.settled,
+        "turn still executes after fallback compaction"
+    );
+
+    {
+        let seen = seen.lock().expect("capture lock");
+        assert!(
+            seen[0].0[0].text.contains("Earlier context remains"),
+            "recovery summary served: {}",
+            seen[0].0[0].text
+        );
+        assert!(seen[0].0[0].text.contains("savedContextObject"));
+    }
+
+    let saved: Vec<(String,)> = sqlx::query_as(
+        "SELECT object_key FROM private_objects \
+         WHERE owner_id = $1 AND object_key LIKE 'artifacts/%'",
+    )
+    .bind(&owner)
+    .fetch_all(&pool)
+    .await
+    .expect("read saved-context objects");
+    assert_eq!(
+        saved.len(),
+        1,
+        "serialized context saved to private_objects"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn checkpoint_repair_closes_interrupted_calls_on_next_open() {
+    let (pool, owner) = setup("slice5-repair").await;
+    let (_thread_id, claimed) = submit_and_claim(&pool, &owner, "send draft d9").await;
+    // AppConfirmation pause: the step's call is held with no result
+    // in the log — the interrupted shape repair must close.
+    let (agent, _steps) = scripted_agent(vec![AgentOutcome::tool_calls(
+        vec![tool_call(
+            "c1",
+            "apps",
+            json!({ "action": "GMAIL_SEND", "args": { "id": "d9" } }),
+        )],
+        None,
+    )]);
+    // Approvals wired with no trust slot: the call pauses as
+    // appConfirmation (waiting) with its result unrecorded in the
+    // log — the interrupted shape, same as the Slice 4 test.
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut service = nod_server::approvals::Approvals::new(pool.clone(), owner.clone());
+    service.executor = Some(Arc::new(RecordingActionExecutor {
+        calls: calls.clone(),
+        failure: None,
+    }));
+    let service = Arc::new(service);
+    let (outcome, _registry) = execute_tools_turn(
+        &pool,
+        &owner,
+        &claimed,
+        agent,
+        Some(service.clone()),
+        built_registry(Some(service)),
+    )
+    .await;
+    assert!(outcome.settled);
+    assert_eq!(status_of(&pool, claimed.id).await, "waiting");
+
+    // Next open repairs: synthetic unknown-outcome result appended.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (_t, next_claim) = submit_and_claim(&pool, &owner, "continue please").await;
+    let (registry, events, wake, shutdown) = harness();
+    let capturing: Arc<dyn Agent> = Arc::new(CapturingAgent { seen: seen.clone() });
+    let next = thread::execute_claimed(
+        &pool,
+        &owner,
+        &next_claim,
+        Some(capturing),
+        &registry,
+        &events,
+        &wake,
+        &shutdown,
+    )
+    .await
+    .expect("execute after repair");
+    assert!(next.settled);
+    {
+        let seen = seen.lock().expect("capture lock");
+        assert!(
+            seen[0]
+                .0
+                .iter()
+                .any(|m| { m.role == "toolResult" && m.text.contains("outcome is unknown") }),
+            "interrupted call closed with unknown-outcome result: {:?}",
+            seen[0].0
+        );
+    }
+    let blob = session_blob_text(&pool, &owner, claimed.thread_id).await;
+    assert!(blob.contains("synthetic"), "repair entry persisted: {blob}");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn context_restart_drops_model_context_but_keeps_thread() {
+    let (pool, owner) = setup("slice5-restart").await;
+    let (thread_id, _first) =
+        execute_text_turn(&pool, &owner, "before clear secret phrase", "secret reply").await;
+
+    let mut conn = pool.acquire().await.expect("conn for clear");
+    thread::clear_chat_context_on_conn(&mut conn, &owner, thread_id, None)
+        .await
+        .expect("clear markers");
+    drop(conn);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (_t, second_claim) = submit_and_claim(&pool, &owner, "fresh start question").await;
+    let (registry, events, wake, shutdown) = harness();
+    let capturing: Arc<dyn Agent> = Arc::new(CapturingAgent { seen: seen.clone() });
+    let outcome = thread::execute_claimed(
+        &pool,
+        &owner,
+        &second_claim,
+        Some(capturing),
+        &registry,
+        &events,
+        &wake,
+        &shutdown,
+    )
+    .await
+    .expect("execute post-restart turn");
+    assert!(outcome.settled);
+    let seen = seen.lock().expect("capture lock");
+    assert_eq!(seen[0].1, "fresh start question");
+    assert!(
+        !seen[0].0.iter().any(|m| m.text.contains("before clear")),
+        "pre-restart context dropped: {:?}",
+        seen[0].0
+    );
+    assert!(
+        !seen[0].0.iter().any(|m| m.text.contains("secret reply")),
+        "pre-restart reply dropped: {:?}",
+        seen[0].0
     );
 }

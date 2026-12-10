@@ -25,7 +25,7 @@
 
 use std::time::Duration;
 
-use nod_ports::agent::{SteerQueue, SteeredMessage};
+use nod_ports::agent::{SessionEntry, SteerQueue, SteeredMessage, Summarizer};
 use nod_ports::{
     Agent, AgentOutcomeStatus, HistoryMessage, ModelFailure, ModelFailureKind, ToolDef,
     ToolExchange, ToolLoopEvent, ToolResult, TurnRequest, Usage, WaitingOutcome, WaitingReason,
@@ -66,7 +66,14 @@ pub const MINIMAL_SYSTEM_PROMPT: &str = "You are Nod, a helpful assistant. Reply
 /// Everything the pure executor needs about the claimed turn. The DB
 /// half fills this from Postgres; `history` is chronological and
 /// already excludes the source user message, so `user_text` carries
-/// that message separately.
+/// that message separately. Slice 5: when `session_entries` is
+/// non-empty it takes precedence — history is assembled from the
+/// session projection (compaction summary included) instead of
+/// the Slice 1 last-30 slice in `history`; `context_window` (the
+/// selected model's window, when the catalog carries one) feeds
+/// the compaction budget. Unknown window disables budget
+/// compaction (reactive overflow compaction still applies when a
+/// summarizer is injected).
 #[derive(Debug, Clone)]
 pub struct TurnContext {
     pub turn_id: Uuid,
@@ -75,6 +82,10 @@ pub struct TurnContext {
     pub fence_token: i32,
     pub history: Vec<HistoryMessage>,
     pub user_text: String,
+    /// Native session log to project into history, when loaded.
+    pub session_entries: Vec<SessionEntry>,
+    /// Selected model context window in tokens, when known.
+    pub context_window: Option<u64>,
     /// Raw consumed-message count for the turn (duplicates included),
     /// feeding the read-only retry gate.
     pub owner_message_count: usize,
@@ -115,6 +126,11 @@ pub struct SettlePlan {
     pub retryable: bool,
     pub waiting: Option<WaitingOutcome>,
     pub ran_non_read_tool: bool,
+    /// Session entries appended during execution (compaction
+    /// entries, incl. saved-context fallbacks). The DB half
+    /// persists them to the session blob after the fenced settle
+    /// commits; empty when no compaction ran.
+    pub session_entries_appended: Vec<SessionEntry>,
 }
 
 impl SettlePlan {
@@ -127,6 +143,7 @@ impl SettlePlan {
             retryable: false,
             waiting: None,
             ran_non_read_tool,
+            session_entries_appended: Vec::new(),
         }
     }
 
@@ -139,6 +156,7 @@ impl SettlePlan {
             retryable: false,
             waiting: None,
             ran_non_read_tool,
+            session_entries_appended: Vec::new(),
         }
     }
 
@@ -151,6 +169,7 @@ impl SettlePlan {
             retryable: false,
             waiting: None,
             ran_non_read_tool,
+            session_entries_appended: Vec::new(),
         }
     }
 
@@ -163,6 +182,7 @@ impl SettlePlan {
             retryable: false,
             waiting: None,
             ran_non_read_tool,
+            session_entries_appended: Vec::new(),
         }
     }
 
@@ -175,6 +195,7 @@ impl SettlePlan {
             retryable: true,
             waiting: None,
             ran_non_read_tool: false,
+            session_entries_appended: Vec::new(),
         }
     }
 
@@ -187,6 +208,7 @@ impl SettlePlan {
             retryable: false,
             waiting: Some(waiting),
             ran_non_read_tool,
+            session_entries_appended: Vec::new(),
         }
     }
 }
@@ -227,6 +249,42 @@ pub fn build_turn_request(ctx: &TurnContext, cancel: CancellationToken) -> TurnR
     build_step_request(ctx, cancel, &[], &[], &[], &SteerQueue::new())
 }
 
+/// History for one step: session projection when the context
+/// carries a session log (Slice 5 replaces the last-30 slice),
+/// else the loader-supplied history unchanged.
+pub fn effective_history(ctx: &TurnContext) -> Vec<HistoryMessage> {
+    if ctx.session_entries.is_empty() {
+        ctx.history.clone()
+    } else {
+        crate::session::history_from_entries(&ctx.session_entries)
+    }
+}
+
+fn build_step_request_with_history(
+    ctx: &TurnContext,
+    cancel: CancellationToken,
+    history: Vec<HistoryMessage>,
+    tools: &[ToolDef],
+    tool_exchange: &[ToolExchange],
+    steered_messages: &[SteeredMessage],
+    steer_queue: &SteerQueue,
+) -> TurnRequest {
+    TurnRequest {
+        turn_id: ctx.turn_id,
+        thread_id: ctx.thread_id,
+        session_id: ctx.session_id,
+        fence_token: ctx.fence_token,
+        system_prompt: MINIMAL_SYSTEM_PROMPT.to_string(),
+        history,
+        user_text: ctx.user_text.clone(),
+        cancel,
+        tools: tools.to_vec(),
+        tool_exchange: tool_exchange.to_vec(),
+        steered_messages: steered_messages.to_vec(),
+        steer_queue: steer_queue.clone(),
+    }
+}
+
 /// Build the request for one model step of the tool loop: the same
 /// context plus the exposed tool definitions, the tool exchanges
 /// completed by earlier steps, and the steered messages drained
@@ -240,20 +298,15 @@ pub fn build_step_request(
     steered_messages: &[SteeredMessage],
     steer_queue: &SteerQueue,
 ) -> TurnRequest {
-    TurnRequest {
-        turn_id: ctx.turn_id,
-        thread_id: ctx.thread_id,
-        session_id: ctx.session_id,
-        fence_token: ctx.fence_token,
-        system_prompt: MINIMAL_SYSTEM_PROMPT.to_string(),
-        history: ctx.history.clone(),
-        user_text: ctx.user_text.clone(),
+    build_step_request_with_history(
+        ctx,
         cancel,
-        tools: tools.to_vec(),
-        tool_exchange: tool_exchange.to_vec(),
-        steered_messages: steered_messages.to_vec(),
-        steer_queue: steer_queue.clone(),
-    }
+        effective_history(ctx),
+        tools,
+        tool_exchange,
+        steered_messages,
+        steer_queue,
+    )
 }
 
 fn add_usage(total: &mut Option<Usage>, step: Option<Usage>) {
@@ -297,6 +350,88 @@ fn classify_failure(
         SettlePlan::retry(failure, usage)
     } else {
         SettlePlan::failed(failure, usage, ran_non_read_tool)
+    }
+}
+
+fn loop_history(ctx: &TurnContext, entries: &[SessionEntry]) -> Vec<HistoryMessage> {
+    if entries.is_empty() {
+        ctx.history.clone()
+    } else {
+        crate::session::history_from_entries(entries)
+    }
+}
+
+/// Run one compaction attempt over the loop-local session log and
+/// mirror any appended entry into `appended` for the settle plan.
+async fn run_compaction(
+    entries: &mut Vec<SessionEntry>,
+    appended: &mut Vec<SessionEntry>,
+    budget: &crate::compaction::CompactionBudget,
+    summarizer: &dyn Summarizer,
+    instructions: Option<&str>,
+    cancel: &CancellationToken,
+    force: bool,
+) -> crate::compaction::CompactionOutcome {
+    let before = entries.len();
+    let outcome = if force {
+        crate::compaction::compact_for_overflow(
+            entries,
+            budget,
+            summarizer,
+            instructions,
+            cancel.clone(),
+        )
+        .await
+    } else {
+        crate::compaction::compact_if_needed(
+            entries,
+            budget,
+            summarizer,
+            instructions,
+            cancel.clone(),
+        )
+        .await
+    };
+    appended.extend(entries[before..].iter().cloned());
+    outcome
+}
+
+/// One reactive overflow compaction (keep-recent-zero, upstream
+/// settings override). Returns true when the step should retry
+/// against the compacted context. Runs at most once per turn;
+/// a rate-limited summarizer disables later attempts.
+#[allow(clippy::too_many_arguments)]
+async fn try_overflow_compaction(
+    entries: &mut Vec<SessionEntry>,
+    appended: &mut Vec<SessionEntry>,
+    ctx: &TurnContext,
+    summarizer: Option<&dyn Summarizer>,
+    instructions: Option<&str>,
+    cancel: &CancellationToken,
+    attempted: &mut bool,
+    disabled: &mut bool,
+) -> bool {
+    if *attempted || *disabled {
+        return false;
+    }
+    let Some(summ) = summarizer else {
+        return false;
+    };
+    *attempted = true;
+    let window = ctx.context_window.unwrap_or_else(|| {
+        crate::compaction::estimate_projected(&crate::session::project(entries)) + 1
+    });
+    let budget = crate::compaction::budget_for_window(window).with_keep_recent(0);
+    match run_compaction(entries, appended, &budget, summ, instructions, cancel, true).await {
+        crate::compaction::CompactionOutcome::Compacted { .. }
+        | crate::compaction::CompactionOutcome::Fallback { .. } => true,
+        crate::compaction::CompactionOutcome::Failed {
+            kind: ModelFailureKind::RateLimited,
+        } => {
+            *disabled = true;
+            false
+        }
+        _ => false,
     }
 }
 
@@ -420,6 +555,10 @@ impl TurnExecutor {
     /// in dispatch order. `time_annotator` formats the local-time
     /// annotation for annotated tools' results (composition owns
     /// the time zone; the runtime only prepends its output).
+    /// [`Self::execute_with_tools_and_steering`] without
+    /// compaction: session history still projects from
+    /// `ctx.session_entries`, but no summarizer runs and the
+    /// plan's `session_entries_appended` stays empty.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_with_tools_and_steering(
         &self,
@@ -433,6 +572,88 @@ impl TurnExecutor {
         on_event: Option<&(dyn Fn(ToolLoopEvent) + Send + Sync)>,
         time_annotator: Option<&(dyn Fn(&str) -> String + Send + Sync)>,
         steer_queue: SteerQueue,
+    ) -> SettlePlan {
+        let mut appended: Vec<SessionEntry> = Vec::new();
+        self.execute_loop(
+            agent,
+            tools,
+            ctx,
+            cancel,
+            lease_lost,
+            tool_defs,
+            delegate_child,
+            on_event,
+            time_annotator,
+            steer_queue,
+            None,
+            None,
+            &mut appended,
+        )
+        .await
+    }
+
+    /// Slice 5 entry: the steering loop plus compaction.
+    /// Pre-request and between steps the session budget decides
+    /// (only with a known `context_window`); a provider
+    /// `ContextTooLarge` outcome triggers one keep-recent-zero
+    /// reactive compaction and a step retry. A rate-limited
+    /// summarizer disables compaction for the rest of the turn.
+    /// Appended compaction entries ride `SettlePlan` for the DB
+    /// half to persist after the fenced settle.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_with_tools_steering_and_compaction(
+        &self,
+        agent: &dyn Agent,
+        tools: &dyn ToolRegistry,
+        ctx: &TurnContext,
+        cancel: CancellationToken,
+        lease_lost: Option<CancellationToken>,
+        tool_defs: &[ToolDef],
+        delegate_child: bool,
+        on_event: Option<&(dyn Fn(ToolLoopEvent) + Send + Sync)>,
+        time_annotator: Option<&(dyn Fn(&str) -> String + Send + Sync)>,
+        steer_queue: SteerQueue,
+        summarizer: &dyn Summarizer,
+        summary_instructions: Option<&str>,
+    ) -> SettlePlan {
+        let mut appended: Vec<SessionEntry> = Vec::new();
+        let mut plan = self
+            .execute_loop(
+                agent,
+                tools,
+                ctx,
+                cancel,
+                lease_lost,
+                tool_defs,
+                delegate_child,
+                on_event,
+                time_annotator,
+                steer_queue,
+                Some(summarizer),
+                summary_instructions,
+                &mut appended,
+            )
+            .await;
+        plan.session_entries_appended = appended;
+        plan
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_loop(
+        &self,
+        agent: &dyn Agent,
+        tools: &dyn ToolRegistry,
+        ctx: &TurnContext,
+        cancel: CancellationToken,
+        lease_lost: Option<CancellationToken>,
+        tool_defs: &[ToolDef],
+        delegate_child: bool,
+        on_event: Option<&(dyn Fn(ToolLoopEvent) + Send + Sync)>,
+        time_annotator: Option<&(dyn Fn(&str) -> String + Send + Sync)>,
+        steer_queue: SteerQueue,
+        summarizer: Option<&dyn Summarizer>,
+        summary_instructions: Option<&str>,
+        appended: &mut Vec<SessionEntry>,
     ) -> SettlePlan {
         // An unstarted turn (zero/negative fence) never calls the model.
         if !TurnFence::new(i64::from(ctx.fence_token)).allows_write(i64::from(ctx.fence_token)) {
@@ -450,6 +671,36 @@ impl TurnExecutor {
             .is_some_and(|token| token.is_cancelled())
         {
             return SettlePlan::interrupted(false);
+        }
+
+        // Slice 5 session/compaction state: a loop-local log
+        // (compaction rewrites only this copy; appended entries
+        // ride the settle plan for persistence).
+        let mut entries = ctx.session_entries.clone();
+        let mut compaction_disabled = false;
+        let mut overflow_attempted = false;
+        if let (Some(summ), Some(window)) = (summarizer, ctx.context_window)
+            && !entries.is_empty()
+        {
+            let budget = crate::compaction::budget_for_window(window);
+            if let crate::compaction::CompactionOutcome::Failed {
+                kind: ModelFailureKind::RateLimited,
+            } = run_compaction(
+                &mut entries,
+                appended,
+                &budget,
+                summ,
+                summary_instructions,
+                &cancel,
+                false,
+            )
+            .await
+            {
+                compaction_disabled = true;
+            }
+            if cancel.is_cancelled() {
+                return SettlePlan::cancelled(false);
+            }
         }
 
         let deadline = tokio::time::Instant::now() + self.wall_clock;
@@ -476,9 +727,10 @@ impl TurnExecutor {
             }
 
             let step_steered = std::mem::take(&mut pending_steered);
-            let request = build_step_request(
+            let request = build_step_request_with_history(
                 ctx,
                 cancel.clone(),
+                loop_history(ctx, &entries),
                 tool_defs,
                 &exchange,
                 &step_steered,
@@ -521,7 +773,23 @@ impl TurnExecutor {
                     if error.is_cancelled() {
                         return SettlePlan::cancelled(ran_non_read_tool);
                     }
-                    return classify_failure(error.failure(), total_usage, ctx, ran_non_read_tool);
+                    let failure = error.failure();
+                    if failure.kind == ModelFailureKind::ContextTooLarge
+                        && try_overflow_compaction(
+                            &mut entries,
+                            appended,
+                            ctx,
+                            summarizer,
+                            summary_instructions,
+                            &cancel,
+                            &mut overflow_attempted,
+                            &mut compaction_disabled,
+                        )
+                        .await
+                    {
+                        continue;
+                    }
+                    return classify_failure(failure, total_usage, ctx, ran_non_read_tool);
                 }
                 Ok(Ok(outcome)) => outcome,
             };
@@ -531,6 +799,21 @@ impl TurnExecutor {
                 let failure = outcome
                     .failure
                     .unwrap_or_else(|| ModelFailure::simple(ModelFailureKind::Unknown));
+                if failure.kind == ModelFailureKind::ContextTooLarge
+                    && try_overflow_compaction(
+                        &mut entries,
+                        appended,
+                        ctx,
+                        summarizer,
+                        summary_instructions,
+                        &cancel,
+                        &mut overflow_attempted,
+                        &mut compaction_disabled,
+                    )
+                    .await
+                {
+                    continue;
+                }
                 return classify_failure(failure, total_usage, ctx, ran_non_read_tool);
             }
 
@@ -785,6 +1068,31 @@ impl TurnExecutor {
             // lease loss are re-checked at the loop top before the
             // steered texts reach a model step.
             pending_steered = steer_queue.drain();
+
+            // Slice 5 between-steps budget check over the session
+            // log (live tool exchange is not yet in the log; the
+            // estimate covers persisted context only).
+            if !compaction_disabled
+                && !entries.is_empty()
+                && let (Some(summ), Some(window)) = (summarizer, ctx.context_window)
+            {
+                let budget = crate::compaction::budget_for_window(window);
+                if let crate::compaction::CompactionOutcome::Failed {
+                    kind: ModelFailureKind::RateLimited,
+                } = run_compaction(
+                    &mut entries,
+                    appended,
+                    &budget,
+                    summ,
+                    summary_instructions,
+                    &cancel,
+                    false,
+                )
+                .await
+                {
+                    compaction_disabled = true;
+                }
+            }
         }
     }
 }
@@ -822,6 +1130,8 @@ mod tests {
             fence_token: 4,
             history: vec![HistoryMessage::assistant("earlier reply")],
             user_text: "hello".to_string(),
+            session_entries: Vec::new(),
+            context_window: None,
             owner_message_count: 1,
             retry_count: 0,
         }
@@ -1768,5 +2078,189 @@ mod tests {
         assert_eq!(request.user_text, context.user_text);
         assert!(request.steered_messages.is_empty());
         assert!(request.steer_queue.is_empty());
+    }
+
+    #[test]
+    fn session_entries_replace_last30_history_in_request() {
+        use nod_ports::agent::SessionMessage;
+        let mut context = ctx();
+        context.session_entries = vec![
+            SessionEntry::compaction("c1", "summary text", None, 10),
+            SessionEntry::message("m1", None, SessionMessage::user("kept")),
+        ];
+        let request = build_turn_request(&context, CancellationToken::new());
+        assert_eq!(request.history.len(), 2);
+        assert_eq!(request.history[0].role, "system");
+        assert_eq!(request.history[0].text, "summary text");
+        assert_eq!(request.history[1].text, "kept");
+    }
+
+    struct RecordingAgent {
+        calls: Arc<AtomicUsize>,
+        histories: Arc<Mutex<Vec<Vec<HistoryMessage>>>>,
+        fail_first_too_large: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Agent for RecordingAgent {
+        async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.histories
+                .lock()
+                .expect("histories lock")
+                .push(request.history);
+            if self.fail_first_too_large && call == 0 {
+                return Ok(AgentOutcome::failed(ModelFailure::simple(
+                    ModelFailureKind::ContextTooLarge,
+                )));
+            }
+            Ok(AgentOutcome::succeeded("done", None))
+        }
+    }
+
+    struct FakeSummarizer {
+        result: Result<String, ModelFailure>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Summarizer for FakeSummarizer {
+        async fn summarize(
+            &self,
+            _request: nod_ports::agent::SummarizeRequest,
+            _cancel: CancellationToken,
+        ) -> Result<String, ModelFailure> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.result.clone()
+        }
+    }
+
+    fn session_ctx(count: usize) -> TurnContext {
+        use nod_ports::agent::SessionMessage;
+        let mut context = ctx();
+        context.context_window = Some(2_048);
+        context.session_entries = (0..count)
+            .map(|index| {
+                SessionEntry::message(
+                    format!("m{index}"),
+                    None,
+                    SessionMessage::user("x".repeat(400)),
+                )
+            })
+            .collect();
+        context
+    }
+
+    #[tokio::test]
+    async fn budget_trigger_compacts_before_first_step() {
+        let agent = RecordingAgent {
+            calls: Arc::new(AtomicUsize::new(0)),
+            histories: Arc::new(Mutex::new(Vec::new())),
+            fail_first_too_large: false,
+        };
+        let summarizer = FakeSummarizer {
+            result: Ok("the summary".to_string()),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let plan = TurnExecutor::default()
+            .execute_with_tools_steering_and_compaction(
+                &agent,
+                &UnavailableToolRegistry,
+                &session_ctx(20),
+                CancellationToken::new(),
+                None,
+                &[],
+                false,
+                None,
+                None,
+                SteerQueue::new(),
+                &summarizer,
+                None,
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert_eq!(summarizer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(plan.session_entries_appended.len(), 1);
+        let histories = agent.histories.lock().expect("histories lock");
+        assert_eq!(histories.len(), 1);
+        assert_eq!(histories[0][0].role, "system");
+        assert_eq!(histories[0][0].text, "the summary");
+        assert_eq!(histories[0].len(), 3);
+    }
+
+    #[tokio::test]
+    async fn overflow_compacts_once_and_retries_step() {
+        let agent = RecordingAgent {
+            calls: Arc::new(AtomicUsize::new(0)),
+            histories: Arc::new(Mutex::new(Vec::new())),
+            fail_first_too_large: true,
+        };
+        let summarizer = FakeSummarizer {
+            result: Ok("recovered summary".to_string()),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut context = session_ctx(4);
+        context.context_window = Some(1_000_000);
+        let plan = TurnExecutor::default()
+            .execute_with_tools_steering_and_compaction(
+                &agent,
+                &UnavailableToolRegistry,
+                &context,
+                CancellationToken::new(),
+                None,
+                &[],
+                false,
+                None,
+                None,
+                SteerQueue::new(),
+                &summarizer,
+                None,
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(summarizer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(plan.session_entries_appended.len(), 1);
+        let histories = agent.histories.lock().expect("histories lock");
+        assert_eq!(histories[1][0].text, "recovered summary");
+        assert_eq!(histories[1].len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rate_limited_summarizer_leaves_overflow_failed() {
+        let agent = RecordingAgent {
+            calls: Arc::new(AtomicUsize::new(0)),
+            histories: Arc::new(Mutex::new(Vec::new())),
+            fail_first_too_large: true,
+        };
+        let summarizer = FakeSummarizer {
+            result: Err(ModelFailure::simple(ModelFailureKind::RateLimited)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut context = session_ctx(4);
+        context.context_window = Some(1_000_000);
+        let plan = TurnExecutor::default()
+            .execute_with_tools_steering_and_compaction(
+                &agent,
+                &UnavailableToolRegistry,
+                &context,
+                CancellationToken::new(),
+                None,
+                &[],
+                false,
+                None,
+                None,
+                SteerQueue::new(),
+                &summarizer,
+                None,
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Failed);
+        assert_eq!(
+            plan.failure,
+            Some(ModelFailure::simple(ModelFailureKind::ContextTooLarge))
+        );
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 1);
+        assert!(plan.session_entries_appended.is_empty());
     }
 }

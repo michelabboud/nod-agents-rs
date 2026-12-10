@@ -558,8 +558,14 @@ async fn run() -> anyhow::Result<()> {
                 None
             }
         };
+        // Phase 4 Slice 5 session runtime: model summarizer plus
+        // the primary selection's context window over the same
+        // Models handle. Session logs persist as `private_objects`
+        // blobs (one per session_id) — no filesystem session dir
+        // under data_root, per the Slice 5 store decision.
+        let session_runtime = nod_server::thread::production_session_runtime(state.models.clone());
         let worker_shutdown = shutdown.clone();
-        tokio::spawn(nod_server::thread::run_worker_with_tools(
+        tokio::spawn(nod_server::thread::run_worker_with_sessions(
             pool.clone(),
             config.owner_id.clone(),
             state.events.clone(),
@@ -569,6 +575,7 @@ async fn run() -> anyhow::Result<()> {
             agent_factory,
             state.approvals.clone(),
             built_tools,
+            session_runtime,
         ));
         let sweep_shutdown = shutdown.clone();
         tokio::spawn(nod_server::thread::run_sweep_loop(

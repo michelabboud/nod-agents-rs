@@ -42,7 +42,7 @@ for the phased plan and exit criteria.
 ## Status
 
 Phases 0-2 and the first Phase 3 slices are implemented
-(checkpoint/1.23.0): core PostgreSQL schema, local access (file
+(checkpoint/1.24.0): core PostgreSQL schema, local access (file
 access key → `POST /api/access` cookie exchange, desktop token, or
 bearer token), transactional chat intake with bounded turn claiming
 and SSE `refresh` events, the sealed credential vault, ledger and
@@ -113,7 +113,20 @@ binding-asserted token fetch and transport dispatch, with
 post-dispatch failures settling `uncertain`), and resume turns
 continue from the fixed outcome prompt; computer, browser, vault,
 and personal action families fail closed `notRun` until their
-slices wire handlers. Configuration is read only in the composition root,
+slices wire handlers. Turns now load context from a native session
+log: one append-only blob per `session_id` in `private_objects`
+under CAS, seeded from Postgres when absent, while Postgres
+`turns`/`messages` remain the product record. Opening a log repairs
+checkpoints (completes malformed entries, drops a failed segment's
+input and restores the prior compaction, closes interrupted tool
+calls with unknown-outcome results), honors the context-restart
+marker, and rebases past 8 MiB to current context only. Compaction
+follows the upstream budget math with pre-request bounding and
+older tool-result pruning, a summarizer instructed to preserve
+exact paths, identifiers, and decisions, and a saved-context
+fallback into `private_objects` artifacts; cross-model fallback
+moves on only per the upstream predicate (a primary overflow never
+moves, and backups must fit). Configuration is read only in the composition root,
 exactly as the original reads environment only in
 `src/server/composition.ts`. Remaining work: Phase 3e-3g provider
 edges (discovered/direct apps service, the

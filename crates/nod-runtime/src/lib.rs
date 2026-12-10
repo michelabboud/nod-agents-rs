@@ -8,15 +8,25 @@
 //! and a monotonic `fence_token`, so a Stop or an expired lease refuses
 //! the write.
 
+pub mod compaction;
 pub mod executor;
 pub mod guard;
 pub mod registry;
+pub mod session;
 pub mod tools;
 
+pub use compaction::{
+    COMPACT_WINDOW_THRESHOLD, CompactionBudget, CompactionOutcome, EARLIER_TOOL_RESULT_CHARS,
+    KeepRecentSplit, ROUTED_FREE_WINDOW, bounding_edits, budget_for_window, compact_for_overflow,
+    compact_if_needed, effective_window, estimate_message_tokens, estimate_projected,
+    estimate_tokens_text, prune_older_tool_results, serialize_context, should_compact,
+    split_keep_recent,
+};
 pub use executor::{
     DEFAULT_MAX_TOOL_ROUNDS, HISTORY_LIMIT, MINIMAL_SYSTEM_PROMPT, SettlePlan, SettleStatus,
     TURN_EVENT_STARTED, TURN_MAX_WALL_CLOCK, TurnContext, TurnExecutor, build_step_request,
-    build_turn_request, execute_turn, recent_history, select_history, terminal_turn_event,
+    build_turn_request, effective_history, execute_turn, recent_history, select_history,
+    terminal_turn_event,
 };
 pub use guard::{
     ADMISSION_BLOCKED_MESSAGE, AdmissionGate, COMMAND_OUTPUT_CHARS, DELEGATE_MAX_STEPS,
@@ -27,6 +37,13 @@ pub use guard::{
     is_time_annotated_tool, neutralise_untrusted,
 };
 pub use registry::{RegisteredTurn, TurnRegistry};
+pub use session::{
+    AUDIO_CUSTOM_TYPE, KEPT_TOOL_IMAGES, MAX_SESSION_BYTES, ProjectedMessage, REBASE_AT_BYTES,
+    RECOVERY_CONTEXT, REMOVED_IMAGE_TEXT, RepairReport, SessionTooLarge, UNKNOWN_OUTCOME_TEXT,
+    check_session_size, close_interrupted_calls, drop_failed_input, ensure_context_restart,
+    has_context, history_from_entries, needs_rebase, project, rebase, repair_on_load,
+    serialized_len,
+};
 pub use tools::{
     CONFIRMATION_NOTICE, EARLY_TOOLS, McpServerDef, McpToolDef, PARALLEL_TOOLS, PARENT_ONLY_TOOLS,
     PROACTIVITY_MEMORY_ACTIONS, PROACTIVITY_TOOLS, ToolBindOptions, ToolDispatch,

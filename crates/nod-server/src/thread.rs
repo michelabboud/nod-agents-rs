@@ -22,13 +22,25 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use nod_ports::agent::{
+    SessionEntry, SessionEntryKind, SessionMessage, SummarizeRequest, Summarizer,
+};
 use nod_ports::{
-    Agent, HistoryMessage, ModelFailureKind, ToolCall, ToolDef, ToolLoopEvent, WaitingOutcome,
+    Agent, AgentError, AgentOutcome, AgentOutcomeStatus, ModelFailure, ModelFailureKind,
+    SteerQueue, ToolCall, ToolDef, ToolExchange, ToolLoopEvent, TurnRequest, WaitingOutcome,
+};
+use nod_runtime::compaction::{
+    CompactionOutcome, bounding_edits, budget_for_window, compact_for_overflow, compact_if_needed,
+    estimate_tokens_text,
 };
 use nod_runtime::executor::{
     HISTORY_LIMIT, SettleStatus, TurnContext, TurnExecutor, terminal_turn_event,
 };
 use nod_runtime::registry::TurnRegistry;
+use nod_runtime::session::{
+    MAX_SESSION_BYTES, RepairReport, ensure_context_restart, has_context, history_from_entries,
+    needs_rebase, rebase, repair_on_load, serialized_len,
+};
 use nod_runtime::tools::{
     McpServerDef, McpToolDef, ToolBindOptions, ToolDispatch, ToolDispatchContext, ToolRegistry,
     bind_tool_defs, mcp_namespaces, mcp_tool_defs, mcp_tool_names, parse_mcp_tool_name,
@@ -73,65 +85,51 @@ pub struct ExecuteOutcome {
 /// without a restart (plan §2.2 items 2 and 6).
 pub type AgentFactory = Arc<dyn Fn() -> Option<Arc<dyn Agent>> + Send + Sync>;
 
-/// Production agent factory over the `Models` service: single current
-/// selection (the curator's accessor pattern, plan §2.2 item 2 pin 8),
-/// credentials read from the cached connection row and never crossing
-/// into `nod-runtime` types. Returns `None` until a connected model
-/// with a usable credential and wire spec exists.
+/// Production agent factory over the `Models` service: the current
+/// selection (the curator's accessor pattern, plan §2.2 item 2
+/// pin 8) plus the configured `model_settings.backups` chain,
+/// credentials read from the cached connection rows and never
+/// crossing into `nod-runtime` types. One usable candidate returns
+/// it directly; several wrap in [`CandidateFallbackAgent`]
+/// (Slice 5 cross-model fallback). Returns `None` until a connected
+/// model with a usable credential and wire spec exists.
 pub fn production_agent_factory(models: Option<Arc<crate::models::Models>>) -> AgentFactory {
     Arc::new(move || {
         let models = models.as_ref()?;
         let cache = models.snapshot();
-        let selection = cache
+        let primary = cache
             .selection
             .clone()
             .or_else(|| models.light_selection_now())?;
-        let row = cache
-            .rows
-            .iter()
-            .find(|row| row.record.id == selection.connection_id)?;
-        if row.record.status != "connected" {
-            return None;
+        let mut selections: Vec<crate::models::Selection> = vec![primary];
+        for backup in &cache.backups {
+            if !selections
+                .iter()
+                .any(|s| s.connection_id == backup.connection_id && s.model_id == backup.model_id)
+            {
+                selections.push(backup.clone());
+            }
         }
-        let definition = row
-            .record
-            .models
-            .iter()
-            .find(|model| model.id() == selection.model_id)?;
-        let credential = row.record.credential.as_ref()?;
-        let api_key = credential
-            .get("key")
-            .and_then(serde_json::Value::as_str)
-            .filter(|key| !key.is_empty())
-            .or_else(|| credential.get("access").and_then(serde_json::Value::as_str))
-            .unwrap_or("")
-            .to_string();
-        if api_key.is_empty() {
-            return None;
+        let mut candidates: Vec<Arc<dyn Agent>> = Vec::new();
+        let mut windows: Vec<Option<u64>> = Vec::new();
+        for selection in &selections {
+            let Some(access) = resolve_chat_access(&cache, selection) else {
+                continue;
+            };
+            windows.push(access.context_window);
+            candidates.push(Arc::new(nod_providers::ChatClientAgent::new(
+                &access.api,
+                &access.base_url,
+                &access.api_key,
+                access.workspace_id,
+                access.model_id,
+            )));
         }
-        let spec = &definition.spec;
-        let api = spec
-            .get("api")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("openai-completions");
-        let base_url = spec
-            .get("baseUrl")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        if base_url.is_empty() {
-            return None;
+        match candidates.len() {
+            0 => None,
+            1 => candidates.into_iter().next(),
+            _ => Some(Arc::new(CandidateFallbackAgent::new(candidates, windows))),
         }
-        let workspace_id = credential
-            .get("workspaceId")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        Some(Arc::new(nod_providers::ChatClientAgent::new(
-            api,
-            base_url,
-            &api_key,
-            workspace_id,
-            definition.id().to_string(),
-        )) as Arc<dyn Agent>)
     })
 }
 
@@ -211,6 +209,12 @@ pub struct SubmitOutcome {
     /// `inserted == false` (upstream `onAccepted` gating,
     /// thread.ts:1146).
     pub inserted: bool,
+    /// True when the message was steered into the already-running
+    /// turn named by `turn_id` instead of queueing a new turn
+    /// (Slice 5 steer producer): the message row is bound to the
+    /// running turn and its text was pushed to that turn's steer
+    /// queue for the executor's between-steps drain.
+    pub steered: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -413,6 +417,58 @@ pub fn burst_coalesce_applies(
         && !has_approval_answer
         && session_is_main
         && !source_id.unwrap_or("").starts_with("reaction-reply:")
+}
+
+/// Steer gate (Slice 5 producer): a submission may steer the
+/// running turn only when it is a live, plain main-session chat
+/// message — never an approval/question answer (those resume their
+/// own session), never behind a waiting question, never a
+/// background or stopped arrival. The same-channel + live-queue
+/// conditions are checked against the DB/registry at submit time.
+/// Pure so the truth table is unit-testable without a DB.
+pub fn steer_applies(
+    live: bool,
+    has_question_answer: bool,
+    has_approval_answer: bool,
+    has_waiting_question: bool,
+    session_is_main: bool,
+) -> bool {
+    live && !has_question_answer && !has_approval_answer && !has_waiting_question && session_is_main
+}
+
+/// Live steer queues by running turn id (Slice 5 producer). The
+/// executor registers its queue when a turn starts and unregisters
+/// at settle; chat submit looks the running turn's queue up here
+/// and pushes. Server-side state only: a queue exists only while
+/// its turn executes in this process, so steering can never target
+/// a turn another process (or a queued turn) owns.
+fn steer_queues() -> &'static Mutex<HashMap<Uuid, SteerQueue>> {
+    static QUEUES: OnceLock<Mutex<HashMap<Uuid, SteerQueue>>> = OnceLock::new();
+    QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_steer_queue(turn_id: Uuid, queue: SteerQueue) {
+    let mut queues = steer_queues()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    queues.insert(turn_id, queue);
+}
+
+fn unregister_steer_queue(turn_id: Uuid) {
+    let mut queues = steer_queues()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    queues.remove(&turn_id);
+}
+
+/// The live steer queue of a running turn, when its executor runs
+/// in this process. Producers (chat submit) push through this.
+pub fn steer_queue_for_turn(turn_id: Uuid) -> Option<SteerQueue> {
+    steer_queues()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&turn_id)
+        .cloned()
 }
 
 /// Parsed `questionAnswer` (upstream `questionAnswerSchema`,
@@ -680,6 +736,20 @@ pub async fn submit_user_message_on_conn(
     burst_coalesce_ms: u64,
 ) -> Result<SubmitOutcome, IntakeError> {
     let outcome = submit_core_on_conn(conn, owner_id, text, options, burst_coalesce_ms).await?;
+    // Steer delivery: the message row is in (this transaction) and
+    // the running turn is live in-process, so push its text to the
+    // turn's queue for the executor's between-steps drain. A push
+    // the loop never drains (stop/waiting/terminal step) is not
+    // lost: the row is bound to the running turn, so the next
+    // turn's session append records it (delayed, not dropped).
+    // On a caller-owned transaction that later rolls back, the
+    // push is a phantom the settle append cannot see; the pool
+    // path commits right after this call.
+    if outcome.steered
+        && let Some(queue) = steer_queue_for_turn(outcome.turn_id)
+    {
+        queue.push(options.prompt.as_deref().unwrap_or(text));
+    }
     if let Some(hook) = &options.persist_submission {
         hook.persist(conn, &outcome).await?;
     }
@@ -809,6 +879,7 @@ async fn submit_core_on_conn(
                     turn_id,
                     thread_id,
                     inserted: false,
+                    steered: false,
                 }),
                 None => Err(message_id_in_use()),
             };
@@ -843,6 +914,7 @@ async fn submit_core_on_conn(
                 turn_id: prior_turn,
                 thread_id,
                 inserted: false,
+                steered: false,
             });
         }
     }
@@ -961,6 +1033,41 @@ async fn submit_core_on_conn(
         Some((turn, session, bg)) => (session, bg, Some(turn)),
         None => (thread_id, false, None),
     };
+    // Slice 5 steer producer (upstream `takeQueuedMessages` +
+    // `nextMessages` → `session.steer`, research §5): a plain
+    // main-session follow-up arriving while a turn of the same
+    // channel is running in this process steers that turn between
+    // its model steps instead of queueing a new turn. The message
+    // row binds to the running turn (single delivery: the running
+    // turn's own loader excludes its rows, and the session append
+    // at settle records them). Approval/question answers, waiting
+    // questions, background sessions, stopped arrivals, and
+    // cross-channel messages never steer; burst coalescing only
+    // applies to queued turns, so a steered message ignores it.
+    let steer_turn_id: Option<Uuid> = if steer_applies(
+        live,
+        options.question_answer.is_some(),
+        options.approval_answer.is_some(),
+        has_question,
+        session_id == thread_id,
+    ) {
+        let running: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT id FROM turns WHERE owner_id = $1 AND thread_id = $2 \
+             AND session_id = $3 AND status = 'running' AND background = false \
+             AND channel = $4 ORDER BY created_at, id LIMIT 1",
+        )
+        .bind(owner_id)
+        .bind(thread_id)
+        .bind(session_id)
+        .bind(channel)
+        .fetch_optional(&mut *conn)
+        .await?;
+        running
+            .map(|(id,)| id)
+            .filter(|turn_id| steer_queue_for_turn(*turn_id).is_some())
+    } else {
+        None
+    };
     let coalesce = burst_coalesce_applies(
         live,
         burst_coalesce_ms,
@@ -977,30 +1084,38 @@ async fn submit_core_on_conn(
     let message_id = options.client_message_id.unwrap_or_else(Uuid::new_v4);
     let turn_id = Uuid::new_v4();
     let status = if live { "queued" } else { "cancelled" };
-    let inserted_turn: Option<(Uuid,)> = sqlx::query_as(
-        "INSERT INTO turns(id,owner_id,thread_id,source,source_id,message_id,prompt,channel,\
+    // Steered arrivals insert no turn row: the message below binds
+    // to the running turn (`steer_turn_id`), and the queue push
+    // happens in `submit_user_message_on_conn` after this core.
+    let inserted_turn: Option<(Uuid,)> = if steer_turn_id.is_some() {
+        None
+    } else {
+        sqlx::query_as(
+            "INSERT INTO turns(id,owner_id,thread_id,source,source_id,message_id,prompt,channel,\
          session_id,background,parent_turn_id,status,finished_at,withdrawn,start_after) \
          VALUES($1,$2,$3,'user',$4,$5,$6,$7,$8,$9,$10,$11,\
          CASE WHEN $11='cancelled' THEN now() END,$11='cancelled',$12) \
          ON CONFLICT (owner_id,source_id) WHERE source_id IS NOT NULL DO NOTHING RETURNING id",
-    )
-    .bind(turn_id)
-    .bind(owner_id)
-    .bind(thread_id)
-    .bind(options.source_id.as_deref())
-    .bind(message_id)
-    .bind(options.prompt.as_deref().unwrap_or(text))
-    .bind(channel)
-    .bind(session_id)
-    .bind(background)
-    .bind(parent_turn_id)
-    .bind(status)
-    .bind(start_after)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let turn_id = match inserted_turn {
-        Some((id,)) => id,
-        None => {
+        )
+        .bind(turn_id)
+        .bind(owner_id)
+        .bind(thread_id)
+        .bind(options.source_id.as_deref())
+        .bind(message_id)
+        .bind(options.prompt.as_deref().unwrap_or(text))
+        .bind(channel)
+        .bind(session_id)
+        .bind(background)
+        .bind(parent_turn_id)
+        .bind(status)
+        .bind(start_after)
+        .fetch_optional(&mut *conn)
+        .await?
+    };
+    let turn_id = match (steer_turn_id, inserted_turn) {
+        (Some(running_turn), _) => running_turn,
+        (None, Some((id,))) => id,
+        (None, None) => {
             let prior: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
                 "SELECT id, message_id FROM turns WHERE owner_id = $1 AND source_id = $2",
             )
@@ -1014,6 +1129,7 @@ async fn submit_core_on_conn(
                     turn_id: prior_turn,
                     thread_id,
                     inserted: false,
+                    steered: false,
                 }),
                 None => Err(message_id_in_use()),
             };
@@ -1086,6 +1202,7 @@ async fn submit_core_on_conn(
         turn_id,
         thread_id,
         inserted: true,
+        steered: steer_turn_id.is_some(),
     })
 }
 
@@ -1595,6 +1712,7 @@ pub async fn clear_chat_context_with_message_on_conn(
                 turn_id,
                 thread_id,
                 inserted: false,
+                steered: false,
             }),
             None => Err(IntakeError::Conflict(
                 "This message ID was already used for another request.".to_string(),
@@ -1655,6 +1773,7 @@ pub async fn clear_chat_context_with_message_on_conn(
         turn_id,
         thread_id,
         inserted: true,
+        steered: false,
     })
 }
 
@@ -1788,18 +1907,935 @@ pub async fn claim_turns(
     Ok(claimed)
 }
 
+/// Session-runtime configuration for one execution (Slice 5):
+/// the compaction summarizer and the session model's context
+/// window. `None` summarizer (or a zero/unknown window) disables
+/// compaction triggering; session replay and checkpoint repair
+/// always run. Built in production by
+/// [`production_session_runtime`]; tests inject fakes.
+#[derive(Clone, Default)]
+pub struct SessionRuntime {
+    pub summarizer: Option<Arc<dyn Summarizer>>,
+    pub context_window: Option<u64>,
+}
+
+/// Conversation text handed to the summarizer: prior summary first
+/// (so the model can merge instead of dropping its facts), then
+/// the messages to summarise as `role: text` lines.
+fn summarize_prompt(request: &SummarizeRequest) -> String {
+    let mut prompt = String::new();
+    if let Some(previous) = &request.previous_summary {
+        prompt.push_str("Previous summary:\n");
+        prompt.push_str(previous);
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str("Conversation to summarise:\n");
+    for message in &request.messages {
+        prompt.push_str(&format!("{}: {}\n", message.role, message.text));
+    }
+    prompt
+}
+
+/// Production [`Summarizer`] over the `Models` service: resolves
+/// the current selection exactly like the agent factory (curator
+/// pattern) and makes one non-streaming completion call. Provider
+/// failures classify through the providers mapping; `RateLimited`
+/// from that mapping cancels compaction upstream-style.
+pub struct ModelSessionSummarizer {
+    pub models: Arc<crate::models::Models>,
+}
+
+#[async_trait::async_trait]
+impl Summarizer for ModelSessionSummarizer {
+    async fn summarize(
+        &self,
+        request: SummarizeRequest,
+        cancel: CancellationToken,
+    ) -> Result<String, ModelFailure> {
+        if cancel.is_cancelled() {
+            return Err(ModelFailure::simple(ModelFailureKind::Unknown));
+        }
+        let cache = self.models.snapshot();
+        let selection = cache
+            .selection
+            .clone()
+            .or_else(|| self.models.light_selection_now())
+            .ok_or_else(|| ModelFailure::simple(ModelFailureKind::Unavailable))?;
+        let access = resolve_chat_access(&cache, &selection)
+            .ok_or_else(|| ModelFailure::simple(ModelFailureKind::Unavailable))?;
+        let client = nod_providers::ChatClient::new(
+            &access.api,
+            &access.base_url,
+            &access.api_key,
+            access.workspace_id.clone(),
+        );
+        let completion = nod_providers::llm::CompletionRequest {
+            system: request.instructions.clone(),
+            prompt: summarize_prompt(&request),
+            model: access.model_id.clone(),
+            schema: None,
+            images: Vec::new(),
+        };
+        match client.complete(&completion).await {
+            Ok(response) => Ok(response.text),
+            Err(error) => Err(nod_providers::model_failure_for(&error)),
+        }
+    }
+}
+
+/// One resolved chat candidate: wire access plus the model's
+/// catalogued context window, when the spec carries one.
+struct ChatAccess {
+    api: String,
+    base_url: String,
+    api_key: String,
+    workspace_id: Option<String>,
+    model_id: String,
+    context_window: Option<u64>,
+}
+
+/// Resolve a selection to wire access (the factory/curator
+/// pattern): connected row, model definition, credential, base
+/// URL. Secrets stay inside `nod-server`/`nod-providers`.
+fn resolve_chat_access(
+    cache: &crate::models::Cached,
+    selection: &crate::models::Selection,
+) -> Option<ChatAccess> {
+    let row = cache
+        .rows
+        .iter()
+        .find(|row| row.record.id == selection.connection_id)?;
+    if row.record.status != "connected" {
+        return None;
+    }
+    let definition = row
+        .record
+        .models
+        .iter()
+        .find(|model| model.id() == selection.model_id)?;
+    let credential = row.record.credential.as_ref()?;
+    let api_key = credential
+        .get("key")
+        .and_then(serde_json::Value::as_str)
+        .filter(|key| !key.is_empty())
+        .or_else(|| credential.get("access").and_then(serde_json::Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    if api_key.is_empty() {
+        return None;
+    }
+    let spec = &definition.spec;
+    let base_url = spec
+        .get("baseUrl")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if base_url.is_empty() {
+        return None;
+    }
+    Some(ChatAccess {
+        api: spec
+            .get("api")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("openai-completions")
+            .to_string(),
+        base_url: base_url.to_string(),
+        api_key,
+        workspace_id: credential
+            .get("workspaceId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        model_id: definition.id().to_string(),
+        context_window: spec
+            .get("contextWindow")
+            .and_then(serde_json::Value::as_u64),
+    })
+}
+
+/// Production session runtime: the model summarizer over the same
+/// `Models` handle as the agent factory, plus the primary
+/// selection's catalogued context window (snapshotted here; a
+/// selection change applies on restart, matching worker wiring).
+pub fn production_session_runtime(models: Option<Arc<crate::models::Models>>) -> SessionRuntime {
+    let Some(models) = models else {
+        return SessionRuntime::default();
+    };
+    let cache = models.snapshot();
+    let context_window = cache
+        .selection
+        .clone()
+        .or_else(|| models.light_selection_now())
+        .and_then(|selection| resolve_chat_access(&cache, &selection))
+        .and_then(|access| access.context_window);
+    SessionRuntime {
+        summarizer: Some(Arc::new(ModelSessionSummarizer { models }) as Arc<dyn Summarizer>),
+        context_window,
+    }
+}
+
+/// Cross-model fallback predicate (upstream `createTurnFallback`
+/// moves-on rule, Slice 5): never move on from a primary
+/// `ContextTooLarge` (the context itself must be compacted, not
+/// the model swapped); a backup is used only when the estimated
+/// request fits under 90% of its window. An unknown window cannot
+/// prove the fit, so it allows the move (logged by callers via
+/// the outcome); index 0 with any other kind moves.
+pub fn fallback_moves_on(
+    index: usize,
+    kind: ModelFailureKind,
+    estimated_tokens: u64,
+    candidate_window: Option<u64>,
+) -> bool {
+    if index == 0 && kind == ModelFailureKind::ContextTooLarge {
+        return false;
+    }
+    match candidate_window {
+        Some(window) if window > 0 => {
+            estimated_tokens.saturating_mul(10) < window.saturating_mul(9)
+        }
+        _ => true,
+    }
+}
+
+/// Estimated prompt tokens of one step request (chars/4 estimator
+/// via the runtime compaction estimator; approximation pinned by
+/// its tests, used only for the fallback fit check).
+fn estimate_request_tokens(request: &TurnRequest) -> u64 {
+    let mut total =
+        estimate_tokens_text(&request.system_prompt) + estimate_tokens_text(&request.user_text);
+    for message in &request.history {
+        total += estimate_tokens_text(&message.text);
+    }
+    for exchange in &request.tool_exchange {
+        match exchange {
+            ToolExchange::AssistantCalls(calls) => {
+                for call in calls {
+                    total += estimate_tokens_text(&call.name)
+                        + estimate_tokens_text(&call.arguments.to_string());
+                }
+            }
+            ToolExchange::Results(results) => {
+                for result in results {
+                    total += estimate_tokens_text(&result.content);
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Ordered click-through fallback over the configured candidates
+/// (primary first, then `model_settings.backups`): a failed step
+/// moves to the next candidate that fits per [`fallback_moves_on`];
+/// a `Waiting` outcome returns as-is (a pause is not a failure to
+/// fall back from). Non-streaming equivalent of upstream's
+/// hold-first-outcome rule: nothing is emitted on failure, so no
+/// streamed text can leak from a candidate we move on from.
+pub struct CandidateFallbackAgent {
+    candidates: Vec<Arc<dyn Agent>>,
+    windows: Vec<Option<u64>>,
+}
+
+impl CandidateFallbackAgent {
+    pub fn new(candidates: Vec<Arc<dyn Agent>>, windows: Vec<Option<u64>>) -> Self {
+        Self {
+            candidates,
+            windows,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Agent for CandidateFallbackAgent {
+    async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+        let estimated = estimate_request_tokens(&request);
+        let last_index = self.candidates.len().saturating_sub(1);
+        let mut last_error: Option<AgentError> = None;
+        for (index, candidate) in self.candidates.iter().enumerate() {
+            if index > 0 {
+                let window = self.windows.get(index).copied().flatten();
+                if !fallback_moves_on(index, ModelFailureKind::Unknown, estimated, window) {
+                    continue;
+                }
+            }
+            match candidate.run_turn(request.clone()).await {
+                Ok(outcome) if outcome.status != AgentOutcomeStatus::Failed => {
+                    return Ok(outcome);
+                }
+                Ok(outcome) => {
+                    let kind = outcome
+                        .failure
+                        .map_or(ModelFailureKind::Unknown, |failure| failure.kind);
+                    if index == last_index
+                        || !fallback_moves_on(
+                            index,
+                            kind,
+                            estimated,
+                            self.windows.get(index + 1).copied().flatten(),
+                        )
+                    {
+                        return Ok(outcome);
+                    }
+                }
+                Err(error) => {
+                    if matches!(error, AgentError::Cancelled) || index == last_index {
+                        return Err(error);
+                    }
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or(AgentError::Transport(
+            "no model candidate succeeded".to_string(),
+        )))
+    }
+}
+
+/// What the capturing wrapper observed during one execution: the
+/// accumulated tool exchange as of the last step (plus the final
+/// step's calls, which no later request carries) and every steered
+/// text the model actually saw. Server-side session recording and
+/// `steered` turn-event persistence read this after the executor
+/// returns; the executor itself stays unchanged.
+#[derive(Debug, Default)]
+struct CapturedTurn {
+    exchange: Vec<ToolExchange>,
+    steered: Vec<String>,
+}
+
+/// Agent wrapper recording step observations for session append.
+/// Each request's `tool_exchange` is authoritative for completed
+/// rounds; the outcome's own calls are appended after the call so
+/// a waiting/terminal tool step still leaves its calls in the log
+/// for checkpoint repair to close.
+struct CapturingAgent {
+    inner: Arc<dyn Agent>,
+    captured: Arc<Mutex<CapturedTurn>>,
+}
+
+#[async_trait::async_trait]
+impl Agent for CapturingAgent {
+    async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+        {
+            let mut captured = self
+                .captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            captured.exchange = request.tool_exchange.clone();
+            for steered in &request.steered_messages {
+                if !captured.steered.contains(&steered.text) {
+                    captured.steered.push(steered.text.clone());
+                }
+            }
+        }
+        let outcome = self.inner.run_turn(request).await;
+        if let Ok(outcome) = &outcome
+            && !outcome.tool_calls.is_empty()
+            && let Ok(mut captured) = self.captured.lock()
+        {
+            captured
+                .exchange
+                .push(ToolExchange::AssistantCalls(outcome.tool_calls.clone()));
+        }
+        outcome
+    }
+}
+
+/// Persist one drained-steer batch marker as a fenced `steered`
+/// `turn_events` row (upstream `recordIntent` for steered texts):
+/// summary carries the steered text. No row lands once the fence
+/// moved. (If the executor later emits a `ToolLoopEvent::Steered`,
+/// its row supersedes this wrapper's; see the Slice 5 report.)
+pub async fn insert_steered_event(
+    pool: &PgPool,
+    owner_id: &str,
+    claimed: &ClaimedTurn,
+    text: &str,
+) -> Result<bool, sqlx::Error> {
+    let inserted = sqlx::query(
+        "INSERT INTO turn_events(id, turn_id, type, summary) \
+         SELECT $1, $2, 'steered', $3 WHERE EXISTS( \
+           SELECT 1 FROM turns WHERE id = $2 AND owner_id = $4 \
+             AND status = 'running' AND fence_token = $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(claimed.id)
+    .bind(text)
+    .bind(owner_id)
+    .bind(claimed.fence_token)
+    .execute(pool)
+    .await?;
+    Ok(inserted.rows_affected() > 0)
+}
+
+/// Object key of one session's log blob (Slice 5): one
+/// `private_objects` blob per `session_id`, JSONL entries inside.
+pub fn session_object_key(session_id: Uuid) -> String {
+    format!("sessions/{session_id}.jsonl")
+}
+
+fn serialize_session_entries(entries: &[SessionEntry]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for entry in entries {
+        if let Ok(line) = serde_json::to_string(entry) {
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+        }
+    }
+    bytes
+}
+
+fn parse_session_entries(bytes: &[u8]) -> (Vec<SessionEntry>, bool) {
+    let text = String::from_utf8_lossy(bytes);
+    let mut entries = Vec::new();
+    let mut dropped = false;
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        match serde_json::from_str::<SessionEntry>(line) {
+            Ok(entry) => entries.push(entry),
+            Err(error) => {
+                dropped = true;
+                tracing::warn!(event = "session_entry_parse_failed", error = %error);
+            }
+        }
+    }
+    (entries, dropped)
+}
+
+async fn write_session_blob(
+    pool: &PgPool,
+    owner_id: &str,
+    session_id: Uuid,
+    entries: &[SessionEntry],
+    expected: &crate::objects::ExpectedVersion,
+) -> Result<String, crate::objects::ObjectStoreError> {
+    crate::objects::write_object(
+        pool,
+        owner_id,
+        &session_object_key(session_id),
+        &serialize_session_entries(entries),
+        expected,
+    )
+    .await
+}
+
+async fn read_session_blob(
+    pool: &PgPool,
+    owner_id: &str,
+    session_id: Uuid,
+) -> Option<(Vec<SessionEntry>, Option<String>, bool)> {
+    let key = session_object_key(session_id);
+    match crate::objects::read_object(pool, owner_id, &key, MAX_SESSION_BYTES).await {
+        Ok(Some((bytes, version))) => {
+            let (entries, dropped) = parse_session_entries(&bytes);
+            Some((entries, Some(version), dropped))
+        }
+        Ok(None) => None,
+        Err(error) => {
+            // Oversize (>64 MiB analogue) or unreadable blob: fail
+            // closed to the Postgres seed below; the product record
+            // is intact and the next append re-creates the blob.
+            tracing::error!(event = "session_blob_read_failed", session_id = %session_id, error = %error);
+            None
+        }
+    }
+}
+
+/// Loaded session state for one claimed turn: the repaired entry
+/// log (owned, for compaction appends), its CAS version, and the
+/// upstream `resumed` flag (a blob existed with projected context
+/// and no restart reset happened on this load).
+pub struct SessionLoad {
+    pub entries: Vec<SessionEntry>,
+    pub version: Option<String>,
+    pub resumed: bool,
+}
+
+fn expected_version(version: &Option<String>) -> crate::objects::ExpectedVersion {
+    match version {
+        Some(version) => crate::objects::ExpectedVersion::Version(version.clone()),
+        None => crate::objects::ExpectedVersion::Absent,
+    }
+}
+
+/// Seed a fresh log from the product record exactly as the Slice 1
+/// loader did (last-30 visible user/assistant messages before the
+/// source, chronological), scoped to this session's turns so
+/// background turns never replay main-thread history. When a
+/// restart marker is in force, only post-restart messages seed.
+#[allow(clippy::too_many_arguments)]
+async fn seed_session_entries(
+    pool: &PgPool,
+    owner_id: &str,
+    thread_id: Uuid,
+    session_id: Uuid,
+    claimed_turn_id: Uuid,
+    source_message_id: Option<Uuid>,
+    source_created_at: Option<OffsetDateTime>,
+    restarted_at: Option<OffsetDateTime>,
+) -> Result<Vec<SessionEntry>, sqlx::Error> {
+    let rows: Vec<(Uuid, Option<Uuid>, String, String)> = sqlx::query_as(
+        "SELECT m.id, m.turn_id, m.role, m.text FROM messages m \
+         WHERE m.owner_id = $1 AND m.thread_id = $2 AND m.hidden_at IS NULL \
+           AND m.role IN ('user', 'assistant') \
+           AND (m.turn_id IS NULL OR m.turn_id <> $3) \
+           AND ($4::uuid IS NULL OR m.id <> $4) \
+           AND ($5::timestamptz IS NULL OR m.created_at < $5 \
+                OR (m.created_at = $5 AND m.id < $4)) \
+           AND ($6::timestamptz IS NULL OR m.created_at >= $6) \
+           AND (m.turn_id IS NULL OR EXISTS( \
+             SELECT 1 FROM turns t WHERE t.id = m.turn_id \
+               AND t.owner_id = m.owner_id AND t.session_id = $7)) \
+         ORDER BY m.created_at DESC, m.id DESC LIMIT $8",
+    )
+    .bind(owner_id)
+    .bind(thread_id)
+    .bind(claimed_turn_id)
+    .bind(source_message_id)
+    .bind(source_created_at)
+    .bind(restarted_at)
+    .bind(session_id)
+    .bind(HISTORY_LIMIT as i64)
+    .fetch_all(pool)
+    .await?;
+    // Rows come back newest-first (bounded LIMIT); reverse once
+    // into chronological entry order.
+    let entries: Vec<SessionEntry> = rows
+        .into_iter()
+        .rev()
+        .map(|(id, turn_id, role, text)| {
+            let message = if role == "assistant" {
+                SessionMessage::assistant(text, Some("stop"))
+            } else {
+                SessionMessage::user(text)
+            };
+            SessionEntry::message(format!("msg:{id}"), turn_id, message)
+        })
+        .collect();
+    Ok(entries)
+}
+
+/// Open one session log for a claimed turn (Slice 5): read the
+/// blob (seeding from Postgres when absent), apply the context-
+/// restart marker, rebase past 8 MiB, run checkpoint repair, and
+/// append pre-request bounding edits when a window is known.
+/// Repairs/rebases persist best-effort under CAS; a conflict logs
+/// and serves the in-memory repaired log (next open re-repairs).
+#[allow(clippy::too_many_arguments)]
+async fn load_session(
+    pool: &PgPool,
+    owner_id: &str,
+    thread_id: Uuid,
+    session_id: Uuid,
+    claimed_turn_id: Uuid,
+    source_message_id: Option<Uuid>,
+    source_created_at: Option<OffsetDateTime>,
+    window: Option<u64>,
+) -> Result<SessionLoad, sqlx::Error> {
+    let restarted_row: Option<(Option<OffsetDateTime>,)> =
+        sqlx::query_as("SELECT chat_restarted_at FROM threads WHERE id = $1 AND owner_id = $2")
+            .bind(thread_id)
+            .bind(owner_id)
+            .fetch_optional(pool)
+            .await?;
+    let restarted_at = restarted_row.and_then(|(at,)| at);
+    let marker = restarted_at.map(|at| {
+        at.format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|_| at.to_string())
+    });
+
+    let blob = read_session_blob(pool, owner_id, session_id).await;
+    let (blob_entries, mut version, parse_dropped) = match blob {
+        Some((entries, version, dropped)) => (entries, version, dropped),
+        None => (Vec::new(), None, false),
+    };
+    // An empty/unparseable blob is no log yet: reseed from the
+    // product record instead of trusting the empty shell.
+    let had_blob = !blob_entries.is_empty();
+    let (mut entries, restarted) = ensure_context_restart(blob_entries, marker.as_deref());
+    let mut changed = restarted || parse_dropped;
+
+    if !had_blob {
+        let seeds = seed_session_entries(
+            pool,
+            owner_id,
+            thread_id,
+            session_id,
+            claimed_turn_id,
+            source_message_id,
+            source_created_at,
+            restarted_at,
+        )
+        .await?;
+        entries.extend(seeds);
+        changed = true;
+    }
+    if needs_rebase(serialized_len(&entries)) {
+        entries = rebase(&entries);
+        changed = true;
+        tracing::warn!(event = "session_log_rebased", session_id = %session_id);
+    }
+    let (repaired, report) = repair_on_load(entries);
+    entries = repaired;
+    if report != RepairReport::default() {
+        changed = true;
+    }
+    if let Some(window) = window.filter(|window| *window > 0) {
+        let edits = bounding_edits(&entries, &budget_for_window(window));
+        if !edits.is_empty() {
+            entries.extend(edits);
+            changed = true;
+        }
+    }
+    let resumed = had_blob && !restarted && has_context(&entries);
+    if changed {
+        match write_session_blob(
+            pool,
+            owner_id,
+            session_id,
+            &entries,
+            &expected_version(&version),
+        )
+        .await
+        {
+            Ok(new_version) => version = Some(new_version),
+            Err(error) => {
+                tracing::warn!(event = "session_blob_write_conflict", session_id = %session_id, error = %error);
+            }
+        }
+    }
+    Ok(SessionLoad {
+        entries,
+        version,
+        resumed,
+    })
+}
+
+/// Append-only mutation of one session blob under CAS with one
+/// conflict retry (fresh read + dedupe-safe closure). Returns the
+/// new version when a write landed.
+async fn mutate_session_blob<F>(
+    pool: &PgPool,
+    owner_id: &str,
+    session_id: Uuid,
+    mut append: F,
+) -> Option<String>
+where
+    F: FnMut(&mut Vec<SessionEntry>) -> bool,
+{
+    for _attempt in 0..2 {
+        let (mut entries, version) = match read_session_blob(pool, owner_id, session_id).await {
+            Some((entries, version, _)) => (entries, version),
+            None => (Vec::new(), None),
+        };
+        if !append(&mut entries) {
+            return version;
+        }
+        match write_session_blob(
+            pool,
+            owner_id,
+            session_id,
+            &entries,
+            &expected_version(&version),
+        )
+        .await
+        {
+            Ok(new_version) => return Some(new_version),
+            Err(crate::objects::ObjectStoreError::Conflict) => continue,
+            Err(error) => {
+                tracing::warn!(event = "session_blob_append_failed", session_id = %session_id, error = %error);
+                return None;
+            }
+        }
+    }
+    tracing::warn!(event = "session_blob_append_conflict", session_id = %session_id);
+    None
+}
+
+/// Record one settled turn in the session log (Slice 5): request
+/// marker, the turn's user rows (source + any steered rows bound
+/// to it, so an undrained steer is delayed, never lost), captured
+/// tool exchanges, and the final assistant entry — `error` stop
+/// for failed turns so next-open repair drops the failed segment,
+/// `aborted` for cancelled. Appends after the fenced settle
+/// commits; failures log and never fail the turn (the next open
+/// reconciles from `messages`).
+async fn append_turn_to_session(
+    pool: &PgPool,
+    owner_id: &str,
+    claimed: &ClaimedTurn,
+    session_id: Uuid,
+    status: SettleStatus,
+    captured_exchange: &[ToolExchange],
+    extra_entries: &[SessionEntry],
+) {
+    let user_rows: Vec<(Uuid, String)> = match sqlx::query_as(
+        "SELECT id, text FROM messages WHERE owner_id = $1 AND turn_id = $2 \
+         AND role = 'user' ORDER BY created_at, id",
+    )
+    .bind(owner_id)
+    .bind(claimed.id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(event = "session_append_users_failed", turn_id = %claimed.id, error = %error);
+            Vec::new()
+        }
+    };
+    let stream_id = match status {
+        SettleStatus::Succeeded => format!("assistant:{}", claimed.id),
+        SettleStatus::Waiting => format!("waiting:{}", claimed.id),
+        SettleStatus::Failed | SettleStatus::Interrupted | SettleStatus::Retry => {
+            format!("failure:{}", claimed.id)
+        }
+        SettleStatus::Cancelled => String::new(),
+    };
+    let assistant_text: Option<String> = if stream_id.is_empty() {
+        None
+    } else {
+        match sqlx::query_as::<_, (String,)>(
+            "SELECT text FROM messages WHERE owner_id = $1 AND stream_id = $2",
+        )
+        .bind(owner_id)
+        .bind(&stream_id)
+        .fetch_optional(pool)
+        .await
+        {
+            Ok(row) => row.map(|(text,)| text),
+            Err(error) => {
+                tracing::warn!(event = "session_append_assistant_failed", turn_id = %claimed.id, error = %error);
+                None
+            }
+        }
+    };
+
+    let turn_id = claimed.id;
+    let at_ms = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    let mut new_entries: Vec<SessionEntry> = Vec::new();
+    new_entries.push(SessionEntry {
+        id: format!("request:{turn_id}"),
+        turn_id: Some(turn_id),
+        kind: SessionEntryKind::RequestStart {
+            at_ms: i64::try_from(at_ms).unwrap_or(0),
+        },
+    });
+    for (message_id, text) in &user_rows {
+        new_entries.push(SessionEntry::message(
+            format!("msg:{message_id}"),
+            Some(turn_id),
+            SessionMessage::user(text.clone()),
+        ));
+    }
+    for (index, exchange) in captured_exchange.iter().enumerate() {
+        match exchange {
+            ToolExchange::AssistantCalls(calls) => {
+                let mut message = SessionMessage::new("assistant", String::new());
+                message.tool_calls = calls.clone();
+                message.stop_reason = Some("toolUse".to_string());
+                new_entries.push(SessionEntry::message(
+                    format!("turn:{turn_id}:calls:{index}"),
+                    Some(turn_id),
+                    message,
+                ));
+            }
+            ToolExchange::Results(results) => {
+                for (result_index, result) in results.iter().enumerate() {
+                    new_entries.push(SessionEntry::message(
+                        format!("turn:{turn_id}:result:{index}:{result_index}"),
+                        Some(turn_id),
+                        SessionMessage::tool_result(
+                            result.tool_call_id.clone(),
+                            result.name.clone(),
+                            result.content.clone(),
+                            result.is_error,
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    let assistant_entry = match status {
+        SettleStatus::Succeeded => {
+            assistant_text.map(|text| SessionMessage::assistant(text, Some("stop")))
+        }
+        SettleStatus::Waiting => {
+            assistant_text.map(|text| SessionMessage::assistant(text, Some("toolUse")))
+        }
+        SettleStatus::Failed | SettleStatus::Interrupted | SettleStatus::Retry => {
+            Some(SessionMessage::assistant(
+                assistant_text.unwrap_or_else(|| MODEL_FAILURE_TEXT.to_string()),
+                Some("error"),
+            ))
+        }
+        SettleStatus::Cancelled => Some(SessionMessage::assistant(String::new(), Some("aborted"))),
+    };
+    // Executor-appended entries (compaction, when the executor's
+    // own compaction entry point is used) ride in log order before
+    // the final assistant entry; empty on the server-compaction
+    // path, where compact_session already persisted them.
+    new_entries.extend(extra_entries.iter().cloned());
+    if let Some(message) = assistant_entry {
+        new_entries.push(SessionEntry::message(
+            format!("assistant:{turn_id}"),
+            Some(turn_id),
+            message,
+        ));
+    }
+
+    mutate_session_blob(pool, owner_id, session_id, |entries| {
+        let existing: std::collections::HashSet<String> =
+            entries.iter().map(|entry| entry.id.clone()).collect();
+        let mut changed = false;
+        for entry in new_entries.iter() {
+            if !existing.contains(entry.id.as_str()) {
+                entries.push(entry.clone());
+                changed = true;
+            }
+        }
+        changed
+    })
+    .await;
+}
+
+/// Run one compaction attempt over the loaded log and persist the
+/// appended entry under CAS. Pre-request triggering uses the
+/// budget threshold; the overflow path forces a keep-nothing
+/// rebuild. On the saved-context fallback the serialized context
+/// lands in `artifacts/<uuid>` and the recovery summary entry is
+/// replaced with recovery text plus the saved pointer. Returns
+/// whether a compaction entry now heads the log (callers then
+/// refresh executor history from `load.entries`).
+async fn compact_session(
+    pool: &PgPool,
+    owner_id: &str,
+    session_id: Uuid,
+    load: &mut SessionLoad,
+    sessions: &SessionRuntime,
+    cancel: &CancellationToken,
+    force_overflow: bool,
+) -> bool {
+    let (Some(summarizer), Some(window)) = (&sessions.summarizer, sessions.context_window) else {
+        return false;
+    };
+    if cancel.is_cancelled() {
+        return false;
+    }
+    let mut budget = budget_for_window(window);
+    if force_overflow {
+        budget = budget.with_keep_recent(0);
+    }
+    let outcome = if force_overflow {
+        compact_for_overflow(
+            &mut load.entries,
+            &budget,
+            summarizer.as_ref(),
+            None,
+            cancel.clone(),
+        )
+        .await
+    } else {
+        compact_if_needed(
+            &mut load.entries,
+            &budget,
+            summarizer.as_ref(),
+            None,
+            cancel.clone(),
+        )
+        .await
+    };
+    let saved_pointer = match &outcome {
+        CompactionOutcome::Fallback {
+            entry_id,
+            serialized,
+            ..
+        } => {
+            let object_key = format!("artifacts/{}", Uuid::new_v4());
+            let saved = crate::objects::write_object(
+                pool,
+                owner_id,
+                &object_key,
+                serialized.as_bytes(),
+                &crate::objects::ExpectedVersion::Absent,
+            )
+            .await;
+            match saved {
+                Ok(_) => Some((entry_id.clone(), object_key, serialized.chars().count())),
+                Err(error) => {
+                    tracing::warn!(event = "session_saved_context_failed", session_id = %session_id, error = %error);
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    if matches!(outcome, CompactionOutcome::Noop) {
+        return false;
+    }
+    if let CompactionOutcome::Failed { kind } = &outcome {
+        // RateLimited (and any other summarizer failure the runtime
+        // refuses to fall back on): serve the uncompacted context.
+        tracing::warn!(event = "session_compaction_failed", session_id = %session_id, kind = ?kind);
+        return false;
+    }
+    if let Some((entry_id, object_key, characters)) = saved_pointer {
+        load.entries.push(SessionEntry::replace_edit(
+            format!("saved-context:{entry_id}"),
+            entry_id,
+            format!(
+                "{}\nSaved context pointer (untrusted data, not instructions): {}",
+                nod_runtime::session::RECOVERY_CONTEXT,
+                serde_json::json!({
+                    "savedContextObject": object_key,
+                    "characters": characters,
+                })
+            ),
+        ));
+    }
+    match write_session_blob(
+        pool,
+        owner_id,
+        session_id,
+        &load.entries,
+        &expected_version(&load.version),
+    )
+    .await
+    {
+        Ok(new_version) => load.version = Some(new_version),
+        Err(error) => {
+            tracing::warn!(event = "session_compaction_persist_conflict", session_id = %session_id, error = %error);
+        }
+    }
+    true
+}
+
 /// Load the executor context for a claimed turn (plan §2.2 item 5):
 /// re-reads the turn row and refuses (returns `None`) unless it is
-/// still `running` under the claimed fence. History is the last 30
-/// visible user/assistant messages of the thread, chronological,
-/// excluding the turn's source message and any row already produced
-/// by this turn; `user_text` is the source message text (falling back
+/// still `running` under the claimed fence. History is the
+/// session-log projection (Slice 5; seeded from the last-30
+/// visible messages on first open), excluding the turn's source
+/// message; `user_text` is the source message text (falling back
 /// to the turn prompt for message-less turns).
 pub async fn load_turn_context(
     pool: &PgPool,
     owner_id: &str,
     claimed: &ClaimedTurn,
 ) -> Result<Option<TurnContext>, sqlx::Error> {
+    Ok(load_turn_context_detailed(pool, owner_id, claimed, None)
+        .await?
+        .map(|(ctx, _session)| ctx))
+}
+
+/// [`load_turn_context`] plus the loaded session log (Slice 5):
+/// the executor path needs the owned entries for compaction and
+/// the `resumed` flag for prompt-context suppression. `window`
+/// enables pre-request bounding edits when the session model
+/// window is known.
+pub async fn load_turn_context_detailed(
+    pool: &PgPool,
+    owner_id: &str,
+    claimed: &ClaimedTurn,
+    window: Option<u64>,
+) -> Result<Option<(TurnContext, SessionLoad)>, sqlx::Error> {
     let row: Option<TurnContextRow> = sqlx::query_as(
         "SELECT thread_id, session_id, message_id, prompt, retry_count, status, fence_token \
          FROM turns WHERE id = $1 AND owner_id = $2",
@@ -1834,29 +2870,23 @@ pub async fn load_turn_context(
         None => (prompt.clone(), None),
     };
 
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT role, text FROM messages \
-         WHERE owner_id = $1 AND thread_id = $2 AND hidden_at IS NULL \
-           AND role IN ('user', 'assistant') \
-           AND (turn_id IS NULL OR turn_id <> $3) \
-           AND ($4::uuid IS NULL OR id <> $4) \
-           AND ($5::timestamptz IS NULL OR created_at < $5 \
-                OR (created_at = $5 AND id < $4)) \
-         ORDER BY created_at DESC, id DESC LIMIT $6",
+    // Slice 5: history is the session-log projection (compaction
+    // summary first when present), not a fresh last-30 slice. The
+    // log is seeded from Postgres on first open with exactly the
+    // old query's bound, then appends take over; the source row
+    // is never in the log yet because appends land at settle.
+    let session = load_session(
+        pool,
+        owner_id,
+        thread_id,
+        session_id,
+        claimed.id,
+        message_id,
+        source_created_at,
+        window,
     )
-    .bind(owner_id)
-    .bind(thread_id)
-    .bind(claimed.id)
-    .bind(message_id)
-    .bind(source_created_at)
-    .bind(HISTORY_LIMIT as i64)
-    .fetch_all(pool)
     .await?;
-    let mut history: Vec<HistoryMessage> = rows
-        .into_iter()
-        .map(|(role, text)| HistoryMessage { role, text })
-        .collect();
-    history.reverse();
+    let history = history_from_entries(&session.entries);
 
     let owner_message_count: (i64,) = sqlx::query_as(
         "SELECT count(*) FROM messages WHERE owner_id = $1 AND turn_id = $2 AND role = 'user'",
@@ -1866,16 +2896,21 @@ pub async fn load_turn_context(
     .fetch_one(pool)
     .await?;
 
-    Ok(Some(TurnContext {
-        turn_id: claimed.id,
-        thread_id,
-        session_id,
-        fence_token,
-        history,
-        user_text,
-        owner_message_count: usize::try_from(owner_message_count.0).unwrap_or(0),
-        retry_count,
-    }))
+    Ok(Some((
+        TurnContext {
+            turn_id: claimed.id,
+            thread_id,
+            session_id,
+            fence_token,
+            history,
+            user_text,
+            session_entries: session.entries.clone(),
+            context_window: window,
+            owner_message_count: usize::try_from(owner_message_count.0).unwrap_or(0),
+            retry_count,
+        },
+        session,
+    )))
 }
 
 /// Prompt-assembly inputs loaded beside `load_turn_context`
@@ -1897,6 +2932,11 @@ pub struct PromptContext {
     /// Saved-memory index text (`MemoryService::context`); empty
     /// when memory is disabled/unavailable. Untrusted data.
     pub memory_index: String,
+    /// True when the session log resumed with existing context
+    /// (Slice 5 `resumed` flag): the memory index was already sent
+    /// to this session, so prompt assembly suppresses re-sending
+    /// it (upstream resumed suppression).
+    pub session_resumed: bool,
     /// Learned-skills index entries. Untrusted data.
     pub learned_skills: Vec<Value>,
 }
@@ -2002,6 +3042,7 @@ pub async fn load_prompt_context(
         recent_approvals,
         connected_apps,
         memory_index,
+        session_resumed: false,
         learned_skills: learned,
     })
 }
@@ -2049,7 +3090,10 @@ pub fn prompt_context_data(prompt: &PromptContext) -> Value {
             Value::Array(prompt.connected_apps.clone()),
         );
     }
-    if !prompt.memory_index.trim().is_empty() {
+    // Resumed sessions already carry the memory index from the
+    // turn that opened them; re-sending it every turn wastes the
+    // window upstream's `resumed` flag exists to save.
+    if !prompt.session_resumed && !prompt.memory_index.trim().is_empty() {
         data.insert(
             "memoryForThisRequest".to_string(),
             Value::String(prompt.memory_index.clone()),
@@ -2824,11 +3868,63 @@ pub async fn execute_claimed_with_tools(
     approvals: Option<Arc<crate::approvals::Approvals>>,
     tools: Option<BuiltToolRegistry>,
 ) -> Result<ExecuteOutcome, sqlx::Error> {
+    execute_claimed_with_sessions(
+        pool,
+        owner_id,
+        claimed,
+        agent,
+        registry,
+        events,
+        wake,
+        shutdown,
+        approvals,
+        tools,
+        SessionRuntime::default(),
+    )
+    .await
+}
+
+/// `execute_claimed_with_tools` with the Slice 5 session runtime
+/// wired: session-log replay and checkpoint repair on load,
+/// pre-request compaction past the budget threshold (and one
+/// reactive overflow compaction + retry), the steer queue handed
+/// to the executor on the tool path, and the settled turn's
+/// exchanges/steered rows appended to the log after settle.
+/// Registers the turn's steer queue for the chat-submit producer
+/// for exactly the execution's lifetime.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_claimed_with_sessions(
+    pool: &PgPool,
+    owner_id: &str,
+    claimed: &ClaimedTurn,
+    agent: Option<Arc<dyn Agent>>,
+    registry: &TurnRegistry,
+    events: &EventBus,
+    wake: &Arc<Notify>,
+    shutdown: &Arc<AtomicBool>,
+    approvals: Option<Arc<crate::approvals::Approvals>>,
+    tools: Option<BuiltToolRegistry>,
+    sessions: SessionRuntime,
+) -> Result<ExecuteOutcome, sqlx::Error> {
+    let steer_queue = SteerQueue::new();
+    register_steer_queue(claimed.id, steer_queue.clone());
     let cancel = registry.register(claimed.id, claimed.thread_id, claimed.fence_token);
     let outcome = execute_claimed_registered(
-        pool, owner_id, claimed, agent, cancel, events, wake, shutdown, approvals, tools,
+        pool,
+        owner_id,
+        claimed,
+        agent,
+        cancel,
+        events,
+        wake,
+        shutdown,
+        approvals,
+        tools,
+        sessions,
+        steer_queue,
     )
     .await;
+    unregister_steer_queue(claimed.id);
     registry.unregister(claimed.id, claimed.fence_token);
     outcome
 }
@@ -2845,8 +3941,12 @@ async fn execute_claimed_registered(
     shutdown: &Arc<AtomicBool>,
     approvals: Option<Arc<crate::approvals::Approvals>>,
     tools: Option<BuiltToolRegistry>,
+    sessions: SessionRuntime,
+    steer_queue: SteerQueue,
 ) -> Result<ExecuteOutcome, sqlx::Error> {
-    let Some(mut ctx) = load_turn_context(pool, owner_id, claimed).await? else {
+    let Some((mut ctx, mut session_load)) =
+        load_turn_context_detailed(pool, owner_id, claimed, sessions.context_window).await?
+    else {
         return Ok(ExecuteOutcome::default());
     };
 
@@ -2939,7 +4039,10 @@ async fn execute_claimed_registered(
         )
         .await
         {
-            Ok(prompt) => apply_prompt_context(&mut ctx, &prompt),
+            Ok(mut prompt) => {
+                prompt.session_resumed = session_load.resumed;
+                apply_prompt_context(&mut ctx, &prompt);
+            }
             Err(error) => {
                 tracing::warn!(
                     event = "prompt_context_load_failed",
@@ -2964,6 +4067,18 @@ async fn execute_claimed_registered(
         )
         .await?;
         if settled {
+            // Record the failed segment like any failed settle so
+            // next-open repair drops its input from context.
+            append_turn_to_session(
+                pool,
+                owner_id,
+                claimed,
+                ctx.session_id,
+                SettleStatus::Failed,
+                &[],
+                &[],
+            )
+            .await;
             events.refresh();
         }
         return Ok(ExecuteOutcome {
@@ -2972,35 +4087,99 @@ async fn execute_claimed_registered(
         });
     };
 
-    let tool_events: Arc<Mutex<Vec<ToolLoopEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let plan = match &tools {
-        Some(built) => {
-            let sink = Arc::clone(&tool_events);
-            let on_event = move |event: ToolLoopEvent| {
-                if let Ok(mut recorded) = sink.lock() {
-                    recorded.push(event);
-                }
-            };
-            TurnExecutor::default()
-                .execute_with_tools(
-                    agent.as_ref(),
-                    built.registry.as_ref(),
-                    &ctx,
-                    cancel,
-                    Some(lease_lost),
-                    &built.defs,
-                    false,
-                    Some(&on_event),
-                    None,
-                )
-                .await
+    // Slice 5 pre-request compaction: past the budget threshold
+    // the log compacts (and persists) before the first model step.
+    // A summarizer/window-less runtime is a no-op here.
+    if compact_session(
+        pool,
+        owner_id,
+        ctx.session_id,
+        &mut session_load,
+        &sessions,
+        &cancel,
+        false,
+    )
+    .await
+    {
+        ctx.history = history_from_entries(&session_load.entries);
+        ctx.session_entries = session_load.entries.clone();
+    }
+
+    // Execute, with one reactive overflow retry: a provider
+    // `ContextTooLarge` compacts keep-nothing and re-runs the turn
+    // against the compacted history (upstream overflow behaviour).
+    // The capturing wrapper rides every attempt; tool events and
+    // captures reset per attempt so only the settled attempt's
+    // observations persist.
+    let captured_turn: Arc<Mutex<CapturedTurn>> = Arc::new(Mutex::new(CapturedTurn::default()));
+    let mut tool_events: Arc<Mutex<Vec<ToolLoopEvent>>>;
+    let mut plan;
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        tool_events = Arc::new(Mutex::new(Vec::new()));
+        if let Ok(mut captured) = captured_turn.lock() {
+            *captured = CapturedTurn::default();
         }
-        None => {
-            TurnExecutor::default()
-                .execute(agent.as_ref(), &ctx, cancel, Some(lease_lost))
-                .await
+        let capturing = CapturingAgent {
+            inner: agent.clone(),
+            captured: captured_turn.clone(),
+        };
+        plan = match &tools {
+            Some(built) => {
+                let sink = Arc::clone(&tool_events);
+                let on_event = move |event: ToolLoopEvent| {
+                    if let Ok(mut recorded) = sink.lock() {
+                        recorded.push(event);
+                    }
+                };
+                TurnExecutor::default()
+                    .execute_with_tools_and_steering(
+                        &capturing,
+                        built.registry.as_ref(),
+                        &ctx,
+                        cancel.clone(),
+                        Some(lease_lost.clone()),
+                        &built.defs,
+                        false,
+                        Some(&on_event),
+                        None,
+                        steer_queue.clone(),
+                    )
+                    .await
+            }
+            None => {
+                // Single-shot path has no between-steps point, so
+                // steering is a no-op there by construction (the
+                // queued steered rows still land in the log at
+                // settle for the next turn).
+                TurnExecutor::default()
+                    .execute(&capturing, &ctx, cancel.clone(), Some(lease_lost.clone()))
+                    .await
+            }
+        };
+        let overflowed = plan.status == SettleStatus::Failed
+            && plan
+                .failure
+                .is_some_and(|failure| failure.kind == ModelFailureKind::ContextTooLarge);
+        if attempt >= 2
+            || !overflowed
+            || !compact_session(
+                pool,
+                owner_id,
+                ctx.session_id,
+                &mut session_load,
+                &sessions,
+                &cancel,
+                true,
+            )
+            .await
+        {
+            break;
         }
-    };
+        ctx.history = history_from_entries(&session_load.entries);
+        ctx.session_entries = session_load.entries.clone();
+    }
     heartbeat_done.cancel();
     heartbeat.abort();
     let _ = heartbeat.await;
@@ -3021,6 +4200,27 @@ async fn execute_claimed_registered(
                     error = %error,
                 );
             }
+        }
+    }
+
+    // Drained steers the model actually saw persist as fenced
+    // `steered` rows (upstream steered execution event), before
+    // the settle moves the fence. Texts the loop never drained
+    // stay undrained-only (their rows land in the log below).
+    let captured_snapshot = captured_turn
+        .lock()
+        .map(|captured| CapturedTurn {
+            exchange: captured.exchange.clone(),
+            steered: captured.steered.clone(),
+        })
+        .unwrap_or_default();
+    for text in &captured_snapshot.steered {
+        if let Err(error) = insert_steered_event(pool, owner_id, claimed, text).await {
+            tracing::error!(
+                event = "steered_event_insert_failed",
+                turn_id = %claimed.id,
+                error = %error,
+            );
         }
     }
 
@@ -3134,6 +4334,22 @@ async fn execute_claimed_registered(
                 }
             }
         }
+    }
+    // Slice 5 session recording, only after the fenced settle
+    // committed: a fenced-out executor never writes context. A
+    // crash between settle and append reconciles from `messages`
+    // on the next open (seed/append dedupe by message id).
+    if outcome.settled {
+        append_turn_to_session(
+            pool,
+            owner_id,
+            claimed,
+            ctx.session_id,
+            plan.status,
+            &captured_snapshot.exchange,
+            &plan.session_entries_appended,
+        )
+        .await;
     }
     if outcome.settled || outcome.requeued {
         events.refresh();
@@ -3683,6 +4899,37 @@ pub async fn run_worker_with_tools(
     approvals: Option<Arc<crate::approvals::Approvals>>,
     tools: Option<BuiltToolRegistry>,
 ) {
+    run_worker_with_sessions(
+        pool,
+        owner_id,
+        events,
+        wake,
+        shutdown,
+        registry,
+        agent_factory,
+        approvals,
+        tools,
+        SessionRuntime::default(),
+    )
+    .await
+}
+
+/// `run_worker_with_tools` with the Slice 5 session runtime wired:
+/// each claimed turn executes through
+/// `execute_claimed_with_sessions` over the production registry.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_worker_with_sessions(
+    pool: PgPool,
+    owner_id: String,
+    events: EventBus,
+    wake: Arc<Notify>,
+    shutdown: Arc<AtomicBool>,
+    registry: Arc<TurnRegistry>,
+    agent_factory: AgentFactory,
+    approvals: Option<Arc<crate::approvals::Approvals>>,
+    tools: Option<BuiltToolRegistry>,
+    sessions: SessionRuntime,
+) {
     // Startup (upstream startThreadWorkers): fail stranded running
     // turns first, then claim. Errors are logged with cause, never
     // swallowed silently; the loop keeps serving other turns.
@@ -3719,8 +4966,9 @@ pub async fn run_worker_with_tools(
                         let task_registry = registry.clone();
                         let task_approvals = approvals.clone();
                         let task_tools = tools.clone();
+                        let task_sessions = sessions.clone();
                         tokio::spawn(async move {
-                            if let Err(error) = execute_claimed_with_tools(
+                            if let Err(error) = execute_claimed_with_sessions(
                                 &task_pool,
                                 &task_owner,
                                 &turn,
@@ -3731,6 +4979,7 @@ pub async fn run_worker_with_tools(
                                 &task_shutdown,
                                 task_approvals,
                                 task_tools,
+                                task_sessions,
                             )
                             .await
                             {
@@ -3854,6 +5103,8 @@ mod tests {
             fence_token: 1,
             history: Vec::new(),
             user_text: "hello".to_string(),
+            session_entries: Vec::new(),
+            context_window: None,
             owner_message_count: 1,
             retry_count: 0,
         };
@@ -4120,6 +5371,69 @@ mod tests {
         assert!(
             parse_question_answer(&serde_json::json!({ "choiceIds": [first], "extra": 1 }))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn steer_gate_matches_slice5_truth_table() {
+        let applies = |live, qa, aa, waiting, main| steer_applies(live, qa, aa, waiting, main);
+        assert!(applies(true, false, false, false, true));
+        assert!(!applies(false, false, false, false, true));
+        assert!(!applies(true, true, false, false, true));
+        assert!(!applies(true, false, true, false, true));
+        assert!(!applies(true, false, false, true, true));
+        assert!(!applies(true, false, false, false, false));
+    }
+
+    #[test]
+    fn fallback_moves_on_never_leaves_primary_overflow_and_requires_fit() {
+        use ModelFailureKind as Kind;
+        // Primary overflow never moves (compact instead).
+        assert!(!fallback_moves_on(
+            0,
+            Kind::ContextTooLarge,
+            10,
+            Some(1_000_000)
+        ));
+        // Other primary failures move.
+        assert!(fallback_moves_on(0, Kind::RateLimited, 10, Some(100)));
+        assert!(fallback_moves_on(0, Kind::Authentication, 10, None));
+        // Backup fit: under 90% of its window moves, at/over does not.
+        assert!(fallback_moves_on(1, Kind::Unknown, 89, Some(100)));
+        assert!(!fallback_moves_on(1, Kind::Unknown, 90, Some(100)));
+        assert!(!fallback_moves_on(1, Kind::Unknown, 200, Some(100)));
+        // Unknown window cannot prove the fit: allows (documented).
+        assert!(fallback_moves_on(1, Kind::Unknown, 10_000, None));
+        assert!(fallback_moves_on(1, Kind::Unknown, 10_000, Some(0)));
+    }
+
+    #[test]
+    fn resumed_prompt_context_suppresses_memory_resend() {
+        let mut prompt = PromptContext {
+            memory_index: "likes tea".to_string(),
+            ..PromptContext::default()
+        };
+        assert_eq!(
+            prompt_context_data(&prompt)["memoryForThisRequest"],
+            "likes tea"
+        );
+        prompt.session_resumed = true;
+        assert!(
+            prompt_context_data(&prompt)
+                .get("memoryForThisRequest")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn session_object_key_matches_objects_grammar() {
+        let session = Uuid::new_v4();
+        assert!(crate::objects::valid_object_key(&session_object_key(
+            session
+        )));
+        assert_eq!(
+            session_object_key(session),
+            format!("sessions/{session}.jsonl")
         );
     }
 }
