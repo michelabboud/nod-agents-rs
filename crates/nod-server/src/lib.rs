@@ -12,6 +12,7 @@ pub mod account;
 pub mod analytics;
 pub mod approvals;
 pub mod artifacts;
+pub mod channel_settings;
 pub mod composition;
 pub mod cron;
 pub mod curator;
@@ -101,6 +102,7 @@ pub struct AppState {
     pub traces: Option<Arc<traces::ModelTraces>>,
     pub link_previews: Option<Arc<link_previews::CachedIcons>>,
     pub feedback: Option<Arc<feedback::FeedbackService>>,
+    pub channel_settings: Option<Arc<channel_settings::ChannelSettings>>,
 }
 
 impl AppState {
@@ -132,6 +134,7 @@ impl AppState {
             traces: None,
             link_previews: None,
             feedback: None,
+            channel_settings: None,
         }
     }
 
@@ -808,6 +811,7 @@ pub fn router(state: AppState) -> Router {
         .merge(memory::routes())
         .merge(learned_skills::routes())
         .merge(feedback::routes())
+        .merge(channel_settings::routes())
         .merge(
             Router::new()
                 .route(

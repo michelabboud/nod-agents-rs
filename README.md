@@ -62,14 +62,16 @@ icons/images/map tiles, vault icon route), and the feedback service
 (idempotent submission lifecycle with content-hash conflicts,
 partial-repair retry, magic-byte-validated attachments, a diagnostic
 report builder over bounded redacted collectors, and bug-report
-drafts). Claimed turns currently settle
+drafts), the Telegram/WhatsApp provider clients with markdown
+formatters, and vault-sealed channel settings with pairing codes
+and setup verification. Claimed turns currently settle
 with an explicit "agent runtime not yet ported (Phase 4)" message —
 never a fake success. Scheduler dispatch likewise defers until the
 runtime lands. Configuration is read only in the composition root,
 exactly as the original reads environment only in
 `src/server/composition.ts`. Remaining work: Phase 3e-3g provider
-edges (WhatsApp channels,
-Composio/MCP/keychain, speech cloud), Phase 4 native runtime,
+edges (Composio/MCP/keychain, speech cloud), the live channel
+transports and inbound routing with Phase 4, Phase 4 native runtime,
 browser and workspace commands, Phase 5 web serving and desktop,
 and Phase 6 evals plus self-host release. The plan is in
 [docs/05-migration-plan.md](docs/05-migration-plan.md).

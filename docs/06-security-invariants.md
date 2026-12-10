@@ -131,6 +131,19 @@ it. A phase that cannot hold an invariant does not ship.
   startup (live getters land with the Phase 4 runtime), and the
   in-memory diagnostic log has no file persistence yet.
 
+- Channel settings (Phase 3e): provider credentials are sealed
+  with the vault key under an owner+provider binding and are
+  never returned by the settings API; pairing codes are stored
+  as SHA-256 hashes with a 15-minute expiry and compared in
+  constant time. Setup verification calls Telegram/Graph with
+  15-second timeouts and redacts tokens (raw, JSON-escaped, and
+  URI-encoded variants) from every error surface. Webhook URLs
+  must be public HTTPS on the exact channel webhook path
+  (no IP-literal or internal-suffix hosts). Known gap: applying
+  settings to the live transport is a no-op until the Phase 4
+  runtime lands; settings persist and report correctly, and
+  webhook registration recovery runs at startup.
+
 ## Known limits (unchanged by migration)
 
 The server and browser provider can read secret values (no hardware

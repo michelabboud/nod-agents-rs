@@ -240,6 +240,43 @@ async fn run() -> anyhow::Result<()> {
             .await
             .context("initialize feedback")?;
         state.feedback = Some(feedback_service);
+        // Channel settings (Phase 3e): vault-sealed channel
+        // configuration with pairing codes and webhook
+        // registration recovery. The apply hook rebuilds the
+        // live transport; that port lands with the Phase 4
+        // runtime, so composition wires a no-op for now.
+        let channel_managed = nod_server::channel_settings::managed_channel_environment(&env_get)
+            .map_err(anyhow::Error::msg)
+            .context("managed channel environment")?;
+        let channel_verifier: std::sync::Arc<dyn nod_ports::ChannelSetupVerifier> =
+            std::sync::Arc::new(nod_providers::ChatSdkSetupVerifier::new());
+        let channel_service = std::sync::Arc::new(
+            nod_server::channel_settings::ChannelSettings::new(
+                pool.clone(),
+                config.owner_id.clone(),
+                state.vault_keys.clone(),
+                channel_verifier,
+                channel_managed,
+                std::sync::Arc::new(nod_server::channel_settings::NoopApplyHook),
+                None,
+            )
+            .map_err(|error| anyhow::anyhow!("{error:?}"))
+            .context("create channel settings")?,
+        );
+        channel_service
+            .initialize()
+            .await
+            .context("initialize channel settings")?;
+        match channel_service.recover().await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(event = "channel_registration_recovery_incomplete");
+            }
+            Err(error) => {
+                tracing::warn!(event = "channel_registration_recovery_failed", error = ?error);
+            }
+        }
+        state.channel_settings = Some(channel_service);
         nod_server::analytics::sync_from_settings(
             &analytics_service,
             state.traces.as_deref(),
