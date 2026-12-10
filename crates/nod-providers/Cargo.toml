@@ -17,6 +17,7 @@ url.workspace = true
 async-trait.workspace = true
 unicode-segmentation = "1.14.0"
 hmac = "0.13.0"
+pulldown-cmark = "0.13.6"
 sha2.workspace = true
 
 [dev-dependencies]

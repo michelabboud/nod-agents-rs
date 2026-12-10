@@ -5,6 +5,7 @@
 //! Postgres, Docker/Bollard, browser, Composio, chat, speech and
 //! telemetry providers; see `docs/04-rust-crate-selection.md`.
 
+pub mod format;
 pub mod key_stores;
 pub mod llm;
 pub mod n8n;
@@ -13,6 +14,7 @@ pub mod public_web;
 pub mod telegram;
 pub mod whatsapp;
 
+pub use format::{telegram_text, whatsapp_text};
 pub use key_stores::EnvironmentKeyStore;
 pub use llm::{ChatClient, ProviderError};
 pub use n8n::{N8nConfigError, N8nFeedback, N8nOnboardingEmail, N8nTraces, TraceRecord};
