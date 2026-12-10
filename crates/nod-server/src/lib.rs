@@ -13,6 +13,7 @@ pub mod approvals;
 pub mod artifacts;
 pub mod composition;
 pub mod cron;
+pub mod curator;
 pub mod db;
 pub mod events;
 pub mod history;
@@ -28,6 +29,7 @@ pub mod memory_tree;
 pub mod models;
 pub mod objects;
 pub mod payments;
+pub mod redaction;
 pub mod schedule_ideas;
 pub mod schedules;
 pub mod task_classification;
@@ -138,6 +140,7 @@ pub struct ApiError {
     status: StatusCode,
     message: String,
     code: Option<String>,
+    pub(crate) extra: Option<serde_json::Value>,
 }
 
 impl ApiError {
@@ -146,6 +149,7 @@ impl ApiError {
             status,
             message: message.to_string(),
             code: None,
+            extra: None,
         }
     }
     fn with_code(status: StatusCode, message: &str, code: &str) -> Self {
@@ -153,6 +157,7 @@ impl ApiError {
             status,
             message: message.to_string(),
             code: Some(code.to_string()),
+            extra: None,
         }
     }
     fn internal(context: &str, error: impl std::fmt::Display) -> Self {
@@ -170,6 +175,13 @@ impl From<sqlx::Error> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut body = json!({ "error": self.message });
+        if let Some(extra) = &self.extra
+            && let Some(map) = extra.as_object()
+        {
+            for (key, value) in map {
+                body[key] = value.clone();
+            }
+        }
         if let Some(code) = &self.code {
             body["code"] = json!(code);
         }

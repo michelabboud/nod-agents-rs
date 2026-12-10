@@ -84,6 +84,15 @@ it. A phase that cannot hold an invariant does not ship.
   integration/webviews (Electron today; Tauri capability model after
   Phase 5b, with network permissions limited to the selected server).
 
+- Secret redaction and model connect (Phase 3b): the upstream
+  span-based redactor ports 1:1 (secret fields, bearer/basic auth,
+  PEM blocks, private routes/queries/userinfo, literal secrets and
+  their percent-encoded variants, bounded payload compiler with
+  embedded-JSON handling) and scrubs curator inputs, learned-skill
+  text, classification requests, and catalog-connect errors. Model
+  credentials seal into the app-grant vault at connect time;
+  discovery errors never echo the key, endpoint URL, or credential.
+
 ## Known limits (unchanged by migration)
 
 The server and browser provider can read secret values (no hardware

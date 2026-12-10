@@ -113,13 +113,34 @@ pub trait MemoryChangeSink: Send + Sync {
     fn setting_changed(&self, _scope: &str, _name: &str, _before: bool, _after: bool) {}
 }
 
+/// One image attached to a curator call (upstream `AgentImage`).
+#[derive(Debug, Clone)]
+pub struct AgentImageInput {
+    pub media_type: String,
+    /// Base64-encoded image bytes.
+    pub data: String,
+}
+
 /// Memory curator port (ports/memory-curator.ts): the configured
 /// memory model for reflect/remember/recall/skill preparation.
-/// Production wiring lands with the Phase 3 providers.
+/// The production implementation is `crate::curator::ModelCurator`.
 #[async_trait::async_trait]
 pub trait MemoryCurator: Send + Sync {
     fn configured(&self) -> bool;
     async fn curate(&self, task: &str, instructions: &str, input: &Value) -> Result<Value, String>;
+
+    /// Structured-output variant: optional JSON schema and images.
+    /// Default drops both, matching text-only wiring.
+    async fn curate_with(
+        &self,
+        task: &str,
+        instructions: &str,
+        input: &Value,
+        _schema: Option<&Value>,
+        _images: &[AgentImageInput],
+    ) -> Result<Value, String> {
+        self.curate(task, instructions, input).await
+    }
 }
 
 pub struct UnconfiguredCurator;

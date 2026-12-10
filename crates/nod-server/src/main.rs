@@ -5,6 +5,24 @@ use nod_server::{AppState, Config};
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 
+fn build_memory_curator(
+    state: &nod_server::AppState,
+    pool: sqlx::PgPool,
+    owner_id: String,
+) -> std::sync::Arc<dyn nod_server::memory::MemoryCurator> {
+    std::sync::Arc::new(nod_server::curator::ModelCurator::new(
+        state.models.clone().expect("models service"),
+        pool,
+        owner_id,
+    ))
+}
+
+fn build_env_redactor() -> std::sync::Arc<dyn Fn(&str) -> String + Send + Sync> {
+    nod_server::redaction::create_text_redactor(
+        nod_server::redaction::environment_secrets_from_process(),
+    )
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -144,9 +162,10 @@ async fn run() -> anyhow::Result<()> {
             std::sync::Arc::new(nod_server::payments::UnavailableResume),
             std::sync::Arc::new(nod_server::payments::NoopAnalytics),
         )));
-        // Memory curator (LLM) wiring lands with the Phase 3
-        // providers; until then reflection/skill preparation fail
-        // closed while deterministic memory/skill routes work. The
+        // Shared memory curator over the configured model (Phase
+        // 3b): reflection/skill preparation run against the real
+        // provider once a connection is selected, and fail closed
+        // until then. The
         // built-in skill catalog lands with the Phase 4 skill
         // library, so overlay validation sees an empty catalog.
         let memory_service = std::sync::Arc::new(nod_server::memory::MemoryService::new(
@@ -155,12 +174,22 @@ async fn run() -> anyhow::Result<()> {
             std::sync::Arc::new(nod_server::memory::NoopMemorySink),
         ));
         state.memory = Some(memory_service.clone());
+        let memory_curator: std::sync::Arc<dyn nod_server::memory::MemoryCurator> =
+            std::sync::Arc::new(nod_server::curator::ModelCurator::new(
+                state.models.clone().expect("models service"),
+                pool.clone(),
+                config.owner_id.clone(),
+            ));
+        let env_redactor: std::sync::Arc<dyn Fn(&str) -> String + Send + Sync> =
+            nod_server::redaction::create_text_redactor(
+                nod_server::redaction::environment_secrets_from_process(),
+            );
         state.learned_skills = Some(std::sync::Arc::new(
             nod_server::learned_skills::LearnedSkills::new(
                 memory_service,
-                std::sync::Arc::new(nod_server::memory::UnconfiguredCurator),
+                memory_curator.clone(),
                 Vec::new(),
-                std::sync::Arc::new(|text: &str| text.to_string()),
+                env_redactor.clone(),
             ),
         ));
     }
@@ -270,7 +299,11 @@ async fn run() -> anyhow::Result<()> {
                     pool.clone(),
                     config.owner_id.clone(),
                     nod_server::schedule_ideas::ScheduleIdeasPorts {
-                        curator: std::sync::Arc::new(nod_server::memory::UnconfiguredCurator),
+                        curator: build_memory_curator(
+                            &state,
+                            pool.clone(),
+                            config.owner_id.clone(),
+                        ),
                         memory_state: std::sync::Arc::new(IdeasMemoryStateImpl(
                             memory_service.clone(),
                         )),
@@ -288,10 +321,14 @@ async fn run() -> anyhow::Result<()> {
                 pool.clone(),
                 config.owner_id.clone(),
                 nod_server::task_classification::TaskClassificationPorts {
-                    curator: None,
+                    curator: Some(build_memory_curator(
+                        &state,
+                        pool.clone(),
+                        config.owner_id.clone(),
+                    )),
                     analytics: std::sync::Arc::new(nod_server::schedules::NoopScheduleAnalytics),
                     consent: std::sync::Arc::new(DisabledConsent),
-                    redact: std::sync::Arc::new(|text: &str| text.to_string()),
+                    redact: build_env_redactor(),
                 },
             ),
         ));
@@ -351,7 +388,7 @@ async fn run() -> anyhow::Result<()> {
                 pool.clone(),
                 config.owner_id.clone(),
                 memory_service.clone(),
-                std::sync::Arc::new(nod_server::memory::UnconfiguredCurator),
+                build_memory_curator(&state, pool.clone(), config.owner_id.clone()),
             ));
             let handler: std::sync::Arc<dyn nod_server::jobs::JobHandler> =
                 std::sync::Arc::new(MemoryLearningJobHandler { learning });

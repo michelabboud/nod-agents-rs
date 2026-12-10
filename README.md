@@ -41,17 +41,29 @@ for the phased plan and exit criteria.
 
 ## Status
 
-Phase 1a — server core slice (0.2.0). The Rust server initializes the
-core PostgreSQL schema, enforces local access (file access key →
-`POST /api/access` cookie exchange, desktop token, or bearer token),
-accepts chat messages through transactional intake into queued turns,
-claims turns under the upstream bounded rule (one per session, future-
-head block, lease + fence token), and streams `refresh` events over
-SSE. Claimed turns currently settle with an explicit "agent runtime
-not yet ported (Phase 4)" message — never a fake success. Configuration
-is read only in the composition root, exactly as the original reads
-environment only in `src/server/composition.ts`. Remaining phases are
-in [docs/05-migration-plan.md](docs/05-migration-plan.md).
+Phases 0-2 and the first Phase 3 slices are implemented
+(checkpoint/1.6.0): core PostgreSQL schema, local access (file
+access key → `POST /api/access` cookie exchange, desktop token, or
+bearer token), transactional chat intake with bounded turn claiming
+and SSE `refresh` events, the sealed credential vault, ledger and
+usage forecasts, approvals, the trust engine with the vendored Jev
+classifier, payments, memory (tree, reflection, recall, lint,
+learning), schedules and tasks over an in-schema job queue, the
+model-connections service with live catalog acquisition (API-key
+and endpoint connect, refresh; OAuth sign-in and Bedrock/Vertex
+catalogs still pending), native provider HTTP clients (Anthropic,
+OpenAI, Google, OpenAI-compatible), the production memory curator,
+and the span-based secret redactor. Claimed turns currently settle
+with an explicit "agent runtime not yet ported (Phase 4)" message —
+never a fake success. Scheduler dispatch likewise defers until the
+runtime lands. Configuration is read only in the composition root,
+exactly as the original reads environment only in
+`src/server/composition.ts`. Remaining work: Phase 3c-3g provider
+edges (analytics sinks, link previews, Telegram/WhatsApp channels,
+Composio/MCP/keychain, speech cloud), Phase 4 native runtime,
+browser and workspace commands, Phase 5 web serving and desktop,
+and Phase 6 evals plus self-host release. The plan is in
+[docs/05-migration-plan.md](docs/05-migration-plan.md).
 
 ```sh
 cargo run -p nod-server   # needs DATABASE_URL or the bundled compose Postgres

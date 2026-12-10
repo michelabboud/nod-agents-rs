@@ -1389,6 +1389,1455 @@ impl Models {
     }
 }
 
+// ---- Catalog acquisition (Phase 3b) -----------------------------------
+//
+// Port of the connect/catalog paths in upstream
+// `src/server/models.ts` + `src/providers/pi/models.ts` over the
+// reqwest clients in `nod-providers::llm`. Pi's bundled catalog is
+// replaced by the public models.dev snapshot (the dataset Pi itself
+// builds from); provider endpoints are still queried live so a bad
+// key fails the connect. OAuth sign-in flows and the Bedrock/Vertex
+// catalogs remain unavailable (503) until their provider clients
+// land; see docs/06-status.md.
+
+use nod_providers::llm::{
+    ChatClient, DiscoveredModel, ProviderError, fetch_models_dev, get_json,
+    models_dev_context_window, models_dev_cost, models_dev_entry, models_dev_input_modalities,
+    models_dev_max_tokens, models_dev_name, models_dev_reasoning,
+};
+
+pub const API_KEY_CONNECTION_PROVIDERS: &[&str] = &[
+    "openai",
+    "anthropic",
+    "google",
+    "openrouter",
+    "hostinger",
+    "amazon-bedrock",
+    "google-vertex",
+    "azure",
+    "ant-ling",
+    "baseten",
+    "cerebras",
+    "cloudflare-workers-ai",
+    "cloudflare-ai-gateway",
+    "deepseek",
+    "fireworks",
+    "groq",
+    "huggingface",
+    "kimi-coding",
+    "meta",
+    "minimax",
+    "minimax-cn",
+    "mistral",
+    "moonshotai",
+    "moonshotai-cn",
+    "nvidia",
+    "opencode",
+    "opencode-go",
+    "qwen-token-plan",
+    "qwen-token-plan-cn",
+    "qwen-token-plan-individual",
+    "radius",
+    "together",
+    "vercel-ai-gateway",
+    "xai",
+    "xiaomi",
+    "xiaomi-token-plan-ams",
+    "xiaomi-token-plan-cn",
+    "xiaomi-token-plan-sgp",
+    "zai",
+    "zai-coding-cn",
+    "elevenlabs",
+];
+
+const PROVIDER_NAMES: &[(&str, &str)] = &[
+    ("openai", "OpenAI"),
+    ("anthropic", "Anthropic"),
+    ("google", "Google Gemini"),
+    ("openrouter", "OpenRouter"),
+    ("hostinger", "Hostinger AI Router"),
+    ("elevenlabs", "ElevenLabs"),
+    ("amazon-bedrock", "Amazon Bedrock"),
+    ("google-vertex", "Google Vertex AI"),
+    ("azure", "Azure OpenAI"),
+    ("ant-ling", "Ant Ling"),
+    ("baseten", "Baseten"),
+    ("cerebras", "Cerebras"),
+    ("cloudflare-workers-ai", "Cloudflare Workers AI"),
+    ("cloudflare-ai-gateway", "Cloudflare AI Gateway"),
+    ("deepseek", "DeepSeek"),
+    ("fireworks", "Fireworks AI"),
+    ("groq", "Groq"),
+    ("huggingface", "Hugging Face"),
+    ("kimi-coding", "Kimi Coding China"),
+    ("meta", "Meta"),
+    ("minimax", "MiniMax"),
+    ("minimax-cn", "MiniMax China"),
+    ("mistral", "Mistral"),
+    ("moonshotai", "Moonshot AI"),
+    ("moonshotai-cn", "Moonshot AI China"),
+    ("nvidia", "NVIDIA"),
+    ("opencode", "OpenCode Zen"),
+    ("opencode-go", "OpenCode Go"),
+    ("qwen-token-plan", "Qwen Token Plan"),
+    ("qwen-token-plan-cn", "Qwen Token Plan China"),
+    ("qwen-token-plan-individual", "Qwen Token Plan Individual"),
+    ("radius", "Radius"),
+    ("together", "Together AI"),
+    ("vercel-ai-gateway", "Vercel AI Gateway"),
+    ("xai", "xAI"),
+    ("xiaomi", "Xiaomi MiMo"),
+    ("xiaomi-token-plan-ams", "Xiaomi Token Plan Amsterdam"),
+    ("xiaomi-token-plan-cn", "Xiaomi Token Plan China"),
+    ("xiaomi-token-plan-sgp", "Xiaomi Token Plan Singapore"),
+    ("zai", "Z.AI"),
+    ("zai-coding-cn", "Z.AI Coding China"),
+    ("bifrost", "Bifrost"),
+    ("compatible", "OpenAI-compatible"),
+];
+
+fn provider_name(provider: &str) -> &str {
+    PROVIDER_NAMES
+        .iter()
+        .find(|(id, _)| *id == provider)
+        .map(|(_, name)| *name)
+        .unwrap_or(provider)
+}
+
+const OPENAI_REGIONS: &[(&str, &str)] = &[
+    ("global", "Global"),
+    ("eu", "Europe (EEA + Switzerland)"),
+    ("us", "United States"),
+    ("au", "Australia"),
+    ("ca", "Canada"),
+    ("in", "India"),
+    ("jp", "Japan"),
+    ("sg", "Singapore"),
+    ("kr", "South Korea"),
+    ("ae", "United Arab Emirates"),
+    ("gb", "United Kingdom"),
+];
+
+fn openai_base_url(region: &str) -> String {
+    if region == "global" {
+        "https://api.openai.com/v1".to_string()
+    } else {
+        format!("https://{region}.api.openai.com/v1")
+    }
+}
+
+fn js_num(value: f64) -> Value {
+    if value.is_finite() && value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+        json!(value as i64)
+    } else {
+        json!(value)
+    }
+}
+
+fn model_source(provider: &str, method: &str) -> String {
+    if method == "subscription" {
+        return if provider == "anthropic" {
+            "Claude plan".to_string()
+        } else {
+            "ChatGPT plan".to_string()
+        };
+    }
+    if provider == "openai" || provider == "anthropic" {
+        format!("{} API", provider_name(provider))
+    } else {
+        provider_name(provider).to_string()
+    }
+}
+
+fn connection_label(provider: &str, method: &str, credential: &Value) -> String {
+    let kind = credential.get("type").and_then(Value::as_str).unwrap_or("");
+    if provider == "openai"
+        && kind == "api_key"
+        && let Some(region) = credential.get("region").and_then(Value::as_str)
+    {
+        let label = OPENAI_REGIONS
+            .iter()
+            .find(|(id, _)| *id == region)
+            .map(|(_, name)| *name)
+            .unwrap_or(region);
+        return format!("OpenAI · {label}");
+    }
+    if provider == "anthropic"
+        && kind == "api_key"
+        && let Some(workspace) = credential.get("workspaceId").and_then(Value::as_str)
+    {
+        return workspace.to_string();
+    }
+    match kind {
+        "claude_cli" => credential
+            .get("email")
+            .and_then(Value::as_str)
+            .unwrap_or("Claude account")
+            .to_string(),
+        "oauth" => credential
+            .get("email")
+            .and_then(Value::as_str)
+            .unwrap_or("ChatGPT account")
+            .to_string(),
+        "endpoint" => {
+            let url = credential.get("url").and_then(Value::as_str).unwrap_or("");
+            match url::Url::parse(url) {
+                Ok(parsed) => match (parsed.host_str(), parsed.port()) {
+                    (Some(host), Some(port)) => format!("{host}:{port}"),
+                    (Some(host), None) => host.to_string(),
+                    _ => url.to_string(),
+                },
+                Err(_) => url.to_string(),
+            }
+        }
+        "bedrock" => credential
+            .get("region")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        "azure" => credential
+            .get("deployment")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        "cloudflare" => credential
+            .get("gatewayId")
+            .and_then(Value::as_str)
+            .or_else(|| credential.get("accountId").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string(),
+        _ => model_source(provider, method),
+    }
+}
+
+fn same_account(row: &ModelRecord, provider: &str, method: &str, value: &Value) -> bool {
+    if row.managed || row.provider != provider || row.method != method {
+        return false;
+    }
+    let Some(saved) = &row.credential else {
+        return false;
+    };
+    match value.get("type").and_then(Value::as_str) {
+        Some("oauth") => {
+            saved.get("type").and_then(Value::as_str) == Some("oauth")
+                && saved.get("accountId") == value.get("accountId")
+        }
+        Some("claude_cli") => {
+            saved.get("type").and_then(Value::as_str) == Some("claude_cli")
+                && saved.get("accountId") == value.get("accountId")
+                && saved.get("configDir") == value.get("configDir")
+        }
+        Some("endpoint") => {
+            saved.get("type").and_then(Value::as_str) == Some("endpoint")
+                && saved.get("url") == value.get("url")
+        }
+        _ => saved == value,
+    }
+}
+
+const KEY_FORMATS: &[(&str, &[&str], Option<&str>)] = &[
+    ("sk-ant-", &["anthropic"], None),
+    ("sk-or-", &["openrouter"], None),
+    ("sk-proj-", &["openai"], None),
+    ("AIza", &["google", "google-vertex"], Some("Google")),
+    ("ABSK", &["amazon-bedrock"], None),
+    ("bedrock-api-key-", &["amazon-bedrock"], None),
+    ("gsk_", &["groq"], None),
+    ("hf_", &["huggingface"], None),
+    ("xai-", &["xai"], None),
+];
+
+/// Port of `modelKeyError` (shared/model-keys.ts).
+fn model_key_error(provider: &str, key: &str) -> Option<String> {
+    let value = key.trim();
+    let server = matches!(provider, "compatible" | "bifrost");
+    let length = value.chars().count();
+    if !server && !(8..=32_000).contains(&length) {
+        return Some("Paste the complete API key from your provider.".to_string());
+    }
+    if value
+        .chars()
+        .any(|c| c.is_whitespace() || (c as u32) < 0x20 || (c as u32) == 0x7f)
+    {
+        return Some(
+            "API keys cannot contain spaces or control characters. Paste the key again."
+                .to_string(),
+        );
+    }
+    if server {
+        return None;
+    }
+    let (prefix, providers, name) = KEY_FORMATS.iter().find(|(p, _, _)| value.starts_with(p))?;
+    if length < prefix.chars().count() + 8 {
+        return Some("Paste the complete API key from your provider.".to_string());
+    }
+    if !providers.contains(&provider) {
+        let expected = name.unwrap_or_else(|| provider_name(providers[0]));
+        return Some(format!(
+            "This looks like a key for {expected}. Choose {expected} or enter a key for {}.",
+            provider_name(provider)
+        ));
+    }
+    None
+}
+
+fn bedrock_region_ok(region: &str) -> bool {
+    // ^[a-z]{2}(?:-[a-z]+)+-\d{1,2}$
+    let parts: Vec<&str> = region.split('-').collect();
+    parts.len() >= 3
+        && parts[0].len() == 2
+        && parts[0].bytes().all(|b| b.is_ascii_lowercase())
+        && parts[1..parts.len() - 1]
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase()))
+        && parts[parts.len() - 1].len() <= 2
+        && !parts[parts.len() - 1].is_empty()
+        && parts[parts.len() - 1].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn cloudflare_account_ok(account: &str) -> bool {
+    account.len() == 32 && account.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn cloudflare_gateway_ok(gateway: &str) -> bool {
+    !gateway.is_empty()
+        && gateway.len() <= 64
+        && gateway
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && gateway.as_bytes()[0].is_ascii_lowercase()
+        || gateway.as_bytes()[0].is_ascii_digit()
+}
+
+/// Port of `azureDeploymentPattern`: ^[\w.-]{1,64}$
+fn azure_deployment_ok(deployment: &str) -> bool {
+    !deployment.is_empty()
+        && deployment.len() <= 64
+        && deployment
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// Port of `modelKeyCredential`.
+fn model_key_credential(provider: &str, key: &str, settings: &Value) -> ServiceResult<Value> {
+    let text = |field: &str| {
+        settings
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    match provider {
+        "openai" => {
+            let region = text("region").unwrap_or("global");
+            if !OPENAI_REGIONS.iter().any(|(id, _)| *id == region) {
+                return Err(ServiceError::bad_request("Choose an OpenAI API region."));
+            }
+            let mut credential = json!({ "type": "api_key", "key": key });
+            if region != "global" {
+                credential["region"] = json!(region);
+            }
+            Ok(credential)
+        }
+        "anthropic" => {
+            let workspace = text("workspaceId");
+            if let Some(workspace) = workspace
+                && (workspace.chars().count() > 100
+                    || !workspace.bytes().all(|b| (0x21..=0x7e).contains(&b)))
+            {
+                return Err(ServiceError::bad_request(
+                    "Enter a Workspace ID from the Claude Console.",
+                ));
+            }
+            let mut credential = json!({ "type": "api_key", "key": key });
+            if let Some(workspace) = workspace {
+                credential["workspaceId"] = json!(workspace);
+            }
+            Ok(credential)
+        }
+        "amazon-bedrock" => {
+            let Some(region) = text("region").filter(|region| bedrock_region_ok(region)) else {
+                return Err(ServiceError::bad_request(
+                    "Enter an AWS Region, such as us-east-1.",
+                ));
+            };
+            Ok(json!({ "type": "bedrock", "key": key, "region": region }))
+        }
+        "cloudflare-workers-ai" | "cloudflare-ai-gateway" => {
+            let Some(account) = text("accountId").filter(|a| cloudflare_account_ok(a)) else {
+                return Err(ServiceError::bad_request(
+                    "Enter your 32-character Cloudflare account ID.",
+                ));
+            };
+            let mut credential = json!({
+                "type": "cloudflare",
+                "key": key,
+                "accountId": account.to_lowercase(),
+            });
+            if provider == "cloudflare-ai-gateway" {
+                let Some(gateway) = text("gatewayId").filter(|g| cloudflare_gateway_ok(g)) else {
+                    return Err(ServiceError::bad_request(
+                        "Enter your Cloudflare AI Gateway ID.",
+                    ));
+                };
+                credential["gatewayId"] = json!(gateway);
+            }
+            Ok(credential)
+        }
+        "azure" => {
+            let Some(url) = text("url").and_then(azure_address) else {
+                return Err(ServiceError::bad_request(
+                    "Enter your Azure OpenAI endpoint, such as https://your-resource.openai.azure.com.",
+                ));
+            };
+            let deployment = text("deployment").or_else(|| text("model"));
+            if text("model").is_none() || deployment.is_none_or(|value| !azure_deployment_ok(value))
+            {
+                return Err(ServiceError::bad_request(
+                    "Choose the model and enter its deployment name.",
+                ));
+            }
+            Ok(json!({
+                "type": "azure",
+                "url": url,
+                "key": key,
+                "model": text("model").expect("model checked"),
+                "deployment": deployment.expect("deployment checked"),
+            }))
+        }
+        _ => Ok(json!({ "type": "api_key", "key": key })),
+    }
+}
+
+fn scheme_colon(value: &str) -> Option<usize> {
+    let mut chars = value.char_indices();
+    match chars.next() {
+        Some((_, first)) if first.is_ascii_alphabetic() => {}
+        _ => return None,
+    }
+    for (index, c) in chars {
+        if c == ':' {
+            return Some(index);
+        }
+        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            return None;
+        }
+    }
+    None
+}
+
+/// `^[^/:]+:\d+(/|$)` — a bare host:port prefix (no scheme).
+fn bare_host_port(value: &str) -> bool {
+    let Some(colon) = value.find(':') else {
+        return false;
+    };
+    let host = &value[..colon];
+    if host.is_empty() || host.contains('/') {
+        return false;
+    }
+    let rest = &value[colon + 1..];
+    let digits: usize = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && (digits == rest.len() || rest.as_bytes()[digits] == b'/')
+}
+
+/// Port of `endpointAddress`.
+fn endpoint_address(address: &str) -> Option<String> {
+    let candidate = if scheme_colon(address).is_some() && !bare_host_port(address) {
+        address.to_string()
+    } else {
+        format!("http://{address}")
+    };
+    let url = url::Url::parse(&candidate).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Port of `azureAddress`.
+fn azure_address(address: &str) -> Option<String> {
+    let value = address.trim();
+    let with_scheme = if scheme_colon(value).is_some_and(|colon| value[colon..].starts_with("://"))
+    {
+        value.to_string()
+    } else {
+        format!("https://{value}")
+    };
+    let url_text = endpoint_address(&with_scheme)?;
+    let url = url::Url::parse(&url_text).ok()?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+    if url.scheme() != "https" && !local {
+        return None;
+    }
+    if url.path() == "/" || url.path() == "/openai" {
+        Some(format!("{}/openai/v1", url.origin().ascii_serialization()))
+    } else {
+        Some(url_text)
+    }
+}
+
+/// (wire api, base URL, models.dev provider id) per provider.
+fn provider_wire(provider: &str) -> (&'static str, String, &'static str) {
+    match provider {
+        "anthropic" => (
+            "anthropic-messages",
+            "https://api.anthropic.com".into(),
+            "anthropic",
+        ),
+        "google" => (
+            "google-generative-ai",
+            "https://generativelanguage.googleapis.com".into(),
+            "google",
+        ),
+        "openrouter" => (
+            "openai-completions",
+            "https://openrouter.ai/api/v1".into(),
+            "openrouter",
+        ),
+        "hostinger" => (
+            "openai-completions",
+            "https://router.hostinger.com/v1".into(),
+            "hostinger",
+        ),
+        "minimax" => (
+            "anthropic-messages",
+            "https://api.minimax.io/anthropic".into(),
+            "minimax",
+        ),
+        "minimax-cn" => (
+            "anthropic-messages",
+            "https://api.minimax.chat/anthropic".into(),
+            "minimax-cn",
+        ),
+        _ => match generic_base(provider) {
+            Some((base, dev, api)) => (api, base.to_string(), dev),
+            None => (
+                "openai-completions",
+                String::new(),
+                provider_static(provider),
+            ),
+        },
+    }
+}
+
+fn provider_static(provider: &str) -> &'static str {
+    // Leak-free lookup: return the provider id from the static
+    // provider-name table when present, else a sentinel that never
+    // matches a models.dev entry.
+    PROVIDER_NAMES
+        .iter()
+        .find(|(id, _)| *id == provider)
+        .map(|(id, _)| *id)
+        .unwrap_or("")
+}
+
+/// OpenAI-compatible discovery endpoints for the generic account
+/// providers: (base URL, models.dev id, wire api).
+fn generic_base(provider: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    Some(match provider {
+        "groq" => (
+            "https://api.groq.com/openai/v1",
+            "groq",
+            "openai-completions",
+        ),
+        "deepseek" => (
+            "https://api.deepseek.com/v1",
+            "deepseek",
+            "openai-completions",
+        ),
+        "mistral" => ("https://api.mistral.ai/v1", "mistral", "openai-completions"),
+        "xai" => ("https://api.x.ai/v1", "xai", "openai-completions"),
+        "cerebras" => (
+            "https://api.cerebras.ai/v1",
+            "cerebras",
+            "openai-completions",
+        ),
+        "together" => (
+            "https://api.together.xyz/v1",
+            "together",
+            "openai-completions",
+        ),
+        "fireworks" => (
+            "https://api.fireworks.ai/inference/v1",
+            "fireworks-ai",
+            "openai-completions",
+        ),
+        "nvidia" => (
+            "https://integrate.api.nvidia.com/v1",
+            "nvidia",
+            "openai-completions",
+        ),
+        "moonshotai" => (
+            "https://api.moonshot.ai/v1",
+            "moonshotai",
+            "openai-completions",
+        ),
+        "moonshotai-cn" => (
+            "https://api.moonshot.cn/v1",
+            "moonshotai-cn",
+            "openai-completions",
+        ),
+        "huggingface" => (
+            "https://router.huggingface.co/v1",
+            "huggingface",
+            "openai-completions",
+        ),
+        "baseten" => (
+            "https://model-api.baseten.co/v1",
+            "baseten",
+            "openai-completions",
+        ),
+        "vercel-ai-gateway" => (
+            "https://ai-gateway.vercel.sh/v1",
+            "vercel",
+            "openai-completions",
+        ),
+        "zai" => ("https://api.z.ai/api/paas/v4", "zai", "openai-completions"),
+        _ => return None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_definitions(
+    provider: &str,
+    api: &str,
+    base_url: &str,
+    discovered: Vec<DiscoveredModel>,
+    snapshot: Option<&Value>,
+    dev_provider: &str,
+    compat: Option<Value>,
+    default_context: Option<u64>,
+) -> Vec<ModelDefinition> {
+    let mut definitions = Vec::new();
+    for model in discovered {
+        let entry = snapshot.and_then(|snap| models_dev_entry(snap, dev_provider, &model.id));
+        let reasoning = entry.is_some_and(models_dev_reasoning) || model.reasoning;
+        let mut modalities: Vec<String> = entry
+            .map(models_dev_input_modalities)
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(|| model.input_modalities.clone());
+        if modalities.is_empty() {
+            modalities.push("text".to_string());
+        }
+        let name = entry
+            .and_then(models_dev_name)
+            .or_else(|| model.name.clone())
+            .unwrap_or_else(|| model.id.clone());
+        let context_window = entry
+            .and_then(models_dev_context_window)
+            .or(model.context_window)
+            .or(default_context);
+        let max_tokens = entry.and_then(models_dev_max_tokens).or(model.max_tokens);
+        let cost = model
+            .cost
+            .clone()
+            .or_else(|| entry.and_then(models_dev_cost));
+        let mut choice = json!({
+            "id": model.id,
+            "name": name,
+            "efforts": if reasoning {
+                json!(["none", "low", "medium", "high"])
+            } else {
+                json!(["none"])
+            },
+        });
+        if modalities.iter().any(|m| m == "image") {
+            choice["images"] = json!(true);
+        }
+        if modalities.iter().any(|m| m == "audio") {
+            choice["audio"] = json!(true);
+        }
+        if let Some(context) = context_window {
+            choice["contextWindow"] = js_num(context as f64);
+        }
+        let mut spec = json!({
+            "id": model.id,
+            "name": name,
+            "api": api,
+            "provider": provider,
+            "baseUrl": base_url,
+            "reasoning": reasoning,
+            "input": modalities,
+        });
+        if let Some(cost) = &cost {
+            spec["cost"] = json!({
+                "input": js_num(cost.input),
+                "output": js_num(cost.output),
+                "cacheRead": js_num(cost.cache_read),
+                "cacheWrite": js_num(cost.cache_write),
+            });
+        }
+        if let Some(context) = context_window {
+            spec["contextWindow"] = js_num(context as f64);
+        }
+        if let Some(max_tokens) = max_tokens {
+            spec["maxTokens"] = js_num(max_tokens as f64);
+        }
+        if let Some(compat) = &compat {
+            spec["compat"] = compat.clone();
+        }
+        definitions.push(ModelDefinition { choice, spec });
+    }
+    definitions
+}
+
+fn snapshot_only_models(snapshot: &Value, dev_provider: &str) -> Vec<DiscoveredModel> {
+    let Some(models) = snapshot
+        .get(dev_provider)
+        .and_then(|entry| entry.get("models"))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    models
+        .iter()
+        .map(|(id, entry)| DiscoveredModel {
+            id: id.clone(),
+            name: models_dev_name(entry),
+            context_window: None,
+            max_tokens: None,
+            cost: None,
+            input_modalities: Vec::new(),
+            reasoning: false,
+        })
+        .collect()
+}
+
+fn provider_error_detail(error: &ProviderError) -> String {
+    match error {
+        ProviderError::Http { detail, .. } => detail.clone(),
+        ProviderError::Network { message } => message.clone(),
+        ProviderError::Decode { message } => message.clone(),
+    }
+}
+
+fn catalog_error(error: ProviderError) -> ServiceError {
+    ServiceError::bad_request(&provider_error_detail(&error))
+}
+
+/// Scrubs connection secrets from an outbound catalog error and
+/// caps it like upstream's connect path.
+fn redact_catalog_error(error: ServiceError, secrets: &[String]) -> ServiceError {
+    if error.code.as_deref() == Some("model_backend_unavailable") || error.extra.is_some() {
+        return error;
+    }
+    let redactor = crate::redaction::TextRedactor::new(secrets);
+    let message: String = redactor.redact(&error.message).chars().take(2000).collect();
+    ServiceError::bad_request(&message)
+}
+
+fn credential_key(credential: &Value) -> &str {
+    credential
+        .get("key")
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty())
+        .or_else(|| credential.get("access").and_then(Value::as_str))
+        .unwrap_or("")
+}
+
+impl Models {
+    /// Current cached state (rows carry plaintext credentials for
+    /// in-process use; the vault seal is only the at-rest form).
+    pub fn snapshot(&self) -> Cached {
+        self.cache.read().unwrap().clone()
+    }
+
+    pub fn light_selection_now(&self) -> Option<Selection> {
+        let cache = self.snapshot();
+        self.light_model(&cache)
+    }
+
+    async fn models_dev_snapshot(&self) -> Option<Value> {
+        fetch_models_dev().await.ok()
+    }
+
+    fn models_dev_only(&self, provider: &str, snapshot: Option<&Value>) -> Vec<ModelDefinition> {
+        let (api, base, dev) = provider_wire(provider);
+        let Some(snapshot) = snapshot else {
+            return Vec::new();
+        };
+        let discovered = snapshot_only_models(snapshot, dev);
+        if discovered.is_empty() && dev.is_empty() {
+            return Vec::new();
+        }
+        build_definitions(
+            provider,
+            api,
+            &base,
+            discovered,
+            Some(snapshot),
+            dev,
+            None,
+            None,
+        )
+    }
+
+    /// Acquires the model catalog for a credential, returning the
+    /// (possibly resolved) credential plus definitions.
+    async fn acquire_catalog(
+        &self,
+        provider: &str,
+        credential: Option<&Value>,
+    ) -> ServiceResult<(Value, Vec<ModelDefinition>)> {
+        let snapshot = self.models_dev_snapshot().await;
+        let Some(credential) = credential else {
+            // Managed refresh without a bootstrap credential:
+            // models.dev data only, as upstream's local catalog.
+            return Ok((
+                Value::Null,
+                self.models_dev_only(provider, snapshot.as_ref()),
+            ));
+        };
+        let credential = credential.clone();
+        let key = credential_key(&credential).to_string();
+        match provider {
+            "elevenlabs" => {
+                let headers = [("xi-api-key", key.clone())];
+                match get_json("https://api.elevenlabs.io/v2/voices", &headers, &[key]).await {
+                    Ok(_) => Ok((credential, Vec::new())),
+                    Err(ProviderError::Network { .. }) => Err(ServiceError::bad_request(
+                        "ElevenLabs voices could not be loaded. Try again.",
+                    )),
+                    Err(error) => Err(catalog_error(error)),
+                }
+            }
+            "compatible" | "bifrost" => {
+                let definitions = self.endpoint_catalog(provider, &credential).await?;
+                Ok((credential, definitions))
+            }
+            "anthropic" => self.acquire_anthropic(&credential, snapshot.as_ref()).await,
+            "amazon-bedrock" | "google-vertex" => Err(backend_unavailable()),
+            "openai" => {
+                let region = credential
+                    .get("region")
+                    .and_then(Value::as_str)
+                    .unwrap_or("global");
+                let base = openai_base_url(region);
+                let client = ChatClient::new("openai-completions", &base, &key, None);
+                let discovered = client
+                    .list_models(1_000_000.0)
+                    .await
+                    .map_err(catalog_error)?;
+                Ok((
+                    credential,
+                    build_definitions(
+                        provider,
+                        "openai-responses",
+                        &base,
+                        discovered,
+                        snapshot.as_ref(),
+                        "openai",
+                        None,
+                        None,
+                    ),
+                ))
+            }
+            "openrouter" | "hostinger" => {
+                let (api, base, dev) = provider_wire(provider);
+                let per_million = if provider == "openrouter" {
+                    1_000_000.0
+                } else {
+                    10_000.0
+                };
+                let client = ChatClient::new(api, &base, &key, None);
+                let discovered = client
+                    .list_models(per_million)
+                    .await
+                    .map_err(catalog_error)?;
+                let compat = if provider == "openrouter" {
+                    Some(json!({ "thinkingFormat": "openrouter" }))
+                } else {
+                    None
+                };
+                Ok((
+                    credential,
+                    build_definitions(
+                        provider,
+                        api,
+                        &base,
+                        discovered,
+                        snapshot.as_ref(),
+                        dev,
+                        compat,
+                        None,
+                    ),
+                ))
+            }
+            "google" => {
+                let (api, base, dev) = provider_wire(provider);
+                let client = ChatClient::new(api, &base, &key, None);
+                let discovered = client.list_models(1.0).await.map_err(catalog_error)?;
+                Ok((
+                    credential,
+                    build_definitions(
+                        provider,
+                        api,
+                        &base,
+                        discovered,
+                        snapshot.as_ref(),
+                        dev,
+                        None,
+                        None,
+                    ),
+                ))
+            }
+            "azure" => {
+                let url = credential
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let model_id = credential
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let client = ChatClient::new("openai-completions", &url, &key, None);
+                let discovered: Vec<DiscoveredModel> = client
+                    .list_models(1.0)
+                    .await
+                    .map_err(catalog_error)?
+                    .into_iter()
+                    .filter(|model| model.id == model_id)
+                    .collect();
+                Ok((
+                    credential,
+                    build_definitions(
+                        provider,
+                        "openai-completions",
+                        &url,
+                        discovered,
+                        snapshot.as_ref(),
+                        "azure",
+                        None,
+                        None,
+                    ),
+                ))
+            }
+            "cloudflare-workers-ai" => {
+                self.acquire_cloudflare_workers(&credential, snapshot.as_ref())
+                    .await
+            }
+            "cloudflare-ai-gateway" => {
+                self.acquire_cloudflare_gateway(&credential, snapshot.as_ref())
+                    .await
+            }
+            _ => match generic_base(provider) {
+                Some((base, dev, api)) => {
+                    let client = ChatClient::new(api, base, &key, None);
+                    let discovered = client
+                        .list_models(1_000_000.0)
+                        .await
+                        .map_err(catalog_error)?;
+                    Ok((
+                        credential,
+                        build_definitions(
+                            provider,
+                            api,
+                            base,
+                            discovered,
+                            snapshot.as_ref(),
+                            dev,
+                            None,
+                            None,
+                        ),
+                    ))
+                }
+                None => Ok((
+                    credential,
+                    self.models_dev_only(provider, snapshot.as_ref()),
+                )),
+            },
+        }
+    }
+
+    async fn acquire_anthropic(
+        &self,
+        credential: &Value,
+        snapshot: Option<&Value>,
+    ) -> ServiceResult<(Value, Vec<ModelDefinition>)> {
+        let key = credential_key(credential).to_string();
+        let workspace = credential
+            .get("workspaceId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let list = |workspace: Option<String>| {
+            let key = key.clone();
+            async move {
+                let client = ChatClient::new(
+                    "anthropic-messages",
+                    "https://api.anthropic.com",
+                    &key,
+                    workspace,
+                );
+                client.list_models(1.0).await
+            }
+        };
+        let discovered = match list(workspace.clone()).await {
+            Ok(models) => models,
+            Err(ProviderError::Http { status: 400, .. }) if workspace.is_none() => {
+                // Keys not scoped to one workspace need discovery.
+                let refs: Vec<(&str, String)> = vec![
+                    ("x-api-key", key.clone()),
+                    ("anthropic-version", "2023-06-01".to_string()),
+                ];
+                let parsed = get_json(
+                    "https://api.anthropic.com/v1/organizations/workspaces?include_default=true&limit=1000",
+                    &refs,
+                    std::slice::from_ref(&key),
+                )
+                .await;
+                let parsed = match parsed {
+                    Ok(parsed) => parsed,
+                    Err(ProviderError::Http {
+                        status: 400 | 401 | 403 | 404,
+                        detail,
+                    }) => {
+                        return Err(ServiceError::bad_request(&format!(
+                            "{detail} Enter its Workspace ID from the Claude Console."
+                        )));
+                    }
+                    Err(error) => return Err(catalog_error(error)),
+                };
+                let data: Vec<Value> = parsed
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let has_more = parsed
+                    .get("has_more")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if data.is_empty() {
+                    return Err(ServiceError::bad_request(
+                        "Nod couldn’t discover a workspace for this key. Enter its Workspace ID from the Claude Console.",
+                    ));
+                }
+                if has_more || data.len() != 1 {
+                    let workspaces: Vec<Value> = data
+                        .iter()
+                        .filter(|item| item.get("archived_at").is_none_or(Value::is_null))
+                        .map(|item| {
+                            json!({
+                                "id": item.get("id").cloned().unwrap_or(Value::Null),
+                                "name": item.get("name").cloned().unwrap_or(Value::Null),
+                            })
+                        })
+                        .collect();
+                    return Err(ServiceError::with_workspaces(
+                        "Choose an Anthropic workspace to connect.",
+                        Value::Array(workspaces),
+                    ));
+                }
+                let workspace_id = data[0]
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .expect("workspace id validated by upstream schema")
+                    .to_string();
+                let mut resolved = credential.clone();
+                resolved["workspaceId"] = json!(workspace_id);
+                let discovered = list(Some(workspace_id)).await.map_err(catalog_error)?;
+                return Ok((
+                    resolved,
+                    build_definitions(
+                        "anthropic",
+                        "anthropic-messages",
+                        "https://api.anthropic.com",
+                        discovered,
+                        snapshot,
+                        "anthropic",
+                        None,
+                        None,
+                    ),
+                ));
+            }
+            Err(error) => return Err(catalog_error(error)),
+        };
+        Ok((
+            credential.clone(),
+            build_definitions(
+                "anthropic",
+                "anthropic-messages",
+                "https://api.anthropic.com",
+                discovered,
+                snapshot,
+                "anthropic",
+                None,
+                None,
+            ),
+        ))
+    }
+
+    async fn acquire_cloudflare_workers(
+        &self,
+        credential: &Value,
+        snapshot: Option<&Value>,
+    ) -> ServiceResult<(Value, Vec<ModelDefinition>)> {
+        let key = credential_key(credential).to_string();
+        let account = credential
+            .get("accountId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut discovered: Vec<DiscoveredModel> = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let url = format!(
+                "https://api.cloudflare.com/client/v4/accounts/{account}/ai/models/search?per_page=1000&page={page}"
+            );
+            let headers = [("Authorization", format!("Bearer {key}"))];
+            let parsed = get_json(&url, &headers, std::slice::from_ref(&key))
+                .await
+                .map_err(catalog_error)?;
+            if parsed.get("success").and_then(Value::as_bool) != Some(true) {
+                return Err(ServiceError::bad_request(
+                    "Cloudflare rejected this connection. Check the account ID and API key.",
+                ));
+            }
+            if let Some(items) = parsed.get("result").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        discovered.push(DiscoveredModel {
+                            id: name.to_string(),
+                            name: Some(name.to_string()),
+                            context_window: None,
+                            max_tokens: None,
+                            cost: None,
+                            input_modalities: Vec::new(),
+                            reasoning: false,
+                        });
+                    }
+                }
+            }
+            let total = parsed
+                .pointer("/result_info/total_pages")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            if page as u64 >= total || page >= 100 {
+                break;
+            }
+            page += 1;
+        }
+        let base = format!("https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1");
+        Ok((
+            credential.clone(),
+            build_definitions(
+                "cloudflare-workers-ai",
+                "openai-completions",
+                &base,
+                discovered,
+                snapshot,
+                "cloudflare-workers-ai",
+                None,
+                None,
+            ),
+        ))
+    }
+
+    async fn acquire_cloudflare_gateway(
+        &self,
+        credential: &Value,
+        snapshot: Option<&Value>,
+    ) -> ServiceResult<(Value, Vec<ModelDefinition>)> {
+        let key = credential_key(credential).to_string();
+        let account = credential
+            .get("accountId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let gateway = credential
+            .get("gatewayId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let url = format!(
+            "https://api.cloudflare.com/client/v4/accounts/{account}/ai-gateway/gateways/{gateway}"
+        );
+        let headers = [("Authorization", format!("Bearer {key}"))];
+        let parsed = get_json(&url, &headers, &[key])
+            .await
+            .map_err(catalog_error)?;
+        let matches_gateway = parsed.get("success").and_then(Value::as_bool) == Some(true)
+            && parsed.pointer("/result/id").and_then(Value::as_str) == Some(gateway.as_str());
+        if !matches_gateway {
+            return Err(ServiceError::bad_request(
+                "Enter your Cloudflare AI Gateway ID.",
+            ));
+        }
+        let base = format!("https://gateway.ai.cloudflare.com/v1/{account}/{gateway}/compat");
+        let Some(snapshot) = snapshot else {
+            return Ok((credential.clone(), Vec::new()));
+        };
+        let discovered = snapshot_only_models(snapshot, "cloudflare-workers-ai");
+        Ok((
+            credential.clone(),
+            build_definitions(
+                "cloudflare-ai-gateway",
+                "openai-completions",
+                &base,
+                discovered,
+                Some(snapshot),
+                "cloudflare-workers-ai",
+                None,
+                None,
+            ),
+        ))
+    }
+
+    async fn endpoint_catalog(
+        &self,
+        provider: &str,
+        credential: &Value,
+    ) -> ServiceResult<Vec<ModelDefinition>> {
+        let url = credential
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if credential.get("type").and_then(Value::as_str) != Some("endpoint") {
+            return Err(ServiceError::bad_request(
+                "Add the server address in Models.",
+            ));
+        }
+        let key = credential_key(credential).to_string();
+        let candidates: Vec<String> = if url.ends_with("/v1") {
+            vec![url.clone()]
+        } else {
+            vec![url.clone(), format!("{url}/v1")]
+        };
+        let mut failure = "The server returned an invalid model list.".to_string();
+        for candidate in &candidates {
+            let client = ChatClient::new("openai-completions", candidate, &key, None);
+            match client.list_models(1.0).await {
+                Ok(models) if !models.is_empty() => {
+                    let compat = json!({
+                        "supportsStore": false,
+                        "supportsDeveloperRole": false,
+                        "maxTokensField": "max_tokens",
+                    });
+                    let mut definitions = build_definitions(
+                        provider,
+                        "openai-completions",
+                        candidate,
+                        models,
+                        None,
+                        "",
+                        Some(compat),
+                        Some(128_000),
+                    );
+                    // Endpoint servers carry no trustworthy pricing
+                    // here (Bifrost price feeds are a later slice).
+                    for definition in &mut definitions {
+                        if let Some(spec) = definition.spec.as_object_mut() {
+                            spec.remove("cost");
+                        }
+                    }
+                    return Ok(definitions);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    failure = provider_error_detail(&error);
+                }
+            }
+        }
+        let mut message = format!("Model discovery failed: {failure}");
+        for secret in [&url, &key] {
+            if !secret.is_empty() && secret.len() >= 4 {
+                message = message.replace(secret.as_str(), "[redacted]");
+            }
+        }
+        Err(ServiceError::bad_request(&message))
+    }
+
+    pub async fn save_connection(
+        &self,
+        provider: &str,
+        method: &str,
+        credential: Value,
+        definitions: Vec<ModelDefinition>,
+    ) -> ServiceResult<Uuid> {
+        let label = connection_label(provider, method, &credential);
+        let provider = provider.to_string();
+        let method = method.to_string();
+        self.change(async move |state| {
+            if let Some(row) = state
+                .connections
+                .iter_mut()
+                .find(|row| same_account(row, &provider, &method, &credential))
+            {
+                row.models = definitions;
+                row.status = "connected".to_string();
+                row.request_failures = json!({});
+                row.label = label;
+                return Ok(row.id);
+            }
+            let id = Uuid::new_v4();
+            state.connections.push(ModelRecord {
+                id,
+                provider,
+                method,
+                label,
+                status: "connected".to_string(),
+                models: definitions,
+                managed: false,
+                credential: Some(credential),
+                request_failures: json!({}),
+            });
+            Ok(id)
+        })
+        .await
+    }
+
+    pub async fn add_key(&self, body: &Value) -> ServiceResult<Uuid> {
+        let supplied = || ServiceError::bad_request("Check the supplied values.");
+        let map = body.as_object().ok_or_else(supplied)?;
+        const FIELDS: &[&str] = &[
+            "provider",
+            "key",
+            "region",
+            "url",
+            "model",
+            "deployment",
+            "accountId",
+            "gatewayId",
+            "workspaceId",
+        ];
+        if map.keys().any(|key| !FIELDS.contains(&key.as_str())) {
+            return Err(supplied());
+        }
+        let provider = map
+            .get("provider")
+            .and_then(Value::as_str)
+            .filter(|provider| API_KEY_CONNECTION_PROVIDERS.contains(provider))
+            .ok_or_else(supplied)?;
+        let key = map
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|key| (8..=32_000).contains(&key.chars().count()))
+            .ok_or_else(supplied)?;
+        if let Some(message) = model_key_error(provider, key) {
+            return Err(ServiceError::bad_request(&message));
+        }
+        let credential = model_key_credential(provider, key, body)?;
+        if provider == "anthropic" && key.starts_with("sk-ant-oat") {
+            return Err(ServiceError::bad_request(
+                "Nod does not use Claude setup tokens. Connect your Claude plan through Claude Code, or paste an Anthropic API key.",
+            ));
+        }
+        let (resolved, definitions) = self
+            .acquire_catalog(provider, Some(&credential))
+            .await
+            .map_err(|error| redact_catalog_error(error, &[key.to_string()]))?;
+        self.save_connection(provider, "api_key", resolved, definitions)
+            .await
+    }
+
+    pub async fn add_endpoint(&self, body: &Value) -> ServiceResult<Uuid> {
+        let supplied = || ServiceError::bad_request("Check the supplied values.");
+        let map = body.as_object().ok_or_else(supplied)?;
+        if map
+            .keys()
+            .any(|key| !matches!(key.as_str(), "url" | "key" | "provider"))
+        {
+            return Err(supplied());
+        }
+        let provider = map
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("compatible");
+        if !matches!(provider, "compatible" | "bifrost") {
+            return Err(supplied());
+        }
+        let address = map
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty() && url.chars().count() <= 2000)
+            .ok_or_else(supplied)?;
+        let Some(url) = endpoint_address(address) else {
+            return Err(ServiceError::bad_request(
+                "Enter a server address such as http://localhost:11434/v1.",
+            ));
+        };
+        let mut credential = json!({ "type": "endpoint", "url": url });
+        let mut secrets = vec![url.clone()];
+        if let Some(key) = map
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            credential["key"] = json!(key);
+            secrets.push(key.to_string());
+        }
+        let (_, definitions) = self
+            .acquire_catalog(provider, Some(&credential))
+            .await
+            .map_err(|error| redact_catalog_error(error, &secrets))?;
+        if definitions.is_empty() {
+            return Err(ServiceError::bad_request(
+                "This server has no models Nod can use. Nod needs models with tool support.",
+            ));
+        }
+        self.save_connection(provider, "api_key", credential, definitions)
+            .await
+    }
+
+    pub async fn refresh_catalog(&self, id: Uuid) -> ServiceResult<()> {
+        let (provider, credential) = {
+            let cache = self.snapshot();
+            let row = cache
+                .rows
+                .iter()
+                .find(|row| row.record.id == id)
+                .ok_or_else(|| {
+                    ServiceError::bad_request("This model connection is unavailable.")
+                })?;
+            (row.record.provider.clone(), row.record.credential.clone())
+        };
+        let (resolved, definitions) = self.acquire_catalog(&provider, credential.as_ref()).await?;
+        self.change(async move |state| {
+            let Some(row) = state.connections.iter_mut().find(|row| row.id == id) else {
+                return Err(ServiceError::bad_request(
+                    "This model connection is unavailable.",
+                ));
+            };
+            row.models = definitions;
+            row.status = "connected".to_string();
+            row.request_failures = json!({});
+            if !resolved.is_null() {
+                row.credential = Some(resolved);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Azure deployment picker list (upstream GET /api/models/azure).
+    pub async fn azure_models(&self) -> ServiceResult<Value> {
+        let snapshot = self
+            .models_dev_snapshot()
+            .await
+            .ok_or_else(|| ServiceError::internal("model catalog snapshot unavailable"))?;
+        let models: Vec<Value> = snapshot_only_models(&snapshot, "azure")
+            .into_iter()
+            .map(|model| {
+                json!({
+                    "id": model.id,
+                    "name": model.name.unwrap_or_else(|| model.id.clone()),
+                })
+            })
+            .collect();
+        Ok(json!({ "models": models }))
+    }
+}
+
 fn backend_unavailable() -> ServiceError {
     ServiceError {
         status: 503,
@@ -1396,6 +2845,7 @@ fn backend_unavailable() -> ServiceError {
             .to_string(),
         code: Some("model_backend_unavailable".to_string()),
         not_run: false,
+        extra: None,
     }
 }
 
@@ -1479,6 +2929,42 @@ async fn unavailable_handler() -> Result<Json<Value>, crate::ApiError> {
     Err(backend_unavailable().into())
 }
 
+async fn keys_handler(
+    State(state): State<crate::AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, crate::ApiError> {
+    let service = svc(&state)?;
+    service.add_key(&body).await?;
+    Ok(Json(service.view().await?))
+}
+
+async fn endpoints_handler(
+    State(state): State<crate::AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, crate::ApiError> {
+    let service = svc(&state)?;
+    service.add_endpoint(&body).await?;
+    Ok(Json(service.view().await?))
+}
+
+async fn azure_handler(
+    State(state): State<crate::AppState>,
+) -> Result<Json<Value>, crate::ApiError> {
+    let service = svc(&state)?;
+    Ok(Json(service.azure_models().await?))
+}
+
+async fn refresh_handler(
+    State(state): State<crate::AppState>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<Value>, crate::ApiError> {
+    let service = svc(&state)?;
+    let id = Uuid::parse_str(&raw_id)
+        .map_err(|_| ServiceError::bad_request("Check the supplied values."))?;
+    service.refresh_catalog(id).await?;
+    Ok(Json(service.view().await?))
+}
+
 pub fn routes() -> Router<crate::AppState> {
     Router::new()
         .route("/api/models", get(view_handler))
@@ -1486,9 +2972,9 @@ pub fn routes() -> Router<crate::AppState> {
         .route("/api/models/backups", put(backups_handler))
         .route("/api/models/routes", put(routes_handler))
         .route("/api/models/connections/{id}", delete(delete_handler))
-        .route("/api/models/keys", post(unavailable_handler))
-        .route("/api/models/endpoints", post(unavailable_handler))
-        .route("/api/models/azure", get(unavailable_handler))
+        .route("/api/models/keys", post(keys_handler))
+        .route("/api/models/endpoints", post(endpoints_handler))
+        .route("/api/models/azure", get(azure_handler))
         .route("/api/models/oauth", post(unavailable_handler))
         .route(
             "/api/models/oauth/status/{attempt}",
@@ -1499,6 +2985,6 @@ pub fn routes() -> Router<crate::AppState> {
         .route("/api/models/oauth/callback", get(unavailable_handler))
         .route(
             "/api/models/connections/{id}/refresh",
-            post(unavailable_handler),
+            post(refresh_handler),
         )
 }

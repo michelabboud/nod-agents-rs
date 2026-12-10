@@ -35,6 +35,9 @@ pub struct ServiceError {
     pub message: String,
     pub code: Option<String>,
     pub not_run: bool,
+    /// Extra JSON body fields merged into the error response
+    /// (upstream workspace-selection errors carry `workspaces`).
+    pub extra: Option<Value>,
 }
 
 impl ServiceError {
@@ -44,6 +47,7 @@ impl ServiceError {
             message: message.into(),
             code: None,
             not_run: false,
+            extra: None,
         }
     }
     pub fn not_found(message: &str) -> Self {
@@ -52,6 +56,7 @@ impl ServiceError {
             message: message.into(),
             code: None,
             not_run: false,
+            extra: None,
         }
     }
     pub fn conflict(message: &str) -> Self {
@@ -60,6 +65,7 @@ impl ServiceError {
             message: message.into(),
             code: None,
             not_run: false,
+            extra: None,
         }
     }
     pub fn not_run(message: &str) -> Self {
@@ -68,14 +74,26 @@ impl ServiceError {
             message: message.into(),
             code: None,
             not_run: true,
+            extra: None,
         }
     }
+    pub fn with_workspaces(message: &str, workspaces: Value) -> Self {
+        Self {
+            status: 400,
+            message: message.into(),
+            code: None,
+            not_run: false,
+            extra: Some(json!({ "workspaces": workspaces })),
+        }
+    }
+
     pub fn unavailable_runtime() -> Self {
         Self {
             status: 409,
             message: AGENT_UNAVAILABLE_TEXT.into(),
             code: Some("runtime_unavailable".into()),
             not_run: false,
+            extra: None,
         }
     }
     pub fn db(error: sqlx::Error) -> Self {
@@ -84,6 +102,7 @@ impl ServiceError {
             message: format!("database operation failed: {error}"),
             code: None,
             not_run: false,
+            extra: None,
         }
     }
     pub fn internal(message: &str) -> Self {
@@ -92,6 +111,7 @@ impl ServiceError {
             message: message.into(),
             code: None,
             not_run: false,
+            extra: None,
         }
     }
 }
@@ -124,9 +144,14 @@ impl From<ServiceError> for crate::ApiError {
         if error.status >= 500 {
             crate::ApiError::internal("schedules_tasks", &error.message)
         } else if let Some(code) = &error.code {
-            crate::ApiError::with_code(crate::status_code(error.status), &error.message, code)
+            let mut api =
+                crate::ApiError::with_code(crate::status_code(error.status), &error.message, code);
+            api.extra = error.extra.clone();
+            api
         } else {
-            crate::ApiError::new(crate::status_code(error.status), &error.message)
+            let mut api = crate::ApiError::new(crate::status_code(error.status), &error.message);
+            api.extra = error.extra.clone();
+            api
         }
     }
 }
@@ -1217,6 +1242,7 @@ pub async fn validate_owner_instructions(
             message: "The saved owner instruction contains a withdrawn or unavailable message. Supply a complete replacement instruction.".into(),
             code: Some("owner_instruction_unavailable".into()),
             not_run: true,
+            extra: None,
         });
     }
     Ok(())

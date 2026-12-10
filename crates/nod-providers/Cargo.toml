@@ -10,3 +10,8 @@ description = "Vendor SDKs and protocols behind the ports (port of src/providers
 nod-shared = { path = "../nod-shared" }
 nod-ports = { path = "../nod-ports" }
 thiserror.workspace = true
+reqwest = { version = "0.13.5", features = ["json"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

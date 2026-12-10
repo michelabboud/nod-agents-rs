@@ -3602,4 +3602,98 @@ async fn models_flow() {
         (monthly_usd - run_usd * 30.0).abs() < 1e-6,
         "daily cadence forecasts ~30 runs: monthly {monthly_usd} vs run {run_usd}"
     );
+
+    // Phase 3b catalog acquisition: endpoint connect against a
+    // local mock OpenAI-compatible server, refresh, and key-format
+    // rejections that never touch the network.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let mock_addr = listener.local_addr().expect("mock addr");
+        let models_body = json!({
+            "data": [
+                { "id": "local-model-1", "context_length": 64000 },
+                { "id": "local-model-2" },
+            ],
+        })
+        .to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buffer = vec![0u8; 8192];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let (status, body) = if request.contains("/models") {
+                    ("200 OK", models_body.clone())
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let endpoint_id = models
+            .add_endpoint(&json!({
+                "url": format!("http://{mock_addr}/v1"),
+                "key": "local-secret-key",
+            }))
+            .await
+            .expect("endpoint connect");
+        let view = models.view().await.expect("view after endpoint");
+        let endpoint_view = view["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|connection| connection["id"] == endpoint_id.to_string())
+            .expect("endpoint connection in view");
+        assert_eq!(endpoint_view["provider"], "compatible");
+        assert_eq!(endpoint_view["models"].as_array().unwrap().len(), 2);
+        assert_eq!(endpoint_view["models"][0]["id"], "local-model-1");
+        assert_eq!(endpoint_view["models"][0]["contextWindow"], 64000);
+        assert_eq!(endpoint_view["models"][1]["contextWindow"], 128000);
+        assert_eq!(endpoint_view["keyEnding"], "-key");
+        let stored: (String,) =
+            sqlx::query_as("SELECT models::text FROM model_connections WHERE id=$1")
+                .bind(endpoint_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read stored models");
+        assert!(
+            !stored.0.contains("local-secret-key"),
+            "credential must not sit in plaintext: {}",
+            stored.0
+        );
+        models
+            .refresh_catalog(endpoint_id)
+            .await
+            .expect("refresh endpoint");
+        let wrong = models
+            .add_key(&json!({ "provider": "groq", "key": "sk-proj-1234567890abcdef" }))
+            .await
+            .expect_err("wrong provider key");
+        assert!(
+            wrong.message.contains("looks like a key for OpenAI"),
+            "{}",
+            wrong.message
+        );
+        let oat = models
+            .add_key(&json!({ "provider": "anthropic", "key": "sk-ant-oat1234567890" }))
+            .await
+            .expect_err("oat rejected");
+        assert!(
+            oat.message.contains("does not use Claude setup tokens"),
+            "{}",
+            oat.message
+        );
+        models.remove(endpoint_id).await.expect("remove endpoint");
+    }
 }

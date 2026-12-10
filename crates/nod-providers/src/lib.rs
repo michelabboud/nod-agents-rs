@@ -6,5 +6,7 @@
 //! telemetry providers; see `docs/04-rust-crate-selection.md`.
 
 pub mod key_stores;
+pub mod llm;
 
 pub use key_stores::EnvironmentKeyStore;
+pub use llm::{ChatClient, ProviderError};
