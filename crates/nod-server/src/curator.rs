@@ -15,8 +15,9 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::ledger::{UsageEvent, record_usage};
-use crate::memory::{AgentImageInput, MemoryCurator};
+use crate::memory::{AgentImageInput, MemoryCurator, now_iso};
 use crate::models::Models;
+use crate::traces::{ModelTrace, ModelTraces, TraceUsage};
 
 struct ResolvedAccess {
     provider: String,
@@ -56,15 +57,70 @@ pub struct ModelCurator {
     models: Arc<Models>,
     pool: PgPool,
     owner_id: String,
+    traces: Option<Arc<ModelTraces>>,
 }
 
 impl ModelCurator {
-    pub fn new(models: Arc<Models>, pool: PgPool, owner_id: String) -> Self {
+    pub fn new(
+        models: Arc<Models>,
+        pool: PgPool,
+        owner_id: String,
+        traces: Option<Arc<ModelTraces>>,
+    ) -> Self {
         Self {
             models,
             pool,
             owner_id,
+            traces,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_trace(
+        &self,
+        access: &ResolvedAccess,
+        task: &str,
+        instructions: &str,
+        input: &Value,
+        started_at: &str,
+        output: Value,
+        usage: &CompletionUsage,
+        error: Option<String>,
+    ) {
+        let Some(traces) = &self.traces else {
+            return;
+        };
+        if !traces.active() {
+            return;
+        }
+        traces.record(ModelTrace {
+            id: Uuid::new_v4().to_string(),
+            name: format!("curator:{task}"),
+            provider: access.provider.clone(),
+            started_at: started_at.to_string(),
+            ended_at: now_iso(),
+            messages: json!([
+                { "role": "system", "content": instructions },
+                { "role": "user", "content": input.to_string() },
+            ]),
+            tools: Vec::new(),
+            output,
+            usage: TraceUsage {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                total_tokens: usage.input_tokens + usage.output_tokens,
+                cache_read_tokens: usage.cache_read_tokens,
+                cache_write_tokens: usage.cache_write_tokens,
+                cost_usd: access.cost_usd(usage),
+            },
+            error,
+            metadata: {
+                let mut map = serde_json::Map::new();
+                map.insert("task".to_string(), json!(task));
+                map.insert("model".to_string(), json!(access.model_id));
+                map
+            },
+        });
     }
 
     fn resolve(&self) -> Option<ResolvedAccess> {
@@ -183,6 +239,7 @@ impl MemoryCurator for ModelCurator {
         let Some(access) = self.resolve() else {
             return Err("The memory model is not configured.".to_string());
         };
+        let started_at = now_iso();
         let client = ChatClient::new(
             &access.api,
             &access.base_url,
@@ -213,7 +270,23 @@ impl MemoryCurator for ModelCurator {
         if matches!(&attempt, Err(error) if error.retryable()) {
             attempt = client.complete(&request).await;
         }
-        let response = attempt.map_err(|error| error.to_string())?;
+        let response = match attempt {
+            Ok(response) => response,
+            Err(error) => {
+                let message = error.to_string();
+                self.record_trace(
+                    &access,
+                    task,
+                    instructions,
+                    input,
+                    &started_at,
+                    Value::Null,
+                    &CompletionUsage::default(),
+                    Some(message.clone()),
+                );
+                return Err(message);
+            }
+        };
         let usage = &response.usage;
         let _ = record_usage(
             &self.pool,
@@ -240,8 +313,24 @@ impl MemoryCurator for ModelCurator {
             },
         )
         .await;
-        parse_json_response(&response.text)
-            .ok_or_else(|| "The memory model returned an unreadable response.".to_string())
+        let parsed = parse_json_response(&response.text);
+        self.record_trace(
+            &access,
+            task,
+            instructions,
+            input,
+            &started_at,
+            parsed
+                .clone()
+                .unwrap_or_else(|| Value::String(response.text.clone())),
+            usage,
+            if parsed.is_none() {
+                Some("The memory model returned an unreadable response.".to_string())
+            } else {
+                None
+            },
+        );
+        parsed.ok_or_else(|| "The memory model returned an unreadable response.".to_string())
     }
 }
 

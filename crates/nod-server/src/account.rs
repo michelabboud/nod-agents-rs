@@ -581,6 +581,15 @@ pub async fn patch_account(
     save_settings(&pool, &state.owner_id, &row.settings)
         .await
         .map_err(|e| ApiError::internal("patch_account_save", e))?;
+    if let Some(analytics) = &state.analytics {
+        crate::analytics::sync_from_settings(
+            analytics,
+            state.traces.as_deref(),
+            &pool,
+            &state.owner_id,
+        )
+        .await;
+    }
     session_json(&state).await
 }
 

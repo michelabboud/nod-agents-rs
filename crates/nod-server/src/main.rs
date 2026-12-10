@@ -14,6 +14,7 @@ fn build_memory_curator(
         state.models.clone().expect("models service"),
         pool,
         owner_id,
+        state.traces.clone(),
     ))
 }
 
@@ -150,6 +151,62 @@ async fn run() -> anyhow::Result<()> {
             .await
             .context("initialize models")?;
         state.models = Some(models_service);
+        // Analytics + traces (Phase 3c): the PostHog provider is
+        // only constructed when the environment enables analytics;
+        // consent/trace enablement syncs from persisted settings.
+        let env_get = |key: &str| std::env::var(key).ok();
+        let analytics_enabled = nod_server::analytics::analytics_enabled(&env_get);
+        let app_version = std::env::var("NOD_APP_VERSION").ok();
+        let installation = nod_server::analytics::installation_id(
+            &config.data_root,
+            std::env::var("NOD_ANALYTICS_ID").ok().as_deref(),
+        );
+        let analytics_service = std::sync::Arc::new(nod_server::analytics::AnalyticsService::new(
+            nod_server::analytics::default_provider(analytics_enabled),
+            nod_server::analytics::analytics_environment(&env_get, app_version.as_deref()),
+            installation,
+            app_version.clone(),
+        ));
+        state.analytics = Some(analytics_service.clone());
+        let analytics_sink: std::sync::Arc<nod_server::analytics::AnalyticsSink> =
+            std::sync::Arc::new(nod_server::analytics::AnalyticsSink {
+                analytics: analytics_service.clone(),
+                owner: config.owner_id.clone(),
+            });
+        let traces_url = std::env::var("NOD_TRACES_URL")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "https://internal.users.n8n.cloud/webhook/nod/traces".to_string());
+        let traces_token = std::env::var("NOD_TRACES_TOKEN")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let traces_deliver: Option<std::sync::Arc<dyn nod_server::traces::TraceDelivery>> =
+            match nod_providers::N8nTraces::new(Some(&traces_url), traces_token.as_deref()) {
+                Ok(Some(deliver)) => Some(std::sync::Arc::new(deliver)),
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(event = "traces_unavailable", error = %error);
+                    None
+                }
+            };
+        let traces_service = std::sync::Arc::new(nod_server::traces::ModelTraces::new(
+            traces_deliver,
+            app_version.clone(),
+        ));
+        match nod_server::traces::trace_key(&config.data_root) {
+            Ok(key) => {
+                let _ = traces_service.configure(None, None, None, None, Some(key), None);
+            }
+            Err(_) => tracing::warn!(event = "trace_key_unavailable"),
+        }
+        state.traces = Some(traces_service);
+        nod_server::analytics::sync_from_settings(
+            &analytics_service,
+            state.traces.as_deref(),
+            pool,
+            &config.owner_id,
+        )
+        .await;
         // Browser fill/present/resume ports land with the Phase 4
         // computer-use port; until then payment creation and entry
         // fail closed through the unavailable implementations.
@@ -160,7 +217,7 @@ async fn run() -> anyhow::Result<()> {
             std::sync::Arc::new(nod_server::payments::UnavailableBrowser),
             std::sync::Arc::new(nod_server::payments::UnavailablePresenter),
             std::sync::Arc::new(nod_server::payments::UnavailableResume),
-            std::sync::Arc::new(nod_server::payments::NoopAnalytics),
+            analytics_sink.clone(),
         )));
         // Shared memory curator over the configured model (Phase
         // 3b): reflection/skill preparation run against the real
@@ -171,7 +228,7 @@ async fn run() -> anyhow::Result<()> {
         let memory_service = std::sync::Arc::new(nod_server::memory::MemoryService::new(
             pool.clone(),
             config.owner_id.clone(),
-            std::sync::Arc::new(nod_server::memory::NoopMemorySink),
+            analytics_sink.clone(),
         ));
         state.memory = Some(memory_service.clone());
         let memory_curator: std::sync::Arc<dyn nod_server::memory::MemoryCurator> =
@@ -179,6 +236,7 @@ async fn run() -> anyhow::Result<()> {
                 state.models.clone().expect("models service"),
                 pool.clone(),
                 config.owner_id.clone(),
+                state.traces.clone(),
             ));
         let env_redactor: std::sync::Arc<dyn Fn(&str) -> String + Send + Sync> =
             nod_server::redaction::create_text_redactor(
@@ -254,9 +312,10 @@ async fn run() -> anyhow::Result<()> {
         ));
         state.tasks = Some(tasks_service);
         let mut schedule_ports = nod_server::schedules::SchedulePorts {
-            analytics: Some(std::sync::Arc::new(
-                nod_server::schedules::NoopScheduleAnalytics,
-            )),
+            analytics: Some(std::sync::Arc::new(nod_server::analytics::AnalyticsSink {
+                analytics: state.analytics.clone().expect("analytics service"),
+                owner: config.owner_id.clone(),
+            })),
             ..Default::default()
         };
         schedule_ports.approvals.clone_from(&state.approvals);
@@ -326,8 +385,14 @@ async fn run() -> anyhow::Result<()> {
                         pool.clone(),
                         config.owner_id.clone(),
                     )),
-                    analytics: std::sync::Arc::new(nod_server::schedules::NoopScheduleAnalytics),
-                    consent: std::sync::Arc::new(DisabledConsent),
+                    analytics: std::sync::Arc::new(nod_server::analytics::AnalyticsSink {
+                        analytics: state.analytics.clone().expect("analytics service"),
+                        owner: config.owner_id.clone(),
+                    }),
+                    consent: std::sync::Arc::new(nod_server::analytics::AnalyticsSink {
+                        analytics: state.analytics.clone().expect("analytics service"),
+                        owner: config.owner_id.clone(),
+                    }),
                     redact: build_env_redactor(),
                 },
             ),
@@ -538,21 +603,6 @@ impl nod_server::schedule_ideas::AppsPort for NoApps {
     async fn apps(&self) -> Vec<String> {
         // Connected-app slugs land with the Phase 4 connection port.
         Vec::new()
-    }
-}
-
-struct DisabledConsent;
-
-impl nod_server::task_classification::ConsentPort for DisabledConsent {
-    fn consent(&self) -> nod_server::task_classification::Consent {
-        // Analytics consent is owned by the Phase 3 account/analytics
-        // port; until then classification stays off.
-        nod_server::task_classification::Consent {
-            enabled: false,
-            version: 0,
-            revision: None,
-            aborted: false,
-        }
     }
 }
 

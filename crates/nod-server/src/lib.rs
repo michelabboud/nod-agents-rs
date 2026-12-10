@@ -9,6 +9,7 @@
 
 pub mod access;
 pub mod account;
+pub mod analytics;
 pub mod approvals;
 pub mod artifacts;
 pub mod composition;
@@ -29,12 +30,14 @@ pub mod memory_tree;
 pub mod models;
 pub mod objects;
 pub mod payments;
+pub mod personal_data;
 pub mod redaction;
 pub mod schedule_ideas;
 pub mod schedules;
 pub mod task_classification;
 pub mod tasks;
 pub mod thread;
+pub mod traces;
 pub mod trust;
 pub mod trust_jev;
 pub mod vault;
@@ -92,6 +95,8 @@ pub struct AppState {
     pub schedule_ideas: Option<Arc<schedule_ideas::ScheduleIdeas>>,
     pub task_classification: Option<Arc<task_classification::TaskClassification>>,
     pub models: Option<Arc<models::Models>>,
+    pub analytics: Option<Arc<analytics::AnalyticsService>>,
+    pub traces: Option<Arc<traces::ModelTraces>>,
 }
 
 impl AppState {
@@ -119,6 +124,8 @@ impl AppState {
             schedule_ideas: None,
             task_classification: None,
             models: None,
+            analytics: None,
+            traces: None,
         }
     }
 
@@ -840,7 +847,12 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             access::require_auth,
         ));
-    let protected = protected.merge(submit_route);
+    let protected = protected
+        .merge(submit_route)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            analytics::route_capture_middleware,
+        ));
     Router::new()
         .route("/api/health", get(health))
         .merge(protected)

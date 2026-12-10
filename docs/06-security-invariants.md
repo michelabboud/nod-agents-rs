@@ -93,6 +93,19 @@ it. A phase that cannot hold an invariant does not ship.
   credentials seal into the app-grant vault at connect time;
   discovery errors never echo the key, endpoint URL, or credential.
 
+- Analytics and traces (Phase 3c): capture is consent-gated per
+  owner (usage_data setting + revision, snapshot-bound captures
+  die on revision change), events validate against the upstream
+  schemas for the events this codebase emits and bounded-property
+  rules for the rest of the catalog, and invalid events drop
+  silently. Traces leave only while the owner's traces switch is
+  on; payloads pass secret redaction, personal-data detectors
+  (cards, IBANs, national ids, wallets, emails, IPs, MACs, owner
+  names, personal JSON fields), home-path folding, and UUID
+  pseudonymization before n8n delivery. Known gap: phone-number
+  detection from `libphonenumber-js` has no selected Rust
+  equivalent and is omitted in the personal-data port.
+
 ## Known limits (unchanged by migration)
 
 The server and browser provider can read secret values (no hardware
