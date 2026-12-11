@@ -123,13 +123,7 @@ pub fn production_agent_factory(models: Option<Arc<crate::models::Models>>) -> A
                 continue;
             };
             windows.push(access.context_window);
-            candidates.push(Arc::new(nod_providers::ChatClientAgent::new(
-                &access.api,
-                &access.base_url,
-                &access.api_key,
-                access.workspace_id,
-                access.model_id,
-            )));
+            candidates.push(agent_for_access(&access));
         }
         match candidates.len() {
             0 => None,
@@ -3125,6 +3119,22 @@ impl Summarizer for ModelSessionSummarizer {
             .ok_or_else(|| ModelFailure::simple(ModelFailureKind::Unavailable))?;
         let access = resolve_chat_access(&cache, &selection)
             .ok_or_else(|| ModelFailure::simple(ModelFailureKind::Unavailable))?;
+        if let ChatKind::ClaudeRelay(config_dir) = &access.kind {
+            // Relay summarizer (plan G6): same anthropic body the
+            // relay agent builds for a text-only turn.
+            let prompt = summarize_prompt(&request);
+            let body = serde_json::json!({
+                "model": access.model_id.clone(),
+                "max_tokens": 16384,
+                "system": request.instructions,
+                "messages": [{ "role": "user", "content": prompt }],
+            });
+            let options = relay_options(config_dir.as_deref(), access.context_window);
+            return match nod_providers::claude_relay_complete(&body, &cancel, &options).await {
+                Ok(message) => Ok(relay_message_text(&message)),
+                Err(error) => Err(nod_providers::model_failure_for(&error)),
+            };
+        }
         let client = nod_providers::ChatClient::new(
             &access.api,
             &access.base_url,
@@ -3145,15 +3155,77 @@ impl Summarizer for ModelSessionSummarizer {
     }
 }
 
-/// One resolved chat candidate: wire access plus the model's
-/// catalogued context window, when the spec carries one.
+/// How a resolved selection reaches its model: direct wire
+/// access, or the Claude CLI relay (plan G6) for `claude_cli`
+/// credentials, which carry no wire key/base URL. The relay
+/// payload is the credential's `configDir`, when present.
+enum ChatKind {
+    Wire,
+    ClaudeRelay(Option<String>),
+}
+
+/// One resolved chat candidate: wire access (or a relay kind for
+/// `claude_cli`) plus the model's catalogued context window,
+/// when the spec carries one.
 struct ChatAccess {
+    kind: ChatKind,
     api: String,
     base_url: String,
     api_key: String,
     workspace_id: Option<String>,
     model_id: String,
     context_window: Option<u64>,
+}
+
+/// Relay options for a `claude_cli` selection (plan G6): `None`
+/// command resolves the installed CLI inside the relay, upstream
+/// defaults to the Anthropic API, concurrency 3, 90s start
+/// timeout.
+fn relay_options(
+    config_dir: Option<&str>,
+    context_window: Option<u64>,
+) -> nod_providers::ClaudeRelayOptions {
+    nod_providers::ClaudeRelayOptions {
+        config_dir: config_dir.map(str::to_string),
+        context_window,
+        ..Default::default()
+    }
+}
+
+/// Builds the turn agent for one resolved candidate: relay for
+/// `claude_cli` selections, wire client otherwise (plan G6).
+/// Backup-chain candidates inherit the branch from here.
+fn agent_for_access(access: &ChatAccess) -> Arc<dyn Agent> {
+    match &access.kind {
+        ChatKind::ClaudeRelay(config_dir) => Arc::new(nod_providers::ClaudeRelayAgent::new(
+            access.model_id.clone(),
+            relay_options(config_dir.as_deref(), access.context_window),
+        )),
+        ChatKind::Wire => Arc::new(nod_providers::ChatClientAgent::new(
+            &access.api,
+            &access.base_url,
+            &access.api_key,
+            access.workspace_id.clone(),
+            access.model_id.clone(),
+        )),
+    }
+}
+
+/// Text blocks of a reassembled anthropic `message` (the relay
+/// summarizer's text-only extraction; mirrors the provider
+/// layer's anthropic response parser without widening it).
+fn relay_message_text(message: &Value) -> String {
+    let mut text = String::new();
+    if let Some(blocks) = message.get("content").and_then(Value::as_array) {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(chunk) = block.get("text").and_then(Value::as_str)
+            {
+                text.push_str(chunk);
+            }
+        }
+    }
+    text
 }
 
 /// Resolve a selection to wire access (the factory/curator
@@ -3176,6 +3248,27 @@ fn resolve_chat_access(
         .iter()
         .find(|model| model.id() == selection.model_id)?;
     let credential = row.record.credential.as_ref()?;
+    let spec = &definition.spec;
+    let context_window = spec
+        .get("contextWindow")
+        .and_then(serde_json::Value::as_u64);
+    if credential.get("type").and_then(serde_json::Value::as_str) == Some("claude_cli") {
+        // Claude-plan relay (plan G6): no wire key/base exists, so
+        // branch before the key/base checks below. An invalid
+        // credential fails closed to `None`, unchanged.
+        nod_providers::parse_claude_cli_credential(credential).ok()?;
+        return Some(ChatAccess {
+            kind: ChatKind::ClaudeRelay(nod_providers::claude_cli::claude_config_dir_from(
+                credential,
+            )),
+            api: String::new(),
+            base_url: String::new(),
+            api_key: String::new(),
+            workspace_id: None,
+            model_id: definition.id().to_string(),
+            context_window,
+        });
+    }
     let api_key = credential
         .get("key")
         .and_then(serde_json::Value::as_str)
@@ -3186,7 +3279,6 @@ fn resolve_chat_access(
     if api_key.is_empty() {
         return None;
     }
-    let spec = &definition.spec;
     let base_url = spec
         .get("baseUrl")
         .and_then(serde_json::Value::as_str)
@@ -3195,6 +3287,7 @@ fn resolve_chat_access(
         return None;
     }
     Some(ChatAccess {
+        kind: ChatKind::Wire,
         api: spec
             .get("api")
             .and_then(serde_json::Value::as_str)
@@ -3207,9 +3300,7 @@ fn resolve_chat_access(
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
         model_id: definition.id().to_string(),
-        context_window: spec
-            .get("contextWindow")
-            .and_then(serde_json::Value::as_u64),
+        context_window,
     })
 }
 
@@ -15517,5 +15608,158 @@ mod tests {
             *order.lock().expect("order"),
             vec!["sweep", "due", "sweep", "due"]
         );
+    }
+
+    // ---- LLM wiring Tier-1 (plan G6 server slice) ----------------------
+
+    fn chat_cache_row(
+        credential: serde_json::Value,
+        spec: serde_json::Value,
+        model_id: &str,
+    ) -> (crate::models::Cached, crate::models::Selection) {
+        let connection_id = Uuid::new_v4();
+        let row = crate::models::ModelRow {
+            record: crate::models::ModelRecord {
+                id: connection_id,
+                provider: "anthropic".to_string(),
+                method: "subscription".to_string(),
+                label: String::new(),
+                status: "connected".to_string(),
+                models: vec![crate::models::ModelDefinition {
+                    choice: serde_json::json!({ "id": model_id }),
+                    spec,
+                }],
+                managed: false,
+                credential: Some(credential),
+                request_failures: serde_json::Value::Null,
+            },
+            credential_tag: None,
+            key_ending: None,
+            issue: None,
+            retry: serde_json::Map::new(),
+        };
+        let cache = crate::models::Cached {
+            rows: vec![row],
+            selection: None,
+            routes: serde_json::Value::Null,
+            backups: Vec::new(),
+            host_id: Uuid::nil(),
+        };
+        let selection = crate::models::Selection {
+            connection_id,
+            model_id: model_id.to_string(),
+            effort: "auto".to_string(),
+        };
+        (cache, selection)
+    }
+
+    // G6: a valid `claude_cli` row resolves to relay access carrying
+    // its configDir + context window, and the factory helper builds
+    // a relay candidate for it. The full relay round-trip is pinned
+    // at the provider layer with a fake `claude` binary; here a
+    // cancelled turn proves the built candidate is the relay agent
+    // (it checks cancellation before any spawn).
+    #[tokio::test]
+    async fn claude_cli_selection_resolves_relay_and_builds_agent() {
+        let credential = serde_json::json!({
+            "type": "claude_cli",
+            "accountId": "acc-1",
+            "email": "a@b.c",
+            "plan": "max",
+            "configDir": "/tmp/claude-cfg",
+        });
+        let spec = serde_json::json!({
+            "api": "anthropic-messages",
+            "baseUrl": "https://api.anthropic.com",
+            "contextWindow": 200000,
+        });
+        let (cache, selection) = chat_cache_row(credential, spec, "claude-sonnet-x");
+        let access = resolve_chat_access(&cache, &selection).expect("relay access");
+        assert!(matches!(
+            &access.kind,
+            ChatKind::ClaudeRelay(Some(dir)) if dir == "/tmp/claude-cfg"
+        ));
+        assert_eq!(access.model_id, "claude-sonnet-x");
+        assert_eq!(access.context_window, Some(200_000));
+        let options = relay_options(Some("/tmp/claude-cfg"), Some(200_000));
+        assert_eq!(options.config_dir.as_deref(), Some("/tmp/claude-cfg"));
+        assert_eq!(options.context_window, Some(200_000));
+        assert_eq!(options.concurrency, 3);
+        assert!(options.command.is_none());
+        assert_eq!(options.upstream, "https://api.anthropic.com");
+        let agent = agent_for_access(&access);
+        let outcome = agent.run_turn(cancelled_turn_request()).await;
+        assert!(matches!(outcome, Err(AgentError::Cancelled)));
+    }
+
+    fn cancelled_turn_request() -> TurnRequest {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        TurnRequest {
+            turn_id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            fence_token: 1,
+            system_prompt: String::new(),
+            history: Vec::new(),
+            user_text: "hi".to_string(),
+            cancel,
+            tools: Vec::new(),
+            tool_exchange: Vec::new(),
+            steered_messages: Vec::new(),
+            steer_queue: SteerQueue::new(),
+        }
+    }
+
+    // G6 fail-closed pin: an invalid `claude_cli` credential (no
+    // accountId) resolves to None, exactly like an empty-base wire
+    // row; a valid wire row still resolves as Wire.
+    #[test]
+    fn invalid_claude_cli_and_empty_base_fail_closed() {
+        let spec = serde_json::json!({
+            "api": "anthropic-messages",
+            "baseUrl": "https://api.anthropic.com",
+        });
+        let (cache, selection) =
+            chat_cache_row(serde_json::json!({ "type": "claude_cli" }), spec, "m1");
+        assert!(resolve_chat_access(&cache, &selection).is_none());
+
+        let wire_spec = serde_json::json!({
+            "api": "openai-completions",
+            "baseUrl": "",
+        });
+        let (cache, selection) = chat_cache_row(
+            serde_json::json!({ "type": "api_key", "key": "sk-test" }),
+            wire_spec,
+            "m1",
+        );
+        assert!(resolve_chat_access(&cache, &selection).is_none());
+
+        let wire_spec = serde_json::json!({
+            "api": "openai-completions",
+            "baseUrl": "https://example.invalid/v1",
+        });
+        let (cache, selection) = chat_cache_row(
+            serde_json::json!({ "type": "api_key", "key": "sk-test" }),
+            wire_spec,
+            "m1",
+        );
+        let access = resolve_chat_access(&cache, &selection).expect("wire access");
+        assert!(matches!(access.kind, ChatKind::Wire));
+    }
+
+    // G6 summarizer helper: text blocks concatenate, other block
+    // types are ignored (mirrors the provider-layer text parse).
+    #[test]
+    fn relay_message_text_concatenates_text_blocks() {
+        let message = serde_json::json!({
+            "content": [
+                { "type": "text", "text": "hel" },
+                { "type": "tool_use", "id": "t1", "name": "x", "input": {} },
+                { "type": "text", "text": "lo" },
+            ],
+        });
+        assert_eq!(relay_message_text(&message), "hello");
+        assert_eq!(relay_message_text(&serde_json::json!({})), "");
     }
 }

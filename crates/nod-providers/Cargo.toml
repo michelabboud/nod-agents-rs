@@ -32,5 +32,25 @@ base64.workspace = true
 http = "1.6.0"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
 
+[features]
+# Linked WhatsApp (GAP-2 A1/G10, staged W1-W3). Default-on because
+# nod-server's channel_transports links against the module
+# unconditionally; disable only for builds without channel transports.
+default = ["whatsapp-linked"]
+whatsapp-linked = ["dep:whatsapp-rust"]
+
+[dependencies.whatsapp-rust]
+version = "=0.8.0"
+default-features = false
+features = [
+    "tokio-transport",
+    "tokio-runtime",
+    "signal",
+    "ureq-client",
+    "sqlite-storage",
+    "sqlite-storage-bundled",
+]
+optional = true
+
 [dev-dependencies]
 tokio.workspace = true

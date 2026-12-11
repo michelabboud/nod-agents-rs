@@ -9,15 +9,19 @@
 //! The linked-device (Baileys) transport in
 //! `providers/chat-sdk/whatsapp.ts` is not ported here.
 //! GAP-2 A1 (G10) verdict: implement it in-process via
-//! `whatsapp-rust` 0.8.0 behind a future
-//! `nod_providers::whatsapp_linked` module (staged W1 storage
-//! spike over the vault-sealed channel-session slots, W2 text,
-//! W3 media; Node sidecar is the named fallback). Until W1
-//! lands, the server's `LinkedWhatsAppTransport` stays
-//! fail-closed (`PairingUnavailable`) and linked mode yields
-//! no transport config — this module remains Cloud-only by
-//! design, never a stub that pretends to link. Thread ids are
-//! internal to the port (`whatsapp:{from}`).
+//! `whatsapp-rust` 0.8.0 (staged W1 storage spike, W2 text,
+//! W3 media; Node sidecar is the named fallback). The W1a
+//! spike over vault-sealed PG slots FAILED its size gate
+//! (see the `whatsapp_linked` module docs below): the
+//! crate `Backend` needs ~62 required methods plus
+//! fail-closed pending-inbound CAS methods, too
+//! large/stateful for slots in one slice. Landed instead:
+//! plan fallback (i), the crate `SqliteStore` under the
+//! data root with the vault `channel_sessions.revision`
+//! row as wipe/fence. This file's Cloud client is
+//! unchanged; linked lives in the `whatsapp_linked`
+//! submodule. Thread ids are internal to the port
+//! (`whatsapp:{from}`).
 
 use std::time::Duration;
 
@@ -625,6 +629,836 @@ impl WhatsAppClient {
             bytes.extend_from_slice(&chunk);
         }
         Ok(bytes)
+    }
+}
+
+// ---- Linked-device transport (GAP-2 A1/G10, staged W1-W3) -------------------
+//
+// W1a storage spike (verified 2026-12-10 against the published
+// whatsapp-rust/wacore 0.8.0 sources): `BotBuilder::with_backend`
+// takes a `Backend` bundle = SignalStore (33 methods) +
+// AppSyncStore (16) + ProtocolStore (48) + MsgSecretStore (5) +
+// DeviceStore (8). After trait defaults, ~62 methods remain
+// REQUIRED, and the pending-inbound durability methods default
+// to fail-closed `Err(unsupported_pending_inbound)` with CAS
+// revision semantics (`replace_pending_inbound_if`,
+// `insert_pending_batch_if_missing`, bounded group reads).
+// AppSync `commit_patch`/`commit_snapshot_with_labels` demand
+// multi-slot atomicity (version + mutation MACs + labels in
+// one transaction). Struct codecs are NOT the blocker: Device,
+// AppStateSyncKey, LidPnMappingEntry, TcTokenEntry,
+// MsgSecretEntry and DeviceListRecord all derive
+// Serialize/Deserialize, sessions/prekeys are far under the
+// 1 MiB/slot cap, and per-message PG round-trips would be
+// acceptable. The gate that fails is the plan's own second
+// criterion: the trait surface proves too large/stateful for
+// vault slots in one slice (plus a layering mismatch —
+// nod-providers has no sqlx/seal access, so the Backend would
+// need a new cross-crate slot-store seam and a delegating
+// generic Backend, a second large unverifiable surface).
+//
+// Landed: plan fallback (i). The crate `SqliteStore` (feature
+// `sqlite-storage-bundled`, no system SQLite) under the data
+// root; the PG `channel_sessions.revision` row stays the
+// wipe/fence mechanism (server side). Documented divergence:
+// linked session bytes are NOT vault-sealed at rest — they sit
+// in a 0600 file inside a 0700 directory; unlink deletes the
+// file and bumps the revision. Node sidecar remains the named
+// fallback if the sqlite path fails live. Never `voip*`
+// features. MSRV: whatsapp-rust 0.8.0 needs rustc 1.95+
+// (workspace pin is 1.100.0; `workspace.package.rust-version`
+// 1.94 must rise — integration step, root Cargo.toml).
+#[cfg(feature = "whatsapp-linked")]
+pub mod whatsapp_linked {
+    use std::collections::VecDeque;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use nod_ports::ChannelLinkStatus;
+    use whatsapp_rust::download::{DownloadLimits, DownloadParams, MediaType};
+    use whatsapp_rust::media::{AudioOptions, DocumentOptions, ImageOptions, VideoOptions};
+    use whatsapp_rust::pair_code::PairCodeOptions;
+    use whatsapp_rust::prelude::*;
+    use whatsapp_rust::upload::UploadOptions;
+
+    pub use whatsapp_rust::Jid;
+    pub use whatsapp_rust::prelude::{BotHandle, Client};
+
+    /// Inbound media cap at the adapter boundary (upstream 50 MiB).
+    pub const LINKED_MEDIA_BYTES: u64 = 50 * 1024 * 1024;
+    /// Bounded inbound queue (upstream 1000 pending).
+    pub const LINKED_QUEUE_CAP: usize = 1000;
+    /// Overall pairing window: QR codes refresh inside it
+    /// (upstream 5 min pairing expiry).
+    const PAIRING_WINDOW: Duration = Duration::from_secs(300);
+
+    fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    fn iso_ms(ms: i64) -> Option<String> {
+        let nanos = i128::from(ms).checked_mul(1_000_000)?;
+        let moment = time::OffsetDateTime::from_unix_timestamp_nanos(nanos).ok()?;
+        moment
+            .format(&time::format_description::well_known::Rfc3339)
+            .ok()
+    }
+
+    /// Digits before `@` in a JID string (`49151@s.whatsapp.net`).
+    pub fn jid_user(jid: &str) -> &str {
+        jid.split('@').next().unwrap_or(jid)
+    }
+
+    /// Phone-number JID for a digits-only number.
+    pub fn pn_jid(phone_digits: &str) -> Result<Jid, String> {
+        format!("{phone_digits}@s.whatsapp.net")
+            .parse()
+            .map_err(|error| format!("invalid WhatsApp number: {error}"))
+    }
+
+    #[derive(Debug, Default)]
+    struct StatusInner {
+        state: String,
+        qr: Option<String>,
+        qr_expires_at_ms: i64,
+        pairing_deadline_ms: i64,
+        rescan: bool,
+        pair_code: Option<String>,
+        linked_at_ms: i64,
+        account_handle: Option<String>,
+        account_name: Option<String>,
+        error: Option<String>,
+    }
+
+    /// QR/pairing/status state machine behind `ChannelLinkStatus`.
+    /// Handlers on the Bot builder drive it; the server reads
+    /// snapshots. `pairing_id` is stable for one state instance:
+    /// cancel matches it, anything else is unknown (`false`).
+    #[derive(Debug)]
+    pub struct LinkedStatusState {
+        pairing_id: String,
+        inner: Mutex<StatusInner>,
+    }
+
+    impl LinkedStatusState {
+        pub fn new(pairing_id: impl Into<String>) -> Self {
+            Self {
+                pairing_id: pairing_id.into(),
+                inner: Mutex::new(StatusInner {
+                    state: "connecting".to_string(),
+                    ..StatusInner::default()
+                }),
+            }
+        }
+
+        pub fn pairing_id(&self) -> &str {
+            &self.pairing_id
+        }
+
+        pub fn on_qr(&self, code: String, timeout: Duration) {
+            let now = now_ms();
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.state == "logged_out" || inner.state == "failed" {
+                return;
+            }
+            if inner.pairing_deadline_ms > 0 && now > inner.pairing_deadline_ms {
+                inner.state = "expired".to_string();
+                inner.qr = None;
+                return;
+            }
+            if inner.pairing_deadline_ms == 0 {
+                inner.pairing_deadline_ms = now + PAIRING_WINDOW.as_millis() as i64;
+            }
+            inner.rescan = inner.qr.is_some();
+            inner.qr = Some(code);
+            inner.qr_expires_at_ms = now + timeout_ms(timeout);
+            inner.state = "awaiting_scan".to_string();
+            inner.error = None;
+        }
+
+        pub fn on_pair_code(&self, code: String, timeout: Duration) {
+            let now = now_ms();
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.state == "logged_out" || inner.state == "failed" {
+                return;
+            }
+            if inner.pairing_deadline_ms == 0 {
+                inner.pairing_deadline_ms = now + PAIRING_WINDOW.as_millis() as i64;
+            }
+            inner.pair_code = Some(code);
+            inner.qr_expires_at_ms = now + timeout_ms(timeout);
+            inner.state = "awaiting_scan".to_string();
+            inner.error = None;
+        }
+
+        pub fn on_connected(&self, account_handle: Option<String>, account_name: Option<String>) {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.state = "connected".to_string();
+            inner.qr = None;
+            inner.pair_code = None;
+            inner.rescan = false;
+            inner.linked_at_ms = now_ms();
+            inner.account_handle = account_handle;
+            inner.account_name = account_name.filter(|name| !name.is_empty());
+            inner.error = None;
+        }
+
+        pub fn on_logged_out(&self, message: &str) {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.state = "logged_out".to_string();
+            inner.qr = None;
+            inner.pair_code = None;
+            inner.error = Some(message.to_string());
+        }
+
+        pub fn on_disconnected(&self, message: &str) {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.state == "logged_out" {
+                return;
+            }
+            inner.state = "disconnected".to_string();
+            inner.error = Some(message.to_string());
+        }
+
+        pub fn on_failed(&self, message: &str) {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.state = "failed".to_string();
+            inner.qr = None;
+            inner.pair_code = None;
+            inner.error = Some(message.to_string());
+        }
+
+        /// Back to `connecting` for a fresh pairing attempt
+        /// (cancel-with-restart). Account identity is kept only
+        /// while connected; restart clears the QR surface.
+        pub fn reset_pairing(&self) {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.state = "connecting".to_string();
+            inner.qr = None;
+            inner.pair_code = None;
+            inner.pairing_deadline_ms = 0;
+            inner.qr_expires_at_ms = 0;
+            inner.rescan = false;
+            inner.error = None;
+        }
+
+        pub fn pair_code(&self) -> Option<String> {
+            self.inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .pair_code
+                .clone()
+        }
+
+        pub fn snapshot(&self) -> ChannelLinkStatus {
+            let now = now_ms();
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let expired = inner.state == "awaiting_scan"
+                && inner.pairing_deadline_ms > 0
+                && now > inner.pairing_deadline_ms;
+            ChannelLinkStatus {
+                pairing_id: Some(self.pairing_id.clone()),
+                state: if expired {
+                    "expired".to_string()
+                } else {
+                    inner.state.clone()
+                },
+                qr: if expired { None } else { inner.qr.clone() },
+                expires_at: if inner.qr_expires_at_ms > 0 {
+                    iso_ms(inner.qr_expires_at_ms)
+                } else {
+                    None
+                },
+                rescan: inner.rescan.then_some(true),
+                linked_at: (inner.linked_at_ms > 0)
+                    .then(|| iso_ms(inner.linked_at_ms))
+                    .flatten(),
+                account_handle: inner.account_handle.clone(),
+                account_name: inner.account_name.clone(),
+                error: inner.error.clone(),
+            }
+        }
+    }
+
+    fn timeout_ms(timeout: Duration) -> i64 {
+        i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX)
+    }
+    /// CDN download fields for one inbound media message. Bytes are
+    /// fetched eagerly by the message handler (50 MiB cap) into
+    /// `LinkedInboundEvent::Message.media_bytes`; oversize/failed
+    /// downloads keep metadata only (`None` bytes).
+    #[derive(Debug, Clone)]
+    pub struct LinkedMediaMeta {
+        pub kind: &'static str,
+        pub mimetype: Option<String>,
+        pub file_name: Option<String>,
+        pub file_length: Option<u64>,
+        pub direct_path: String,
+        pub media_key: Vec<u8>,
+        pub file_sha256: Vec<u8>,
+        pub file_enc_sha256: Vec<u8>,
+    }
+
+    /// One inbound event captured from `on_message`, before the
+    /// server-side normalization (allowlist, pairing intake,
+    /// ignored-JID drops) in `channel_transports`.
+    #[derive(Debug, Clone)]
+    pub enum LinkedInboundEvent {
+        Message {
+            provider_message_id: String,
+            chat_jid: String,
+            sender_jid: String,
+            sender_alt_jid: Option<String>,
+            is_from_me: bool,
+            is_group: bool,
+            sender_name: Option<String>,
+            sent_at_secs: i64,
+            text: Option<String>,
+            caption: Option<String>,
+            reply_to_provider_id: Option<String>,
+            media: Option<Box<LinkedMediaMeta>>,
+            media_bytes: Option<Vec<u8>>,
+        },
+        Reaction {
+            /// Provider id of the reacted-to message.
+            target_message_id: String,
+            chat_jid: String,
+            sender_jid: String,
+            sender_alt_jid: Option<String>,
+            /// `None` removes the reaction (empty reaction text).
+            emoji: Option<String>,
+        },
+    }
+
+    /// Bounded inbound queue (1000 pending, upstream). Overflow
+    /// drops the NEW event and counts it: at-most-once intake is
+    /// logged by the counter, never silently swallowed.
+    #[derive(Debug)]
+    pub struct LinkedInboundQueue {
+        queue: Mutex<VecDeque<LinkedInboundEvent>>,
+        dropped: AtomicU64,
+    }
+
+    impl Default for LinkedInboundQueue {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl LinkedInboundQueue {
+        pub fn new() -> Self {
+            Self {
+                queue: Mutex::new(VecDeque::new()),
+                dropped: AtomicU64::new(0),
+            }
+        }
+
+        /// Returns false when dropped at capacity.
+        pub fn push(&self, event: LinkedInboundEvent) -> bool {
+            let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+            if queue.len() >= LINKED_QUEUE_CAP {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+                return false;
+            }
+            queue.push_back(event);
+            true
+        }
+
+        pub fn drain(&self) -> Vec<LinkedInboundEvent> {
+            let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+            queue.drain(..).collect()
+        }
+
+        pub fn len(&self) -> usize {
+            self.queue.lock().unwrap_or_else(|p| p.into_inner()).len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+        }
+
+        pub fn dropped(&self) -> u64 {
+            self.dropped.load(Ordering::SeqCst)
+        }
+    }
+
+    /// DownloadParams for one inbound media meta (pure; tested
+    /// without network). Mirrors the `media.rs` builder fields.
+    pub fn download_params(meta: &LinkedMediaMeta) -> Result<DownloadParams, String> {
+        let media_type = match meta.kind {
+            "image" => MediaType::Image,
+            "video" => MediaType::Video,
+            "audio" => MediaType::Audio,
+            _ => MediaType::Document,
+        };
+        DownloadParams::encrypted(
+            meta.direct_path.clone(),
+            &meta.media_key,
+            &meta.file_sha256,
+            &meta.file_enc_sha256,
+            meta.file_length.unwrap_or(0),
+            media_type,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    /// Download+decrypt inbound media with the 50 MiB plaintext
+    /// cap enforced by the crate budget (wire budget carries
+    /// padding/MAC headroom). Declared oversize fails before any
+    /// request is made.
+    pub async fn download_media(
+        client: &Client,
+        meta: &LinkedMediaMeta,
+        cap_bytes: u64,
+    ) -> Result<Vec<u8>, String> {
+        if meta.file_length.is_some_and(|length| length > cap_bytes) {
+            return Err(format!("linked WhatsApp media exceeds {cap_bytes} bytes."));
+        }
+        let params = download_params(meta)?;
+        let limits = DownloadLimits::new(cap_bytes.saturating_add(4096), cap_bytes);
+        client
+            .download(&params, limits)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn meta_from(
+        kind: &'static str,
+        direct_path: Option<String>,
+        media_key: Option<Vec<u8>>,
+        file_sha256: Option<Vec<u8>>,
+        file_enc_sha256: Option<Vec<u8>>,
+        file_length: Option<u64>,
+        mimetype: Option<String>,
+        file_name: Option<String>,
+    ) -> Option<LinkedMediaMeta> {
+        Some(LinkedMediaMeta {
+            kind,
+            mimetype,
+            file_name,
+            file_length,
+            direct_path: direct_path?,
+            media_key: media_key?,
+            file_sha256: file_sha256?,
+            file_enc_sha256: file_enc_sha256?,
+        })
+    }
+
+    /// Build the Bot over the crate SQLite store and spawn it.
+    /// Returns the handle; `handle.client()` is the live client
+    /// for sends once the device connects. QR/pair-code/connected/
+    /// logged-out handlers drive `status`; messages land in
+    /// `queue` (media bytes eagerly downloaded at the 50 MiB cap).
+    /// Presence policy is Manual (upstream `markOnlineOnConnect:
+    /// false` — the companion must not announce `available`).
+    pub async fn build_and_spawn(
+        db_path: &Path,
+        status: Arc<LinkedStatusState>,
+        queue: Arc<LinkedInboundQueue>,
+        pair_phone: Option<String>,
+    ) -> Result<BotHandle, String> {
+        let db_url = db_path
+            .to_str()
+            .ok_or_else(|| "WhatsApp linked database path is not valid UTF-8.".to_string())?;
+        let store = SqliteStore::open(db_url)
+            .await
+            .map_err(|error| error.to_string())?;
+        let status_qr = Arc::clone(&status);
+        let status_pc = Arc::clone(&status);
+        let status_conn = Arc::clone(&status);
+        let status_out = Arc::clone(&status);
+        let queue_msg = Arc::clone(&queue);
+        let mut builder = Bot::builder()
+            .with_backend(store)
+            .with_presence_policy(whatsapp_rust::PresencePolicy::Manual)
+            .on_qr_code(move |code, timeout| {
+                let status = Arc::clone(&status_qr);
+                async move { status.on_qr(code, timeout) }
+            })
+            .on_pair_code(move |code, timeout| {
+                let status = Arc::clone(&status_pc);
+                async move { status.on_pair_code(code, timeout) }
+            })
+            .on_connected(move |client| {
+                let status = Arc::clone(&status_conn);
+                async move {
+                    let handle = client
+                        .pn()
+                        .map(|jid| format!("+{}", jid_user(&jid.to_string())));
+                    status.on_connected(handle, Some(client.push_name()));
+                }
+            })
+            .on_logged_out(move |_info| {
+                let status = Arc::clone(&status_out);
+                async move { status.on_logged_out("linked WhatsApp device was logged out.") }
+            })
+            .on_message(move |ctx| {
+                let queue = Arc::clone(&queue_msg);
+                async move {
+                    let base = ctx.message.get_base_message();
+                    if let Some(reaction) = base.reaction_message.as_option() {
+                        let target = reaction
+                            .key
+                            .as_option()
+                            .and_then(|key| key.id.clone())
+                            .unwrap_or_default();
+                        let emoji = reaction.text.clone().filter(|text| !text.is_empty());
+                        queue.push(LinkedInboundEvent::Reaction {
+                            target_message_id: target,
+                            chat_jid: ctx.info.source.chat.to_string(),
+                            sender_jid: ctx.info.source.sender.to_string(),
+                            sender_alt_jid: ctx
+                                .info
+                                .source
+                                .sender_alt
+                                .as_ref()
+                                .map(|jid| jid.to_string()),
+                            emoji,
+                        });
+                        return;
+                    }
+                    let media = base
+                        .image_message
+                        .as_option()
+                        .and_then(|m| {
+                            meta_from(
+                                "image",
+                                m.direct_path.clone(),
+                                m.media_key.clone(),
+                                m.file_sha256.clone(),
+                                m.file_enc_sha256.clone(),
+                                m.file_length,
+                                m.mimetype.clone(),
+                                None,
+                            )
+                        })
+                        .or_else(|| {
+                            base.video_message.as_option().and_then(|m| {
+                                meta_from(
+                                    "video",
+                                    m.direct_path.clone(),
+                                    m.media_key.clone(),
+                                    m.file_sha256.clone(),
+                                    m.file_enc_sha256.clone(),
+                                    m.file_length,
+                                    m.mimetype.clone(),
+                                    None,
+                                )
+                            })
+                        })
+                        .or_else(|| {
+                            base.audio_message.as_option().and_then(|m| {
+                                meta_from(
+                                    "audio",
+                                    m.direct_path.clone(),
+                                    m.media_key.clone(),
+                                    m.file_sha256.clone(),
+                                    m.file_enc_sha256.clone(),
+                                    m.file_length,
+                                    m.mimetype.clone(),
+                                    None,
+                                )
+                            })
+                        })
+                        .or_else(|| {
+                            base.document_message.as_option().and_then(|m| {
+                                meta_from(
+                                    "document",
+                                    m.direct_path.clone(),
+                                    m.media_key.clone(),
+                                    m.file_sha256.clone(),
+                                    m.file_enc_sha256.clone(),
+                                    m.file_length,
+                                    m.mimetype.clone(),
+                                    m.file_name.clone(),
+                                )
+                            })
+                        });
+                    let media_bytes = match &media {
+                        Some(meta)
+                            if meta
+                                .file_length
+                                .is_none_or(|length| length <= LINKED_MEDIA_BYTES) =>
+                        {
+                            download_media(&ctx.client, meta, LINKED_MEDIA_BYTES)
+                                .await
+                                .ok()
+                        }
+                        _ => None,
+                    };
+                    let reply_to = base
+                        .extended_text_message
+                        .as_option()
+                        .and_then(|m| m.context_info.as_option())
+                        .and_then(|ci| ci.stanza_id.clone());
+                    let text = base.text_content().map(str::to_string);
+                    let caption = base.get_caption().map(str::to_string);
+                    let sender_name = {
+                        let name = ctx.info.push_name.to_string();
+                        (!name.is_empty()).then_some(name)
+                    };
+                    queue.push(LinkedInboundEvent::Message {
+                        provider_message_id: ctx.info.id.as_str().to_string(),
+                        chat_jid: ctx.info.source.chat.to_string(),
+                        sender_jid: ctx.info.source.sender.to_string(),
+                        sender_alt_jid: ctx
+                            .info
+                            .source
+                            .sender_alt
+                            .as_ref()
+                            .map(|jid| jid.to_string()),
+                        is_from_me: ctx.info.source.is_from_me,
+                        is_group: ctx.info.source.is_group,
+                        sender_name,
+                        sent_at_secs: ctx.info.timestamp.as_secs(),
+                        text,
+                        caption,
+                        reply_to_provider_id: reply_to,
+                        media: media.map(Box::new),
+                        media_bytes,
+                    });
+                }
+            });
+        if let Some(phone) = pair_phone {
+            builder = builder.with_pair_code(PairCodeOptions {
+                phone_number: phone,
+                custom_code: None,
+                ..Default::default()
+            });
+        }
+        let bot = builder.build().await.map_err(|error| error.to_string())?;
+        Ok(bot.spawn())
+    }
+    /// Send one text chunk; returns the provider message id.
+    pub async fn send_text(client: &Client, jid: &Jid, text: &str) -> Result<String, String> {
+        let sent = client
+            .send(SendRequest::new(jid, wa::Message::text(text)))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(sent.message_id.to_string())
+    }
+
+    /// React to a DM message. Groups are ignored at intake upstream,
+    /// so no participant key is built here; group reactions stay
+    /// unsupported (documented divergence, W2 scope).
+    pub async fn send_reaction_dm(
+        client: &Client,
+        chat_jid: &Jid,
+        target_message_id: &str,
+        emoji: &str,
+    ) -> Result<String, String> {
+        let mut key = wa::MessageKey::default();
+        key.remote_jid = Some(chat_jid.to_string());
+        key.from_me = Some(false);
+        key.id = Some(target_message_id.to_string());
+        let sent = client
+            .send_reaction_raw(chat_jid.clone(), key, emoji)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(sent.message_id.to_string())
+    }
+
+    /// Presence primitive available in 0.8.0: subscribe to the
+    /// sender's presence (upstream Baileys `presenceSubscribe`
+    /// side-effect). Per-chat `composing` has no facade in 0.8.0;
+    /// documented, not faked with a global `available` announce.
+    pub async fn subscribe_presence(client: &Client, jid: &Jid) -> Result<(), String> {
+        client
+            .presence()
+            .subscribe(jid.clone())
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Upload + send one media file by MIME family (upstream
+    /// post-matrix media arm): image/video/audio (Ogg/Opus PTT
+    /// sniff) / document fallback. Returns the provider id.
+    pub async fn upload_and_send_media(
+        client: &Client,
+        jid: &Jid,
+        bytes: Vec<u8>,
+        mime_type: &str,
+        file_name: &str,
+        caption: Option<String>,
+    ) -> Result<String, String> {
+        let mime = mime_type.to_ascii_lowercase();
+        let message = if mime.starts_with("image/") {
+            let upload = client
+                .upload(bytes, MediaType::Image, UploadOptions::default())
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut opts = ImageOptions::default().with_mimetype(mime_type.to_string());
+            if let Some(caption) = caption {
+                opts = opts.with_caption(caption);
+            }
+            media_message_image(upload, opts)
+        } else if mime.starts_with("video/") {
+            let upload = client
+                .upload(bytes, MediaType::Video, UploadOptions::default())
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut opts = VideoOptions::default().with_mimetype(mime_type.to_string());
+            if let Some(caption) = caption {
+                opts = opts.with_caption(caption);
+            }
+            media_message_video(upload, opts)
+        } else if mime.starts_with("audio/") {
+            let ptt = mime.contains("ogg") || mime.contains("opus");
+            let kind = if ptt {
+                MediaType::Ptt
+            } else {
+                MediaType::Audio
+            };
+            let upload = client
+                .upload(bytes, kind, UploadOptions::default())
+                .await
+                .map_err(|error| error.to_string())?;
+            let opts = AudioOptions::default()
+                .with_mimetype(mime_type.to_string())
+                .with_ptt(ptt);
+            media_message_audio(upload, opts)
+        } else {
+            let upload = client
+                .upload(bytes, MediaType::Document, UploadOptions::default())
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut opts = DocumentOptions::default()
+                .with_mimetype(mime_type.to_string())
+                .with_file_name(file_name.to_string());
+            if let Some(caption) = caption {
+                opts = opts.with_caption(caption);
+            }
+            media_message_document(upload, opts)
+        };
+        let sent = client
+            .send(SendRequest::new(jid, message))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(sent.message_id.to_string())
+    }
+
+    fn media_message_image(
+        upload: whatsapp_rust::upload::UploadResponse,
+        opts: ImageOptions,
+    ) -> wa::Message {
+        whatsapp_rust::media::image_message(upload, opts)
+    }
+
+    fn media_message_video(
+        upload: whatsapp_rust::upload::UploadResponse,
+        opts: VideoOptions,
+    ) -> wa::Message {
+        whatsapp_rust::media::video_message(upload, opts)
+    }
+
+    fn media_message_audio(
+        upload: whatsapp_rust::upload::UploadResponse,
+        opts: AudioOptions,
+    ) -> wa::Message {
+        whatsapp_rust::media::audio_message(upload, opts)
+    }
+
+    fn media_message_document(
+        upload: whatsapp_rust::upload::UploadResponse,
+        opts: DocumentOptions,
+    ) -> wa::Message {
+        whatsapp_rust::media::document_message(upload, opts)
+    }
+
+    /// Logout (unlink): server races this at 5 s upstream, then
+    /// wipes the session file + revision. Outcome is best-effort
+    /// by contract; the wipe proceeds regardless.
+    pub async fn logout_best_effort(client: &Arc<Client>) {
+        let _ = client.logout().await;
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn reaction_event(id: &str) -> LinkedInboundEvent {
+            LinkedInboundEvent::Reaction {
+                target_message_id: id.to_string(),
+                chat_jid: "49151@s.whatsapp.net".to_string(),
+                sender_jid: "49151@s.whatsapp.net".to_string(),
+                sender_alt_jid: None,
+                emoji: Some("ok".to_string()),
+            }
+        }
+
+        #[test]
+        fn status_state_machine_qr_connected_logged_out() {
+            let state = LinkedStatusState::new("pair-1");
+            let fresh = state.snapshot();
+            assert_eq!(fresh.state, "connecting");
+            assert_eq!(fresh.pairing_id.as_deref(), Some("pair-1"));
+            state.on_qr("QR-PAYLOAD".to_string(), Duration::from_secs(60));
+            let pairing = state.snapshot();
+            assert_eq!(pairing.state, "awaiting_scan");
+            assert_eq!(pairing.qr.as_deref(), Some("QR-PAYLOAD"));
+            assert!(pairing.expires_at.is_some());
+            state.on_qr("QR-PAYLOAD-2".to_string(), Duration::from_secs(60));
+            let rescanned = state.snapshot();
+            assert_eq!(rescanned.qr.as_deref(), Some("QR-PAYLOAD-2"));
+            assert_eq!(rescanned.rescan, Some(true));
+            state.on_connected(Some("+4915112345678".to_string()), Some("Ada".to_string()));
+            let connected = state.snapshot();
+            assert_eq!(connected.state, "connected");
+            assert_eq!(connected.qr, None);
+            assert_eq!(connected.account_handle.as_deref(), Some("+4915112345678"));
+            assert_eq!(connected.account_name.as_deref(), Some("Ada"));
+            assert!(connected.linked_at.is_some());
+            state.on_logged_out("gone");
+            let out = state.snapshot();
+            assert_eq!(out.state, "logged_out");
+            assert_eq!(out.error.as_deref(), Some("gone"));
+        }
+
+        #[test]
+        fn queue_caps_at_1000_and_counts_drops() {
+            let queue = LinkedInboundQueue::new();
+            for index in 0..LINKED_QUEUE_CAP {
+                assert!(queue.push(reaction_event(&index.to_string())));
+            }
+            assert!(!queue.push(reaction_event("overflow")));
+            assert_eq!(queue.len(), LINKED_QUEUE_CAP);
+            assert_eq!(queue.dropped(), 1);
+            let drained = queue.drain();
+            assert_eq!(drained.len(), LINKED_QUEUE_CAP);
+            assert_eq!(queue.len(), 0);
+        }
+
+        #[test]
+        fn pn_jid_and_download_params_are_pure() {
+            let jid = pn_jid("4915112345678").expect("valid pn jid");
+            assert_eq!(jid.to_string(), "4915112345678@s.whatsapp.net");
+            assert_eq!(jid_user("4915112345678@s.whatsapp.net"), "4915112345678");
+            let meta = LinkedMediaMeta {
+                kind: "image",
+                mimetype: Some("image/jpeg".to_string()),
+                file_name: None,
+                file_length: Some(42),
+                direct_path: "/v/image.ofpg".to_string(),
+                media_key: vec![7u8; 32],
+                file_sha256: vec![8u8; 32],
+                file_enc_sha256: vec![9u8; 32],
+            };
+            assert!(download_params(&meta).is_ok());
+            let short = LinkedMediaMeta {
+                media_key: vec![1u8; 16],
+                ..meta.clone()
+            };
+            assert!(download_params(&short).is_err());
+        }
     }
 }
 

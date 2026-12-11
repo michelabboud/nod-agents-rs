@@ -25,18 +25,20 @@
 //! timeouts live in the provider clients, and `retry_after` is
 //! surfaced to the drain instead of retried inline here.
 
-use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
-use nod_ports::ChannelProvider;
+use nod_ports::{ChannelLinkStatus, ChannelProvider};
 use nod_providers::telegram::{
     CallbackAction, TELEGRAM_FILE_BYTES, TELEGRAM_TEXT_LIMIT, TapResult, TelegramAttachment,
     TelegramClient, TelegramError, TelegramMessage, approval_keyboard, callback_action,
@@ -45,6 +47,11 @@ use nod_providers::telegram::{
     secret_matches, telegram_attachments, telegram_chunks, telegram_missing, telegram_pairing,
     thread_id as telegram_thread_id, utf16_len, valid_token,
 };
+use nod_providers::whatsapp::whatsapp_linked::{
+    BotHandle, Client, LINKED_MEDIA_BYTES, LinkedInboundEvent, LinkedInboundQueue,
+    LinkedStatusState, build_and_spawn, jid_user, logout_best_effort, pn_jid, send_reaction_dm,
+    send_text, subscribe_presence, upload_and_send_media,
+};
 use nod_providers::whatsapp::{
     WHATSAPP_IMAGE_BYTES, WhatsAppClient, WhatsAppError, envelope_messages,
     parse_reaction as wa_parse_reaction, parse_text_message as wa_parse_text, signature_valid,
@@ -52,7 +59,7 @@ use nod_providers::whatsapp::{
 };
 use nod_providers::{telegram_text, whatsapp_text};
 
-use crate::channel_settings::PairingRequest;
+use crate::channel_settings::{ChannelLinkHooks, ChannelSettingsError, PairingRequest};
 
 /// Telegram long-poll shape (upstream `fetchUpdates`): limit 100,
 /// server timeout 25 s; the client budget is 35 s inside
@@ -526,14 +533,29 @@ impl WhatsAppConfig {
             _ => WhatsAppMode::Cloud,
         };
         if mode == WhatsAppMode::Linked {
-            // GAP-2 A1 (G10): linked-device lands via
-            // `whatsapp-rust` 0.8.0 in staged W1–W3 behind the
-            // storage spike gate (see the classification block on
-            // `LinkedWhatsAppTransport`). Until W1 lands this
-            // build has no linked transport: fail closed with no
-            // config, settings surface pairing_unavailable, and
-            // Cloud is never shadowed.
-            return Ok(None);
+            // GAP-2 A1 (G10) W1c: linked config carries no Cloud
+            // credentials. The policy gate stays mandatory
+            // (fail-closed `NotConfigured` without it); the
+            // allowed number, when set, drives pair-code intake
+            // and the drain's permitted() gate. Plain
+            // `rebuild_transports` still excludes linked (it has
+            // no pool/owner/data-root context); the linked state
+            // enters via `rebuild_transports_with_linked`.
+            let policy = env.get("WHATSAPP_POLICY_CONFIRMED").map(String::as_str) == Some("true");
+            if !policy {
+                return Err(TransportError::NotConfigured {
+                    provider: "whatsapp",
+                    missing: vec!["WHATSAPP_POLICY_CONFIRMED".to_string()],
+                });
+            }
+            return Ok(Some(Self {
+                access_token: String::new(),
+                app_secret: String::new(),
+                phone_number_id: String::new(),
+                verify_token: String::new(),
+                allowed_number: get("WHATSAPP_ALLOWED_NUMBER").unwrap_or_default(),
+                mode,
+            }));
         }
         let policy = env.get("WHATSAPP_POLICY_CONFIRMED").map(String::as_str) == Some("true");
         let missing = whatsapp_missing(
@@ -1525,30 +1547,489 @@ impl MessagingTransport for WhatsAppCloudTransport {
 // multi-device parity), `wa-rs` 0.2.0 (single-version fork, no
 // release cadence).
 //
-// This slice does NOT land W1: adding the dependency (with its
-// MSRV ≥1.95 bump), running the storage-trait-vs-vault-slot
-// spike, and wiring `ChannelLinkHooks` in composition are
-// outside this change's file/tooling boundary (no-cargo slice),
-// so the transport stays fail-closed by design rather than
-// faked. Invariants preserved until W1 lands: every operation
-// fails `PairingUnavailable`, `rebuild_transports` never
-// includes it (Cloud WhatsApp is never shadowed by a dead
-// transport), and `WhatsAppConfig::from_environment` returns
-// no linked config. Audit classification: G10 remains GAP with
-// a verified implementation path (see `docs/parity-audit.md`
-// Baileys note); W1 is the trigger slice.
+// W1a spike outcome (verified against the 0.8.0 sources,
+// recorded in `nod_providers::whatsapp::whatsapp_linked`):
+// vault-slot Backend FAILED its size gate (~62 required
+// methods + fail-closed pending-inbound CAS + atomic AppSync
+// commits = too large/stateful for slots), so W1 landed on
+// plan fallback (i): crate SqliteStore under `<data_root>/whatsapp`
+// (0700 dir, 0600 file) with the `channel_sessions.revision`
+// row as wipe/fence. W1b/c + W2 + W3 landed below: Bot spawn
+// with ready gate, QR/status state, `ChannelLinkHooks`,
+// text/react/presence, inbound queue + normalization, media
+// up/download at 50 MiB. Remaining seams (named, not faked):
+// supervisor/drain consumption in `channels.rs` (poll loop +
+// outbox transport selection) is follow-on wiring; group
+// reactions unsupported (groups ignored at intake); per-chat
+// `composing` presence has no 0.8.0 facade (subscribe only).
+// Fail-closed until ready: ops before the Bot builds return
+// `PairingUnavailable`, exactly as the placeholder did.
 
-pub struct LinkedWhatsAppTransport;
+/// Shared linked-device state: one Bot per owner, created by
+/// `linked_whatsapp_state` and shared by the settings hooks
+/// and any transport instance (registry below). Construction
+/// touches nothing (no DB, no FS, no Bot); `ensure_started`
+/// does the revision fence + store open + spawn, once.
+pub struct LinkedWhatsAppState {
+    pool: PgPool,
+    owner_id: String,
+    #[allow(dead_code)]
+    vault_keys: Option<Arc<crate::vault::CheckedKeyStore>>,
+    db_path: PathBuf,
+    allowed_number: Option<String>,
+    status: Arc<LinkedStatusState>,
+    queue: Arc<LinkedInboundQueue>,
+    client: tokio::sync::RwLock<Option<Arc<Client>>>,
+    handle: tokio::sync::Mutex<Option<BotHandle>>,
+    started: AtomicBool,
+    /// Own-PN digits, set once on first connected snapshot.
+    /// `OnceLock` so `account_id()` can return `&str` soundly;
+    /// known limitation: relinking a DIFFERENT number in one
+    /// process keeps the first digits until restart (unlink
+    /// does not clear it — settings paired_user still reads
+    /// the allowed number, so status stays correct).
+    account_lock: std::sync::OnceLock<String>,
+}
 
-impl LinkedWhatsAppTransport {
-    pub fn sidecar_placeholder() -> Self {
-        Self
+impl LinkedWhatsAppState {
+    pub fn new(
+        pool: PgPool,
+        owner_id: String,
+        vault_keys: Option<Arc<crate::vault::CheckedKeyStore>>,
+        db_path: PathBuf,
+        allowed_number: Option<String>,
+    ) -> Self {
+        let pairing_id = Uuid::new_v4().to_string();
+        Self {
+            pool,
+            owner_id,
+            vault_keys,
+            db_path,
+            allowed_number,
+            status: Arc::new(LinkedStatusState::new(pairing_id)),
+            queue: Arc::new(LinkedInboundQueue::new()),
+            client: tokio::sync::RwLock::new(None),
+            handle: tokio::sync::Mutex::new(None),
+            started: AtomicBool::new(false),
+            account_lock: std::sync::OnceLock::new(),
+        }
     }
 
-    fn unavailable() -> TransportError {
-        TransportError::PairingUnavailable(
-            "linked WhatsApp is unavailable in this build (whatsapp-rust W1 storage spike pending)",
+    pub fn pairing_id(&self) -> &str {
+        self.status.pairing_id()
+    }
+
+    pub fn queue(&self) -> &Arc<LinkedInboundQueue> {
+        &self.queue
+    }
+
+    /// Synchronous snapshot (no Bot start): settings tests and
+    /// the account-id cache read through here.
+    pub fn snapshot_status(&self) -> ChannelLinkStatus {
+        self.status.snapshot()
+    }
+
+    fn refresh_account_id(&self) {
+        if self.account_lock.get().is_some() {
+            return;
+        }
+        let snapshot = self.status.snapshot();
+        if let Some(handle) = snapshot.account_handle.as_deref() {
+            let digits = handle.trim_start_matches('+');
+            if !digits.is_empty() {
+                let _ = self.account_lock.set(digits.to_string());
+            }
+        }
+    }
+
+    pub fn account_id_cached(&self) -> String {
+        self.refresh_account_id();
+        self.account_lock.get().cloned().unwrap_or_default()
+    }
+
+    fn account_static_ref(&self) -> &str {
+        self.refresh_account_id();
+        self.account_lock.get().map(String::as_str).unwrap_or("")
+    }
+
+    /// Revision fence row: insert-if-missing, then read back.
+    /// Unlink bumps it; a stale Bot holding the old revision
+    /// must not resurrect wiped state (wipe deletes the file,
+    /// so a restart after unlink re-pairs from empty).
+    async fn ensure_revision(&self) -> Result<Uuid, TransportError> {
+        sqlx::query(
+            "INSERT INTO channel_sessions(owner_id,revision) VALUES($1,$2) \
+             ON CONFLICT(owner_id) DO NOTHING",
         )
+        .bind(&self.owner_id)
+        .bind(Uuid::new_v4())
+        .execute(&self.pool)
+        .await
+        .map_err(|error| TransportError::Provider(error.to_string()))?;
+        let row: Option<(Uuid,)> =
+            sqlx::query_as("SELECT revision FROM channel_sessions WHERE owner_id=$1")
+                .bind(&self.owner_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|error| TransportError::Provider(error.to_string()))?;
+        row.map(|(revision,)| revision)
+            .ok_or_else(|| TransportError::Provider("channel session revision missing".to_string()))
+    }
+
+    fn ensure_db_dir(&self) -> Result<(), TransportError> {
+        let Some(dir) = self.db_path.parent() else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(dir)
+            .map_err(|error| TransportError::Provider(error.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
+    }
+
+    fn harden_db_file(&self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.db_path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    /// Build+spawn the Bot once (ready gate). Failure resets
+    /// the started flag so a later call retries; the status
+    /// surface records `failed` either way.
+    pub async fn ensure_started(&self) -> Result<(), TransportError> {
+        if self.started.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let attempt = async {
+            self.ensure_revision().await?;
+            self.ensure_db_dir()?;
+            let pair_phone = self
+                .allowed_number
+                .clone()
+                .filter(|number| !number.is_empty());
+            build_and_spawn(
+                &self.db_path,
+                Arc::clone(&self.status),
+                Arc::clone(&self.queue),
+                pair_phone,
+            )
+            .await
+            .map_err(TransportError::Provider)
+        }
+        .await;
+        match attempt {
+            Ok(handle) => {
+                self.harden_db_file();
+                let client = handle.client();
+                *self.handle.lock().await = Some(handle);
+                *self.client.write().await = Some(client);
+                Ok(())
+            }
+            Err(error) => {
+                self.started.store(false, Ordering::SeqCst);
+                self.status.on_failed(&error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    async fn ready_client(&self) -> Result<Arc<Client>, TransportError> {
+        self.ensure_started().await?;
+        self.client
+            .read()
+            .await
+            .clone()
+            .ok_or(TransportError::PairingUnavailable(
+                "linked WhatsApp is not ready (pairing incomplete)",
+            ))
+    }
+
+    /// Stop the Bot task (cancel pairing / close). Idempotent.
+    pub async fn stop_bot(&self) {
+        let handle = self.handle.lock().await.take();
+        *self.client.write().await = None;
+        self.started.store(false, Ordering::SeqCst);
+        if let Some(handle) = handle {
+            let _ = handle.shutdown().await;
+        }
+    }
+
+    /// Wipe link state: bump revision, delete any legacy slot
+    /// rows, remove the sqlite file (+ WAL sidecars). Caller
+    /// races logout first (see `unlink`).
+    async fn wipe_link_files(&self) -> Result<(), TransportError> {
+        sqlx::query(
+            "INSERT INTO channel_sessions(owner_id,revision) VALUES($1,$2) \
+             ON CONFLICT(owner_id) DO UPDATE SET revision=EXCLUDED.revision",
+        )
+        .bind(&self.owner_id)
+        .bind(Uuid::new_v4())
+        .execute(&self.pool)
+        .await
+        .map_err(|error| TransportError::Provider(error.to_string()))?;
+        sqlx::query("DELETE FROM channel_session_keys WHERE owner_id=$1")
+            .bind(&self.owner_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| TransportError::Provider(error.to_string()))?;
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut path = self.db_path.clone().into_os_string();
+            path.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(path));
+        }
+        Ok(())
+    }
+
+    /// Unlink: 5 s-raced logout, shutdown, wipe. Best-effort
+    /// logout per upstream; wipe errors surface to settings.
+    pub async fn unlink(&self) -> Result<(), TransportError> {
+        if let Some(client) = self.client.read().await.clone() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), logout_best_effort(&client)).await;
+        }
+        self.stop_bot().await;
+        self.wipe_link_files().await?;
+        self.status
+            .on_logged_out("linked WhatsApp account unlinked.");
+        Ok(())
+    }
+}
+/// Digits for a sender JID: PN user part, preferring the alt
+/// (PN) form when the sender is a LID (`@lid`).
+fn linked_sender_digits(sender_jid: &str, sender_alt_jid: Option<&str>) -> String {
+    if sender_jid.ends_with("@lid")
+        && let Some(alt) = sender_alt_jid
+    {
+        return jid_user(alt).to_string();
+    }
+    jid_user(sender_jid).to_string()
+}
+
+fn linked_jid_ignored(jid: &str) -> bool {
+    jid.ends_with("@g.us")
+        || jid.ends_with("@newsletter")
+        || jid.ends_with("@broadcast")
+        || jid == "status@broadcast"
+}
+
+/// Upstream pairing intake shape: `^[A-Za-z0-9_-]{32}$`.
+fn is_link_pairing_code(text: &str) -> bool {
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// Pure inbound mapping (providers event -> normalized update).
+/// Ignored JIDs drop `unsupported_type`; own echoes drop
+/// `own_echo` except self-chat (sender == own number);
+/// a stranger 32-char code with an allowed number configured
+/// becomes a `Pairing` request; everything else is a Message
+/// (the drain's `permitted()` gate still applies downstream,
+/// Cloud parity). Media bytes ride no further than the event:
+/// attachments carry metadata; bytes were fetched eagerly by
+/// the handler into the event and are dropped here by design
+/// (drain-side media prep is follow-on `channels.rs` wiring).
+pub fn normalize_linked_event(
+    event: &LinkedInboundEvent,
+    allowed_number: Option<&str>,
+    own_number: Option<&str>,
+) -> NormalizedUpdate {
+    let account_id = own_number.unwrap_or_default().to_string();
+    match event {
+        LinkedInboundEvent::Reaction {
+            target_message_id,
+            chat_jid,
+            sender_jid,
+            sender_alt_jid,
+            emoji,
+        } => {
+            if linked_jid_ignored(chat_jid) || linked_jid_ignored(sender_jid) {
+                return dropped("unsupported_type");
+            }
+            let sender = linked_sender_digits(sender_jid, sender_alt_jid.as_deref());
+            NormalizedUpdate::Reaction(InboundReaction {
+                provider: ChannelProvider::Whatsapp,
+                account_id,
+                sender_id: sender.clone(),
+                thread_id: whatsapp_thread_id(&sender),
+                provider_message_id: target_message_id.clone(),
+                emoji: emoji.clone(),
+            })
+        }
+        LinkedInboundEvent::Message {
+            provider_message_id,
+            chat_jid,
+            sender_jid,
+            sender_alt_jid,
+            is_from_me,
+            sender_name,
+            sent_at_secs,
+            text,
+            caption,
+            reply_to_provider_id,
+            media,
+            ..
+        } => {
+            if linked_jid_ignored(chat_jid) || linked_jid_ignored(sender_jid) {
+                return dropped("unsupported_type");
+            }
+            let sender = linked_sender_digits(sender_jid, sender_alt_jid.as_deref());
+            let self_chat = *is_from_me
+                && own_number.is_some_and(|own| !own.is_empty())
+                && own_number == Some(sender.as_str());
+            if *is_from_me && !self_chat {
+                return dropped("own_echo");
+            }
+            let body = text.clone().unwrap_or_default();
+            let trimmed = body.trim();
+            if !self_chat
+                && allowed_number.is_some_and(|allowed| !allowed.is_empty())
+                && allowed_number != Some(sender.as_str())
+                && is_link_pairing_code(trimmed)
+            {
+                return NormalizedUpdate::Pairing(PairingRequest {
+                    channel_id: "whatsapp".to_string(),
+                    sender_id: sender.clone(),
+                    sender_name: sender_name
+                        .clone()
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| sender.clone()),
+                    sender_username: None,
+                    account_id,
+                    message_id: provider_message_id.clone(),
+                    thread_id: whatsapp_thread_id(&sender),
+                    code: trimmed.to_string(),
+                });
+            }
+            let mut attachments = Vec::new();
+            if let Some(meta) = media {
+                let name = meta
+                    .file_name
+                    .clone()
+                    .unwrap_or_else(|| format!("attachment.{}", meta.kind));
+                let mime_type = meta
+                    .mimetype
+                    .clone()
+                    .unwrap_or_else(|| "application/octet-stream".to_string());
+                let voice = meta.kind == "audio"
+                    && (mime_type.contains("ogg") || mime_type.contains("opus"));
+                attachments.push(TransportAttachmentMeta {
+                    name,
+                    mime_type,
+                    size: meta.file_length.map(|len| len as i64).unwrap_or(0),
+                    voice,
+                    source: None,
+                });
+            }
+            let effective_text = if !body.is_empty() {
+                body
+            } else {
+                caption.clone().unwrap_or_default()
+            };
+            if effective_text.trim().is_empty() && attachments.is_empty() {
+                return dropped("unsupported_type");
+            }
+            NormalizedUpdate::Message(InboundMessage {
+                provider: ChannelProvider::Whatsapp,
+                account_id,
+                sender_id: sender.clone(),
+                thread_id: whatsapp_thread_id(&sender),
+                provider_message_id: provider_message_id.clone(),
+                reply_to_provider_id: reply_to_provider_id.clone(),
+                text: effective_text,
+                attachments,
+                sent_at_secs: *sent_at_secs,
+            })
+        }
+    }
+}
+
+/// JSON form of one queued event for `poll_batch` consumers
+/// (supervisor wiring is follow-on; typed mapping is
+/// `normalize_linked_event`).
+fn linked_event_value(event: &LinkedInboundEvent) -> Value {
+    match event {
+        LinkedInboundEvent::Message {
+            provider_message_id,
+            chat_jid,
+            sender_jid,
+            sender_alt_jid,
+            is_from_me,
+            is_group,
+            sender_name,
+            sent_at_secs,
+            text,
+            caption,
+            reply_to_provider_id,
+            media,
+            media_bytes,
+        } => json!({
+            "kind": "linked_message",
+            "provider_message_id": provider_message_id,
+            "chat_jid": chat_jid,
+            "sender_jid": sender_jid,
+            "sender_alt_jid": sender_alt_jid,
+            "is_from_me": is_from_me,
+            "is_group": is_group,
+            "sender_name": sender_name,
+            "sent_at_secs": sent_at_secs,
+            "text": text,
+            "caption": caption,
+            "reply_to_provider_id": reply_to_provider_id,
+            "media": media.as_ref().map(|m| json!({
+                "kind": m.kind,
+                "mimetype": m.mimetype,
+                "file_name": m.file_name,
+                "file_length": m.file_length,
+            })),
+            "media_bytes": media_bytes.as_ref().map(|b| b.len()),
+        }),
+        LinkedInboundEvent::Reaction {
+            target_message_id,
+            chat_jid,
+            sender_jid,
+            sender_alt_jid,
+            emoji,
+        } => json!({
+            "kind": "linked_reaction",
+            "target_message_id": target_message_id,
+            "chat_jid": chat_jid,
+            "sender_jid": sender_jid,
+            "sender_alt_jid": sender_alt_jid,
+            "emoji": emoji,
+        }),
+    }
+}
+
+pub struct LinkedWhatsAppTransport {
+    state: Arc<LinkedWhatsAppState>,
+}
+
+impl LinkedWhatsAppTransport {
+    pub fn new(state: Arc<LinkedWhatsAppState>) -> Self {
+        Self { state }
+    }
+
+    pub fn state(&self) -> &Arc<LinkedWhatsAppState> {
+        &self.state
+    }
+
+    fn recipient_of(thread_id: &str) -> Result<String, TransportError> {
+        nod_providers::whatsapp::parse_thread_id(thread_id)
+            .map(str::to_string)
+            .ok_or(TransportError::Unsupported("whatsapp thread id"))
+    }
+
+    fn recipient_jid(
+        thread_id: &str,
+    ) -> Result<nod_providers::whatsapp::whatsapp_linked::Jid, TransportError> {
+        let digits = Self::recipient_of(thread_id)?;
+        pn_jid(&digits).map_err(|_| TransportError::Unsupported("whatsapp thread id"))
     }
 }
 
@@ -1559,7 +2040,9 @@ impl MessagingTransport for LinkedWhatsAppTransport {
     }
 
     fn account_id(&self) -> &str {
-        ""
+        // Own-PN digits once connected, empty before pairing
+        // (OnceLock-backed; see `LinkedWhatsAppState`).
+        self.state.account_static_ref()
     }
 
     fn supports_attachments(&self) -> bool {
@@ -1570,26 +2053,236 @@ impl MessagingTransport for LinkedWhatsAppTransport {
         4_000
     }
 
-    async fn post(&self, _message: &OutboundMessage) -> Result<PostReport, TransportError> {
-        Err(Self::unavailable())
+    async fn post(&self, message: &OutboundMessage) -> Result<PostReport, TransportError> {
+        if contains_private_link(&message.text_markdown) {
+            return Err(TransportError::Refusal(
+                "Channel presentation contains a private link.".to_string(),
+            ));
+        }
+        let jid = Self::recipient_jid(&message.thread_id)?;
+        let client = self.state.ready_client().await?;
+        let formatted = whatsapp_text(&message.text_markdown);
+        let chunks = whatsapp_chunks(&formatted);
+        let mut sent: Vec<String> = Vec::new();
+        let mut unsent: Vec<UnsentFile> = Vec::new();
+        let mut placeable: Vec<&OutboundAttachment> = Vec::new();
+        for file in &message.attachments {
+            if file.size <= 0 || file.size > LINKED_MEDIA_BYTES as i64 {
+                unsent.push(UnsentFile {
+                    name: file.name.clone(),
+                    reason: "The linked WhatsApp media exceeds 50 MiB.".to_string(),
+                });
+            } else if file.bytes.len() as i64 != file.size {
+                unsent.push(UnsentFile {
+                    name: file.name.clone(),
+                    reason: "The WhatsApp media size did not match.".to_string(),
+                });
+            } else {
+                placeable.push(file);
+            }
+        }
+        let caption_first = placeable.len() == 1
+            && chunks.len() == 1
+            && utf16_len(&chunks[0]) <= CAPTION_LIMIT_UTF16;
+        if !caption_first {
+            for chunk in chunks.iter() {
+                let id = send_text(&client, &jid, chunk).await.map_err(|message| {
+                    TransportError::Retryable {
+                        retry_after: None,
+                        message,
+                    }
+                })?;
+                sent.push(id);
+            }
+        }
+        for (index, file) in placeable.iter().enumerate() {
+            let caption = if caption_first && index == 0 {
+                Some(chunks[0].clone())
+            } else {
+                None
+            };
+            let media_jid = jid.clone();
+            let id = upload_and_send_media(
+                &client,
+                &media_jid,
+                file.bytes.clone(),
+                &file.mime_type,
+                &file.name,
+                caption,
+            )
+            .await
+            .map_err(|message| TransportError::Retryable {
+                retry_after: None,
+                message,
+            })?;
+            sent.push(id);
+        }
+        if !unsent.is_empty()
+            && let Some(notice) = message
+                .attachment_failure_text
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+        {
+            for chunk in whatsapp_chunks(&whatsapp_text(notice)) {
+                let id = send_text(&client, &jid, &chunk).await.map_err(|message| {
+                    TransportError::Retryable {
+                        retry_after: None,
+                        message,
+                    }
+                })?;
+                sent.push(id);
+            }
+        }
+        if sent.is_empty() {
+            return Err(TransportError::NotConfirmed(
+                "Channel delivery was not confirmed.",
+            ));
+        }
+        self.state.refresh_account_id();
+        Ok(PostReport {
+            provider_message_ids: sent,
+            approval_delivery: None,
+            unsent,
+        })
     }
 
     async fn react(
         &self,
-        _thread_id: &str,
-        _provider_message_id: &str,
-        _emoji: Option<&str>,
+        thread_id: &str,
+        provider_message_id: &str,
+        emoji: Option<&str>,
     ) -> Result<ReactOutcome, TransportError> {
-        Err(Self::unavailable())
+        let jid = Self::recipient_jid(thread_id)?;
+        let client = self.state.ready_client().await?;
+        send_reaction_dm(&client, &jid, provider_message_id, emoji.unwrap_or(""))
+            .await
+            .map_err(|message| TransportError::Retryable {
+                retry_after: None,
+                message,
+            })?;
+        Ok(ReactOutcome::Sent)
     }
 
     async fn presence(
         &self,
-        _thread_id: &str,
+        thread_id: &str,
         _provider_message_id: &str,
     ) -> Result<(), TransportError> {
-        Err(Self::unavailable())
+        let jid = Self::recipient_jid(thread_id)?;
+        let client = self.state.ready_client().await?;
+        subscribe_presence(&client, &jid)
+            .await
+            .map_err(|message| TransportError::Retryable {
+                retry_after: None,
+                message,
+            })
     }
+
+    async fn poll_batch(&self, _offset: i64) -> Result<Vec<Value>, TransportError> {
+        self.state.ensure_started().await?;
+        let events = self.state.queue.drain();
+        Ok(events.iter().map(linked_event_value).collect())
+    }
+
+    async fn close(&self) -> Result<(), TransportError> {
+        self.state.stop_bot().await;
+        Ok(())
+    }
+}
+/// `ChannelLinkHooks` over the shared linked state (W1c).
+/// `link_status` kicks the Bot start (settings polls it only
+/// for enabled linked rows); a failed start still returns the
+/// `failed` snapshot rather than erroring the status read.
+pub struct LinkedLinkHooks {
+    state: Arc<LinkedWhatsAppState>,
+}
+
+impl LinkedLinkHooks {
+    pub fn new(state: Arc<LinkedWhatsAppState>) -> Self {
+        Self { state }
+    }
+
+    pub fn state(&self) -> &Arc<LinkedWhatsAppState> {
+        &self.state
+    }
+}
+
+#[async_trait]
+impl ChannelLinkHooks for LinkedLinkHooks {
+    async fn link_status(&self) -> Result<ChannelLinkStatus, ChannelSettingsError> {
+        let _ = self.state.ensure_started().await;
+        Ok(self.state.snapshot_status())
+    }
+
+    async fn cancel_pairing(
+        &self,
+        pairing_id: &str,
+        restart: bool,
+    ) -> Result<bool, ChannelSettingsError> {
+        if pairing_id != self.state.pairing_id() {
+            return Ok(false);
+        }
+        self.state.stop_bot().await;
+        self.state.status.reset_pairing();
+        if restart {
+            let _ = self.state.ensure_started().await;
+        }
+        Ok(true)
+    }
+
+    async fn unlink(&self) -> Result<(), ChannelSettingsError> {
+        self.state
+            .unlink()
+            .await
+            .map_err(|error| ChannelSettingsError::Internal(error.to_string()))
+    }
+}
+
+static LINKED_STATES: OnceLock<std::sync::Mutex<HashMap<String, Arc<LinkedWhatsAppState>>>> =
+    OnceLock::new();
+
+/// One shared state per owner: settings hooks (composition)
+/// and transports (rebuilds, future drain) must observe the
+/// same Bot, QR surface, and queue. First construction wins
+/// (pool/keys/data-root are process-static in practice);
+/// `allowed_number` refreshes from the latest caller only
+/// while still unset at construction time — changing the
+/// allowed number needs a restart, documented.
+pub fn linked_whatsapp_state(
+    pool: PgPool,
+    owner_id: String,
+    vault_keys: Option<Arc<crate::vault::CheckedKeyStore>>,
+    data_root: PathBuf,
+    allowed_number: Option<String>,
+) -> Arc<LinkedWhatsAppState> {
+    let registry = LINKED_STATES.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut states = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(existing) = states.get(&owner_id) {
+        return Arc::clone(existing);
+    }
+    let state = Arc::new(LinkedWhatsAppState::new(
+        pool,
+        owner_id.clone(),
+        vault_keys,
+        data_root.join("whatsapp").join("linked.db"),
+        allowed_number,
+    ));
+    states.insert(owner_id, Arc::clone(&state));
+    state
+}
+
+/// Composition wiring (W1c): hooks exist only when a vault
+/// key store is configured; otherwise settings stay
+/// fail-closed (`PairingUnavailable`) exactly as before.
+pub fn whatsapp_link_hooks(
+    pool: PgPool,
+    owner_id: String,
+    vault_keys: Option<Arc<crate::vault::CheckedKeyStore>>,
+    data_root: PathBuf,
+) -> Option<Arc<dyn ChannelLinkHooks>> {
+    let keys = vault_keys?;
+    let state = linked_whatsapp_state(pool, owner_id, Some(keys), data_root, None);
+    Some(Arc::new(LinkedLinkHooks::new(state)))
 }
 
 // ---- Rebuild from applied environment ---------------------------------------------------
@@ -1603,12 +2296,34 @@ impl MessagingTransport for LinkedWhatsAppTransport {
 pub fn rebuild_transports(
     env: &BTreeMap<String, String>,
 ) -> Result<Vec<Arc<dyn MessagingTransport>>, TransportError> {
+    rebuild_transports_with_linked(env, None)
+}
+
+/// Rebuild with the shared linked state when present.
+/// Linked config without a state (no vault key / no pool
+/// context) stays absent — Cloud is never shadowed by a
+/// dead linked transport. The state also carries the
+/// allowed number for pair-code intake once wired by the
+/// supervisor follow-on in `channels.rs`.
+pub fn rebuild_transports_with_linked(
+    env: &BTreeMap<String, String>,
+    linked: Option<Arc<LinkedWhatsAppState>>,
+) -> Result<Vec<Arc<dyn MessagingTransport>>, TransportError> {
     let mut transports: Vec<Arc<dyn MessagingTransport>> = Vec::new();
     if let Some(config) = TelegramConfig::from_environment(env)? {
         transports.push(Arc::new(TelegramTransport::new(config)));
     }
     if let Some(config) = WhatsAppConfig::from_environment(env)? {
-        transports.push(Arc::new(WhatsAppCloudTransport::new(config)));
+        match config.mode {
+            WhatsAppMode::Cloud => {
+                transports.push(Arc::new(WhatsAppCloudTransport::new(config)));
+            }
+            WhatsAppMode::Linked => {
+                if let Some(state) = linked {
+                    transports.push(Arc::new(LinkedWhatsAppTransport::new(state)));
+                }
+            }
+        }
     }
     Ok(transports)
 }
@@ -2322,24 +3037,178 @@ mod tests {
         assert_eq!(combined.channels().len(), 1);
     }
 
+    fn lazy_pool() -> PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nod:nod@127.0.0.1:1/nod")
+            .expect("lazy pool parses")
+    }
+
+    fn linked_test_state(owner: &str) -> Arc<LinkedWhatsAppState> {
+        Arc::new(LinkedWhatsAppState::new(
+            lazy_pool(),
+            owner.to_string(),
+            None,
+            PathBuf::from("/tmp/nod-linked-test")
+                .join(owner)
+                .join("linked.db"),
+            Some("4915112345678".to_string()),
+        ))
+    }
+
     #[tokio::test]
-    async fn linked_sidecar_stub_fails_closed() {
-        let stub = LinkedWhatsAppTransport::sidecar_placeholder();
-        assert_eq!(stub.channel_id(), "whatsapp");
-        assert_eq!(stub.presence_ms(), 4_000);
-        let posted = stub
+    async fn linked_transport_fails_closed_until_ready() {
+        // No DB reachable: ensure_started fails at the revision
+        // fence, every op errors (never a fabricated success),
+        // and no Bot is spawned against the network in tests.
+        let transport = LinkedWhatsAppTransport::new(linked_test_state("owner-ready"));
+        assert_eq!(transport.channel_id(), "whatsapp");
+        assert_eq!(transport.presence_ms(), 4_000);
+        assert_eq!(transport.account_id(), "");
+        let posted = transport
             .post(&OutboundMessage::text_only("whatsapp:49151", "hi"))
             .await;
-        assert!(matches!(posted, Err(TransportError::PairingUnavailable(_))));
-        let reacted = stub.react("whatsapp:49151", "wamid.1", Some("👍")).await;
+        assert!(posted.is_err());
+        let reacted = transport
+            .react("whatsapp:49151", "wamid.1", Some("👍"))
+            .await;
+        assert!(reacted.is_err());
+        let present = transport.presence("whatsapp:49151", "wamid.1").await;
+        assert!(present.is_err());
+    }
+
+    #[tokio::test]
+    async fn linked_config_policy_gate_and_rebuild_with_state() {
+        let linked = env(&[
+            ("WHATSAPP_ENABLED", "true"),
+            ("WHATSAPP_MODE", "linked"),
+            ("WHATSAPP_POLICY_CONFIRMED", "true"),
+            ("WHATSAPP_ALLOWED_NUMBER", "4915112345678"),
+        ]);
+        let config = WhatsAppConfig::from_environment(&linked)
+            .unwrap()
+            .expect("linked config with policy");
+        assert_eq!(config.mode, WhatsAppMode::Linked);
+        assert_eq!(config.allowed_number, "4915112345678");
+        let unconfirmed = env(&[("WHATSAPP_ENABLED", "true"), ("WHATSAPP_MODE", "linked")]);
         assert!(matches!(
-            reacted,
-            Err(TransportError::PairingUnavailable(_))
+            WhatsAppConfig::from_environment(&unconfirmed),
+            Err(TransportError::NotConfigured { .. })
         ));
-        let present = stub.presence("whatsapp:49151", "wamid.1").await;
+        // Plain rebuild still excludes linked (no state ctx).
+        assert!(rebuild_transports(&linked).unwrap().is_empty());
+        assert!(
+            rebuild_transports_with_linked(&linked, None)
+                .unwrap()
+                .is_empty()
+        );
+        let state = linked_test_state("owner-rebuild");
+        let transports = rebuild_transports_with_linked(&linked, Some(state)).unwrap();
+        assert_eq!(transports.len(), 1);
+        assert_eq!(transports[0].channel_id(), "whatsapp");
+        assert_eq!(transports[0].account_id(), "");
+    }
+
+    fn linked_message_event(text: &str, sender: &str) -> LinkedInboundEvent {
+        LinkedInboundEvent::Message {
+            provider_message_id: "wamid.9".to_string(),
+            chat_jid: sender.to_string(),
+            sender_jid: sender.to_string(),
+            sender_alt_jid: None,
+            is_from_me: false,
+            is_group: false,
+            sender_name: Some("Ada".to_string()),
+            sent_at_secs: 1700000000,
+            text: Some(text.to_string()),
+            caption: None,
+            reply_to_provider_id: None,
+            media: None,
+            media_bytes: None,
+        }
+    }
+
+    #[test]
+    fn linked_normalization_allowed_pairing_ignored_echo_reaction() {
+        let allowed = Some("4915112345678");
+        let own = Some("4915000000001");
+        let msg = normalize_linked_event(
+            &linked_message_event("hello linked", "4915112345678@s.whatsapp.net"),
+            allowed,
+            own,
+        );
+        let NormalizedUpdate::Message(inbound) = msg else {
+            panic!("expected message, got {msg:?}");
+        };
+        assert_eq!(inbound.sender_id, "4915112345678");
+        assert_eq!(inbound.thread_id, "whatsapp:4915112345678");
+        assert_eq!(inbound.account_id, "4915000000001");
+        assert_eq!(inbound.text, "hello linked");
+
+        let code = "Abc123_-Abc123_-Abc123_-Abc12345";
+        assert_eq!(code.len(), 32);
+        let pairing = normalize_linked_event(
+            &linked_message_event(code, "4915999999999@s.whatsapp.net"),
+            allowed,
+            own,
+        );
+        let NormalizedUpdate::Pairing(request) = pairing else {
+            panic!("expected pairing, got {pairing:?}");
+        };
+        assert_eq!(request.channel_id, "whatsapp");
+        assert_eq!(request.sender_id, "4915999999999");
+        assert_eq!(request.code, code);
+
+        let group =
+            normalize_linked_event(&linked_message_event("hi", "12345-6789@g.us"), allowed, own);
+        assert_eq!(group, dropped("unsupported_type"));
+        let newsletter = normalize_linked_event(
+            &linked_message_event("hi", "120207@example@newsletter"),
+            allowed,
+            own,
+        );
+        assert_eq!(newsletter, dropped("unsupported_type"));
+
+        let mut echo = linked_message_event("mine", "4915112345678@s.whatsapp.net");
+        if let LinkedInboundEvent::Message { is_from_me, .. } = &mut echo {
+            *is_from_me = true;
+        }
+        assert_eq!(
+            normalize_linked_event(&echo, allowed, own),
+            dropped("own_echo")
+        );
+        let mut self_chat = linked_message_event("note to self", "4915000000001@s.whatsapp.net");
+        if let LinkedInboundEvent::Message { is_from_me, .. } = &mut self_chat {
+            *is_from_me = true;
+        }
         assert!(matches!(
-            present,
-            Err(TransportError::PairingUnavailable(_))
+            normalize_linked_event(&self_chat, allowed, own),
+            NormalizedUpdate::Message(_)
         ));
+
+        let reaction = LinkedInboundEvent::Reaction {
+            target_message_id: "wamid.1".to_string(),
+            chat_jid: "4915112345678@s.whatsapp.net".to_string(),
+            sender_jid: "999888777@lid".to_string(),
+            sender_alt_jid: Some("4915112345678@s.whatsapp.net".to_string()),
+            emoji: Some("👍".to_string()),
+        };
+        let NormalizedUpdate::Reaction(inbound_reaction) =
+            normalize_linked_event(&reaction, allowed, own)
+        else {
+            panic!("expected reaction");
+        };
+        assert_eq!(inbound_reaction.sender_id, "4915112345678");
+        assert_eq!(inbound_reaction.provider_message_id, "wamid.1");
+    }
+
+    #[tokio::test]
+    async fn linked_hooks_cancel_unknown_pairing_is_false() {
+        let hooks = LinkedLinkHooks::new(linked_test_state("owner-hooks"));
+        assert!(!hooks.cancel_pairing("bogus-id", true).await.unwrap());
+        let snapshot = hooks.state().snapshot_status();
+        assert_eq!(snapshot.state, "connecting");
+        assert_eq!(
+            snapshot.pairing_id.as_deref(),
+            Some(hooks.state().pairing_id())
+        );
     }
 }

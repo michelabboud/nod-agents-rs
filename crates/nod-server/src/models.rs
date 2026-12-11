@@ -7,7 +7,8 @@
 //! (API-key connect, OAuth sign-in, endpoint probing) runs over the
 //! Phase 3b provider clients; the OAuth sign-in routes are live
 //! (in-memory attempt registry, loopback/CLI drivers, lazy refresh).
-//! Only the Bedrock/Vertex catalog backends still answer 503.
+//! Bedrock, Vertex, and Radius catalogs run through the provider
+//! clients; radius chat stays fail-closed on the pi-messages seam.
 //! Everything the schedules/tasks ports consume (validateChoice,
 //! pricing, pricing thresholds, paused) is implemented here over the
 //! stored catalog.
@@ -1485,13 +1486,14 @@ impl Models {
 // replaced by the public models.dev snapshot (the dataset Pi itself
 // builds from); provider endpoints are still queried live so a bad
 // key fails the connect. OAuth sign-in (five routes, §2 of the
-// 1.18.0 plan) is live below; only the Bedrock/Vertex catalogs
-// remain unavailable (503) until their provider clients land.
+// 1.18.0 plan) is live below; the Bedrock/Vertex/Radius catalogs
+// run through the provider clients in `nod-providers::llm`.
 
 use nod_providers::llm::{
-    ChatClient, DiscoveredModel, ProviderError, fetch_models_dev, get_json,
+    ChatClient, DiscoveredModel, ProviderError, bedrock_catalog, bedrock_runtime_base_url,
+    bundled_long_tail_models, enrich_endpoint_models, fetch_models_dev, get_json, long_tail_wire,
     models_dev_context_window, models_dev_cost, models_dev_entry, models_dev_input_modalities,
-    models_dev_max_tokens, models_dev_name, models_dev_reasoning,
+    models_dev_max_tokens, models_dev_name, models_dev_reasoning, radius_catalog, vertex_catalog,
 };
 
 pub const API_KEY_CONNECTION_PROVIDERS: &[&str] = &[
@@ -1992,24 +1994,24 @@ fn provider_wire(provider: &str) -> (&'static str, String, &'static str) {
             "https://router.hostinger.com/v1".into(),
             "hostinger",
         ),
-        "minimax" => (
-            "anthropic-messages",
-            "https://api.minimax.io/anthropic".into(),
-            "minimax",
-        ),
-        "minimax-cn" => (
-            "anthropic-messages",
-            "https://api.minimax.chat/anthropic".into(),
-            "minimax-cn",
-        ),
-        _ => match generic_base(provider) {
-            Some((base, dev, api)) => (api, base.to_string(), dev),
-            None => (
-                "openai-completions",
-                String::new(),
-                provider_static(provider),
-            ),
-        },
+        _ => {
+            // Long-tail table first (plan G1): stamps real bases for
+            // ant-ling, kimi-coding, meta, minimax(x2), opencode(x2),
+            // xiaomi(+token plans), zai-coding-cn, and radius. The
+            // qwen-token-plan trio is deliberately absent there and
+            // keeps the fail-closed empty base below.
+            if let Some(wire) = long_tail_wire(provider) {
+                return (wire.api, wire.base_url.to_string(), wire.models_dev_id);
+            }
+            match generic_base(provider) {
+                Some((base, dev, api)) => (api, base.to_string(), dev),
+                None => (
+                    "openai-completions",
+                    String::new(),
+                    provider_static(provider),
+                ),
+            }
+        }
     }
 }
 
@@ -2038,7 +2040,11 @@ fn generic_base(provider: &str) -> Option<(&'static str, &'static str, &'static 
             "deepseek",
             "openai-completions",
         ),
-        "mistral" => ("https://api.mistral.ai/v1", "mistral", "openai-completions"),
+        "mistral" => (
+            "https://api.mistral.ai/v1",
+            "mistral",
+            "mistral-conversations",
+        ),
         "xai" => ("https://api.x.ai/v1", "xai", "openai-completions"),
         "cerebras" => (
             "https://api.cerebras.ai/v1",
@@ -2211,7 +2217,7 @@ fn catalog_error(error: ProviderError) -> ServiceError {
 /// Scrubs connection secrets from an outbound catalog error and
 /// caps it like upstream's connect path.
 fn redact_catalog_error(error: ServiceError, secrets: &[String]) -> ServiceError {
-    if error.code.as_deref() == Some("model_backend_unavailable") || error.extra.is_some() {
+    if error.extra.is_some() {
         return error;
     }
     let redactor = crate::redaction::TextRedactor::new(secrets);
@@ -2226,6 +2232,17 @@ fn credential_key(credential: &Value) -> &str {
         .filter(|key| !key.is_empty())
         .or_else(|| credential.get("access").and_then(Value::as_str))
         .unwrap_or("")
+}
+
+/// Loopback root overrides for the Bedrock/Vertex/Radius catalog
+/// arms (test seam mirroring the provider-layer `root_override`
+/// pattern). Production acquisition passes all-`None`, which
+/// selects the real provider hosts.
+#[derive(Debug, Default, Clone)]
+struct CatalogRoots {
+    bedrock: Option<String>,
+    vertex: Option<String>,
+    radius: Option<String>,
 }
 
 impl Models {
@@ -2324,23 +2341,23 @@ impl Models {
 
     fn models_dev_only(&self, provider: &str, snapshot: Option<&Value>) -> Vec<ModelDefinition> {
         let (api, base, dev) = provider_wire(provider);
-        let Some(snapshot) = snapshot else {
-            return Vec::new();
+        // Long-tail bundled semantics (plan G1): definitions only,
+        // no live validation call, upstream-parity. Radius is
+        // excluded here (live `radius_catalog` arm below); ant-ling
+        // resolves from its hardcoded bundled model even with no
+        // snapshot, since it is absent from models.dev.
+        let discovered = if provider != "radius" && long_tail_wire(provider).is_some() {
+            bundled_long_tail_models(provider, snapshot)
+        } else {
+            match snapshot {
+                Some(snapshot) => snapshot_only_models(snapshot, dev),
+                None => Vec::new(),
+            }
         };
-        let discovered = snapshot_only_models(snapshot, dev);
         if discovered.is_empty() && dev.is_empty() {
             return Vec::new();
         }
-        build_definitions(
-            provider,
-            api,
-            &base,
-            discovered,
-            Some(snapshot),
-            dev,
-            None,
-            None,
-        )
+        build_definitions(provider, api, &base, discovered, snapshot, dev, None, None)
     }
 
     /// Acquires the model catalog for a credential, returning the
@@ -2351,6 +2368,21 @@ impl Models {
         credential: Option<&Value>,
     ) -> ServiceResult<(Value, Vec<ModelDefinition>)> {
         let snapshot = self.models_dev_snapshot().await;
+        self.acquire_catalog_inner(provider, credential, snapshot, &CatalogRoots::default())
+            .await
+    }
+
+    /// Production acquisition body with the snapshot and catalog
+    /// roots injected, so stub-server tests drive the Bedrock,
+    /// Vertex, and Radius arms without live network or a live
+    /// models.dev fetch.
+    async fn acquire_catalog_inner(
+        &self,
+        provider: &str,
+        credential: Option<&Value>,
+        snapshot: Option<Value>,
+        roots: &CatalogRoots,
+    ) -> ServiceResult<(Value, Vec<ModelDefinition>)> {
         let Some(credential) = credential else {
             // Managed refresh without a bootstrap credential:
             // models.dev data only, as upstream's local catalog.
@@ -2377,7 +2409,66 @@ impl Models {
                 Ok((credential, definitions))
             }
             "anthropic" => self.acquire_anthropic(&credential, snapshot.as_ref()).await,
-            "amazon-bedrock" | "google-vertex" => Err(backend_unavailable()),
+            "amazon-bedrock" => {
+                let region = credential
+                    .get("region")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let locals = match snapshot.as_ref() {
+                    Some(snapshot) => snapshot_only_models(snapshot, "amazon-bedrock"),
+                    None => Vec::new(),
+                };
+                let local_ids: Vec<String> = locals.iter().map(|model| model.id.clone()).collect();
+                let discovered =
+                    bedrock_catalog(&key, &region, &local_ids, roots.bedrock.as_deref())
+                        .await
+                        .map_err(catalog_error)?;
+                Ok((
+                    credential,
+                    build_definitions(
+                        provider,
+                        "bedrock-converse-stream",
+                        &bedrock_runtime_base_url(&region),
+                        discovered,
+                        snapshot.as_ref(),
+                        "amazon-bedrock",
+                        None,
+                        None,
+                    ),
+                ))
+            }
+            "google-vertex" => {
+                let locals = match snapshot.as_ref() {
+                    Some(snapshot) => snapshot_only_models(snapshot, "google-vertex"),
+                    None => Vec::new(),
+                };
+                let first = locals
+                    .first()
+                    .map(|model| model.id.clone())
+                    .unwrap_or_default();
+                // Both `Accepted` and `NotFoundTolerated` return the
+                // full local list (plan G3); auth/service failures
+                // surface as catalog errors with the key scrubbed by
+                // the provider layer. The `google-vertex` api stamp
+                // routes inference to the publishers path.
+                let _outcome = vertex_catalog(&key, &first, roots.vertex.as_deref())
+                    .await
+                    .map_err(catalog_error)?;
+                Ok((
+                    credential,
+                    build_definitions(
+                        provider,
+                        "google-vertex",
+                        "https://aiplatform.googleapis.com/v1",
+                        locals,
+                        snapshot.as_ref(),
+                        "google-vertex",
+                        None,
+                        None,
+                    ),
+                ))
+            }
             "openai" => {
                 let region = credential
                     .get("region")
@@ -2463,7 +2554,7 @@ impl Models {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let client = ChatClient::new("openai-completions", &url, &key, None);
+                let client = ChatClient::new("azure-openai-responses", &url, &key, None);
                 let discovered: Vec<DiscoveredModel> = client
                     .list_models(1.0)
                     .await
@@ -2475,7 +2566,7 @@ impl Models {
                     credential,
                     build_definitions(
                         provider,
-                        "openai-completions",
+                        "azure-openai-responses",
                         &url,
                         discovered,
                         snapshot.as_ref(),
@@ -2492,6 +2583,28 @@ impl Models {
             "cloudflare-ai-gateway" => {
                 self.acquire_cloudflare_gateway(&credential, snapshot.as_ref())
                     .await
+            }
+            "radius" => {
+                // Connect/catalog parity (plan G1/G5): the live
+                // `/v1/config` arm lands now; chat fail-closes at
+                // `unsupported_wire_api("pi-messages")` until the
+                // pi-messages transport lands (SEAM-UNPINNED).
+                let discovered = radius_catalog(&key, roots.radius.as_deref())
+                    .await
+                    .map_err(catalog_error)?;
+                Ok((
+                    credential,
+                    build_definitions(
+                        provider,
+                        "pi-messages",
+                        "https://radius.pi.dev/v1",
+                        discovered,
+                        None,
+                        "radius",
+                        None,
+                        None,
+                    ),
+                ))
             }
             _ => match generic_base(provider) {
                 Some((base, dev, api)) => {
@@ -2786,6 +2899,17 @@ impl Models {
                         "supportsDeveloperRole": false,
                         "maxTokensField": "max_tokens",
                     });
+                    // Ollama/LM Studio probes (plan G4): context
+                    // caps, vision, and unusable-model drops land
+                    // here; Bifrost rows gain datasheet vision.
+                    let models = enrich_endpoint_models(
+                        candidate,
+                        &key,
+                        models,
+                        provider == "bifrost",
+                        None,
+                    )
+                    .await;
                     let mut definitions = build_definitions(
                         provider,
                         "openai-completions",
@@ -2796,8 +2920,10 @@ impl Models {
                         Some(compat),
                         Some(128_000),
                     );
-                    // Endpoint servers carry no trustworthy pricing
-                    // here (Bifrost price feeds are a later slice).
+                    // Decision pin (plan G4): the cost strip is
+                    // kept, so enriched Bifrost prices still do not
+                    // persist into specs (price sub-remainder);
+                    // context/vision/tools-drop enrichment lands.
                     for definition in &mut definitions {
                         if let Some(spec) = definition.spec.as_object_mut() {
                             spec.remove("cost");
@@ -4228,11 +4354,30 @@ impl Models {
         .await
     }
 
+    /// Picker filter for `claude_cli` definitions (plan G7): keeps
+    /// definitions the Claude CLI picker offers (by `value` or
+    /// `resolvedModel` alias); an absent/empty picker result, or
+    /// one matching nothing locally, keeps every definition —
+    /// exactly `filter_claude_picker_models` semantics, so a
+    /// missing binary never narrows the catalog.
+    fn picker_filtered_definitions(
+        definitions: Vec<ModelDefinition>,
+        picked: Option<&[nod_providers::ClaudePickerModel]>,
+    ) -> Vec<ModelDefinition> {
+        let ids: Vec<String> = definitions.iter().map(|d| d.id().to_string()).collect();
+        let kept = nod_providers::filter_claude_picker_models(&ids, picked);
+        definitions
+            .into_iter()
+            .filter(|d| kept.iter().any(|id| id == d.id()))
+            .collect()
+    }
+
     /// Catalog step of `finish()` (§2.3 step 5): sets models +
     /// `connected` + cleared failures. `claude_cli` credentials
-    /// use models.dev-only definitions (plan decision 6 — no live
-    /// Anthropic API call); other credentials go through the
-    /// existing live acquisition.
+    /// use models.dev definitions filtered through the Claude
+    /// picker when the CLI is present (plan G7; no live Anthropic
+    /// API call, picker failures stay soft); other credentials go
+    /// through the existing live acquisition.
     async fn oauth_update_catalog(
         &self,
         id: Uuid,
@@ -4243,9 +4388,17 @@ impl Models {
             == Some("claude_cli")
         {
             let snapshot = self.models_dev_snapshot().await;
+            let locals = self.models_dev_only(provider, snapshot.as_ref());
+            let config_dir = nod_providers::claude_cli::claude_config_dir_from(credential);
+            let picked = match nod_providers::claude_cli::resolve_claude_cli() {
+                Some(command) => {
+                    nod_providers::claude_picker_models(&command, config_dir.as_deref()).await
+                }
+                None => None,
+            };
             (
                 credential.clone(),
-                self.models_dev_only(provider, snapshot.as_ref()),
+                Self::picker_filtered_definitions(locals, picked.as_deref()),
             )
         } else {
             let (resolved, definitions) = self.acquire_catalog(provider, Some(credential)).await?;
@@ -4562,17 +4715,6 @@ async fn openai_loopback_driver(
                 return;
             }
         }
-    }
-}
-
-fn backend_unavailable() -> ServiceError {
-    ServiceError {
-        status: 503,
-        message: "Model connections need the provider catalog backend, which lands in a later phase of the Rust migration."
-            .to_string(),
-        code: Some("model_backend_unavailable".to_string()),
-        not_run: false,
-        extra: None,
     }
 }
 
@@ -5290,5 +5432,480 @@ mod tests {
             .expect_err("non-desktop refuses anthropic");
         assert_eq!(error.status, 400);
         assert_eq!(error.message, DESKTOP_ONLY);
+    }
+
+    // ---- LLM wiring Tier-1 (plan G1-G7 server slice) -------------------
+
+    fn stub_http_response(body: &str) -> Vec<u8> {
+        stub_http_response_status("200 OK", body)
+    }
+
+    fn stub_http_response_status(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_bytes()
+    }
+
+    /// Stub HTTP server capturing each raw request (head + body),
+    /// mirroring the provider-layer stub pattern.
+    async fn serve_stub(
+        responses: Vec<Vec<u8>>,
+    ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let sink = captured.clone();
+        let handle = tokio::spawn(async move {
+            for response in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                for _ in 0..64 {
+                    match tokio::time::timeout(Duration::from_millis(300), socket.read(&mut chunk))
+                        .await
+                    {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                        Ok(Ok(n)) => {
+                            buffer.extend_from_slice(&chunk[..n]);
+                            let text = String::from_utf8_lossy(&buffer);
+                            if let Some(head_end) = text.find("\r\n\r\n") {
+                                let want = text
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (name, value) = line.split_once(':')?;
+                                        if name.trim().eq_ignore_ascii_case("content-length") {
+                                            value.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                if buffer.len() >= head_end + 4 + want {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                sink.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer).to_string());
+                let _ = socket.write_all(&response).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{address}"), captured, handle)
+    }
+
+    fn stub_captured_text(captured: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        captured.lock().unwrap().clone()
+    }
+
+    /// Like `serve_stub`, but responses are built from the stub's
+    /// own base URL (fixtures that must name the pinned base).
+    async fn serve_stub_dynamic<F>(
+        make: F,
+    ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&str) -> Vec<Vec<u8>> + Send + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let responses = make(&base);
+        let sink = captured.clone();
+        let handle = tokio::spawn(async move {
+            for response in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                for _ in 0..64 {
+                    match tokio::time::timeout(Duration::from_millis(300), socket.read(&mut chunk))
+                        .await
+                    {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                        Ok(Ok(n)) => {
+                            buffer.extend_from_slice(&chunk[..n]);
+                            let text = String::from_utf8_lossy(&buffer);
+                            if let Some(head_end) = text.find("\r\n\r\n") {
+                                let want = text
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (name, value) = line.split_once(':')?;
+                                        if name.trim().eq_ignore_ascii_case("content-length") {
+                                            value.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                if buffer.len() >= head_end + 4 + want {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                sink.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer).to_string());
+                let _ = socket.write_all(&response).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (base, captured, handle)
+    }
+
+    // G1: every long-tail provider stamps its table base/api/dev id
+    // through `provider_wire`; mistral stamps the native api; the
+    // unverified qwen trio stays fail-closed empty (seam pin).
+    #[tokio::test]
+    async fn provider_wire_long_tail_stamps_and_mistral_api() {
+        for provider in [
+            "ant-ling",
+            "kimi-coding",
+            "meta",
+            "minimax",
+            "minimax-cn",
+            "opencode",
+            "opencode-go",
+            "radius",
+            "xiaomi",
+            "xiaomi-token-plan-ams",
+            "xiaomi-token-plan-cn",
+            "xiaomi-token-plan-sgp",
+            "zai-coding-cn",
+        ] {
+            let wire = long_tail_wire(provider).unwrap();
+            let (api, base, dev) = provider_wire(provider);
+            assert_eq!(api, wire.api, "{provider} api");
+            assert_eq!(base, wire.base_url, "{provider} base");
+            assert_eq!(dev, wire.models_dev_id, "{provider} dev id");
+            assert!(!base.is_empty(), "{provider} base empty");
+        }
+        assert_eq!(provider_wire("mistral").0, "mistral-conversations");
+        for provider in [
+            "qwen-token-plan",
+            "qwen-token-plan-cn",
+            "qwen-token-plan-individual",
+        ] {
+            assert!(provider_wire(provider).1.is_empty(), "{provider} seam");
+        }
+        // Ant-ling bundled feed: hardcoded model, stamped base, and
+        // no snapshot/live call needed (bundled semantics).
+        let models = test_models();
+        let definitions = models.models_dev_only("ant-ling", None);
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].id(), "Ling-3.1-flash");
+        assert_eq!(
+            definitions[0].spec["baseUrl"],
+            "https://api.ant-ling.com/v1"
+        );
+        assert_eq!(definitions[0].spec["api"], "openai-completions");
+    }
+
+    // G2: Bedrock arm intersects locals with the paginated live
+    // catalog over a stub server and stamps converse-stream.
+    #[tokio::test]
+    async fn bedrock_catalog_arm_via_stub() {
+        let foundations = json!({ "modelSummaries": [
+            { "modelId": "m1" }, { "modelId": "m2" },
+        ] })
+        .to_string();
+        let page1 = json!({
+            "inferenceProfileSummaries": [
+                { "inferenceProfileId": "m3", "status": "ACTIVE" },
+            ],
+            "nextToken": "tok2",
+        })
+        .to_string();
+        let page2 = json!({ "inferenceProfileSummaries": [
+            { "inferenceProfileId": "m4", "status": "ACTIVE" },
+        ] })
+        .to_string();
+        let (base, captured, handle) = serve_stub(vec![
+            stub_http_response(&foundations),
+            stub_http_response(&page1),
+            stub_http_response(&page2),
+        ])
+        .await;
+        let credential = json!({ "type": "bedrock", "key": "test-key", "region": "us-east-1" });
+        let snapshot = json!({ "amazon-bedrock": { "models": {
+            "m1": {}, "m3": {}, "missing": {},
+        } } });
+        let roots = CatalogRoots {
+            bedrock: Some(base),
+            ..Default::default()
+        };
+        let (_, definitions) = test_models()
+            .acquire_catalog_inner("amazon-bedrock", Some(&credential), Some(snapshot), &roots)
+            .await
+            .unwrap();
+        let mut ids: Vec<&str> = definitions.iter().map(|d| d.id()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["m1", "m3"]);
+        assert_eq!(definitions[0].spec["api"], "bedrock-converse-stream");
+        assert_eq!(
+            definitions[0].spec["baseUrl"],
+            "https://bedrock-runtime.us-east-1.amazonaws.com"
+        );
+        let requests = stub_captured_text(&captured);
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[0].contains("/foundation-models?byInferenceType=ON_DEMAND"));
+        assert!(requests[2].contains("nextToken=tok2"), "{}", requests[2]);
+        handle.await.unwrap();
+    }
+
+    // G2: a 403 surfaces as an auth catalog error with no key leak.
+    #[tokio::test]
+    async fn bedrock_catalog_arm_403_redacts_key() {
+        let (base, _captured, handle) = serve_stub(vec![stub_http_response_status(
+            "403 Forbidden",
+            "{\"message\":\"denied for SECRETKEY123\"}",
+        )])
+        .await;
+        let credential = json!({ "type": "bedrock", "key": "SECRETKEY123", "region": "us-east-1" });
+        let snapshot = json!({ "amazon-bedrock": { "models": { "m1": {} } } });
+        let roots = CatalogRoots {
+            bedrock: Some(base),
+            ..Default::default()
+        };
+        let error = test_models()
+            .acquire_catalog_inner("amazon-bedrock", Some(&credential), Some(snapshot), &roots)
+            .await
+            .expect_err("403 is an auth error");
+        assert!(!error.message.contains("SECRETKEY123"), "{}", error.message);
+        handle.await.unwrap();
+    }
+
+    // G3: Vertex probe matrix through the server arm — 200 returns
+    // all locals stamped `google-vertex`; 403 fails without the key.
+    #[tokio::test]
+    async fn vertex_catalog_arm_matrix_via_stub() {
+        let (base, captured, handle) = serve_stub(vec![stub_http_response("{}")]).await;
+        let credential = json!({ "type": "api_key", "key": "test-key" });
+        let snapshot = json!({ "google-vertex": { "models": {
+            "gemini-x": {}, "gemini-y": {},
+        } } });
+        let roots = CatalogRoots {
+            vertex: Some(format!("{base}/v1")),
+            ..Default::default()
+        };
+        let (_, definitions) = test_models()
+            .acquire_catalog_inner("google-vertex", Some(&credential), Some(snapshot), &roots)
+            .await
+            .unwrap();
+        assert_eq!(definitions.len(), 2);
+        assert_eq!(definitions[0].spec["api"], "google-vertex");
+        assert_eq!(
+            definitions[0].spec["baseUrl"],
+            "https://aiplatform.googleapis.com/v1"
+        );
+        let requests = stub_captured_text(&captured);
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            requests[0].contains("/v1/publishers/google/models/gemini-x:countTokens"),
+            "{}",
+            requests[0]
+        );
+        handle.await.unwrap();
+
+        let (base, _captured, handle) = serve_stub(vec![stub_http_response_status(
+            "403 Forbidden",
+            "{\"error\":\"denied for SECRETKEY123\"}",
+        )])
+        .await;
+        let credential = json!({ "type": "api_key", "key": "SECRETKEY123" });
+        let snapshot = json!({ "google-vertex": { "models": { "gemini-x": {} } } });
+        let roots = CatalogRoots {
+            vertex: Some(format!("{base}/v1")),
+            ..Default::default()
+        };
+        let error = test_models()
+            .acquire_catalog_inner("google-vertex", Some(&credential), Some(snapshot), &roots)
+            .await
+            .expect_err("403 is an auth error");
+        assert!(!error.message.contains("SECRETKEY123"), "{}", error.message);
+        handle.await.unwrap();
+    }
+
+    // G1/G5: Radius arm lists from `/config` at the pinned literal
+    // base, stamps pi-messages, and rejects a moved gateway.
+    #[tokio::test]
+    async fn radius_catalog_arm_via_stub_and_moved_gateway_reject() {
+        // The fixture must name this stub's own base as the pinned
+        // literal base, so the stub builds its response dynamically.
+        let (base, captured, handle) = serve_stub_dynamic(|base| {
+            vec![stub_http_response(
+                &json!({
+                    "baseUrl": base,
+                    "models": [{
+                        "id": "rad-1",
+                        "name": "Rad 1",
+                        "reasoning": true,
+                        "input": ["text"],
+                        "contextWindow": 128000,
+                        "maxTokens": 8192,
+                        "cost": { "input": 1.0, "output": 2.0 },
+                    }],
+                })
+                .to_string(),
+            )]
+        })
+        .await;
+        let credential = json!({ "type": "api_key", "key": "test-key" });
+        let roots = CatalogRoots {
+            radius: Some(base),
+            ..Default::default()
+        };
+        let (_, definitions) = test_models()
+            .acquire_catalog_inner("radius", Some(&credential), None, &roots)
+            .await
+            .unwrap();
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].id(), "rad-1");
+        assert_eq!(definitions[0].spec["api"], "pi-messages");
+        assert_eq!(definitions[0].spec["baseUrl"], "https://radius.pi.dev/v1");
+        assert_eq!(definitions[0].spec["contextWindow"], json!(128_000));
+        let requests = stub_captured_text(&captured);
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].contains("/config"), "{}", requests[0]);
+        handle.await.unwrap();
+
+        let (base, _captured, handle) = serve_stub(vec![stub_http_response(
+            &json!({ "baseUrl": "https://moved.example/v1", "models": [] }).to_string(),
+        )])
+        .await;
+        let roots = CatalogRoots {
+            radius: Some(base),
+            ..Default::default()
+        };
+        let credential = json!({ "type": "api_key", "key": "test-key" });
+        let error = test_models()
+            .acquire_catalog_inner("radius", Some(&credential), None, &roots)
+            .await
+            .expect_err("moved gateway is rejected");
+        assert!(error.message.contains("moved gateway"), "{}", error.message);
+        handle.await.unwrap();
+    }
+
+    // G4: Ollama-shaped stub through `endpoint_catalog` — list,
+    // version, ps (loaded cap wins), studio miss, show (num_ctx
+    // min); cost stays stripped per the decision pin.
+    #[tokio::test]
+    async fn endpoint_catalog_ollama_enrichment_via_stub() {
+        let (base, captured, handle) = serve_stub(vec![
+            stub_http_response(&json!({ "data": [{ "id": "m1" }] }).to_string()),
+            stub_http_response(&json!({ "version": "0.9.0" }).to_string()),
+            stub_http_response(
+                &json!({ "models": [{ "name": "m1", "model": "m1", "context_length": 8192 }] })
+                    .to_string(),
+            ),
+            stub_http_response_status("404 Not Found", "{\"error\":\"no studio\"}"),
+            stub_http_response(
+                &json!({
+                    "capabilities": ["tools"],
+                    "model_info": { "llama.context_length": 32768 },
+                    "parameters": "num_ctx 16384\n",
+                })
+                .to_string(),
+            ),
+        ])
+        .await;
+        let credential = json!({ "type": "endpoint", "url": base, "key": "test-key" });
+        let definitions = test_models()
+            .endpoint_catalog("compatible", &credential)
+            .await
+            .unwrap();
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].spec["contextWindow"], json!(8192));
+        assert_eq!(definitions[0].spec["api"], "openai-completions");
+        assert_eq!(
+            definitions[0].spec["compat"]["maxTokensField"],
+            "max_tokens"
+        );
+        assert!(definitions[0].spec.get("cost").is_none());
+        let requests = stub_captured_text(&captured);
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        assert!(
+            requests.iter().any(|r| r.contains("/api/ps")),
+            "{requests:?}"
+        );
+        assert!(
+            requests.iter().any(|r| r.contains("/api/show")),
+            "{requests:?}"
+        );
+        handle.await.unwrap();
+    }
+
+    // G5: Azure arm stamps `azure-openai-responses` and lists with
+    // the `api-key` header over the stub.
+    #[tokio::test]
+    async fn azure_catalog_arm_stamps_responses_api_via_stub() {
+        let (base, captured, handle) = serve_stub(vec![stub_http_response(
+            &json!({ "data": [{ "id": "dep1", "name": "dep1" }] }).to_string(),
+        )])
+        .await;
+        let credential = json!({
+            "type": "azure", "url": base, "key": "test-key",
+            "model": "dep1", "deployment": "dep1",
+        });
+        let (_, definitions) = test_models()
+            .acquire_catalog_inner("azure", Some(&credential), None, &CatalogRoots::default())
+            .await
+            .unwrap();
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].spec["api"], "azure-openai-responses");
+        let requests = stub_captured_text(&captured);
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].starts_with("GET /models"), "{}", requests[0]);
+        assert!(
+            requests[0].to_lowercase().contains("api-key: test-key"),
+            "{}",
+            requests[0]
+        );
+        handle.await.unwrap();
+    }
+
+    // G7 (composition pin): picker aliases filter definitions;
+    // absent/empty picker results keep every definition. The
+    // picker spawn itself is pinned at the provider layer.
+    #[test]
+    fn picker_filtered_definitions_alias_and_fallback() {
+        let definition = |id: &str| ModelDefinition {
+            choice: json!({ "id": id }),
+            spec: json!({}),
+        };
+        let picked = vec![nod_providers::ClaudePickerModel {
+            value: "sonnet-alias".to_string(),
+            resolved_model: Some("claude-sonnet-real".to_string()),
+            display_name: None,
+        }];
+        let filtered = Models::picker_filtered_definitions(
+            vec![
+                definition("claude-sonnet-real"),
+                definition("claude-opus-x"),
+            ],
+            Some(&picked),
+        );
+        let ids: Vec<&str> = filtered.iter().map(|d| d.id()).collect();
+        assert_eq!(ids, vec!["claude-sonnet-real"]);
+
+        let unfiltered =
+            Models::picker_filtered_definitions(vec![definition("a"), definition("b")], None);
+        assert_eq!(unfiltered.len(), 2);
+        let empty =
+            Models::picker_filtered_definitions(vec![definition("a"), definition("b")], Some(&[]));
+        assert_eq!(empty.len(), 2);
     }
 }

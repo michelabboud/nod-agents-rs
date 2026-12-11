@@ -572,6 +572,15 @@ async fn run() -> anyhow::Result<()> {
             .context("managed channel environment")?;
         let channel_verifier: std::sync::Arc<dyn nod_ports::ChannelSetupVerifier> =
             std::sync::Arc::new(nod_providers::ChatSdkSetupVerifier::new());
+        // Linked WhatsApp hooks (GAP-2 A1/G10 W1c): present
+        // only with a vault key configured; otherwise None and
+        // settings stay fail-closed PairingUnavailable.
+        let link_hooks = nod_server::channel_transports::whatsapp_link_hooks(
+            pool.clone(),
+            config.owner_id.clone(),
+            state.vault_keys.clone(),
+            config.data_root.clone(),
+        );
         let channel_service = std::sync::Arc::new(
             nod_server::channel_settings::ChannelSettings::new(
                 pool.clone(),
@@ -580,7 +589,7 @@ async fn run() -> anyhow::Result<()> {
                 channel_verifier,
                 channel_managed,
                 std::sync::Arc::new(nod_server::channel_settings::RebuildingApplyHook::new()),
-                None,
+                link_hooks,
             )
             .map_err(|error| anyhow::anyhow!("{error:?}"))
             .context("create channel settings")?,

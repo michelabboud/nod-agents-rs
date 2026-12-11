@@ -305,12 +305,15 @@ a GAP after its dispatch landed.
   closed because the ONNX inference worker is not vendored yet
   (vendoring steps pinned in the sidecar `README.md`). Kokoro/
   Whisper stay SEAM-EXTERNAL with the vendoring remainder named.
-- G10 WhatsApp Linked-device — classification landed only
-  (`whatsapp.rs` header, `channel_transports.rs` G10 block):
-  IMPLEMENT via `whatsapp-rust` 0.8.0 in staged W1–W3 behind the
-  vault-slot storage spike; hand-rolled Noise+Signal and `wa-rs`
-  rejected on evidence. No W1 code: stays SEAM-EXTERNAL on the
-  existing Baileys basis with the W-plan as the trigger slice.
+- G10 WhatsApp Linked-device — LANDED staged W1–W3 on plan
+  fallback (i): the W1a vault-slot spike FAILED its size gate
+  (whatsapp-rust `BotBuilder::with_backend` needs a 5-trait
+  Backend bundle, ~110 methods), so storage uses the crate
+  `SqliteStore` under the data dir instead (`whatsapp.rs`,
+  `whatsapp_linked` module; evidence recorded in module docs).
+  QR/pairing, send/receive, and media paths are wired against
+  verified 0.8.0 APIs; live pairing remains a manual smoke
+  (no live WhatsApp in tests).
 - G12 native-audio input — not landed beyond the sidecar `decode`
   protocol stub: no `input_audio` part in `llm.rs`, no ports audio
   type, no retention projection. Still GAP.
@@ -604,6 +607,23 @@ not close every row it touched. The exact batch-2 remainders are:
   G10 WhatsApp W1 storage spike + `whatsapp-rust` wiring pending;
   Kokoro/Whisper ONNX worker vendoring pending behind the shipped
   fail-closed scaffold.
+
+Batch-2 closeout addendum (parent-run gates, 2026-12-10): the
+closeout integration agent died on a provider quota error, so
+the parent integrated directly. LLM server wiring landed in
+`models.rs`/`thread.rs` (long-tail bases, Bedrock/Vertex
+catalogs, Claude relay selection, Claude picker filter,
+endpoint enrichment — dev cites in git history for this
+commit). Parent re-ran the full matrix on the pinned
+toolchain: fmt clean, check clean, clippy -D warnings clean,
+workspace tests all pass, phase4_runtime Tier 2 69/69 first
+run, `nod-server` release build OK, `nod-desktop` links
+(ldd clean). Still GAP after closeout: G12 native-audio input,
+G15 decisions provider, `flights` Google Flights provider,
+`read_source` production `ObservationReaderPort`,
+`proactive_issue` production binding, local-files
+service/trash, Kokoro/Whisper ONNX vendoring. No minor bump:
+GAP count is not zero.
 
 The batch-1 remainders are:
 
