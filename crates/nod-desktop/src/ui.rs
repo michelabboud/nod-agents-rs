@@ -14,8 +14,16 @@
 //! with `Handle::block_on` inside `cx.background_executor().spawn`
 //! (the bridge recommended by the crate research report — GPUI's
 //! foreground executor never blocks on tokio). Results fold into
-//! `AppState`; polling (`GET /api/state` every 5s) stands in for SSE
-//! refetch-on-event in this slice.
+//! `AppState`; SSE (`GET /api/events`, desktop D1b) refetches state
+//! on any event chunk, with the 5s poll kept as fallback.
+//!
+//! Desktop batch-3 additions in this file: approval-card buttons
+//! (D1a — display-only before, now wired to
+//! `NodClient::send_approval_answer`), the sidebar remote-server
+//! settings section (D4 — URL + token fields persisting via
+//! `save_saved_config` after a session probe), and the embedded
+//! Postgres guard slot beside the server slot (D3a — held for the
+//! app lifetime, shut down after the GPUI loop returns).
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -32,11 +40,15 @@ use gpui::{
 };
 use gpui_platform::application;
 
-use crate::client::{ApprovalState, Auth, ClientError, MessageRole, NodClient, StateResponse};
-use crate::launch::ServerProcess;
+use crate::client::{
+    ApprovalAnswer, ApprovalState, ApprovalView, Auth, ClientError, MessageRole, NodClient,
+    StateResponse,
+};
+use crate::launch::{PgProcess, ServerProcess};
 use crate::state::{
-    AppState, AppStatus, ConfigError, ModeChoice, ModeEnv, Platform, SavedConfig,
-    default_config_path, parse_saved_config, resolve_mode, saved_config_to_json,
+    AppState, AppStatus, ConfigError, ModeChoice, ModeEnv, Platform, RemoteConnection, SavedConfig,
+    approval_approve_label, approval_decline_label, approval_is_destructive, default_config_path,
+    parse_saved_config, resolve_mode, saved_config_to_json,
 };
 
 actions!(
@@ -129,10 +141,14 @@ struct TextInput {
 
 impl TextInput {
     fn new(cx: &mut Context<Self>) -> Self {
+        Self::new_with_placeholder("Message Nod… (Enter to send)", cx)
+    }
+
+    fn new_with_placeholder(placeholder: &str, cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             content: "".into(),
-            placeholder: "Message Nod… (Enter to send)".into(),
+            placeholder: placeholder.into(),
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -848,11 +864,24 @@ pub struct ChatView {
     /// holds a clone so a successful relaunch can deposit the new
     /// process (dropping the previous one kills its child).
     server_slot: Arc<Mutex<Option<ServerProcess>>>,
+    /// Shared owner slot for the embedded Postgres child (D3a).
+    /// Same lifetime contract as `server_slot`: the master clone
+    /// lives in [`run`]'s closure; a relaunch deposit replaces
+    /// (and thereby stops) the previous database.
+    pg_slot: Arc<Mutex<Option<PgProcess>>>,
     runtime: Arc<tokio::runtime::Runtime>,
     state: AppState,
     input: Entity<TextInput>,
+    /// Remote-server settings fields (D4 sidebar section). Read
+    /// only on Save; no observer (Enter here does not send chat).
+    remote_url_input: Entity<TextInput>,
+    remote_token_input: Entity<TextInput>,
     _input_observer: Subscription,
     _poll_task: Option<Task<()>>,
+    /// SSE refetch task (D1b). `None` until a client exists;
+    /// reset when the client is replaced (remote save / local
+    /// relaunch) so the stream follows the current server.
+    _events_task: Option<Task<()>>,
     refreshing: bool,
     launching: bool,
     loading_older: bool,
@@ -863,6 +892,7 @@ impl ChatView {
         Self::build(
             Some(client),
             ModeChoice::Local,
+            Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
             AppState::new(),
             true,
@@ -875,6 +905,7 @@ impl ChatView {
             Some(client),
             ModeChoice::Local,
             Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
             state,
             false,
             cx,
@@ -885,6 +916,7 @@ impl ChatView {
         client: Option<NodClient>,
         mode: ModeChoice,
         server_slot: Arc<Mutex<Option<ServerProcess>>>,
+        pg_slot: Arc<Mutex<Option<PgProcess>>>,
         state: AppState,
         start_background: bool,
         cx: &mut Context<Self>,
@@ -905,16 +937,23 @@ impl ChatView {
                 this.state.set_draft(content);
             }
         });
+        let remote_url_input =
+            cx.new(|cx| TextInput::new_with_placeholder("Remote server URL", cx));
+        let remote_token_input = cx.new(|cx| TextInput::new_with_placeholder("Remote token", cx));
         let needs_local_launch = matches!(mode, ModeChoice::Local) && client.is_none();
         let mut view = Self {
             client,
             mode,
             server_slot,
+            pg_slot,
             runtime,
             state,
             input,
+            remote_url_input,
+            remote_token_input,
             _input_observer: input_observer,
             _poll_task: None,
+            _events_task: None,
             refreshing: false,
             launching: false,
             loading_older: false,
@@ -925,6 +964,7 @@ impl ChatView {
             } else {
                 view.refresh_all(cx);
             }
+            view.start_events_task(cx);
             let poll_task = cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(POLL_INTERVAL).await;
@@ -990,13 +1030,20 @@ impl ChatView {
                 view.launching = false;
                 match result {
                     Ok(launched) => {
+                        if let Ok(mut slot) = view.pg_slot.lock() {
+                            // Replacing the previous guard stops
+                            // its Postgres (Drop backstop).
+                            *slot = launched.pg;
+                        }
                         if let Ok(mut slot) = server_slot.lock() {
                             *slot = Some(launched.process);
                         }
                         view.client = Some(launched.client);
                         view.mode = ModeChoice::Local;
+                        view._events_task = None;
                         view.state.begin_connect();
                         view.refresh_all(cx);
+                        view.start_events_task(cx);
                     }
                     Err(e) => {
                         eprintln!("nod-desktop: local server failed to start: {e}");
@@ -1031,8 +1078,10 @@ impl ChatView {
             match seed.client {
                 Some(client) => {
                     self.client = Some(client);
+                    self._events_task = None;
                     self.state.begin_connect();
                     self.refresh_all(cx);
+                    self.start_events_task(cx);
                 }
                 None => {
                     if let AppStatus::Error(message) = seed.state.status().clone() {
@@ -1161,6 +1210,221 @@ impl ChatView {
             });
         })
         .detach();
+    }
+
+    /// Starts the SSE refetch task (D1b) against the current
+    /// client, unless one is already running. The stream carries
+    /// event names only: any non-empty chunk triggers a state
+    /// refetch (single-flight via `refreshing`), stream end or
+    /// error reconnects after the poll interval, and the 5s poll
+    /// task stands as fallback throughout. Each chunk read is
+    /// driven on the tokio runtime (`Handle::block_on`), moving
+    /// the `Response` in and out of the background spawn.
+    fn start_events_task(&mut self, cx: &mut Context<Self>) {
+        if self._events_task.is_some() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let handle = self.handle();
+        self._events_task = Some(cx.spawn(async move |this, cx| {
+            let mut client = client;
+            loop {
+                let open_handle = handle.clone();
+                let open_client = client.clone();
+                let (returned_client, opened) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let result = open_handle.block_on(open_client.open_events());
+                        (open_client, result)
+                    })
+                    .await;
+                client = returned_client;
+                let mut response = match opened {
+                    Ok(response) => response,
+                    Err(_) => {
+                        cx.background_executor().timer(POLL_INTERVAL).await;
+                        continue;
+                    }
+                };
+                loop {
+                    let chunk_handle = handle.clone();
+                    let (returned_response, chunk) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            chunk_handle.block_on(async move {
+                                let result = response.chunk().await;
+                                (response, result)
+                            })
+                        })
+                        .await;
+                    response = returned_response;
+                    match chunk {
+                        Ok(Some(bytes)) if !bytes.is_empty() => {
+                            let updated = this.update(cx, |view, cx| view.refresh_state(cx));
+                            if updated.is_err() {
+                                return;
+                            }
+                        }
+                        // Stream ended or errored: reconnect.
+                        Ok(_) | Err(_) => break,
+                    }
+                }
+                cx.background_executor().timer(POLL_INTERVAL).await;
+            }
+        }));
+    }
+
+    /// Answers a pending approval card (D1a): sends the chosen
+    /// button label as the message text with the approval answer,
+    /// then refetches state. Double-clicks are refused by the
+    /// in-flight set in `AppState`. A 409 `approval_unavailable`
+    /// (approval already settled elsewhere) is recorded as an
+    /// error and still refetched, so the card settles to its
+    /// server truth. The choice-card variant (skip/stop-task)
+    /// needs server fields `ApprovalView` does not carry — named
+    /// remainder, not invented here.
+    fn answer_approval(
+        &mut self,
+        cx: &mut Context<Self>,
+        message_id: uuid::Uuid,
+        approval: ApprovalView,
+        approved: bool,
+    ) {
+        if !self.state.begin_approval_answer(approval.id) {
+            return;
+        }
+        let label = if approved {
+            approval_approve_label(&approval.title)
+        } else {
+            approval_decline_label(&approval.title, approval.decline.as_deref())
+        };
+        let Some(client) = self.client.clone() else {
+            self.state.finish_approval_answer(approval.id);
+            return;
+        };
+        let answer = ApprovalAnswer {
+            approval_id: approval.id,
+            approved,
+        };
+        let approval_id = approval.id;
+        let handle = self.handle();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    handle.block_on(client.send_approval_answer(message_id, &label, answer))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.finish_approval_answer(approval_id);
+                if let Err(e) = result {
+                    view.state.record_error(e.to_string());
+                }
+                view.refresh_state(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Stops any spawned local server + embedded Postgres and
+    /// clears both slots (mode switches away from local, D4).
+    fn stop_local_processes(&self) {
+        if let Ok(mut slot) = self.server_slot.lock()
+            && let Some(mut process) = slot.take()
+        {
+            let _ = process.shutdown();
+        }
+        if let Ok(mut slot) = self.pg_slot.lock()
+            && let Some(mut pg) = slot.take()
+        {
+            let _ = pg.shutdown();
+        }
+    }
+
+    /// Sidebar "Save remote server" (D4): validates the URL +
+    /// token fields, probes `GET /api/session` with the new
+    /// credential, and only then persists the saved config
+    /// (0600 file via `save_saved_config`) and applies it without
+    /// relaunch — local processes stop, the client and mode
+    /// switch, and state reboots. Validation/probe/persist
+    /// failures surface in the banner and change nothing. Errors
+    /// never echo the token (`RemoteConnection` redaction).
+    /// Remainder vs upstream: the token stays in the 0600 config
+    /// file; OS-keystore sealing (`keyring`) is a labelled
+    /// follow-up, not smuggled into this slice.
+    fn save_remote_connection(&mut self, cx: &mut Context<Self>) {
+        let url = self.remote_url_input.read(cx).content_string();
+        let token = self.remote_token_input.read(cx).content_string();
+        let connection = match RemoteConnection::new(&url, &token) {
+            Ok(connection) => connection,
+            Err(e) => {
+                self.state.record_error(e.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let client = match NodClient::new(
+            connection.url(),
+            Auth::Bearer(connection.token().to_string()),
+        ) {
+            Ok(client) => client,
+            Err(e) => {
+                self.state.record_error(e.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let saved = SavedConfig::from_mode_choice(&ModeChoice::Remote(connection.clone()));
+        let handle = self.handle();
+        let probe_client = client.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { handle.block_on(probe_client.fetch_session()) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(session) => match save_saved_config(&saved_config_path(), &saved) {
+                        Ok(()) => {
+                            view.stop_local_processes();
+                            view.client = Some(client);
+                            view.mode = ModeChoice::Remote(connection);
+                            view._events_task = None;
+                            view.state.apply_session(session);
+                            view.state.begin_connect();
+                            view.remote_token_input
+                                .update(cx, |input, cx| input.clear(cx));
+                            view.refresh_all(cx);
+                            view.start_events_task(cx);
+                        }
+                        Err(e) => view.state.record_error(e.to_string()),
+                    },
+                    Err(e) => view.state.record_error(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Sidebar "Use local server" (D4): persists the local
+    /// saved config, stops any remote-era state, and relaunches
+    /// the bundled local server through the normal launch path.
+    fn use_local_mode(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = save_saved_config(&saved_config_path(), &SavedConfig::Local) {
+            self.state.record_error(e.to_string());
+            cx.notify();
+            return;
+        }
+        self.stop_local_processes();
+        self.client = None;
+        self.mode = ModeChoice::Local;
+        self._events_task = None;
+        self.launch_local(cx);
     }
 
     fn status_text(&self) -> String {
@@ -1372,6 +1636,56 @@ impl Render for ChatView {
                     .child(format!("{} messages", visible.len())),
             )
             .child(sidebar_button)
+            // Remote-server settings (D4): URL + token fields,
+            // persisted after a session probe (see
+            // `save_remote_connection`). Mode line names the
+            // currently applied mode; edits apply only on Save.
+            .child(div().text_sm().text_color(rgb(TEXT_MUTED)).child("SERVER"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(match &self.mode {
+                        ModeChoice::Local => "Mode: local (bundled server)".to_string(),
+                        ModeChoice::Remote(connection) => {
+                            format!("Mode: remote ({})", connection.url())
+                        }
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(self.remote_url_input.clone())
+                    .child(self.remote_token_input.clone())
+                    .child(
+                        div()
+                            .id("save-remote-button")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(BG_USER_MSG))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(BORDER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.save_remote_connection(cx)))
+                            .child("Save remote server"),
+                    )
+                    .child(
+                        div()
+                            .id("use-local-button")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(BG_USER_MSG))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(BORDER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.use_local_mode(cx)))
+                            .child("Use local server"),
+                    ),
+            )
             .child(div().flex_1())
             .child(
                 div()
@@ -1449,9 +1763,92 @@ impl Render for ChatView {
                                 approval.title
                             ));
                         if approval.state.is_pending() {
-                            card = card.child(
-                                "Respond in the web UI — approval buttons land in a follow-up.",
-                            );
+                            if self.state.is_approval_in_flight(approval.id) {
+                                card = card.child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .child("Sending answer…"),
+                                );
+                            } else {
+                                // D1a buttons, upstream ApprovalCard
+                                // shape: decline ghost left, approve
+                                // accent (destructive for
+                                // delete/remove/trash verbs) right.
+                                // Labels come from the pure state
+                                // helpers tested against upstream.
+                                let approve_label = approval_approve_label(&approval.title);
+                                let decline_label = approval_decline_label(
+                                    &approval.title,
+                                    approval.decline.as_deref(),
+                                );
+                                let destructive = approval_is_destructive(&approval.title);
+                                let message_id = msg.id;
+                                let approval_for_decline = approval.clone();
+                                let approval_for_approve = approval.clone();
+                                card = card.child(
+                                    div()
+                                        .mt_1()
+                                        .flex()
+                                        .flex_row()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id(format!("approval-decline-{}", approval.id))
+                                                .px_3()
+                                                .py_1()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(rgb(BORDER))
+                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(BORDER)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.answer_approval(
+                                                        cx,
+                                                        message_id,
+                                                        approval_for_decline.clone(),
+                                                        false,
+                                                    )
+                                                }))
+                                                .child(decline_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(format!("approval-approve-{}", approval.id))
+                                                .px_3()
+                                                .py_1()
+                                                .rounded_md()
+                                                .bg(rgb(if destructive {
+                                                    BG_DANGER
+                                                } else {
+                                                    BG_ACCENT
+                                                }))
+                                                .text_color(rgb(if destructive {
+                                                    0xffffff
+                                                } else {
+                                                    TEXT_ON_ACCENT
+                                                }))
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(rgb(if destructive {
+                                                        0xa84444
+                                                    } else {
+                                                        0xb4befe
+                                                    }))
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.answer_approval(
+                                                        cx,
+                                                        message_id,
+                                                        approval_for_approve.clone(),
+                                                        true,
+                                                    )
+                                                }))
+                                                .child(approve_label),
+                                        ),
+                                );
+                            }
                         }
                         if let Some(body) = &approval.body {
                             card = card.child(body.clone());
@@ -1554,6 +1951,9 @@ pub struct RunSeed {
     pub client: Option<NodClient>,
     pub mode: ModeChoice,
     pub server: Arc<Mutex<Option<ServerProcess>>>,
+    /// Embedded Postgres owner slot (D3a), app-lifetime like
+    /// `server`; shut down in [`run`] after the server slot.
+    pub pg: Arc<Mutex<Option<PgProcess>>>,
     pub state: AppState,
     pub start_background: bool,
 }
@@ -1569,10 +1969,12 @@ pub fn run(seed: RunSeed) {
         client,
         mode,
         server,
+        pg,
         state,
         start_background,
     } = seed;
     let server_slot = Arc::clone(&server);
+    let pg_slot = Arc::clone(&pg);
     application().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("enter", SubmitMessage, Some("TextInput")),
@@ -1605,6 +2007,7 @@ pub fn run(seed: RunSeed) {
                         client.clone(),
                         mode.clone(),
                         Arc::clone(&server),
+                        Arc::clone(&pg),
                         state.clone(),
                         start_background,
                         cx,
@@ -1621,6 +2024,14 @@ pub fn run(seed: RunSeed) {
     if let Ok(mut slot) = server_slot.lock()
         && let Some(mut process) = slot.take()
         && let Err(e) = process.shutdown()
+    {
+        eprintln!("nod-desktop: {e}");
+    }
+    // Postgres stops after the server (the server may still be
+    // wrapping up against it during its own shutdown).
+    if let Ok(mut slot) = pg_slot.lock()
+        && let Some(mut pg) = slot.take()
+        && let Err(e) = pg.shutdown()
     {
         eprintln!("nod-desktop: {e}");
     }
@@ -1669,9 +2080,10 @@ fn load_saved_config(path: &Path) -> Result<Option<SavedConfig>, ConfigError> {
 
 /// Writes the saved config, creating the parent directory `0700`
 /// and the file `0600` on Unix (the file holds the remote token).
-/// Only used by tests in this slice; a settings UI that calls it
-/// lands later.
-#[allow(dead_code)]
+/// Called by the sidebar remote-server settings section (D4) on
+/// save / use-local; token secrecy on disk is the 0600 file (OS
+/// keystore sealing is a labelled follow-up — see
+/// `save_remote_connection`).
 fn save_saved_config(path: &Path, config: &SavedConfig) -> Result<(), ConfigError> {
     let json = saved_config_to_json(config)?;
     if let Some(parent) = path.parent()
@@ -1710,6 +2122,7 @@ fn save_saved_config(path: &Path, config: &SavedConfig) -> Result<(), ConfigErro
 
 fn error_seed(
     server: Arc<Mutex<Option<ServerProcess>>>,
+    pg: Arc<Mutex<Option<PgProcess>>>,
     mode: ModeChoice,
     message: String,
 ) -> RunSeed {
@@ -1720,6 +2133,7 @@ fn error_seed(
         client: None,
         mode,
         server,
+        pg,
         state,
         start_background: false,
     }
@@ -1732,12 +2146,14 @@ fn error_seed(
 /// launch task spawns the bundled server (see `launch_local`).
 fn resolve_seed() -> RunSeed {
     let server = Arc::new(Mutex::new(None));
+    let pg = Arc::new(Mutex::new(None));
     let path = saved_config_path();
     let saved = match load_saved_config(&path) {
         Ok(saved) => saved,
         Err(e) => {
             return error_seed(
                 server,
+                pg,
                 ModeChoice::Local,
                 format!("{e} (config file: {})", path.display()),
             );
@@ -1750,7 +2166,7 @@ fn resolve_seed() -> RunSeed {
     };
     let mode = match resolve_mode(&env, saved.as_ref()) {
         Ok(mode) => mode,
-        Err(e) => return error_seed(server, ModeChoice::Local, e.to_string()),
+        Err(e) => return error_seed(server, pg, ModeChoice::Local, e.to_string()),
     };
     match &mode {
         ModeChoice::Local => {
@@ -1760,6 +2176,7 @@ fn resolve_seed() -> RunSeed {
                 client: None,
                 mode,
                 server,
+                pg,
                 state,
                 start_background: true,
             }
@@ -1773,10 +2190,11 @@ fn resolve_seed() -> RunSeed {
                     client: Some(client),
                     mode,
                     server,
+                    pg,
                     state: AppState::new(),
                     start_background: true,
                 },
-                Err(e) => error_seed(server, mode, e.to_string()),
+                Err(e) => error_seed(server, pg, mode, e.to_string()),
             }
         }
     }
@@ -1946,6 +2364,86 @@ mod tests {
             banner.contains("Local server failed to start: exited (code 3): boom"),
             "banner must carry the launch reason incl. stderr tail: {banner}"
         );
+    }
+
+    #[gpui::test]
+    fn approval_answer_failure_clears_in_flight_and_records_error(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let approval = ApprovalView {
+            id: uuid::Uuid::new_v4(),
+            state: ApprovalState::Pending,
+            title: "Send an email".to_string(),
+            app: None,
+            slug: None,
+            decline: None,
+            fields: None,
+            body: None,
+            body_cut: None,
+            card_question: None,
+            failure: None,
+        };
+        let approval_id = approval.id;
+        let mut message = msg("confirm?", MessageRole::Assistant);
+        let message_id = message.id;
+        message.approval = Some(approval.clone());
+        let view = cx
+            .new(|cx| ChatView::with_initial_state(test_client(), ready_state(vec![message]), cx));
+
+        view.update(cx, |view, cx| {
+            view.answer_approval(cx, message_id, approval.clone(), true)
+        });
+        view.read_with(cx, |view, _| {
+            assert!(
+                view.state.is_approval_in_flight(approval_id),
+                "first answer must mark the approval in flight"
+            );
+        });
+        // Double-click while in flight is refused (no second POST;
+        // the flag is the observable guard).
+        view.update(cx, |view, cx| {
+            view.answer_approval(cx, message_id, approval.clone(), false)
+        });
+
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            // Test server is unreachable: the POST fails, the
+            // in-flight mark clears, and the error is recorded
+            // (a 409 approval_unavailable takes the same path).
+            assert!(!view.state.is_approval_in_flight(approval_id));
+            assert!(view.state.last_error().is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn save_remote_with_invalid_values_records_error_and_keeps_fields(cx: &mut TestAppContext) {
+        let view =
+            cx.new(|cx| ChatView::with_initial_state(test_client(), ready_state(vec![]), cx));
+        let url_input = view.read_with(cx, |view, _| view.remote_url_input.clone());
+        url_input.update(cx, |input, cx| {
+            input.set_content("http://nod.example.com", cx)
+        });
+        let token_input = view.read_with(cx, |view, _| view.remote_token_input.clone());
+        token_input.update(cx, |input, cx| input.set_content("short", cx));
+
+        view.update(cx, |view, cx| view.save_remote_connection(cx));
+
+        view.read_with(cx, |view, cx| {
+            let error = view.state.last_error().unwrap_or_default().to_string();
+            assert!(
+                error.contains("invalid remote server URL"),
+                "typed validation error expected, got: {error}"
+            );
+            assert!(
+                !error.contains("short"),
+                "error must not echo the token field: {error}"
+            );
+            assert!(
+                matches!(view.mode, ModeChoice::Local),
+                "failed save must not switch mode"
+            );
+            let token = view.remote_token_input.read(cx).content_string();
+            assert_eq!(token, "short", "failed save keeps fields for correction");
+        });
     }
 
     #[test]

@@ -80,6 +80,13 @@ pub struct AppState {
     pending_client_message_id: Option<Uuid>,
     /// True between a successful send and the confirming state fetch.
     sending: bool,
+    /// Approval ids with an answer POST in flight (desktop D1a).
+    /// Guards against double-clicks sending the same approval twice;
+    /// entries are removed by [`AppState::finish_approval_answer`]
+    /// when the POST settles (success or failure), never by state
+    /// application, so a racing refresh cannot re-enable the buttons
+    /// mid-flight.
+    pending_approval_answers: std::collections::HashSet<Uuid>,
     /// Last non-fatal error (send/refetch failure) for display.
     last_error: Option<String>,
 }
@@ -103,6 +110,7 @@ impl AppState {
             draft: String::new(),
             pending_client_message_id: None,
             sending: false,
+            pending_approval_answers: std::collections::HashSet::new(),
             last_error: None,
         }
     }
@@ -335,6 +343,84 @@ impl AppState {
     pub fn mark_send_failed(&mut self, message: impl Into<String>) {
         self.sending = false;
         self.last_error = Some(message.into());
+    }
+
+    /// True while an answer POST for this approval is in flight.
+    pub fn is_approval_in_flight(&self, approval_id: Uuid) -> bool {
+        self.pending_approval_answers.contains(&approval_id)
+    }
+
+    /// Marks an approval answer as in flight. Returns `false` (and
+    /// changes nothing) when one is already in flight, so the UI can
+    /// ignore double-clicks; `true` when the caller now owns the send
+    /// and must call [`AppState::finish_approval_answer`] on settle.
+    pub fn begin_approval_answer(&mut self, approval_id: Uuid) -> bool {
+        self.pending_approval_answers.insert(approval_id)
+    }
+
+    /// Clears the in-flight mark for an approval answer (the POST
+    /// settled, success or failure). Safe to call when not marked.
+    pub fn finish_approval_answer(&mut self, approval_id: Uuid) {
+        self.pending_approval_answers.remove(&approval_id);
+    }
+}
+
+// ---------------------------------------------------------------------
+// Approval button labels (desktop D1a), ported from upstream
+// `src/web/components/action-card.tsx` (`ApprovalCard`):
+// - approve label = first word of `approval.title` (`split(' ')[0]`),
+//   falling back to "Approve" when the title has no first word;
+// - decline label = `approval.decline` when the server sent one,
+//   else "No" for cancel titles (`/^cancel\b/i`), else "Cancel";
+// - the approve button is destructive when the verb matches
+//   `/^(delete|remove|trash)\b/i`.
+// The chosen label is the exact display text sent to the server.
+// ---------------------------------------------------------------------
+
+/// Approve-button label (and sent text) for an approval title.
+pub fn approval_approve_label(title: &str) -> String {
+    match title.split(' ').next() {
+        Some(first) if !first.is_empty() => first.to_string(),
+        _ => "Approve".to_string(),
+    }
+}
+
+/// Decline-button label (and sent text) for an approval. A blank
+/// server `decline` counts as absent (a server sending `Some("")`
+/// would otherwise render an empty button).
+pub fn approval_decline_label(title: &str, decline: Option<&str>) -> String {
+    if let Some(decline) = decline.filter(|d| !d.trim().is_empty()) {
+        return decline.to_string();
+    }
+    if starts_with_word(title, "cancel") {
+        "No".to_string()
+    } else {
+        "Cancel".to_string()
+    }
+}
+
+/// True when the approval verb (first word of the title) is a
+/// destructive action — delete, remove, or trash, case-insensitive.
+pub fn approval_is_destructive(title: &str) -> bool {
+    let verb = approval_approve_label(title);
+    ["delete", "remove", "trash"]
+        .iter()
+        .any(|destructive| starts_with_word(&verb, destructive))
+}
+
+/// True when `text` starts with `word` (case-insensitive) followed by
+/// a word boundary: end of string, or a non-word character. Mirrors
+/// the upstream `/^word\b/i` tests without a regex dependency.
+fn starts_with_word(text: &str, word: &str) -> bool {
+    let Some(prefix) = text.get(..word.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(word) {
+        return false;
+    }
+    match text[word.len()..].chars().next() {
+        None => true,
+        Some(ch) => !(ch.is_alphanumeric() || ch == '_'),
     }
 }
 
@@ -844,6 +930,66 @@ mod tests {
         });
         let approval = state.messages()[0].approval.as_ref().unwrap();
         assert!(approval.state.is_pending());
+    }
+
+    #[test]
+    fn approval_labels_follow_upstream_action_card() {
+        // Approve = first word of the title, fallback "Approve".
+        assert_eq!(approval_approve_label("Send an email"), "Send");
+        assert_eq!(approval_approve_label("Delete"), "Delete");
+        assert_eq!(approval_approve_label(""), "Approve");
+        assert_eq!(approval_approve_label(" leading-space"), "Approve");
+        // Decline = server decline when present, else No/Cancel.
+        assert_eq!(
+            approval_decline_label("Send an email", Some("No thanks")),
+            "No thanks"
+        );
+        assert_eq!(approval_decline_label("Cancel the meeting", None), "No");
+        assert_eq!(approval_decline_label("cancel", None), "No");
+        assert_eq!(approval_decline_label("Send an email", None), "Cancel");
+        // Blank server decline counts as absent; "cancellation" is
+        // not the word "cancel" (no word boundary).
+        assert_eq!(
+            approval_decline_label("Send an email", Some("  ")),
+            "Cancel"
+        );
+        assert_eq!(
+            approval_decline_label("Cancellation policy", None),
+            "Cancel"
+        );
+        assert_eq!(approval_decline_label("Cancel: really?", None), "No");
+    }
+
+    #[test]
+    fn approval_destructive_verbs_match_upstream() {
+        assert!(approval_is_destructive("Delete the file"));
+        assert!(approval_is_destructive("remove everything"));
+        assert!(approval_is_destructive("Trash it"));
+        assert!(!approval_is_destructive("Send an email"));
+        // Word boundary: "Deleted" is not the verb "delete".
+        assert!(!approval_is_destructive("Deleted items"));
+        assert!(!approval_is_destructive(""));
+    }
+
+    #[test]
+    fn approval_in_flight_guards_double_clicks_until_finished() {
+        let mut state = AppState::new();
+        let approval_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        assert!(!state.is_approval_in_flight(approval_id));
+        assert!(state.begin_approval_answer(approval_id));
+        assert!(state.is_approval_in_flight(approval_id));
+        // Second begin is refused while the first POST is in flight.
+        assert!(!state.begin_approval_answer(approval_id));
+        // A different approval is independent.
+        assert!(state.begin_approval_answer(other_id));
+        // Finishing one re-enables only that approval.
+        state.finish_approval_answer(approval_id);
+        assert!(!state.is_approval_in_flight(approval_id));
+        assert!(state.is_approval_in_flight(other_id));
+        assert!(state.begin_approval_answer(approval_id));
+        // Finishing an unmarked id is a no-op, not a panic.
+        state.finish_approval_answer(Uuid::new_v4());
     }
 
     #[test]

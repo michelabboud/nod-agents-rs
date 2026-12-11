@@ -102,13 +102,124 @@ pub struct ToolCallReq {
     pub arguments: Value,
 }
 
+/// One normalized recording handed to the chat wire: base64 WAV
+/// bytes (16 kHz mono upstream; normalization rides the local
+/// speech sidecar `decode` job, see `speech.rs`). The session
+/// layer resolves artifact ids to these parts before the
+/// provider call — file identity never crosses this boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFileData {
+    pub wav_base64: String,
+}
+
+impl AudioFileData {
+    pub fn new(wav_base64: impl Into<String>) -> Self {
+        Self {
+            wav_base64: wav_base64.into(),
+        }
+    }
+}
+
+/// Upstream native-audio caps (`providers/pi/audio.ts`
+/// `nativeAudioRequest`): 25 MB per source file, 20 MB total WAV.
+pub const AUDIO_FILE_MAX_BYTES: usize = 25 * 1024 * 1024;
+pub const AUDIO_TOTAL_MAX_BYTES: usize = 20 * 1024 * 1024;
+
+/// Upstream exact error strings for native-audio failures.
+pub const MISSING_AUDIO_MESSAGE: &str =
+    "This recording could not be sent to the model. Send it again or choose a text-only model.";
+pub const AUDIO_FILE_TOO_LARGE_MESSAGE: &str =
+    "The recording is too large. Send a shorter voice message.";
+pub const AUDIO_TOTAL_TOO_LARGE_MESSAGE: &str =
+    "These recordings are too long to send together. Send a shorter voice message.";
+
+/// Upstream `readsNativeAudio` gate (`providers/pi/audio.ts`):
+/// only OpenAI's `gpt-audio-1.5` on the openai-completions wire
+/// takes native `input_audio` parts.
+pub fn reads_native_audio(provider: &str, model_id: &str, api: &str) -> bool {
+    provider == "openai" && model_id == "gpt-audio-1.5" && api == "openai-completions"
+}
+
+/// Upstream recording MIME allowlist (`providers/pi/
+/// audio-codec.ts`): the formats the normalizer accepts.
+pub fn native_audio_supported_mime(mime_type: &str) -> bool {
+    let mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    matches!(
+        mime.as_str(),
+        "audio/wav"
+            | "audio/x-wav"
+            | "audio/webm"
+            | "audio/mpeg"
+            | "audio/mp3"
+            | "audio/ogg"
+            | "audio/opus"
+    )
+}
+
+fn base64_decoded_len(encoded: &str) -> usize {
+    let padding = encoded.chars().rev().take_while(|c| *c == '=').count();
+    encoded.len() / 4 * 3 - padding.min(encoded.len() / 4 * 3)
+}
+
+fn validate_audio_sizes(sizes: &[usize]) -> Result<(), ProviderError> {
+    let mut total = 0usize;
+    for size in sizes {
+        if *size > AUDIO_FILE_MAX_BYTES {
+            return Err(ProviderError::Decode {
+                message: AUDIO_FILE_TOO_LARGE_MESSAGE.to_string(),
+            });
+        }
+        total += size;
+        if total > AUDIO_TOTAL_MAX_BYTES {
+            return Err(ProviderError::Decode {
+                message: AUDIO_TOTAL_TOO_LARGE_MESSAGE.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Enforce the upstream caps over normalized WAV parts before
+/// they ride a request (upstream throws the same strings).
+pub fn validate_native_audio(audio: &[AudioFileData]) -> Result<(), ProviderError> {
+    let sizes: Vec<usize> = audio
+        .iter()
+        .map(|file| base64_decoded_len(&file.wav_base64))
+        .collect();
+    validate_audio_sizes(&sizes)
+}
+
+/// Text a `UserAudio` message degrades to on wires that cannot
+/// carry audio (upstream retention projection: the fallback
+/// transcript; the message text when no fallback was supplied).
+fn degraded_audio_text(text: &str, fallback: &str) -> String {
+    if fallback.is_empty() {
+        text.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
 /// One message in a tool-call request: plain user/assistant text, an
-/// assistant step that emitted tool calls, or a tool result fed
-/// back to the model. Provider-neutral; wire shapes are built per
-/// API in the `*_tools_body` mappers.
+/// assistant step that emitted tool calls, a tool result fed
+/// back to the model, or a user message carrying normalized
+/// native-audio parts (G12; only the openai-completions wire
+/// emits them, every other wire degrades to the fallback text).
+/// Provider-neutral; wire shapes are built per API in the
+/// `*_tools_body` mappers.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatMessage {
     User(String),
+    UserAudio {
+        text: String,
+        fallback: String,
+        audio: Vec<AudioFileData>,
+    },
     Assistant {
         text: String,
         tool_calls: Vec<ToolCallReq>,
@@ -124,6 +235,18 @@ pub enum ChatMessage {
 impl ChatMessage {
     pub fn user(text: impl Into<String>) -> Self {
         Self::User(text.into())
+    }
+
+    pub fn user_audio(
+        text: impl Into<String>,
+        fallback: impl Into<String>,
+        audio: Vec<AudioFileData>,
+    ) -> Self {
+        Self::UserAudio {
+            text: text.into(),
+            fallback: fallback.into(),
+            audio,
+        }
     }
 
     pub fn assistant(text: impl Into<String>, tool_calls: Vec<ToolCallReq>) -> Self {
@@ -337,6 +460,13 @@ pub(crate) fn anthropic_tools_body(request: &ChatCompletionRequest) -> Value {
                     "content": [{ "type": "text", "text": text }],
                 }));
             }
+            ChatMessage::UserAudio { text, fallback, .. } => {
+                flush_results(&mut messages, &mut pending_results);
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": [{ "type": "text", "text": degraded_audio_text(text, fallback) }],
+                }));
+            }
             ChatMessage::Assistant { text, tool_calls } => {
                 flush_results(&mut messages, &mut pending_results);
                 let mut content: Vec<Value> = Vec::new();
@@ -445,6 +575,35 @@ fn chat_tools_body(request: &ChatCompletionRequest) -> Value {
             ChatMessage::User(text) => {
                 messages.push(serde_json::json!({ "role": "user", "content": text }));
             }
+            ChatMessage::UserAudio {
+                text,
+                fallback,
+                audio,
+            } => {
+                if audio.is_empty() {
+                    messages.push(serde_json::json!({
+                        "role": "user",
+                        "content": degraded_audio_text(text, fallback),
+                    }));
+                } else {
+                    // Native-audio injection (upstream
+                    // `nativeAudioRequest`): text part plus one
+                    // `input_audio` part per normalized WAV.
+                    // The caller gates this on
+                    // `reads_native_audio` and enforces the caps.
+                    let mut parts: Vec<Value> = Vec::new();
+                    if !text.is_empty() {
+                        parts.push(serde_json::json!({ "type": "text", "text": text }));
+                    }
+                    for file in audio {
+                        parts.push(serde_json::json!({
+                            "type": "input_audio",
+                            "input_audio": { "data": file.wav_base64, "format": "wav" },
+                        }));
+                    }
+                    messages.push(serde_json::json!({ "role": "user", "content": parts }));
+                }
+            }
             ChatMessage::Assistant { text, tool_calls } => {
                 let mut entry = serde_json::json!({ "role": "assistant", "content": text });
                 if !tool_calls.is_empty() {
@@ -478,6 +637,15 @@ fn chat_tools_body(request: &ChatCompletionRequest) -> Value {
         }
     }
     let mut body = serde_json::json!({ "model": request.model, "messages": messages });
+    // Upstream sends `modalities: ['text']` alongside native
+    // audio parts so the model treats the recording as the
+    // input modality; text-only requests stay unchanged.
+    let has_native_audio = request.messages.iter().any(
+        |message| matches!(message, ChatMessage::UserAudio { audio, .. } if !audio.is_empty()),
+    );
+    if has_native_audio {
+        body["modalities"] = serde_json::json!(["text"]);
+    }
     if !request.tools.is_empty() {
         body["tools"] = serde_json::json!(
             request
@@ -570,6 +738,12 @@ fn responses_tools_body(request: &ChatCompletionRequest) -> Value {
         match message {
             ChatMessage::User(text) => {
                 input.push(serde_json::json!({ "role": "user", "content": text }));
+            }
+            ChatMessage::UserAudio { text, fallback, .. } => {
+                input.push(serde_json::json!({
+                    "role": "user",
+                    "content": degraded_audio_text(text, fallback),
+                }));
             }
             ChatMessage::Assistant { text, tool_calls } => {
                 if !text.is_empty() {
@@ -696,6 +870,12 @@ fn google_tools_body(request: &ChatCompletionRequest) -> Value {
                 contents.push(serde_json::json!({
                     "role": "user",
                     "parts": [{ "text": text }],
+                }));
+            }
+            ChatMessage::UserAudio { text, fallback, .. } => {
+                contents.push(serde_json::json!({
+                    "role": "user",
+                    "parts": [{ "text": degraded_audio_text(text, fallback) }],
                 }));
             }
             ChatMessage::Assistant { text, tool_calls } => {
@@ -859,6 +1039,13 @@ fn bedrock_tools_body(request: &ChatCompletionRequest) -> Value {
                 messages.push(serde_json::json!({
                     "role": "user",
                     "content": [{ "text": text }],
+                }));
+            }
+            ChatMessage::UserAudio { text, fallback, .. } => {
+                flush_results(&mut messages, &mut pending_results);
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": [{ "text": degraded_audio_text(text, fallback) }],
                 }));
             }
             ChatMessage::Assistant { text, tool_calls } => {
@@ -1059,6 +1246,12 @@ pub struct ChatClient {
     base_url: String,
     api_key: String,
     workspace_id: Option<String>,
+    /// Catalog provider id when the caller knows it (upstream
+    /// `model.provider`); the native-audio gate needs it because
+    /// the wire `api` alone cannot distinguish OpenAI proper
+    /// from OpenAI-compatible routers. `None` falls back to the
+    /// api.openai.com host check in `provider_id`.
+    provider: Option<String>,
 }
 
 impl ChatClient {
@@ -1074,6 +1267,7 @@ impl ChatClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
             workspace_id,
+            provider: None,
         }
     }
 
@@ -1090,6 +1284,31 @@ impl ChatClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
             workspace_id,
+            provider: None,
+        }
+    }
+
+    /// Record the catalog provider id for gate checks
+    /// (`reads_native_audio`); builders elsewhere keep the
+    /// host-derived fallback in `provider_id`.
+    pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
+        self.provider = Some(provider.into());
+        self
+    }
+
+    fn provider_id(&self) -> &str {
+        if let Some(provider) = &self.provider {
+            return provider;
+        }
+        // Legacy constructors carry no provider id: only the
+        // api.openai.com host (incl. `<region>.api.openai.com`)
+        // counts as OpenAI proper, never an arbitrary
+        // OpenAI-compatible base.
+        if self.base_url.contains("://api.openai.com") || self.base_url.contains(".api.openai.com")
+        {
+            "openai"
+        } else {
+            ""
         }
     }
 
@@ -1223,7 +1442,49 @@ impl ChatClient {
         &self,
         request: &ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, ProviderError> {
-        let body = chat_tools_body(request);
+        // G12 native-audio gate (upstream `nativeAudioRequest` +
+        // `readsNativeAudio`): only the gated model receives
+        // `input_audio` parts (caps enforced with upstream's
+        // strings); every other model degrades audio messages
+        // to their fallback transcript before the wire mapper.
+        let has_audio = request.messages.iter().any(
+            |message| matches!(message, ChatMessage::UserAudio { audio, .. } if !audio.is_empty()),
+        );
+        let degraded;
+        let effective: &ChatCompletionRequest =
+            if has_audio && !reads_native_audio(self.provider_id(), &request.model, &self.api) {
+                degraded = ChatCompletionRequest {
+                    system: request.system.clone(),
+                    model: request.model.clone(),
+                    tools: request.tools.clone(),
+                    tool_choice: request.tool_choice.clone(),
+                    messages: request
+                        .messages
+                        .iter()
+                        .map(|message| match message {
+                            ChatMessage::UserAudio {
+                                text,
+                                fallback,
+                                audio,
+                            } if !audio.is_empty() => {
+                                ChatMessage::User(degraded_audio_text(text, fallback))
+                            }
+                            other => other.clone(),
+                        })
+                        .collect(),
+                };
+                &degraded
+            } else {
+                if has_audio {
+                    for message in &request.messages {
+                        if let ChatMessage::UserAudio { audio, .. } = message {
+                            validate_native_audio(audio)?;
+                        }
+                    }
+                }
+                request
+            };
+        let body = chat_tools_body(effective);
         let parsed = self
             .send_json(
                 self.http
@@ -3374,6 +3635,154 @@ mod tests {
         assert_eq!(parsed.tool_calls[0].id, "toolu_9");
         assert_eq!(parsed.tool_calls[0].arguments, json!({ "city": "Rome" }));
         assert_eq!(parsed.usage.input_tokens, 10);
+    }
+
+    #[test]
+    fn native_audio_gate_matches_upstream() {
+        assert!(reads_native_audio(
+            "openai",
+            "gpt-audio-1.5",
+            "openai-completions"
+        ));
+        assert!(!reads_native_audio(
+            "openrouter",
+            "gpt-audio-1.5",
+            "openai-completions"
+        ));
+        assert!(!reads_native_audio(
+            "openai",
+            "gpt-4o",
+            "openai-completions"
+        ));
+        assert!(!reads_native_audio(
+            "openai",
+            "gpt-audio-1.5",
+            "openai-responses"
+        ));
+        assert!(native_audio_supported_mime("audio/webm;codecs=opus"));
+        assert!(native_audio_supported_mime("audio/wav"));
+        assert!(!native_audio_supported_mime("audio/flac"));
+        assert!(!native_audio_supported_mime("application/octet-stream"));
+    }
+
+    #[test]
+    fn chat_tools_body_emits_input_audio_and_modalities() {
+        let request = ChatCompletionRequest {
+            system: "sys".into(),
+            model: "gpt-audio-1.5".into(),
+            tools: vec![],
+            tool_choice: ToolChoice::Auto,
+            messages: vec![ChatMessage::user_audio(
+                "transcript caption",
+                "fallback transcript",
+                vec![AudioFileData::new("QUJD")],
+            )],
+        };
+        let body = chat_tools_body(&request);
+        let content = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(
+            content[0],
+            json!({ "type": "text", "text": "transcript caption" })
+        );
+        assert_eq!(
+            content[1],
+            json!({ "type": "input_audio", "input_audio": { "data": "QUJD", "format": "wav" } })
+        );
+        assert_eq!(body["modalities"], json!(["text"]));
+        // Empty audio degrades to the fallback string, no modalities.
+        let degraded = ChatCompletionRequest {
+            messages: vec![ChatMessage::user_audio(
+                "caption",
+                "fallback transcript",
+                vec![],
+            )],
+            ..ChatCompletionRequest {
+                system: "sys".into(),
+                model: "gpt-audio-1.5".into(),
+                tools: vec![],
+                tool_choice: ToolChoice::Auto,
+                messages: vec![],
+            }
+        };
+        let body = chat_tools_body(&degraded);
+        assert_eq!(body["messages"][1]["content"], json!("fallback transcript"));
+        assert!(body.get("modalities").is_none());
+        // Non-chat wires degrade to fallback text.
+        let anthropic = anthropic_tools_body(&request);
+        assert_eq!(
+            anthropic["messages"][0]["content"][0]["text"],
+            json!("fallback transcript")
+        );
+    }
+
+    #[test]
+    fn native_audio_caps_use_upstream_strings() {
+        // The 20 MB total cap sits below the 25 MB per-file cap, so
+        // the reachable single-file boundary is the total cap.
+        assert!(validate_audio_sizes(&[AUDIO_TOTAL_MAX_BYTES]).is_ok());
+        let too_big = validate_audio_sizes(&[AUDIO_FILE_MAX_BYTES + 1]).unwrap_err();
+        assert_eq!(
+            too_big.to_string(),
+            format!("provider response was invalid: {AUDIO_FILE_TOO_LARGE_MESSAGE}")
+        );
+        let too_long = validate_audio_sizes(&[11 * 1024 * 1024, 10 * 1024 * 1024]).unwrap_err();
+        assert_eq!(
+            too_long.to_string(),
+            format!("provider response was invalid: {AUDIO_TOTAL_TOO_LARGE_MESSAGE}")
+        );
+        assert_eq!(base64_decoded_len("QUJD"), 3);
+        assert_eq!(base64_decoded_len("QUI="), 2);
+        assert_eq!(base64_decoded_len("QQ=="), 1);
+    }
+
+    #[tokio::test]
+    async fn native_audio_gate_wires_and_degrades_by_provider() {
+        let reply = json!({
+            "choices": [{ "message": { "content": "heard", "tool_calls": null }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 3, "completion_tokens": 1 },
+        })
+        .to_string();
+        let (base, captured, handle) =
+            serve_captured(vec![http_response(&reply), http_response(&reply)]).await;
+        let audio_request = |model: &str| ChatCompletionRequest {
+            system: "sys".into(),
+            model: model.to_string(),
+            tools: vec![],
+            tool_choice: ToolChoice::Auto,
+            messages: vec![ChatMessage::user_audio(
+                "caption",
+                "fallback transcript",
+                vec![AudioFileData::new("QUJD")],
+            )],
+        };
+        let native =
+            ChatClient::new("openai-completions", &base, "test-key", None).with_provider("openai");
+        let heard = native
+            .complete_with_tools(&audio_request("gpt-audio-1.5"))
+            .await
+            .unwrap();
+        assert_eq!(heard.text, "heard");
+        let other = ChatClient::new("openai-completions", &base, "test-key", None)
+            .with_provider("openrouter");
+        other
+            .complete_with_tools(&audio_request("gpt-audio-1.5"))
+            .await
+            .unwrap();
+        let requests = captured_text(&captured);
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[0].contains("\"input_audio\""), "{}", requests[0]);
+        assert!(
+            requests[0].contains("\"modalities\":[\"text\"]"),
+            "{}",
+            requests[0]
+        );
+        assert!(!requests[1].contains("input_audio"), "{}", requests[1]);
+        assert!(
+            requests[1].contains("fallback transcript"),
+            "{}",
+            requests[1]
+        );
+        handle.await.unwrap();
     }
 
     #[test]

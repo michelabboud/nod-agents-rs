@@ -17,6 +17,20 @@
 //! `client::NodClient::fetch_health` probe — so `client.rs` needs
 //! no changes for this slice.
 //!
+//! Embedded Postgres (desktop D3a, this module's PG section
+//! below): when `DATABASE_URL` is not set in the desktop
+//! environment, local mode provisions a loopback Postgres from
+//! binaries located at runtime — the [`PG_BIN_ENV`] override or
+//! `{exe_dir}/postgres/bin` (the staging layout packaging, D9,
+//! will produce; this code never bundles binaries into the repo).
+//! The `initdb`/`postgres`/`psql` lifecycle mirrors upstream
+//! `desktop/runtime/database.mjs` `openDatabase` (same state
+//! file, same initdb flags, same URL shape), with one deliberate
+//! divergence: the `postgres` server runs as a direct child
+//! owned by the [`PgProcess`] guard (terminated on
+//! shutdown/drop, like [`ServerProcess`]) instead of daemonised
+//! via `pg_ctl`, so the app lifetime owns it exactly.
+//!
 //! Integration (Part B, owned by the sibling wiring `main.rs` /
 //! `ui.rs`): declare `#[allow(dead_code)] mod launch;` in
 //! `main.rs` and drive local mode through [`launch_local`],
@@ -49,6 +63,21 @@ pub const SERVER_BIN_ENV: &str = "NOD_SERVER_BIN";
 /// (`{profile_root}/profiles/local` by default; see
 /// [`resolve_profile_root`]). Must be an absolute path.
 pub const PROFILE_ROOT_ENV: &str = "NOD_DESKTOP_PROFILE_ROOT";
+
+/// Environment variable that overrides the embedded Postgres
+/// binary directory (desktop D3a). Must name the directory
+/// containing `initdb`, `postgres`, and `psql`. When unset, the
+/// sibling layout `{exe_dir}/postgres/bin` is used — the same
+/// place packaging (D9) stages the binaries beside `nod-server`.
+pub const PG_BIN_ENV: &str = "NOD_POSTGRES_BIN";
+
+/// How long [`PgProcess`] waits for the `postgres` child to
+/// accept loopback connections after spawn.
+const PG_READY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the `CREATE DATABASE` step retries while a freshly
+/// started server finishes accepting connections.
+const PG_CREATE_DB_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Default readiness deadline for [`ServerProcess::wait_ready`].
 /// Upstream allows up to 600 s for a cold engine load; a native
@@ -176,6 +205,21 @@ pub enum LaunchError {
     /// Building a [`NodClient`] from the launch parameters failed.
     #[error(transparent)]
     Client(#[from] ClientError),
+    /// The embedded Postgres binary directory (override or
+    /// exe-sibling `postgres/bin`) did not contain every required
+    /// tool. Names the directory tried, never any secret.
+    #[error(
+        "embedded Postgres binaries not found at {tried} (need initdb, postgres, and psql there); \
+         set {PG_BIN_ENV} to the Postgres bin directory, stage postgres/bin beside \
+         nod-desktop, or set DATABASE_URL to use an external database"
+    )]
+    PgBinNotFound { tried: PathBuf },
+    /// An embedded Postgres setup step failed (`initdb`, start,
+    /// `CREATE DATABASE`, state I/O). `message` is a bounded tail
+    /// of the tool's own output; it never contains the database
+    /// password.
+    #[error("embedded Postgres setup failed during {step}: {message}")]
+    PgSetup { step: &'static str, message: String },
     /// No platform data directory or `HOME` was available to
     /// derive the default profile root from.
     #[error(
@@ -283,14 +327,13 @@ fn parse_owner_id(raw: &str) -> Option<Uuid> {
     Uuid::parse_str(owner).ok()
 }
 
-/// Atomically writes `{"ownerId": ...}` to `profile.json`:
-/// temp file in the same directory (mode `0600` on Unix),
-/// `sync_all`, rename, then directory sync — the upstream
-/// `profileOwner` write protocol.
-fn write_owner_atomic(profile_root: &Path, owner: Uuid) -> Result<(), LaunchError> {
-    let path = profile_root.join("profile.json");
-    let tmp = profile_root.join(format!(".profile-{}", Uuid::new_v4()));
-    let body = serde_json::json!({ "ownerId": owner }).to_string();
+/// Atomically writes `body` to `path`: temp file in the same
+/// directory (mode `0600` on Unix), `sync_all`, rename, then
+/// directory sync. Shared by the owner identity and the embedded
+/// Postgres state (both hold secrets in dedicated profile dirs).
+fn write_bytes_atomic_0600(path: &Path, body: &[u8]) -> io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = dir.join(format!(".write-{}", Uuid::new_v4()));
     let write_result = (|| -> io::Result<()> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -300,14 +343,14 @@ fn write_owner_atomic(profile_root: &Path, owner: Uuid) -> Result<(), LaunchErro
             options.mode(0o600);
         }
         let mut file = options.open(&tmp)?;
-        file.write_all(body.as_bytes())?;
+        file.write_all(body)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, &path)?;
+        fs::rename(&tmp, path)?;
         #[cfg(unix)]
         {
-            if let Ok(dir) = File::open(profile_root) {
-                let _ = dir.sync_all();
+            if let Ok(dir_file) = File::open(dir) {
+                let _ = dir_file.sync_all();
             }
         }
         Ok(())
@@ -315,7 +358,18 @@ fn write_owner_atomic(profile_root: &Path, owner: Uuid) -> Result<(), LaunchErro
     if write_result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    write_result.map_err(|source| LaunchError::ProfileIo { path, source })
+    write_result
+}
+
+/// Atomically writes `{"ownerId": ...}` to `profile.json` —
+/// the upstream `profileOwner` write protocol.
+fn write_owner_atomic(profile_root: &Path, owner: Uuid) -> Result<(), LaunchError> {
+    let path = profile_root.join("profile.json");
+    let body = serde_json::json!({ "ownerId": owner }).to_string();
+    write_bytes_atomic_0600(&path, body.as_bytes()).map_err(|source| LaunchError::ProfileIo {
+        path: path.clone(),
+        source,
+    })
 }
 
 /// Returns the persisted owner identity for `profile_root`,
@@ -994,12 +1048,540 @@ pub fn web_root_for_binary(binary: &Path) -> PathBuf {
     }
 }
 
+// ---------------------------------------------------------------------
+// Embedded Postgres (desktop D3a). Port of upstream
+// `desktop/runtime/database.mjs` `openDatabase`, narrowed to the
+// parent task's contract: locate binaries from env-configured or
+// exe-sibling paths (never bundled in-repo), initdb once, spawn
+// `postgres` as an owned child, ensure the `nod` database, hand
+// the server a `postgresql://nod:<pw>@127.0.0.1:<port>/nod` URL.
+// State lives at `{profile_root}/database/state.json`
+// (`{version:1, password:<64 hex>, ready}`), written atomically
+// 0600 like upstream. Upstream's 5s watchdog restart and
+// `pg_ctl` daemon ownership are deliberately not ported: the
+// direct-child guard below is stopped on app quit, and a server
+// whose database dies fails its health poll visibly instead of
+// being silently restarted around the app's lifetime.
+// ---------------------------------------------------------------------
+
+/// Required Postgres tools, in check order.
+const PG_TOOLS: [&str; 3] = ["initdb", "postgres", "psql"];
+
+fn pg_tool(bin_dir: &Path, name: &str) -> PathBuf {
+    bin_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Validates one candidate Postgres bin directory: it must exist
+/// and contain executable `initdb`, `postgres`, and `psql`.
+fn check_pg_bin_dir(dir: PathBuf) -> Result<PathBuf, LaunchError> {
+    for tool in PG_TOOLS {
+        let path = pg_tool(&dir, tool);
+        let ok = match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    metadata.permissions().mode() & 0o111 != 0
+                }
+                #[cfg(not(unix))]
+                {
+                    true
+                }
+            }
+            _ => false,
+        };
+        if !ok {
+            return Err(LaunchError::PgBinNotFound { tried: dir });
+        }
+    }
+    Ok(dir)
+}
+
+/// Resolves the Postgres bin directory: a non-empty
+/// [`PG_BIN_ENV`] override wins, otherwise
+/// `{exe_dir}/postgres/bin`. Injected parameters keep tests free
+/// of process-env mutation (mirrors [`resolve_server_binary`]).
+pub fn resolve_postgres_bin(
+    exe_dir: &Path,
+    override_env: Option<&str>,
+) -> Result<PathBuf, LaunchError> {
+    if let Some(raw) = override_env {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return check_pg_bin_dir(PathBuf::from(trimmed));
+        }
+    }
+    check_pg_bin_dir(exe_dir.join("postgres").join("bin"))
+}
+
+/// [`resolve_postgres_bin`] against the real environment.
+pub fn resolve_postgres_bin_from_env() -> Result<PathBuf, LaunchError> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let Some(exe_dir) = exe_dir else {
+        return Err(LaunchError::PgBinNotFound {
+            tried: PathBuf::from("postgres").join("bin"),
+        });
+    };
+    let override_env = std::env::var(PG_BIN_ENV).ok();
+    resolve_postgres_bin(&exe_dir, override_env.as_deref())
+}
+
+/// On-disk embedded-Postgres state (upstream `state.json` shape).
+/// `password` is a secret: `Debug` redacts it and errors never
+/// include it. `ready` flips true once the data directory exists.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PgState {
+    version: u32,
+    password: String,
+    ready: bool,
+}
+
+impl std::fmt::Debug for PgState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgState")
+            .field("version", &self.version)
+            .field("password", &"<redacted>")
+            .field("ready", &self.ready)
+            .finish()
+    }
+}
+
+/// 64-hex-char database password from OS-random UUIDv4 bytes
+/// (same no-new-dependency entropy source as the desktop token).
+fn pg_password() -> String {
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn parse_pg_state(raw: &str) -> Option<PgState> {
+    let state: PgState = serde_json::from_str(raw).ok()?;
+    let password_ok = state.version == 1
+        && state.password.len() == 64
+        && state.password.bytes().all(|b| b.is_ascii_hexdigit());
+    password_ok.then_some(state)
+}
+
+fn write_pg_state(db_root: &Path, state: &PgState) -> Result<(), LaunchError> {
+    let path = db_root.join("state.json");
+    let body = serde_json::to_string_pretty(state).map_err(|e| LaunchError::PgSetup {
+        step: "database state",
+        message: format!("could not encode {}: {e}", path.display()),
+    })?;
+    write_bytes_atomic_0600(&path, body.as_bytes()).map_err(|source| LaunchError::PgSetup {
+        step: "database state",
+        message: format!("{}: {source}", path.display()),
+    })
+}
+
+/// Loads the persisted Postgres state, creating it (fresh
+/// password, `ready: false`) on first use or when corrupt —
+/// mirrors [`load_or_create_owner_id`] semantics. The caller
+/// owns `db_root` creation.
+fn load_or_create_pg_state(db_root: &Path) -> Result<PgState, LaunchError> {
+    let path = db_root.join("state.json");
+    if let Ok(raw) = fs::read_to_string(&path)
+        && let Some(state) = parse_pg_state(&raw)
+    {
+        return Ok(state);
+    }
+    let state = PgState {
+        version: 1,
+        password: pg_password(),
+        ready: false,
+    };
+    write_pg_state(db_root, &state)?;
+    Ok(state)
+}
+
+/// Last few lines of a tool's combined output, bounded — for
+/// error messages only (never contains the password: tools are
+/// never handed it on argv, only via the 0600 pwfile / env).
+fn pg_output_tail(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(6);
+    let joined = lines[start..].join("\n");
+    joined.chars().take(600).collect()
+}
+
+/// Runs `initdb` into a temp sibling then renames it to
+/// `{db_root}/data` (upstream protocol), appending the loopback
+/// config. No-op when `PG_VERSION` already exists.
+fn ensure_pg_data(bin_dir: &Path, db_root: &Path, password: &str) -> Result<PathBuf, LaunchError> {
+    let data = db_root.join("data");
+    if data.join("PG_VERSION").is_file() {
+        return Ok(data);
+    }
+    let suffix_full = Uuid::new_v4().simple().to_string();
+    let suffix = &suffix_full[..12];
+    let temporary = db_root.join(format!("data.{suffix}.tmp"));
+    let pwfile = db_root.join(format!("state.{suffix}.password"));
+    let pwfile_result = (|| -> io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&pwfile)?;
+        file.write_all(password.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()
+    })();
+    if let Err(source) = pwfile_result {
+        return Err(LaunchError::PgSetup {
+            step: "initdb",
+            message: format!(
+                "could not write password file {}: {source}",
+                pwfile.display()
+            ),
+        });
+    }
+    let temporary_arg = temporary.to_string_lossy().into_owned();
+    let pwfile_arg = pwfile.to_string_lossy().into_owned();
+    let run = (|| -> Result<(), LaunchError> {
+        let output = Command::new(pg_tool(bin_dir, "initdb"))
+            .args([
+                "--pgdata",
+                temporary_arg.as_str(),
+                "--username",
+                "nod",
+                "--auth",
+                "scram-sha-256",
+                "--pwfile",
+                pwfile_arg.as_str(),
+                "--encoding",
+                "UTF8",
+                "--no-locale",
+                "--locale-provider",
+                "builtin",
+                "--builtin-locale",
+                "C.UTF-8",
+                "--no-instructions",
+            ])
+            .output()
+            .map_err(|source| LaunchError::PgSetup {
+                step: "initdb",
+                message: format!(
+                    "could not run initdb at {}: {source}",
+                    pg_tool(bin_dir, "initdb").display()
+                ),
+            })?;
+        if !output.status.success() {
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&output.stderr));
+            return Err(LaunchError::PgSetup {
+                step: "initdb",
+                message: format!(
+                    "initdb exited ({}): {}",
+                    output.status,
+                    pg_output_tail(&text)
+                ),
+            });
+        }
+        let mut conf = OpenOptions::new()
+            .append(true)
+            .open(temporary.join("postgresql.conf"))
+            .map_err(|source| LaunchError::PgSetup {
+                step: "initdb",
+                message: format!("could not append loopback config: {source}"),
+            })?;
+        conf.write_all(b"\nlisten_addresses = '127.0.0.1'\nunix_socket_directories = ''\ntimezone = 'UTC'\nlog_timezone = 'UTC'\n")
+            .map_err(|source| LaunchError::PgSetup {
+                step: "initdb",
+                message: format!("could not append loopback config: {source}"),
+            })?;
+        if data.exists() {
+            fs::remove_dir_all(&data).map_err(|source| LaunchError::PgSetup {
+                step: "initdb",
+                message: format!(
+                    "could not clear partial data dir {}: {source}",
+                    data.display()
+                ),
+            })?;
+        }
+        fs::rename(&temporary, &data).map_err(|source| LaunchError::PgSetup {
+            step: "initdb",
+            message: format!("could not install data dir {}: {source}", data.display()),
+        })?;
+        Ok(())
+    })();
+    let _ = fs::remove_file(&pwfile);
+    if run.is_err() {
+        let _ = fs::remove_dir_all(&temporary);
+    }
+    run?;
+    Ok(data)
+}
+
+/// Owner of one embedded `postgres` child (desktop D3a).
+///
+/// Dropping the guard terminates the child (bounded SIGTERM
+/// grace, then SIGKILL — the `pg_ctl stop --mode fast`
+/// equivalent for a direct child); [`PgProcess::shutdown`] is
+/// the deterministic quit-path spelling. The database password
+/// and URL live here in memory only: `Debug` redacts both and
+/// no error message in this section includes either.
+pub struct PgProcess {
+    child: Option<Child>,
+    bin_dir: PathBuf,
+    port: u16,
+    /// Connection URL carrying the database password (secret);
+    /// the password itself is not stored separately.
+    url: String,
+    output_tail: Arc<Mutex<OutputTail>>,
+}
+
+impl std::fmt::Debug for PgProcess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgProcess")
+            .field("bin_dir", &self.bin_dir)
+            .field("port", &self.port)
+            .field("url", &"<redacted>")
+            .field("running", &self.child.is_some())
+            .finish()
+    }
+}
+
+impl PgProcess {
+    /// `postgresql://nod:<pw>@127.0.0.1:<port>/nod` — secret;
+    /// pass straight to [`LaunchSpec::with_database_url`], never
+    /// log it.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Concrete loopback port the server was told to bind.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// True while the `postgres` child is believed to be running.
+    pub fn is_running(&mut self) -> bool {
+        match self.child.as_mut() {
+            Some(child) => child.try_wait().is_ok_and(|status| status.is_none()),
+            None => false,
+        }
+    }
+
+    /// Terminates the child and waits for it (bounded grace,
+    /// then kill). Idempotent: repeat calls are no-ops.
+    pub fn shutdown(&mut self) -> Result<(), LaunchError> {
+        if let Some(mut child) = self.child.take() {
+            terminate_with_grace(&mut child, SHUTDOWN_GRACE).map_err(|source| {
+                LaunchError::PgSetup {
+                    step: "stop",
+                    message: format!(
+                        "could not stop embedded Postgres at {}: {source}",
+                        self.bin_dir.display()
+                    ),
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    fn stderr_tail(&self) -> String {
+        match self.output_tail.lock() {
+            Ok(guard) => guard.render(),
+            Err(_) => "(postgres output unavailable)".to_string(),
+        }
+    }
+}
+
+impl Drop for PgProcess {
+    /// Panic-path backstop: bounded terminate, then reap.
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = terminate_with_grace(&mut child, DROP_GRACE);
+        }
+    }
+}
+
+/// Ensures the `nod` database exists via the bundled `psql`
+/// (avoids a new async pg driver dependency). Retries briefly
+/// while a fresh server finishes starting; an "already exists"
+/// answer is success. The password travels only in the
+/// `PGPASSWORD` environment, never on argv or in errors.
+fn ensure_pg_database(bin_dir: &Path, port: u16, password: &str) -> Result<(), LaunchError> {
+    let deadline = Instant::now() + PG_CREATE_DB_TIMEOUT;
+    let mut last_message: String;
+    loop {
+        let output = Command::new(pg_tool(bin_dir, "psql"))
+            .args([
+                "-h",
+                "127.0.0.1",
+                "-p",
+                &port.to_string(),
+                "-U",
+                "nod",
+                "-d",
+                "postgres",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-c",
+                "CREATE DATABASE nod",
+            ])
+            .env("PGPASSWORD", password)
+            .stdin(Stdio::null())
+            .output();
+        match output {
+            Ok(output) if output.status.success() => return Ok(()),
+            Ok(output) => {
+                let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+                text.push_str(&String::from_utf8_lossy(&output.stderr));
+                if text.contains("already exists") {
+                    return Ok(());
+                }
+                last_message =
+                    format!("psql exited ({}): {}", output.status, pg_output_tail(&text));
+            }
+            Err(source) => {
+                last_message = format!(
+                    "could not run psql at {}: {source}",
+                    pg_tool(bin_dir, "psql").display()
+                );
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(LaunchError::PgSetup {
+                step: "create database",
+                message: last_message,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Opens (provisioning on first use) the embedded Postgres for
+/// `profile_root` using binaries from an already-resolved
+/// `bin_dir` (see [`resolve_postgres_bin`]). Synchronous by
+/// design: `launch_local` already blocks a background thread
+/// for spawn/readiness, and `initdb` has no async form here.
+///
+/// On any failure after the child spawns, the child is stopped
+/// before the error returns — a failed open never orphans a
+/// server. A missing/corrupt state file regenerates the
+/// password; callers must keep `profile_root` dedicated to
+/// this install (same contract as the owner identity).
+pub fn open_embedded_postgres_with_bin(
+    profile_root: &Path,
+    bin_dir: &Path,
+) -> Result<PgProcess, LaunchError> {
+    ensure_profile_root(profile_root)?;
+    let db_root = profile_root.join("database");
+    fs::create_dir_all(&db_root).map_err(|source| LaunchError::PgSetup {
+        step: "database state",
+        message: format!("could not create {}: {source}", db_root.display()),
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&db_root, fs::Permissions::from_mode(0o700));
+    }
+    let mut state = load_or_create_pg_state(&db_root)?;
+    let data_dir = ensure_pg_data(bin_dir, &db_root, &state.password)?;
+    if !state.ready {
+        state.ready = true;
+        write_pg_state(&db_root, &state)?;
+    }
+
+    let port = pick_free_port()?;
+    let output_tail = Arc::new(Mutex::new(OutputTail::default()));
+    let spawn_result = Command::new(pg_tool(bin_dir, "postgres"))
+        .args([
+            "-D",
+            &data_dir.to_string_lossy(),
+            "-p",
+            &port.to_string(),
+            "-h",
+            "127.0.0.1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = spawn_result.map_err(|source| LaunchError::PgSetup {
+        step: "start",
+        message: format!(
+            "could not start embedded Postgres at {}: {source}",
+            pg_tool(bin_dir, "postgres").display()
+        ),
+    })?;
+    if let Some(stdout) = child.stdout.take() {
+        spawn_drain(stdout, Arc::clone(&output_tail));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        spawn_drain(stderr, Arc::clone(&output_tail));
+    }
+    let mut process = PgProcess {
+        child: Some(child),
+        bin_dir: bin_dir.to_path_buf(),
+        port,
+        url: format!("postgresql://nod:{}@127.0.0.1:{port}/nod", state.password),
+        output_tail,
+    };
+
+    // Readiness: loopback listener accepts, child still alive.
+    let deadline = Instant::now() + PG_READY_TIMEOUT;
+    loop {
+        if !process.is_running() {
+            let tail = process.stderr_tail();
+            return Err(LaunchError::PgSetup {
+                step: "start",
+                message: format!(
+                    "embedded Postgres exited before accepting connections; last output:\n{tail}"
+                ),
+            });
+        }
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let tail = process.stderr_tail();
+            let _ = process.shutdown();
+            return Err(LaunchError::PgSetup {
+                step: "start",
+                message: format!(
+                    "embedded Postgres did not accept connections within {PG_READY_TIMEOUT:?}; last output:\n{tail}"
+                ),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    if let Err(error) = ensure_pg_database(bin_dir, port, &state.password) {
+        let _ = process.shutdown();
+        return Err(error);
+    }
+    Ok(process)
+}
+
+/// Opens the embedded Postgres for `profile_root`, resolving
+/// the binary directory from [`PG_BIN_ENV`] or the exe-sibling
+/// `postgres/bin` layout (see [`resolve_postgres_bin_from_env`]).
+pub fn open_embedded_postgres(profile_root: &Path) -> Result<PgProcess, LaunchError> {
+    let bin_dir = resolve_postgres_bin_from_env()?;
+    open_embedded_postgres_with_bin(profile_root, &bin_dir)
+}
+
 /// Result of a successful local launch: the owned child process
 /// (hold it for the app lifetime; dropping it stops the server)
 /// and the authenticated client to talk to it.
 pub struct LaunchedServer {
     pub process: ServerProcess,
     pub client: NodClient,
+    /// Embedded Postgres guard when this launch provisioned its
+    /// own database (`DATABASE_URL` unset). `None` on the
+    /// `DATABASE_URL` passthrough path. Hold for the app
+    /// lifetime beside `process`; dropping it stops Postgres.
+    /// On any launch failure after provisioning, the guard is
+    /// dropped (and Postgres stopped) before the error returns.
+    pub pg: Option<PgProcess>,
 }
 
 /// Full local-mode launch against the real environment: resolve
@@ -1009,29 +1591,47 @@ pub struct LaunchedServer {
 /// the web root beside the binary, spawn, and poll health until
 /// ready ([`DEFAULT_READY_TIMEOUT`]).
 ///
-/// `DATABASE_URL` is passed through from this process's
-/// environment when set: whoever provisions the database for
-/// the slice (today the developer compose Postgres; bundled
-/// embedded Postgres is a separate decision) owns that value.
-/// Without it the server answers health `ok: false` forever
-/// and this returns [`LaunchError::ReadyTimeout`] after killing
-/// the child.
+/// Database selection (desktop D3a): a non-empty
+/// `DATABASE_URL` in this process's environment is passed
+/// through unchanged (dev-compose compatibility, previous
+/// behaviour); when unset, an embedded Postgres is opened
+/// under the profile root (binaries from [`PG_BIN_ENV`] or the
+/// exe-sibling `postgres/bin` — see [`open_embedded_postgres`])
+/// and its URL handed to the server. Missing binaries fail
+/// fast with [`LaunchError::PgBinNotFound`] naming the tried
+/// path and both remedies, instead of the old behaviour (no
+/// `DATABASE_URL`, health `ok: false` until `ReadyTimeout`).
 pub async fn launch_local() -> Result<LaunchedServer, LaunchError> {
     let binary = resolve_server_binary_from_env()?;
     let profile_root = resolve_profile_root()?;
     let owner_id = load_or_create_owner_id(&profile_root)?;
     let web_root = web_root_for_binary(&binary);
-    let mut spec = LaunchSpec::new(binary, profile_root, web_root, owner_id)?;
-    if let Ok(url) = std::env::var("DATABASE_URL") {
-        let url = url.trim();
-        if !url.is_empty() {
-            spec = spec.with_database_url(url.to_string());
+
+    let env_database_url = std::env::var("DATABASE_URL")
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .map(|url| url.trim().to_string());
+    let mut pg = None;
+    let database_url = match env_database_url {
+        Some(url) => url,
+        None => {
+            let process = open_embedded_postgres(&profile_root)?;
+            let url = process.url().to_string();
+            pg = Some(process);
+            url
         }
-    }
+    };
+
+    let mut spec = LaunchSpec::new(binary, profile_root, web_root, owner_id)?;
+    spec = spec.with_database_url(database_url);
     let mut process = ServerProcess::spawn(spec)?;
     process.wait_ready(DEFAULT_READY_TIMEOUT).await?;
     let client = process.client()?;
-    Ok(LaunchedServer { process, client })
+    Ok(LaunchedServer {
+        process,
+        client,
+        pg,
+    })
 }
 
 #[cfg(test)]
@@ -1307,6 +1907,191 @@ mod tests {
         let regenerated = load_or_create_owner_id(&profile).unwrap();
         let stable = load_or_create_owner_id(&profile).unwrap();
         assert_eq!(regenerated, stable);
+    }
+
+    #[cfg(unix)]
+    fn write_pg_stub_tools(bin_dir: &Path) {
+        fs::create_dir_all(bin_dir).unwrap();
+        for tool in PG_TOOLS {
+            let path = bin_dir.join(tool);
+            fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            make_executable(&path);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pg_bin_resolution_prefers_override_then_sibling() {
+        let dir = TestDir::new("pg-bin");
+        let sibling_bin = dir.path().join("postgres").join("bin");
+        write_pg_stub_tools(&sibling_bin);
+        let override_bin = dir.path().join("custom-pg");
+        write_pg_stub_tools(&override_bin);
+
+        assert_eq!(
+            resolve_postgres_bin(dir.path(), Some(override_bin.to_str().unwrap())).unwrap(),
+            override_bin
+        );
+        // Unset/blank overrides fall back to the sibling layout.
+        for override_env in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                resolve_postgres_bin(dir.path(), override_env).unwrap(),
+                sibling_bin
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pg_bin_resolution_missing_or_incomplete_is_typed_error() {
+        let dir = TestDir::new("pg-bin-missing");
+        let err = resolve_postgres_bin(dir.path(), None).unwrap_err();
+        let message = err.to_string();
+        match err {
+            LaunchError::PgBinNotFound { tried } => {
+                assert_eq!(tried, dir.path().join("postgres").join("bin"));
+                assert!(
+                    message.contains(PG_BIN_ENV),
+                    "error must name the remedy env var: {message}"
+                );
+            }
+            other => panic!("expected PgBinNotFound, got {other:?}"),
+        }
+
+        // A directory missing one tool is still not found.
+        let partial = dir.path().join("partial");
+        fs::create_dir_all(&partial).unwrap();
+        for tool in ["initdb", "postgres"] {
+            let path = partial.join(tool);
+            fs::write(&path, "#!/bin/sh\n").unwrap();
+            make_executable(&path);
+        }
+        assert!(matches!(
+            resolve_postgres_bin(dir.path(), Some(partial.to_str().unwrap())),
+            Err(LaunchError::PgBinNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn pg_state_persists_regenerates_when_corrupt_and_redacts() {
+        let dir = TestDir::new("pg-state");
+        let db_root = dir.path().join("database");
+        fs::create_dir_all(&db_root).unwrap();
+
+        let first = load_or_create_pg_state(&db_root).unwrap();
+        assert_eq!(first.version, 1);
+        assert!(!first.ready);
+        assert_eq!(first.password.len(), 64);
+        assert!(first.password.bytes().all(|b| b.is_ascii_hexdigit()));
+        let second = load_or_create_pg_state(&db_root).unwrap();
+        assert_eq!(first, second, "state must persist across calls");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(db_root.join("state.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "pg state must be 0600");
+        }
+        let shown = format!("{first:?}");
+        assert!(shown.contains("<redacted>"));
+        assert!(!shown.contains(&first.password));
+
+        fs::write(db_root.join("state.json"), "{corrupt").unwrap();
+        let regenerated = load_or_create_pg_state(&db_root).unwrap();
+        assert_ne!(regenerated.password, first.password);
+        assert_eq!(load_or_create_pg_state(&db_root).unwrap(), regenerated);
+    }
+
+    /// Stub `postgres` binary: binds the `-p` port and sleeps, so
+    /// the readiness probe sees a listener. `initdb` stub creates
+    /// `PG_VERSION` + config in the `--pgdata` dir; `psql` stub
+    /// just succeeds. Mirrors the python stub-server tests.
+    #[cfg(unix)]
+    const PG_STUB_PY: &str = r#"import socket
+import sys
+import time
+
+port = int(sys.argv[sys.argv.index("-p") + 1])
+sock = socket.socket()
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock.bind(("127.0.0.1", port))
+sock.listen(1)
+while True:
+    time.sleep(30)
+"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn embedded_postgres_opens_against_stub_binaries() {
+        if !python3_available() {
+            return;
+        }
+        let dir = TestDir::new("pg-stub");
+        let bin_dir = dir.path().join("pgbin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let initdb = bin_dir.join("initdb");
+        fs::write(
+            &initdb,
+            "#!/bin/sh\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--pgdata\" ]; then pgdata=\"$a\"; fi\n  prev=\"$a\"\ndone\nmkdir -p \"$pgdata\"\n: > \"$pgdata/PG_VERSION\"\n: > \"$pgdata/postgresql.conf\"\n",
+        )
+        .unwrap();
+        make_executable(&initdb);
+
+        let py = dir.path().join("pgstub.py");
+        fs::write(&py, PG_STUB_PY).unwrap();
+        let postgres = bin_dir.join("postgres");
+        fs::write(
+            &postgres,
+            format!("#!/bin/sh\nexec python3 '{}' \"$@\"\n", py.display()),
+        )
+        .unwrap();
+        make_executable(&postgres);
+
+        let psql = bin_dir.join("psql");
+        fs::write(&psql, "#!/bin/sh\nexit 0\n").unwrap();
+        make_executable(&psql);
+
+        let profile = dir.path().join("profile");
+        let mut process = open_embedded_postgres_with_bin(&profile, &bin_dir).unwrap();
+
+        let state_path = profile.join("database").join("state.json");
+        let state = parse_pg_state(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert!(state.ready, "successful open marks state ready");
+        assert_eq!(
+            process.url(),
+            format!(
+                "postgresql://nod:{}@127.0.0.1:{}/nod",
+                state.password,
+                process.port()
+            )
+        );
+        assert!(process.is_running());
+        let data_dir = profile.join("database").join("data");
+        assert!(data_dir.join("PG_VERSION").is_file());
+        let conf = fs::read_to_string(data_dir.join("postgresql.conf")).unwrap();
+        assert!(
+            conf.contains("listen_addresses = '127.0.0.1'"),
+            "conf: {conf}"
+        );
+        let shown = format!("{process:?}");
+        assert!(
+            !shown.contains(&state.password),
+            "Debug must redact: {shown}"
+        );
+
+        process.shutdown().unwrap();
+        assert!(!process.is_running());
+        // Idempotent shutdown.
+        process.shutdown().unwrap();
+
+        // Second open reuses the initialized data directory.
+        let mut reopened = open_embedded_postgres_with_bin(&profile, &bin_dir).unwrap();
+        assert!(reopened.url().rsplit('@').next().unwrap().ends_with("/nod"));
+        reopened.shutdown().unwrap();
     }
 
     #[test]

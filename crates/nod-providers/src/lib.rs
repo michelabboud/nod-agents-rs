@@ -12,8 +12,10 @@ pub mod composio;
 pub mod composio_activity;
 pub mod composio_files;
 pub mod composio_provider;
+pub mod decisions;
 pub mod discovered;
 pub mod format;
+pub mod google_flights;
 pub mod key_stores;
 pub mod llm;
 pub mod model_error;
@@ -24,6 +26,7 @@ pub mod public_web;
 pub mod settings;
 pub mod speech;
 pub mod telegram;
+pub mod trash;
 pub mod whatsapp;
 pub mod workspace;
 
@@ -58,4 +61,5 @@ pub use speech::{
     OpenRouterTranscriptionProvider,
 };
 pub use telegram::{TelegramClient, TelegramError};
+pub use trash::XdgTrash;
 pub use whatsapp::{WhatsAppClient, WhatsAppError};

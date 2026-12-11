@@ -132,21 +132,77 @@ async fn build_workspace_engine(
 /// Built after the integrations service exists, mirroring
 /// `build_memory_curator`; the caller sweeps interrupted
 /// `executing` rows before publishing the `Arc`.
+/// `NOD_TRUST_MODEL` selection (upstream composition
+/// `trustModel` zod enum, default `selected`): invalid values
+/// fail boot, exactly like the upstream parse throw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrustModelMode {
+    Selected,
+    Llm,
+    Decision,
+}
+
+fn trust_model_mode() -> TrustModelMode {
+    match std::env::var("NOD_TRUST_MODEL") {
+        Err(_) => TrustModelMode::Selected,
+        Ok(value) => match value.as_str() {
+            "selected" => TrustModelMode::Selected,
+            "llm" => TrustModelMode::Llm,
+            "decision" => TrustModelMode::Decision,
+            other => {
+                panic!("invalid NOD_TRUST_MODEL {other:?}: expected selected, llm or decision")
+            }
+        },
+    }
+}
+
 fn build_trust(
     state: &nod_server::AppState,
     pool: sqlx::PgPool,
     owner_id: String,
 ) -> std::sync::Arc<nod_server::trust::Trust> {
+    let models = state.models.clone().expect("models service");
+    let typesafe_key = std::env::var("TYPESAFE_API_KEY")
+        .ok()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty());
+    // Main decision model (upstream composition `decisions`):
+    // feeds the ModelReview bridge in `ModelsReviewModel`.
+    let main_decisions: std::sync::Arc<dyn nod_ports::DecisionModel> =
+        std::sync::Arc::new(ResolvingDecisionModel::new(
+            models.clone(),
+            DecisionKind::Main,
+            pool.clone(),
+            owner_id.clone(),
+            typesafe_key.clone(),
+        ));
     let review: std::sync::Arc<dyn nod_ports::ReviewModel> =
         std::sync::Arc::new(ModelsReviewModel {
-            models: state.models.clone().expect("models service"),
+            models: models.clone(),
+            decisions: Some(main_decisions),
         });
+    // Trust decision model (upstream `trustDecisions`): only
+    // `NOD_TRUST_MODEL=decision` puts it on the trust path;
+    // `selected`/`llm` keep the LLM review fallback in
+    // `TrustReview` (decisions: None), matching composition.
+    let trust_decisions: Option<std::sync::Arc<dyn nod_ports::DecisionModel>> =
+        if trust_model_mode() == TrustModelMode::Decision {
+            Some(std::sync::Arc::new(ResolvingDecisionModel::new(
+                models,
+                DecisionKind::Trust,
+                pool.clone(),
+                owner_id.clone(),
+                typesafe_key,
+            )))
+        } else {
+            None
+        };
     std::sync::Arc::new(nod_server::trust::Trust {
         pool,
         owner_id,
         review: std::sync::Arc::new(nod_server::trust::TrustReview {
             review,
-            decisions: None,
+            decisions: trust_decisions,
         }),
     })
 }
@@ -1078,11 +1134,21 @@ async fn run() -> anyhow::Result<()> {
                 documentation: documentation_service,
                 feedback: state.feedback.clone(),
                 speech: state.speech.clone(),
-                // No Google Flights provider or observation reader
-                // is registered yet (providers slice); the arms
-                // stay fail-closed and `flights` stays unbound.
-                flights: None,
-                observation_reader: None,
+                // Google Flights provider + production
+                // observation reader (Gap §1/§2): wiring both
+                // binds the `flights` def and serves
+                // `read_source` over the work:tasks catalog
+                // source (connection reads fail closed until
+                // the integrations recorded-read passthrough).
+                flights: Some(std::sync::Arc::new(nod_server::thread::GoogleFlightsPort(
+                    nod_providers::google_flights::GoogleFlights::new(),
+                ))),
+                observation_reader: Some(std::sync::Arc::new(
+                    nod_server::thread::ProductionObservationReader::new(
+                        pool.clone(),
+                        config.owner_id.clone(),
+                    ),
+                )),
             },
         )
         .await
@@ -1276,18 +1342,34 @@ async fn run() -> anyhow::Result<()> {
         let due_owner = config.owner_id.clone();
         let due_wake = state.wake.clone();
         let due_shutdown = shutdown.clone();
+        let due_integrations = state.integrations.clone();
         let due_phase: nod_server::thread::HeartbeatPhase = std::sync::Arc::new(move || {
             let phase_pool = due_pool.clone();
             let phase_owner = due_owner.clone();
             let phase_wake = due_wake.clone();
             let phase_shutdown = due_shutdown.clone();
+            let phase_integrations = due_integrations.clone();
             Box::pin(async move {
                 if phase_shutdown.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }
-                if let Err(error) =
-                    nod_server::thread::proactivity_due(&phase_pool, &phase_owner, &[], &phase_wake)
-                        .await
+                // Live catalog (upstream `sourceCatalog()`):
+                // work:tasks + recorded connection sources, so
+                // token-diff/poll due selection and
+                // `proactive_sources` rows exist for reads.
+                let catalog = nod_server::thread::observation_catalog(
+                    &phase_pool,
+                    &phase_owner,
+                    phase_integrations.as_deref(),
+                )
+                .await;
+                if let Err(error) = nod_server::thread::proactivity_due(
+                    &phase_pool,
+                    &phase_owner,
+                    &catalog,
+                    &phase_wake,
+                )
+                .await
                 {
                     tracing::error!(event = "proactive_due", error = %error, "heartbeat proactivity due failed");
                 }
@@ -1678,8 +1760,342 @@ impl nod_server::schedules::RecentUsagePort for LedgerSchedulePorts {
 /// structured JSON review with a 10 s bound (upstream
 /// trust review timeout). Unconfigured models error;
 /// `Trust::answer` maps that to "no decision".
+/// Which composition decision instance a
+/// [`ResolvingDecisionModel`] serves (upstream `decisions` vs
+/// `trustDecisions` resolve flows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecisionKind {
+    Main,
+    Trust,
+}
+
+/// Composition decision model (upstream `createDecisionModel`
+/// `resolve`/`configured` closures + the `ledger.decisions`
+/// wrapper): resolves the connection per check (or per pinned
+/// `select`), enforces the monthly spending limit before
+/// dispatch, and records settled usage through
+/// `ledger::record_usage` from the provider sink.
+struct ResolvingDecisionModel {
+    models: std::sync::Arc<nod_server::models::Models>,
+    kind: DecisionKind,
+    pool: sqlx::PgPool,
+    owner_id: String,
+    typesafe_key: Option<String>,
+    catalog: std::sync::Arc<nod_providers::decisions::OpenRouterDecisionCatalog>,
+    pinned: Option<nod_providers::decisions::DecisionConnection>,
+}
+
+impl ResolvingDecisionModel {
+    fn new(
+        models: std::sync::Arc<nod_server::models::Models>,
+        kind: DecisionKind,
+        pool: sqlx::PgPool,
+        owner_id: String,
+        typesafe_key: Option<String>,
+    ) -> Self {
+        Self {
+            models,
+            kind,
+            pool,
+            owner_id,
+            typesafe_key,
+            catalog: std::sync::Arc::new(
+                nod_providers::decisions::OpenRouterDecisionCatalog::default(),
+            ),
+            pinned: None,
+        }
+    }
+
+    fn type_safe(&self, model: Option<String>) -> nod_providers::decisions::DecisionConnection {
+        nod_providers::decisions::DecisionConnection {
+            provider: nod_providers::decisions::DecisionProviderKind::TypeSafe,
+            key: self.typesafe_key.clone().unwrap_or_default(),
+            model,
+            region: None,
+        }
+    }
+
+    fn configured_value(&self) -> Option<bool> {
+        if self.typesafe_key.is_some() {
+            return Some(true);
+        }
+        match self.kind {
+            DecisionKind::Main => {
+                let cache = self.models.snapshot();
+                if cache.rows.is_empty() {
+                    return Some(false);
+                }
+                let selected = cache.selection.as_ref().and_then(|selection| {
+                    cache
+                        .rows
+                        .iter()
+                        .find(|row| row.record.id == selection.connection_id)
+                });
+                // Upstream: no selected connection reads as
+                // configured (the resolve then yields nothing);
+                // subscription/other providers read unconfigured.
+                Some(match selected {
+                    None => true,
+                    Some(row) => {
+                        row.record.method != "subscription"
+                            && (row.record.provider == "openai"
+                                || row.record.provider == "openrouter")
+                    }
+                })
+            }
+            DecisionKind::Trust => Some(
+                self.models.speech_has_api_key("openrouter")
+                    || self.models.speech_has_api_key("openai"),
+            ),
+        }
+    }
+
+    async fn resolve_connection(
+        &self,
+    ) -> Result<Option<nod_providers::decisions::DecisionConnection>, String> {
+        if let Some(existing) = &self.pinned {
+            return Ok(Some(existing.clone()));
+        }
+        if self.typesafe_key.is_some() {
+            return Ok(Some(self.type_safe(match self.kind {
+                DecisionKind::Main => None,
+                DecisionKind::Trust => Some("jev-1.14.0".to_string()),
+            })));
+        }
+        match self.kind {
+            DecisionKind::Main => {
+                let cache = self.models.snapshot();
+                if cache.rows.is_empty() {
+                    return Ok(None);
+                }
+                let Some(selection) = cache.selection.as_ref() else {
+                    return Ok(None);
+                };
+                let Some(row) = cache
+                    .rows
+                    .iter()
+                    .find(|row| row.record.id == selection.connection_id)
+                else {
+                    return Ok(None);
+                };
+                if row.record.method == "subscription"
+                    || (row.record.provider != "openai" && row.record.provider != "openrouter")
+                {
+                    return Ok(None);
+                }
+                let credential = row.record.credential.as_ref();
+                if credential
+                    .and_then(|c| c.get("type"))
+                    .and_then(|t| t.as_str())
+                    != Some("api_key")
+                {
+                    return Err("The model connection is unavailable.".to_string());
+                }
+                let key = credential
+                    .and_then(|c| c.get("key"))
+                    .and_then(|k| k.as_str())
+                    .filter(|k| !k.is_empty())
+                    .ok_or_else(|| "The model connection is unavailable.".to_string())?
+                    .to_string();
+                let region = credential
+                    .and_then(|c| c.get("region"))
+                    .and_then(|r| r.as_str())
+                    .map(str::to_string);
+                Ok(Some(nod_providers::decisions::DecisionConnection {
+                    provider: if row.record.provider == "openai" {
+                        nod_providers::decisions::DecisionProviderKind::OpenAi
+                    } else {
+                        nod_providers::decisions::DecisionProviderKind::OpenRouter
+                    },
+                    key,
+                    model: None,
+                    region,
+                }))
+            }
+            DecisionKind::Trust => {
+                let mut router_key: Option<String> = None;
+                let mut available: Option<std::sync::Arc<std::collections::HashSet<String>>> = None;
+                if self.models.speech_has_api_key("openrouter") {
+                    let key = self
+                        .models
+                        .speech_api_key("openrouter")
+                        .ok_or_else(|| "The trust model connection is unavailable.".to_string())?;
+                    let http = nod_providers::decisions::decision_http_client();
+                    let models = self.catalog.models(&http, &key).await?;
+                    for model in ["typesafe/jev-1.14", "perplexity/pplx-decider-v1.2"] {
+                        if models.contains(model) {
+                            return Ok(Some(nod_providers::decisions::DecisionConnection {
+                                provider:
+                                    nod_providers::decisions::DecisionProviderKind::OpenRouter,
+                                key,
+                                model: Some(model.to_string()),
+                                region: None,
+                            }));
+                        }
+                    }
+                    router_key = Some(key);
+                    available = Some(models);
+                }
+                if self.models.speech_has_api_key("openai") {
+                    let (key, region) = self
+                        .models
+                        .speech_openai_connection()
+                        .ok_or_else(|| "The trust model connection is unavailable.".to_string())?;
+                    return Ok(Some(nod_providers::decisions::DecisionConnection {
+                        provider: nod_providers::decisions::DecisionProviderKind::OpenAi,
+                        key,
+                        model: None,
+                        region,
+                    }));
+                }
+                if let (Some(key), Some(models)) = (&router_key, &available)
+                    && models.contains("openai/gpt-6-luna-decisions")
+                {
+                    return Ok(Some(nod_providers::decisions::DecisionConnection {
+                        provider: nod_providers::decisions::DecisionProviderKind::OpenRouter,
+                        key: key.clone(),
+                        model: Some("openai/gpt-6-luna-decisions".to_string()),
+                        region: None,
+                    }));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn usage_sink(
+        &self,
+    ) -> std::sync::Arc<dyn Fn(nod_providers::decisions::DecisionUsageReport) + Send + Sync> {
+        let pool = self.pool.clone();
+        let owner_id = self.owner_id.clone();
+        std::sync::Arc::new(move |report| {
+            let mut details = serde_json::Map::new();
+            let mut put = |key: &str, value: serde_json::Value| {
+                details.insert(key.to_string(), value);
+            };
+            put("provider", serde_json::json!(report.provider));
+            put("model", serde_json::json!(report.model));
+            put("category", serde_json::json!(report.category));
+            put("operation", serde_json::json!(report.operation));
+            put("status", serde_json::json!(report.status));
+            put("durationMs", serde_json::json!(report.duration_ms));
+            if let Some(tokens) = report.input_tokens {
+                put("inputTokens", serde_json::json!(tokens));
+            }
+            if let Some(tokens) = report.cache_read_tokens {
+                put("cacheReadTokens", serde_json::json!(tokens));
+            }
+            if let Some(tokens) = report.cache_write_tokens {
+                put("cacheWriteTokens", serde_json::json!(tokens));
+            }
+            if let Some(tokens) = report.output_tokens {
+                put("outputTokens", serde_json::json!(tokens));
+            }
+            put("pricing", serde_json::json!(report.pricing));
+            let usage = nod_server::ledger::UsageEvent {
+                id: report.id.clone(),
+                turn_id: None,
+                cost_usd: report.cost_usd,
+                run_id: None,
+                parent_run_id: None,
+                session_id: None,
+                browser_id: None,
+                details: serde_json::Value::Object(details),
+            };
+            let pool = pool.clone();
+            let owner_id = owner_id.clone();
+            tokio::spawn(async move {
+                let _ = nod_server::ledger::record_usage(&pool, &owner_id, &usage).await;
+            });
+        })
+    }
+
+    fn pinned_model(
+        &self,
+        connection: nod_providers::decisions::DecisionConnection,
+    ) -> nod_providers::decisions::HttpDecisionModel {
+        nod_providers::decisions::HttpDecisionModel::new(connection)
+            .with_catalog(self.catalog.clone())
+            .with_usage_sink(self.usage_sink())
+    }
+}
+
+#[async_trait::async_trait]
+impl nod_ports::DecisionModel for ResolvingDecisionModel {
+    fn configured(&self) -> Option<bool> {
+        self.configured_value()
+    }
+
+    fn has_select(&self) -> bool {
+        true
+    }
+
+    async fn select(&self) -> Option<std::sync::Arc<dyn nod_ports::DecisionModel>> {
+        if self.configured_value() == Some(false) {
+            return None;
+        }
+        let connection = self.resolve_connection().await.ok().flatten()?;
+        if self.configured_value() == Some(false) {
+            return None;
+        }
+        Some(std::sync::Arc::new(Self {
+            pinned: Some(connection),
+            ..Self {
+                models: self.models.clone(),
+                kind: self.kind,
+                pool: self.pool.clone(),
+                owner_id: self.owner_id.clone(),
+                typesafe_key: self.typesafe_key.clone(),
+                catalog: self.catalog.clone(),
+                pinned: None,
+            }
+        }))
+    }
+
+    async fn check(
+        &self,
+        request: nod_ports::DecisionRequest,
+        for_model: Option<nod_ports::ForModel>,
+    ) -> Result<serde_json::Value, String> {
+        if self.configured_value() == Some(false) {
+            return Ok(serde_json::Value::Null);
+        }
+        // Ledger wrapper (upstream `ledger.decisions`): the
+        // spending-limit check runs before dispatch; usage
+        // settlement rides the provider sink above.
+        let limits = nod_server::ledger::limits_view(&self.pool, &self.owner_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some(monthly) = limits
+            .get("limit")
+            .and_then(|limit| limit.get("monthlyUsd"))
+            && let Some(monthly_usd) = monthly.as_f64()
+        {
+            let spent = nod_server::ledger::spent_this_month(&self.pool, &self.owner_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            if spent >= monthly_usd {
+                return Err(nod_server::ledger::SPENDING_LIMIT_REACHED.to_string());
+            }
+        }
+        let Some(connection) = self.resolve_connection().await? else {
+            return Ok(serde_json::Value::Null);
+        };
+        if self.configured_value() == Some(false) {
+            return Ok(serde_json::Value::Null);
+        }
+        self.pinned_model(connection)
+            .check(request, for_model)
+            .await
+    }
+}
+
 struct ModelsReviewModel {
     models: std::sync::Arc<nod_server::models::Models>,
+    /// Main decision model behind the question bridge
+    /// (upstream composition `ModelReview`): a question check
+    /// tries decisions first, then the LLM path below.
+    decisions: Option<std::sync::Arc<dyn nod_ports::DecisionModel>>,
 }
 
 fn parse_review_json(text: &str) -> Option<serde_json::Value> {
@@ -1711,6 +2127,24 @@ impl nod_ports::ReviewModel for ModelsReviewModel {
         question: Option<&nod_ports::DecisionQuestion>,
         response_schema: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value, String> {
+        // Question bridge (upstream composition `ModelReview`):
+        // a structured question tries the main decision model
+        // first; an unconfigured/absent answer (null) falls
+        // through to the LLM path below, errors propagate.
+        if let (Some(question), Some(decisions)) = (question, &self.decisions) {
+            let request = nod_ports::DecisionRequest {
+                instructions: instructions.to_string(),
+                input: input.clone(),
+                question: question.clone(),
+                additional_questions: Vec::new(),
+                include_model: false,
+            };
+            match decisions.check(request, None).await {
+                Ok(value) if !value.is_null() => return Ok(value),
+                Ok(_) => {}
+                Err(message) => return Err(message),
+            }
+        }
         let cache = self.models.snapshot();
         let selection = cache
             .selection

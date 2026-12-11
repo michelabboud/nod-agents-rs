@@ -16,11 +16,12 @@ pub mod integrations;
 pub mod key_store;
 pub mod proactivity;
 pub mod speech;
+pub mod trash;
 
 pub use agent::{
-    Agent, AgentError, AgentOutcome, AgentOutcomeStatus, HistoryMessage, ModelFailure,
-    ModelFailureKind, SteerQueue, SteeredMessage, ToolCall, ToolDef, ToolExchange, ToolLoopEvent,
-    ToolResult, TurnRequest, Usage, WaitingOutcome, WaitingReason,
+    Agent, AgentAudio, AgentAudioInput, AgentError, AgentOutcome, AgentOutcomeStatus,
+    HistoryMessage, ModelFailure, ModelFailureKind, SteerQueue, SteeredMessage, ToolCall, ToolDef,
+    ToolExchange, ToolLoopEvent, ToolResult, TurnRequest, Usage, WaitingOutcome, WaitingReason,
 };
 pub use channel_settings::{
     ChannelLinkStatus, ChannelProvider, ChannelSetupConfiguration, ChannelSetupFailure,
@@ -65,3 +66,4 @@ pub use speech::{
     SpeechSynthesisOptions, SpeechUsageCategory, SpeechUsageEvent, SpeechUsageOperation,
     SpeechUsagePricing, SpeechUsageReporter, SpeechUsageStatus,
 };
+pub use trash::Trash;

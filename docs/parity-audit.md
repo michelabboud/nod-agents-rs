@@ -14,7 +14,12 @@ re-verdicted. Gap-closure batch 2 (providers, uncommitted at VERSION
 the speech prepare/status wiring; its integration pass is recorded
 below and the providers classifications are re-verdicted (one row
 closed, the LLM rows narrowed to their server-wiring remainders).
-Desktop sections are unchanged except the counts table. This document
+Gap-closure batch 3 (desktop + remainders, at VERSION 1.35.4,
+uncommitted) then landed the desktop trivial-win and embedded-
+Postgres items and the non-desktop remainders (decisions provider,
+Google Flights, proactive binding, native-audio wire); its
+integration pass is recorded below and the affected classifications
+are re-verdicted. This document
 synthesizes the four audits, records the
 fixes, and gives the final classification of every audited upstream
 surface.
@@ -38,7 +43,7 @@ surface.
   (inferred from the upstream test oracle).
 - **GAP** — no production route, dispatch, or provider path. Every GAP is
   listed exactly in the final table. The GAP count is not zero, so the
-  version stays at 1.35.2 (see "VERSION decision").
+  version stays at 1.35.4 (see "VERSION decision").
 
 ## Counts after the fix pass
 
@@ -49,10 +54,10 @@ each area with a cross-reference, so row totals exceed distinct surfaces.
 | Area | DONE | SEAM-EXTERNAL | SEAM-DESIGN | SEAM-UNPINNED | GAP | Rows |
 |---|---|---|---|---|---|---|
 | Server HTTP API | 165 | 1 | 0 | 0 | 0 | 166 |
-| Agent tools + runtime | 17 | 1 | 4 | 5 | 3 | 30 |
-| Providers / channels / speech | 41 | 4 | 1 | 2 | 18 | 66 |
-| Desktop / web / packaging / evals | 7 | 5 | 3 | 0 | 22 | 37 |
-| **Total rows** | **230** | **11** | **8** | **7** | **43** | **299** |
+| Agent tools + runtime | 19 | 1 | 4 | 5 | 1 | 30 |
+| Providers / channels / speech | 43 | 4 | 1 | 2 | 16 | 66 |
+| Desktop / web / packaging / evals | 9 | 6 | 3 | 0 | 20 | 38 |
+| **Total rows** | **236** | **12** | **8** | **7** | **37** | **300** |
 
 Batch 1 moved server GAP 13 → 0 and tools GAP 10 → 3 (unit basis
 unchanged from the fix-pass counts): `share_file`, `create_audio`, and
@@ -67,6 +72,15 @@ Batch 2 moved providers GAP 19 → 18: the local-speech prepare/status
 wiring closed to DONE, and the LLM provider transports landed at the
 provider layer (their server catalog/wiring remainders stay GAP, see
 the batch-2 notes below).
+
+Batch 3 moved tools GAP 3 → 1 (`flights` provider and `proactive_issue`
+binding closed; `read_source` narrowed to its connection-reads
+remainder), providers GAP 18 → 16 (decisions provider and Google
+Flights provider closed; native-audio and local-files narrowed), and
+desktop/web/packaging/evals GAP 22 → 20 with rows 37 → 38 (D3 split:
+embedded Postgres DONE, guest VM SEAM-EXTERNAL; D4 remote-mode
+persistence UI DONE). GAP is still not zero, so no version bump (see
+"VERSION decision").
 
 Original audit counts before fixes: server DONE 131 / SEAM 1 / GAP 34;
 tools DONE 12 / SEAM 7 / GAP 11; providers DONE 40 / SEAM 3 / GAP 23;
@@ -349,6 +363,137 @@ Integration gates (this pass, pinned toolchain, bare `cargo`):
 - `cargo build --release -p nod-server` — built (41,786,472-byte
   binary).
 
+## Batch-3 gap closure (desktop + remainders, at 1.35.4, uncommitted)
+
+Desktop work landed in `crates/nod-desktop/` only (no new crates or
+dependencies; the classification paragraph in `main.rs:22-58` is the
+pinned record):
+
+- D1a approval buttons — CLOSED (row D1 stays SEAM-DESIGN for the
+  window shape): pure labels `approval_approve_label`
+  (`state.rs:381`) / `approval_decline_label` (`state.rs:391`) with
+  the destructive-verb variant, per-approval in-flight guard, and
+  the click path `answer_approval` (`ui.rs`) sending the chosen
+  label with `ApprovalAnswer` then refetching (409 recorded +
+  refetched). Choice-card variant (skip/stop-task rows) needs
+  server fields `ApprovalView` does not carry — named remainder.
+- D1b SSE refetch — CLOSED: `NodClient::open_events`
+  (`client.rs:464`) plus the `start_events_task` reconnect loop
+  (`ui.rs:1223`); the 5s poll stands as fallback.
+- D3a embedded Postgres — CLOSED to DONE: `resolve_postgres_bin`
+  (`launch.rs:1104`, exe-sibling `postgres/bin` or the bin-dir env
+  override), initdb + owned `postgres` child + `psql` database
+  ensure (`ensure_pg_database`, `launch.rs:1410`);
+  `DATABASE_URL` passthrough unchanged for dev. D3b guest VM
+  (Lima/WSL image pipeline) is SEAM-EXTERNAL, gated on D9
+  packaging; the D3 row splits accordingly.
+- D4 remote-mode persistence UI — CLOSED to DONE: sidebar SERVER
+  section validates via `RemoteConnection`, probes the session,
+  then `save_saved_config` (`ui.rs:1391`) and applies without
+  relaunch. Named follow-up (not in DONE): OS-keychain token
+  sealing; v1 keeps the 0600 file.
+- Still GAP (documented in `main.rs`, no fake code): D5 setup-flow
+  states, D6 notifications (needs vetted `notify-rust`), D7
+  tray/login-item/keep-awake (needs vetted `tray-icon` / platform
+  FFI), D8 auto-update (needs signed releases, D9), D9
+  packaging/signing/installers (needs owner certificates), D11
+  settings store/view beyond the D4 connection section, D12
+  artifact file actions (needs `attachments` on `MessageView` +
+  file-picker choice), D14 feedback dialog (server routes exist;
+  client methods + dialog not built), D15 single-instance lock /
+  `nod://` deeplink / focus scroll (needs vetted `fs2` or FFI
+  flock + scroll-offset state). SEAM-DESIGN sub-rows unchanged:
+  D5 protocol, D10, D12 download interception, D13 overlay shape,
+  D14 helper-process shape, D15 navigation targets, D16.
+
+Non-desktop remainders (plans `/tmp/nod-gap3-remainders-plan.md`):
+
+- G15 decisions provider — CLOSED to DONE at provider +
+  composition level: new `crates/nod-providers/src/decisions.rs`
+  (OpenAI/OpenRouter/Typesafe services, predicate `probability`
+  vs `noul`, choice probability-mass/argmax validation,
+  `minProbability` uncertain, refusal, duplicate-name rejection,
+  OpenRouter catalog cache) plus `ResolvingDecisionModel`
+  composition in `main.rs:1778` (per-check resolution,
+  `NOD_TRUST_MODEL` at `main.rs:146`, ledger spending-limit check
+  + `record_usage` sink at `main.rs:2008`), wired into
+  `TrustReview` (`main.rs:182,205`, replacing `decisions: None`).
+  Remainders (separate rows/slices): `automatic_speech_voice`
+  review still stubbed (`speech.rs:31,637`); mail-check classifier
+  still GAP below.
+- Flights — CLOSED to DONE: new
+  `crates/nod-providers/src/google_flights.rs` (protobuf-varint
+  `tfs` URLs, `ds:1` scrape, one-way/round-trip/separate-ticket
+  expansion) wired as `flights: Some(...)` (`main.rs:1143`), so
+  the existing `include_flights` gate binds the def. Recorded
+  divergence stands: plain currency/date strings instead of
+  upstream `Intl` formatting.
+- `proactive_issue` — CLOSED to DONE: per-turn binding landed —
+  `resolve_turn_proactive` (`thread.rs:4180`, stamped flag or
+  observer session stamped on claim), `proactivity_tool_defs`
+  (`thread.rs:4215`) swapped in at execution (`thread.rs:13511`),
+  PROACTIVITY_TOOLS-only with memory narrowed.
+- `read_source` — NARROWED, still GAP: `ProductionObservationReader`
+  registered (`main.rs:1146`) serves `work:tasks` fully (sanitize
+  ≤20 + redaction, `thread.rs:5089`) and the heartbeat now feeds
+  the live catalog (`observation_catalog`, `thread.rs:5112`,
+  called `main.rs:1362`). Remainders: `connections:*` recorded
+  reads fail closed pending the `Integrations::read_activity`
+  passthrough (`thread.rs:5101-5104`); no trust gate in the
+  reader wrapper yet; mail-check masking deferred with G15.
+- G12 native-audio input — NARROWED, still GAP: ports types
+  (`AgentAudio`/`AgentAudioInput`/`SteeredMessage.audio`,
+  `nod-ports/agent.rs:184,205,224`), the `reads_native_audio`
+  gate (`llm.rs:139`), `input_audio` wire mapping with the
+  25 MB/file + 20 MB total upstream caps (`llm.rs:169`), and
+  non-native fallback degradation landed. Remainders: session
+  retention projection (`nod-audio-input` still projects as
+  text, `session.rs:419`), the `Custom` payload extension, the
+  intake producer writing audio entries, and WAV normalization
+  (sidecar `decode` worker with the Kokoro/Whisper vendoring).
+- Local-files service + trash — NARROWED, still GAP: the trash
+  port (`nod-ports/src/trash.rs`) and XDG impl
+  (`nod-providers/src/trash.rs`) landed but are unwired; no
+  `local_files.rs` service exists, the approvals executor still
+  answers 503 (`integrations.rs:3988`), the bind gate comment
+  records `files` unwired (`thread.rs:12858`), and keep-out
+  routes still answer the unavailable branch.
+- Kokoro/Whisper vendoring — unchanged SEAM-EXTERNAL: no sidecar
+  changes landed; the fail-closed scaffold and the re-evaluation
+  (no stable `ort`; `whisper-rs` GGML≠pinned ONNX manifest) stand
+  as pinned in the plan.
+
+Integration gates (this pass, pinned toolchain, bare `cargo`):
+
+- `cargo fmt --all` — applied; changed files are format-clean.
+- `cargo check --workspace` — clean after fixing compile errors
+  in the new code: desktop `block_on(...).await` on a non-future
+  (`ui.rs:1239`), decisions `Result::and_then` on
+  `canonical_reason` (`decisions.rs:599`), `&&`/`then_some`
+  precedence (`decisions.rs:789`), `Value::contains_key`
+  (`decisions.rs:926`), `time::Month::number` (`trash.rs:75`),
+  `String == Uuid` in the task-observation reader
+  (`thread.rs:5067`), and an unused-assignment / moved-value
+  pair in `launch.rs` (`:1412`, test `:1953`).
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+  after mechanical fixes in the touched files (negated
+  comparison → `is_nan || < 0`, complex-type alias in the
+  OpenRouter catalog, `MutexGuard` scoped out of an await,
+  redundant closures → fn items, collapsible `if` let-chain,
+  one doc-lazy continuation). The pre-existing manifest
+  `missing [lints] inheritance` notices remain.
+- `cargo test --workspace` — 821 passed, 0 failed, 107 ignored.
+  Two dev-test defects fixed en route: the flights `ds:1`
+  extraction now trims the payload (`google_flights.rs:436`),
+  and the native-audio cap test asserts the reachable total-cap
+  boundary (20 MB < 25 MB per-file) at upstream strings
+  (`llm.rs:3720`).
+- `TEST_DATABASE_URL=postgresql://nod:nod-local@127.0.0.1:54329/nod
+  cargo test -p nod-server --test phase4_runtime -- --ignored` —
+  69 passed, 0 failed, first run (no solo rerun was needed).
+- `cargo build --release -p nod-server` — built (61,173,808-byte
+  binary); `cargo build -p nod-desktop` — built.
+
 ## Area findings (summary)
 
 ### Server HTTP API (166 endpoints, DONE 165 / SEAM-EXTERNAL 1 / GAP 0)
@@ -372,7 +517,7 @@ providers-area GAP. The one remaining seam is
 answers 404 because typed-login capture into the vault has no Rust
 vault-save port.
 
-### Agent tools + runtime (30 units, DONE 17 / SEAM-EXTERNAL 1 / SEAM-DESIGN 4 / SEAM-UNPINNED 5 / GAP 3)
+### Agent tools + runtime (30 units, DONE 19 / SEAM-EXTERNAL 1 / SEAM-DESIGN 4 / SEAM-UNPINNED 5 / GAP 1)
 
 The production chain (`TurnExecutor` → delegate → workspace → browser →
 server registries, wired in `main.rs` with all services present) already
@@ -389,11 +534,12 @@ vault fill), and fetch_content (public-fetch grade, single-url).
 helper. `browser_run` is SEAM-UNPINNED on the trust-interleaving pin,
 `web_search` on the pin-2 provider decision, `get_search_content` /
 `source_check` on the absent `pi-web-access` dist schemas, and
-`codemode` on the pending script-engine decision. The remaining GAPs
-are `flights` (dispatch landed; Google Flights provider missing, def
-unbound in production), `read_source` (dispatch landed; no production
-reader registered), and `proactive_issue` (dispatch landed; no
-production proactivity-mode binding), plus the prompt-tail sub-items.
+`codemode` on the pending script-engine decision. Batch 3 closed
+`flights` (Google Flights provider wired, def bound) and
+`proactive_issue` (per-turn proactivity binding). The remaining GAP
+unit is `read_source` (production reader registered and `work:tasks`
+readable; `connections:*` recorded reads and the reader trust gate
+remain), plus the prompt-tail sub-items row below.
 Runtime behaviors: guard/admission, steering, delegate caps, model
 fallback, and session checkpoint semantics are DONE; prompt assembly is
 reduced (chat tail for every turn — the task/background/compact tails
@@ -401,7 +547,7 @@ are GAP sub-items); token streaming is SEAM-DESIGN (non-streaming
 provider by design); the compaction budget formulas are DONE and its
 trigger predicate is SEAM-UNPINNED (inferred, pinned by test).
 
-### Providers, channels, integrations, speech (66 surfaces, DONE 41 / SEAM-EXTERNAL 4 / SEAM-DESIGN 1 / SEAM-UNPINNED 2 / GAP 18)
+### Providers, channels, integrations, speech (66 surfaces, DONE 43 / SEAM-EXTERNAL 4 / SEAM-DESIGN 1 / SEAM-UNPINNED 2 / GAP 16)
 
 DONE includes the core LLM catalog and four wire APIs, OpenAI/OpenRouter
 OAuth and Anthropic CLI auth, MCP streamable-HTTP and legacy-SSE
@@ -416,17 +562,19 @@ the final table). No standalone SMTP/email provider exists upstream;
 email surfaces are Composio Gmail/Outlook, the n8n onboarding webhook,
 and the mail-check gate (a GAP).
 
-### Desktop, web, packaging, evals (37 features, DONE 7 / SEAM-EXTERNAL 5 / SEAM-DESIGN 3 / GAP 22)
+### Desktop, web, packaging, evals (38 features, DONE 9 / SEAM-EXTERNAL 6 / SEAM-DESIGN 3 / GAP 20)
 
-Bundled local-server launch and the web serving layer (static files,
-SPA fallback, headers, auth parity, JSON 404, traversal containment)
+Bundled local-server launch, embedded Postgres provisioning (batch
+3, D3a), remote-mode persistence UI (batch 3, D4), approval buttons
+(batch 3, D1a), and the web serving layer (static files, SPA
+fallback, headers, auth parity, JSON 404, traversal containment)
 are DONE. The GPUI-over-Electron decision (2026-12-09) makes the
 window, IPC bridge, and hardening rows SEAM-DESIGN; the native app has
 no webview surface. The live-model eval program (tiers, judge,
 statistical gate, LongMemEval/WhisperBench, decision corpus) is
 SEAM-EXTERNAL under the owner-run gate; the recorded-fixture harness
-is DONE. Everything else desktop-side (embedded runtime provisioning,
-setup wizard, notifications, tray, auto-update, packaging/signing,
+is DONE. Everything else desktop-side (guest VM provisioning, setup
+wizard, notifications, tray, auto-update, packaging/signing,
 settings UI, downloads, computer-use helper, feedback capture,
 deeplinks), the web SPA client itself, and the self-host gaps (real
 web assets in the image, Caddy HTTPS, browser/workspace sidecars,
@@ -452,12 +600,14 @@ reachable today; the loader itself is a providers-area GAP below).
 
 ### Agent tools + runtime
 
-DONE (17): skills, send_message, ask_user, pay, apps, manage_apps,
+DONE (19): skills, send_message, ask_user, pay, apps, manage_apps,
 memory, task, `mcp__*` expanded, nod_tool_search, react_to_message
 (fix pass), sandbox read, sandbox bash/write/edit, share_file
 (batch 1), create_audio (batch 1), files dispatch (batch 1; service
 absent, hosted-mode equivalence — see batch-1 notes), nod including
-`prepared_list`/`prepared_update` (batch 1). Runtime DONE also
+`prepared_list`/`prepared_update` (batch 1), flights (batch 3:
+Google Flights provider wired, def bound), proactive_issue
+(batch 3: per-turn proactivity binding). Runtime DONE also
 covers guard/admission, steering, delegate caps, model fallback, and
 session/checkpoint semantics (semantics, not Pi file format).
 
@@ -476,14 +626,14 @@ session/checkpoint semantics (semantics, not Pi file format).
 | get_search_content (pi-web-access dist schemas absent; pin 2) | SEAM-UNPINNED |
 | source_check (pi-web-access dist schemas absent; pin 2) | SEAM-UNPINNED |
 | codemode (no JS engine in workspace; engine decision pending) | SEAM-UNPINNED |
-| flights (dispatch + offer store landed; Google Flights provider missing, def unbound) | GAP |
-| read_source (dispatch landed; no production reader, no proactivity binding) | GAP |
-| proactive_issue (dispatch landed; no production proactivity binding) | GAP |
+| read_source (batch 3: production reader serves `work:tasks`, catalog fed; `connections:*` passthrough + reader trust gate remain) | GAP |
 | prompt task/background/compact tails + compact shaping | GAP |
 
 ### Providers, channels, integrations, speech
 
-DONE (41): core LLM catalog/connect/inference; endpoint core catalog;
+DONE (43): core LLM catalog/connect/inference; endpoint core catalog;
+decisions provider client (batch 3: OpenAI/OpenRouter/Typesafe +
+composition/ledger wrapper); Google Flights provider (batch 3);
 OpenAI ChatGPT and OpenRouter OAuth; Anthropic subscription auth via
 Claude CLI; openai-completions/responses, anthropic-messages, and
 google-generative-ai wire APIs; MCP streamable-HTTP and legacy-SSE
@@ -517,14 +667,12 @@ wiring (batch 2, incl. `transcriptionFormat`).
 | Claude picker models (batch 2: picker + filter in `model_oauth.rs`; server catalog still unfiltered) | GAP |
 | Discovered SEARCH_TOOLS catalog half (`discovered: []`) | GAP |
 | Bundled app catalog loader + bundled MCP apps | GAP |
-| Native-audio normalization + model audio input (batch 2: sidecar `decode` protocol stub only; no `input_audio` part, no retention projection) | GAP |
+| Native-audio normalization + model audio input (batch 3: ports types + `input_audio` wire + caps landed; session retention projection, `Custom` payload, intake producer, and WAV normalization remain) | GAP |
 | Browser/workspace container images + compose services | GAP |
-| Google Flights provider (same surface as flights tool row) | GAP |
-| Decisions provider client (OpenAI/OpenRouter/Typesafe; wired None) | GAP |
 | OTLP usage telemetry | GAP |
 | Mail-check access-secret classifier | GAP |
-| Desktop shell providers (computer control, trash, keep-awake) | GAP |
-| Local-files service (routes answer unavailable; service absent) | GAP |
+| Desktop shell providers (computer control, keep-awake; batch 3: trash port+impl landed unwired) | GAP |
+| Local-files service (batch 3: trash substrate landed unwired; service absent, executor 503, routes unavailable) | GAP |
 | Codemode execution (same surface as codemode tool row) | GAP |
 
 Note on Baileys: the providers audit scored this GAP because upstream
@@ -539,14 +687,16 @@ spike, Node sidecar as fallback; no W1 code landed.
 
 ### Desktop, web, packaging, evals
 
-DONE (7): bundled server launch (D2); static files + SPA fallback (W1);
-cache/security headers (W2); server-side auth parity (W3); `/api/*`
-JSON 404 + traversal containment (W4); app+Postgres self-host stack
-(P1); recorded-fixture eval harness (E1).
+DONE (9): bundled server launch (D2); embedded Postgres
+provisioning (batch 3, D3a); remote-mode persistence UI (batch 3,
+D4); static files + SPA fallback (W1); cache/security headers (W2);
+server-side auth parity (W3); `/api/*` JSON 404 + traversal
+containment (W4); app+Postgres self-host stack (P1);
+recorded-fixture eval harness (E1).
 
 | Surface | Class |
 |---|---|
-| GPUI chat window replaces Electron BrowserWindow (D1, partial impl) | SEAM-DESIGN |
+| GPUI chat window replaces Electron BrowserWindow (D1; batch 3 closed D1a approval buttons + D1b SSE refetch sub-items) | SEAM-DESIGN |
 | preload/IPC bridge eliminated by GPUI-native design (D10) | SEAM-DESIGN |
 | window hardening lifecycle concepts N/A without webview (D16) | SEAM-DESIGN |
 | live-model eval runner, owner-run gate (E2) | SEAM-EXTERNAL |
@@ -554,8 +704,7 @@ JSON 404 + traversal containment (W4); app+Postgres self-host stack
 | statistical baseline gate (E4) | SEAM-EXTERNAL |
 | LongMemEval + WhisperBench runners (E5) | SEAM-EXTERNAL |
 | decision-level trust corpus (E6) | SEAM-EXTERNAL |
-| embedded Postgres/VM runtime provisioning (D3) | GAP |
-| remote mode without settings persistence UI (D4, was PARTIAL) | GAP |
+| guest VM runtime provisioning, Lima/WSL image pipeline (D3b; D3a embedded Postgres DONE in batch 3) | SEAM-EXTERNAL |
 | setup wizard / first-run prepare (D5) | GAP |
 | notifications (D6) | GAP |
 | tray, login-item, keep-awake (D7) | GAP |
@@ -579,11 +728,39 @@ JSON 404 + traversal containment (W4); app+Postgres self-host stack
 
 ## VERSION decision
 
-GAP count after batch 2 is **43 rows** (0 server + 3 tool + 18
-provider + 22 desktop/packaging/evals, with a few surfaces counted in
+GAP count after batch 3 is **37 rows** (0 server + 1 tool + 16
+provider + 20 desktop/packaging/evals, with a few surfaces counted in
 two areas), so it is not zero. **No version bump**: `VERSION` stays at
-**1.35.2** and the README Status paragraph is unchanged. Batch 2 did
-not close every row it touched. The exact batch-2 remainders are:
+**1.35.4** and the README Status paragraph is unchanged. Batch 3 did
+not close every row it touched. The exact batch-3 remainders are:
+
+- `read_source` — production reader serves `work:tasks`; the
+  `connections:*` recorded-read passthrough
+  (`Integrations::read_activity`) and the reader trust gate remain
+  (`thread.rs:5101-5104`).
+- G12 native-audio input — ports types and the `input_audio` wire
+  landed; session retention projection, the `Custom` audio payload,
+  the intake producer, and WAV normalization (sidecar `decode`
+  worker) remain.
+- Local-files service — trash port + XDG impl landed unwired; the
+  service, approvals executor wiring (still 503), `files` binding,
+  and keep-out routes remain.
+- G15 follow-ups (provider row closed): `automatic_speech_voice`
+  review still stubbed (`speech.rs:31,637`); mail-check classifier
+  remains its own GAP row.
+- Desktop D1a choice-card variant (skip/stop-task rows) needs server
+  fields `ApprovalView` does not carry; D4 OS-keychain token sealing
+  is a named follow-up (0600 file in v1).
+- Desktop GAP rows unchanged: D5 setup flow, D6 notifications, D7
+  tray/login-item/keep-awake, D8 auto-update, D9 packaging/signing,
+  D11 settings beyond D4, D12 artifact actions, D13 helper binding
+  (binary SEAM-EXTERNAL), D14 feedback dialog, D15 instance lock /
+  deeplinks, W5 web SPA, P2–P9 self-host, E7 evals CLI.
+- SEAM-EXTERNAL remainders (already classified, no bump credit):
+  D3b guest VM pipeline; Kokoro/Whisper ONNX worker vendoring
+  pending behind the shipped fail-closed scaffold.
+
+The exact batch-2 remainders at the time were:
 
 - G1 long-tail — server `provider_wire` wiring (`models.rs:1973`
   still stamps empty base; `long_tail_wire` uncalled server-side);

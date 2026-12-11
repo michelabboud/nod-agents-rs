@@ -7,9 +7,11 @@
 //! - `POST /api/messages` sends only `{text, clientMessageId}` for an
 //!   ordinary message; the approval-button variant adds
 //!   `replyToMessageId` + `approvalAnswer`.
-//! - SSE (`GET /api/events`) carries event names only, no payloads, so
-//!   this client intentionally has no streaming method in slice 1:
-//!   callers refetch state on any event (or poll) via the UI layer.
+//! - SSE (`GET /api/events`) carries event names only, no payloads.
+//!   [`NodClient::open_events`] opens the stream (desktop D1b); the
+//!   UI layer refetches state on any chunk and keeps the 5s poll as
+//!   fallback. Chunk reads use `Response::chunk`, so no `stream`
+//!   feature or extra dependency is needed.
 //!
 //! Auth: exactly one credential per request, selected by server mode.
 //! Local desktop mode sends `x-nod-desktop-token`; remote mode sends
@@ -452,6 +454,18 @@ impl NodClient {
             .map_err(|e| ClientError::Decode(e.to_string()))
     }
 
+    /// Opens the SSE event stream (`GET /api/events`) and returns
+    /// the live response without reading its body (desktop D1b).
+    /// The stream carries event names only, so callers refetch state
+    /// on any non-empty chunk (`Response::chunk().await`) and treat
+    /// stream end or error as "reconnect later" — the UI keeps its
+    /// 5s poll as fallback. A non-2xx answer (e.g. 401) maps to
+    /// [`ClientError::Http`] via the shared checked-send path.
+    pub async fn open_events(&self) -> Result<reqwest::Response, ClientError> {
+        self.send_checked(self.http.get(self.url("/api/events")))
+            .await
+    }
+
     /// Stops the in-flight turn. Returns how many turns were cancelled.
     pub async fn stop_generation(&self) -> Result<u64, ClientError> {
         let response = self
@@ -696,6 +710,32 @@ mod tests {
         handle.await.unwrap();
         assert!(!health.ok);
         assert_eq!(health.error.as_deref(), Some("database unavailable"));
+    }
+
+    #[tokio::test]
+    async fn open_events_gets_event_stream_with_auth() {
+        let payload = "event: refresh\ndata: {}\n\n".to_string();
+        let (base, captured, handle) = serve_once("200 OK", payload).await;
+        let mut response = desktop_client(&base).open_events().await.unwrap();
+        let chunk = response.chunk().await.unwrap();
+        handle.await.unwrap();
+        assert!(chunk.is_some_and(|bytes| !bytes.is_empty()));
+        let sent = captured.lock().unwrap().clone();
+        assert!(sent.contains("GET /api/events"), "events path: {sent}");
+        assert!(
+            sent.to_ascii_lowercase()
+                .contains("x-nod-desktop-token: test-desktop-token"),
+            "events must carry the credential: {sent}"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_events_401_maps_to_http_error() {
+        let payload = json!({ "error": "Enter your server authentication token." }).to_string();
+        let (base, _captured, handle) = serve_once("401 Unauthorized", payload).await;
+        let error = desktop_client(&base).open_events().await.unwrap_err();
+        handle.await.unwrap();
+        assert!(error.is_unauthorized(), "{error:?}");
     }
 
     #[test]
