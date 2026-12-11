@@ -140,7 +140,12 @@ impl ToolRegistry for UnavailableToolRegistry {
 
 /// Tools excluded from delegate children (upstream `parentTools`):
 /// a subagent can never send, ask, sign in, pay, connect, or start
-/// owner tasks itself.
+/// owner tasks itself. `skills` and `share_file` are parent-only
+/// too: a child must not persist skills or publish files on the
+/// owner's behalf (review F3). This list is enforced twice: the
+/// binding filter drops the definitions for children, and the
+/// executor rejects these names at dispatch (a registry-level
+/// call can still arrive with no bound definition).
 pub const PARENT_ONLY_TOOLS: &[&str] = &[
     "computer",
     "sign_in",
@@ -150,6 +155,8 @@ pub const PARENT_ONLY_TOOLS: &[&str] = &[
     "create_audio",
     "manage_apps",
     "task",
+    "skills",
+    "share_file",
 ];
 
 /// Tools allowed to run in parallel steps (upstream
@@ -359,7 +366,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         def(
             "browser",
             "Control the private browser for single actions. open {url}; snapshot returns full page text and refs; click/fill/type/select/check/uncheck/hover {selector,text?}; press {key}; handoff {text} gives the owner control and pauses. Never type secrets. Prefer browser_run when running multiple actions.",
-            json!({"type":"object","properties":{"action":{"type":"string"},"url":{"type":"string"},"selector":{"type":"string"},"text":{"type":"string"},"key":{"type":"string"},"script":{"type":"string"},"path":{"type":"string"},"name":{"type":"string"}},"required":["action"]}),
+            json!({"type":"object","properties":{"action":{"type":"string","enum":["open","snapshot","scroll","back","forward","reload","tab_list","tab_switch","screenshot","evaluate","click","fill","type","press","select","check","uncheck","hover","drag","upload","download","share_screenshot","accept_dialog","dismiss_dialog","handoff"]},"url":{"type":"string"},"selector":{"type":"string"},"text":{"type":"string"},"key":{"type":"string"},"script":{"type":"string"},"path":{"type":"string"},"name":{"type":"string"}},"required":["action"]}),
             true,
             false,
         ),

@@ -81,6 +81,34 @@ fn next_event(buffer: &str) -> Option<(String, String, usize)> {
     None
 }
 
+/// Resolves the `endpoint` SSE event (review F2): the named POST
+/// URL must keep the stream's origin. Legacy MCP session endpoints
+/// live on the same server as the event stream; a cross-origin
+/// endpoint would receive the caller's credentials on every POST,
+/// so anything that changes scheme, host, or port fails closed.
+fn resolve_session_endpoint(stream_url: &Url, data: &str) -> Result<Url, String> {
+    let parsed = stream_url
+        .join(data)
+        .map_err(|error| format!("The legacy SSE endpoint event was not a URL: {error}"))?;
+    fn effective_port(url: &Url) -> Option<u16> {
+        url.port().or_else(|| match url.scheme() {
+            "http" | "ws" => Some(80),
+            "https" | "wss" => Some(443),
+            _ => None,
+        })
+    }
+    if parsed.scheme() != stream_url.scheme()
+        || parsed.host_str() != stream_url.host_str()
+        || effective_port(&parsed) != effective_port(stream_url)
+    {
+        return Err(format!(
+            "The legacy SSE endpoint event left the stream origin ({})",
+            parsed.origin().ascii_serialization()
+        ));
+    }
+    Ok(parsed)
+}
+
 /// Connects the legacy SSE transport against `endpoint` (already
 /// validated/pinned by the caller via `client`).
 pub async fn connect_legacy_sse(
@@ -112,6 +140,9 @@ pub async fn connect_legacy_sse(
     let slot: EndpointSlot = Arc::new(Mutex::new(None));
     let notify = Arc::new(Notify::new());
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ServerJsonRpcMessage>();
+    // Final URL after any redirects: the origin the session
+    // endpoint must stay on (review F2).
+    let stream_url = response.url().clone();
     {
         let slot = slot.clone();
         let notify = notify.clone();
@@ -122,9 +153,15 @@ pub async fn connect_legacy_sse(
                 if let Some((name, data, consumed)) = next_event(&buffer) {
                     buffer.drain(..consumed);
                     if name == "endpoint" {
-                        if let Ok(parsed) = response.url().join(&data) {
-                            *slot.lock().expect("slot lock") = Some(parsed);
-                            notify.notify_waiters();
+                        match resolve_session_endpoint(&stream_url, &data) {
+                            Ok(parsed) => {
+                                *slot.lock().expect("slot lock") = Some(parsed);
+                                notify.notify_waiters();
+                            }
+                            Err(_) => {
+                                on_error();
+                                return;
+                            }
                         }
                         continue;
                     }
@@ -213,6 +250,46 @@ impl SinkState {
                 "The legacy SSE post failed ({})",
                 response.status()
             )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_session_endpoint;
+    use url::Url;
+
+    fn stream() -> Url {
+        Url::parse("https://mcp.example.com:8443/sse?token=abc").unwrap()
+    }
+
+    #[test]
+    fn session_endpoint_keeps_relative_and_same_origin() {
+        let base = stream();
+        let relative = resolve_session_endpoint(&base, "/messages?session=1").unwrap();
+        assert_eq!(
+            relative.as_str(),
+            "https://mcp.example.com:8443/messages?session=1"
+        );
+        let absolute =
+            resolve_session_endpoint(&base, "https://mcp.example.com:8443/messages").unwrap();
+        assert_eq!(absolute.host_str(), Some("mcp.example.com"));
+    }
+
+    #[test]
+    fn session_endpoint_rejects_cross_origin() {
+        let base = stream();
+        for bad in [
+            "https://evil.example.com/messages",
+            "//evil.example.com/messages",
+            "http://mcp.example.com:8443/messages",
+            "https://mcp.example.com/messages",
+            "https://mcp.example.com:9443/messages",
+        ] {
+            assert!(
+                resolve_session_endpoint(&base, bad).is_err(),
+                "must reject {bad}"
+            );
         }
     }
 }

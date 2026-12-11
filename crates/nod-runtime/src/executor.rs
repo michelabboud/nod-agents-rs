@@ -975,6 +975,29 @@ impl TurnExecutor {
                     continue;
                 }
 
+                // Parent-only boundary at dispatch (review F3):
+                // binding already dropped these definitions for a
+                // delegate child, but a call can still arrive (no
+                // bound def skips validation above), so reject it
+                // here without touching the registry.
+                if delegate_child && crate::tools::PARENT_ONLY_TOOLS.contains(&call.name.as_str()) {
+                    let message = format!(
+                        "Tool '{}' is unavailable for delegate subagents: it is a \
+                         parent-only tool. The action did not run.",
+                        call.name
+                    );
+                    if let Some(on_event) = on_event {
+                        on_event(ToolLoopEvent::ToolFailed {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            error: command_output(&message),
+                        });
+                    }
+                    outcomes.push((call.name.clone(), Some(message.clone())));
+                    results.push(ToolResult::error(call, bound_output(&message)));
+                    continue;
+                }
+
                 let dispatch_ctx = ToolDispatchContext {
                     turn_id: ctx.turn_id,
                     thread_id: ctx.thread_id,
@@ -1185,7 +1208,11 @@ impl TurnExecutor {
 /// upstream classifies it as preparation). `upload`,
 /// `download`, and `share_screenshot` delegate because their
 /// bytes move through server-side workspace/artifact channels.
+/// `evaluate` is committing too (review F1): arbitrary page script
+/// can submit, mutate, and exfiltrate, so it must not run as a
+/// preparation action without the approval chain.
 pub const BROWSER_COMMITTING_ACTIONS: &[&str] = &[
+    "evaluate",
     "click",
     "fill",
     "type",
@@ -1214,7 +1241,6 @@ pub const BROWSER_PREPARATION_ACTIONS: &[&str] = &[
     "tab_list",
     "tab_switch",
     "screenshot",
-    "evaluate",
 ];
 
 pub fn browser_is_committing_action(action: &str) -> bool {
@@ -2705,6 +2731,43 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn delegate_child_parent_only_call_rejected_without_dispatch() {
+        // Review F3: even with a registry that would run `task`,
+        // a delegate child never dispatches it (or `skills` /
+        // `share_file`); the failure is model-visible and the turn
+        // continues.
+        for name in ["task", "skills", "share_file"] {
+            let agent = ScriptedAgent::new(vec![
+                AgentOutcome::tool_calls(vec![tool_call("c1", name)], None),
+                AgentOutcome::succeeded("continued", None),
+            ]);
+            let registry = registry_with(name, ToolDispatch::completed("ran"));
+            let plan = execute_with(&agent, &registry, &[test_def(name, false)], true).await;
+            assert_eq!(plan.status, SettleStatus::Succeeded, "{name}");
+            assert!(
+                registry.calls.lock().unwrap().is_empty(),
+                "{name} must not dispatch for a delegate child"
+            );
+            let seen = agent.seen.lock().unwrap();
+            assert!(matches!(
+                &seen[1][1],
+                ToolExchange::Results(results)
+                    if results[0].is_error
+                        && results[0].content.contains("parent-only tool")
+            ));
+        }
+        // The same call from a parent turn still dispatches.
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(vec![tool_call("c1", "task")], None),
+            AgentOutcome::succeeded("continued", None),
+        ]);
+        let registry = registry_with("task", ToolDispatch::completed("ran"));
+        let plan = execute_with(&agent, &registry, &[test_def("task", false)], false).await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert_eq!(registry.calls.lock().unwrap().len(), 1);
+    }
+
     fn delegate_ctx(is_child: bool) -> ToolDispatchContext {
         ToolDispatchContext {
             turn_id: Uuid::new_v4(),
@@ -3567,6 +3630,28 @@ mod tests {
         assert_eq!(dispatched, ToolDispatch::AppConfirmation);
         assert_eq!(*inner.calls.lock().unwrap(), vec!["browser".to_string()]);
         assert!(computer.acts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_evaluate_delegates_to_inner_and_skips_computer() {
+        // Review F1: evaluate is committing (arbitrary page script),
+        // so it must take the approvals path like click, never the
+        // direct Computer::act preparation path.
+        let computer = Arc::new(FakeComputer::new());
+        let inner = Arc::new(registry_with("browser", ToolDispatch::AppConfirmation));
+        let registry = BrowserToolRegistry::new(inner.clone(), Some(computer.clone()));
+        let (ctx, _) = browser_dispatch_ctx();
+        let call = tool_call_args(
+            "c1",
+            "browser",
+            serde_json::json!({"action": "evaluate", "script": "document.title"}),
+        );
+        let dispatched = registry.dispatch(&call, &ctx).await;
+        assert_eq!(dispatched, ToolDispatch::AppConfirmation);
+        assert_eq!(*inner.calls.lock().unwrap(), vec!["browser".to_string()]);
+        assert!(computer.acts.lock().unwrap().is_empty());
+        assert!(browser_is_committing_action("evaluate"));
+        assert!(!BROWSER_PREPARATION_ACTIONS.contains(&"evaluate"));
     }
 
     #[tokio::test]
