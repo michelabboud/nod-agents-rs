@@ -18,9 +18,11 @@ pub mod format;
 pub mod google_flights;
 pub mod key_stores;
 pub mod llm;
+pub mod mail_check;
 pub mod model_error;
 pub mod model_oauth;
 pub mod n8n;
+pub mod otlp;
 pub mod posthog;
 pub mod public_web;
 pub mod settings;
@@ -38,6 +40,9 @@ pub use claude_relay::{ClaudeRelayOptions, claude_relay_complete};
 pub use format::{telegram_text, whatsapp_text};
 pub use key_stores::EnvironmentKeyStore;
 pub use llm::{ChatClient, ProviderError};
+pub use mail_check::{
+    Mail, MailCheck, MailCheckFn, MailVerdict, NoMailCheck, private_email_result,
+};
 /// Plan §3.2/§3.3 module names: the model OAuth module serves as both
 /// `oauth` (OpenAI/OpenRouter) and `claude_cli` (Claude Code delegation).
 pub use model_oauth as claude_cli;
@@ -50,6 +55,7 @@ pub use model_oauth::{
     read_auth_status, resolve_claude_cli,
 };
 pub use n8n::{N8nConfigError, N8nFeedback, N8nOnboardingEmail, N8nTraces, TraceRecord};
+pub use otlp::{UsageTelemetry, UsageTelemetryRecord};
 pub use posthog::{CapturedEvent, NoopProductAnalytics, PostHogAnalytics, ProductAnalytics};
 pub use public_web::{
     PreviewImage, PublicLinkPreview, SiteIcon, SystemResolver, fetch_pinned, is_public_address,

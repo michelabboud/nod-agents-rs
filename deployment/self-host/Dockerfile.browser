@@ -1,0 +1,39 @@
+# Browser sidecar image (P6), adapted from upstream n8n-io/nod
+# Dockerfile.browser (Apache-2.0).
+#
+# Upstream esbuilds worker/bridge from TS sources in its repo;
+# those sources do not live here (W5 SEAM-DESIGN — the React/TS
+# frontend stays upstream). This image therefore fetches a
+# PINNED BUNDLE tarball instead, fail-closed like P2:
+#   --build-arg NOD_BROWSER_BUNDLE_URL      (https tarball URL)
+#   --build-arg NOD_BROWSER_BUNDLE_SHA256   (sha256 of the tarball)
+# Bundle layout (mirrors upstream's esbuild /out tree):
+#   worker.mjs, bridge.mjs,
+#   node_modules/agent-browser/bin/agent-browser-linux-<arch>,
+#   src/providers/container-browser/chromium.sh,
+#   src/providers/container-browser/xvfb.sh
+# Producing that bundle from upstream sources is an owner-run
+# release step (see README.md); until the args are supplied the
+# browser image build fails rather than shipping a stub worker.
+
+FROM node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20 AS browser
+ARG NOD_RUNTIME_REFRESH
+ARG NOD_BROWSER_BUNDLE_URL=""
+ARG NOD_BROWSER_BUNDLE_SHA256=""
+RUN apt-get update -o Acquire::Retries=3 && apt-get install -o Acquire::Retries=3 -y --no-install-recommends \
+    chromium xvfb xauth xdotool ffmpeg fonts-liberation fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+ && if [ -z "$NOD_BROWSER_BUNDLE_URL" ] || [ -z "$NOD_BROWSER_BUNDLE_SHA256" ]; then \
+      echo "P6 fail-closed: pass --build-arg NOD_BROWSER_BUNDLE_URL and --build-arg NOD_BROWSER_BUNDLE_SHA256 (pinned worker bundle tarball + sha256). No stub worker fallback exists." >&2; \
+      exit 1; \
+    fi \
+ && curl -fsSL "$NOD_BROWSER_BUNDLE_URL" -o /tmp/browser-bundle.tar.gz \
+ && printf '%s  %s\n' "$NOD_BROWSER_BUNDLE_SHA256" /tmp/browser-bundle.tar.gz | sha256sum -c - \
+ && mkdir -p /app \
+ && tar -xzf /tmp/browser-bundle.tar.gz -C /app \
+ && test -f /app/worker.mjs \
+ && install -D -m 555 /app/src/providers/container-browser/xvfb.sh /usr/local/bin/Xvfb
+WORKDIR /app
+RUN mkdir /data && chown node:node /data && chmod 700 /data
+USER node
+CMD ["node", "/app/worker.mjs"]

@@ -2249,11 +2249,17 @@ pub async fn get_json(
 ///   needs a Pi-dist port plus an SSE reassembler; radius inference
 ///   is gated on it. The radius *catalog* fetch below is real, but
 ///   no inference is attempted over a wrong-shaped transport.
+///   CLASSIFY-SEAM-UNPINNED (Gap-4 row 7): the SSE/event protocol
+///   lives only in the Pi dist, absent on this host; trigger is
+///   pinning the Pi dist, then porting the reassembler.
 /// - `openai-codex-responses`: which Pi model ids carry this api,
 ///   and its Codex headers/body, are pin-at-impl from the Pi dist.
+///   CLASSIFY-SEAM-UNPINNED (Gap-4 row 7), same trigger.
 /// - `openrouter-images`: an image-generation api; upstream chat
 ///   filters image/specialist models out (`assistantModelId`), so
 ///   it is unreachable from chat and gets no transport.
+///   CLASSIFY-SEAM-DESIGN (Gap-4 row 7): no transport needed unless
+///   upstream ever routes chat to it; re-pin at Pi-dist time.
 /// - `google-vertex` / `bedrock-converse-stream` in `list_models`:
 ///   those catalogs are probe/list helpers below, not list calls.
 pub fn unsupported_wire_api(api: &str) -> ProviderError {
@@ -2300,7 +2306,9 @@ pub struct LongTailWire {
 /// absent from the live snapshot and their endpoint tuples are
 /// unverified without the Pi 1.7.0 dist (plan G1 seam) — returning
 /// `None` keeps their existing fail-closed empty-base behavior
-/// instead of inventing an endpoint. `radius` is present with its
+/// instead of inventing an endpoint. CLASSIFY-SEAM-UNPINNED
+/// (Gap-4 row 3 sub-row): trigger is pinning the Pi 1.7.0 dist
+/// and reading the three tuples. `radius` is present with its
 /// real base but `pi-messages` api (inference seam above).
 pub fn long_tail_wire(provider: &str) -> Option<LongTailWire> {
     let wire = match provider {

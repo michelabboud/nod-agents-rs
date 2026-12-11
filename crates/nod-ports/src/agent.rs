@@ -439,11 +439,21 @@ pub enum SessionEntryKind {
     /// Out-of-band entry (audio inputs upstream). `recording`
     /// entries survive compaction and rebase (last two kept);
     /// other custom entries project to their text.
+    ///
+    /// `details` mirrors upstream's zod `detailsSchema` payload
+    /// (Gap-4 row 12a): for `nod-audio-input` entries it carries
+    /// `{id, files[{id, mimeType}], fallback, recordedAt}` so the
+    /// session retention projection can substitute the fallback
+    /// transcript and resolve file ids at the provider boundary.
+    /// `None` for non-audio custom entries and pre-Gap-4 logs
+    /// (serde-defaulted, old logs still load).
     Custom {
         custom_type: String,
         text: String,
         #[serde(default)]
         recording: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<serde_json::Value>,
     },
 }
 
@@ -454,6 +464,48 @@ impl SessionEntry {
             turn_id: None,
             kind,
         }
+    }
+
+    /// Build a native-audio custom entry (upstream `audioMessage`,
+    /// `providers/pi/audio.ts:35`; Gap-4 row 12a): `recording: true`
+    /// with the validated details payload. Returns `None` when the
+    /// payload fails upstream's `detailsSchema` shape (no files, a
+    /// non-`audio/` MIME type, or a negative `recorded_at_ms`) —
+    /// callers fail closed instead of recording a malformed entry.
+    pub fn audio_message(
+        id: impl Into<String>,
+        text: impl Into<String>,
+        audio: &AgentAudioInput,
+        recorded_at_ms: i64,
+    ) -> Option<Self> {
+        if audio.files.is_empty()
+            || recorded_at_ms < 0
+            || audio
+                .files
+                .iter()
+                .any(|file| !file.mime_type.starts_with("audio/"))
+        {
+            return None;
+        }
+        let files: Vec<serde_json::Value> = audio
+            .files
+            .iter()
+            .map(|file| serde_json::json!({ "id": file.id, "mimeType": file.mime_type }))
+            .collect();
+        Some(Self::new(
+            id,
+            SessionEntryKind::Custom {
+                custom_type: "nod-audio-input".to_string(),
+                text: text.into(),
+                recording: true,
+                details: Some(serde_json::json!({
+                    "id": Uuid::new_v4().to_string(),
+                    "files": files,
+                    "fallback": audio.fallback,
+                    "recordedAt": recorded_at_ms,
+                })),
+            },
+        ))
     }
 
     pub fn message(id: impl Into<String>, turn_id: Option<Uuid>, message: SessionMessage) -> Self {
@@ -959,6 +1011,7 @@ mod tests {
                     custom_type: "nod-audio-input".to_string(),
                     text: "transcript".to_string(),
                     recording: true,
+                    details: None,
                 },
             ),
         ];

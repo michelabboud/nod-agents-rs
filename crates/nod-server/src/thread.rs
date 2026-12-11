@@ -39,7 +39,9 @@ use nod_runtime::executor::{
     MINIMAL_SYSTEM_PROMPT, SANDBOX_TOOLS, SettleStatus, TurnContext, TurnExecutor,
     WorkspaceToolRegistry, browser_is_committing_action, terminal_turn_event,
 };
-use nod_runtime::prompt::{SystemPromptOptions, system_prompt};
+use nod_runtime::prompt::{
+    PromptRole, SystemPromptOptions, compact_history, compact_memory_index, system_prompt,
+};
 use nod_runtime::registry::TurnRegistry;
 use nod_runtime::session::{
     MAX_SESSION_BYTES, RepairReport, ensure_context_restart, has_context, history_from_entries,
@@ -201,6 +203,13 @@ pub struct ClaimedTurn {
     /// `proactivity.context` gate; observer-session turns are
     /// resolved at execution, see `resolve_turn_proactive`).
     pub proactive: bool,
+    /// `turns.background` as stamped at enqueue (Gap-4 row 2:
+    /// prompt-role derivation, upstream `systemPrompt`
+    /// `background` flag).
+    pub background: bool,
+    /// `turns.task_id` when this turn belongs to a saved task
+    /// (Gap-4 row 2: the prompt task tail binds exactly then).
+    pub task_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone)]
@@ -3032,8 +3041,8 @@ pub async fn claim_turns(
     let blocked: std::collections::HashSet<Uuid> =
         busy.into_iter().chain(future).map(|(id,)| id).collect();
 
-    let candidates: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
-        "SELECT id, session_id, proactive FROM turns WHERE owner_id = $1 AND thread_id = $2 AND status = 'queued' \
+    let candidates: Vec<(Uuid, Uuid, bool, bool, Option<Uuid>)> = sqlx::query_as(
+        "SELECT id, session_id, proactive, background, task_id FROM turns WHERE owner_id = $1 AND thread_id = $2 AND status = 'queued' \
          ORDER BY created_at, id FOR UPDATE",
     )
     .bind(owner_id)
@@ -3043,7 +3052,7 @@ pub async fn claim_turns(
 
     let mut claimed = Vec::new();
     let mut taken: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
-    for (turn_id, session_id, proactive) in candidates {
+    for (turn_id, session_id, proactive, background, task_id) in candidates {
         if blocked.contains(&session_id) || !taken.insert(session_id) {
             continue;
         }
@@ -3062,6 +3071,8 @@ pub async fn claim_turns(
             session_id,
             fence_token: row.0,
             proactive,
+            background,
+            task_id,
         });
     }
     tx.commit().await?;
@@ -3529,6 +3540,32 @@ pub async fn insert_steered_event(
 /// `private_objects` blob per `session_id`, JSONL entries inside.
 pub fn session_object_key(session_id: Uuid) -> String {
     format!("sessions/{session_id}.jsonl")
+}
+
+/// Native-audio intake gate (Gap-4 row 12c/d): the producer half
+/// that turns a steered message's `audio` into a recorded
+/// `nod-audio-input` Custom entry (upstream
+/// `sendCustomMessage(audioMessage(...))` after
+/// `normalizeAgentAudio`). WAV normalization rides the local
+/// speech sidecar `decode` job, which is still a fail-closed
+/// stub (SEAM-EXTERNAL with the Kokoro/Whisper vendoring), so
+/// intake fails closed with upstream's `MISSING_AUDIO_MESSAGE`
+/// text until the worker lands — never fabricate WAV bytes or a
+/// recording entry the provider cannot resolve. Text-only
+/// steered messages return `Ok(None)` (no entry; the existing
+/// text path owns them). When the decode worker lands, this gate
+/// resolves artifact bytes through the artifact store, then
+/// records `SessionEntry::audio_message(entry_id, text, audio,
+/// recorded_at_ms)` (Gap-4 row 12a) and returns `Ok(Some(entry))`.
+pub fn steered_audio_intake_entry(
+    message: &nod_ports::agent::SteeredMessage,
+    _entry_id: &str,
+    _recorded_at_ms: i64,
+) -> Result<Option<SessionEntry>, String> {
+    match &message.audio {
+        None => Ok(None),
+        Some(_) => Err(nod_providers::llm::MISSING_AUDIO_MESSAGE.to_string()),
+    }
 }
 
 fn serialize_session_entries(entries: &[SessionEntry]) -> Vec<u8> {
@@ -4862,68 +4899,141 @@ impl FlightSearchPort for GoogleFlightsPort {
 /// `createObservationSources` + providers, `read_source`):
 /// `work:tasks` reads port `task-observations.ts` directly over
 /// the pool; sanitization mirrors the upstream registry
-/// (≤20-record batch cap, secret-key stripping, secret
-/// redaction). Mail-check masking (`privateEmailResult`) rides
-/// the deferred G15 mail-check slice: upstream's own timeout
-/// fallback shape (unavailable record) is recorded there, and
-/// until it lands records pass redaction only.
+/// (≤20-record batch cap, mail-check masking, secret-key
+/// stripping, secret redaction — Gap-4 rows 1/15).
 ///
-/// Connection (`connections:{id}`) recorded sources are
-/// catalogued (see `observation_catalog`) but reads fail closed
-/// with the registry's unavailable text: the recorded-read
-/// passthrough (`Integrations::read_activity` over
-/// `ActivityReader::read`, upstream `readActivity`) lives in
-/// `integrations.rs`, outside this slice's files.
+/// Connection (`connections:{id}`) recorded sources delegate to
+/// `Integrations::read_activity` (upstream `readActivity` over
+/// `ActivityReader::read`) when composed with integrations;
+/// without one they fail closed with the registry's unavailable
+/// text. Mail masking runs `private_email_result` per record
+/// under upstream's 10 s deadline with the unavailable-record
+/// fallback; no checker wired means upstream's `noMailCheck`
+/// (mail records withheld unchecked, never passed through).
 pub struct ProductionObservationReader {
     pool: PgPool,
     owner_id: String,
+    integrations: Option<Arc<crate::integrations::Integrations>>,
+    mail_check: Option<Arc<dyn nod_providers::mail_check::MailCheckFn>>,
 }
 
 impl ProductionObservationReader {
     pub fn new(pool: PgPool, owner_id: String) -> Self {
-        Self { pool, owner_id }
+        Self {
+            pool,
+            owner_id,
+            integrations: None,
+            mail_check: None,
+        }
+    }
+
+    /// Wire the recorded-read passthrough (composition passes the
+    /// same `Integrations` handle the catalog reads).
+    pub fn with_integrations(
+        mut self,
+        integrations: Option<Arc<crate::integrations::Integrations>>,
+    ) -> Self {
+        self.integrations = integrations;
+        self
+    }
+
+    /// Wire the mail-check classifier (composition passes the
+    /// decisions-backed `MailCheck`).
+    pub fn with_mail_check(
+        mut self,
+        mail_check: Option<Arc<dyn nod_providers::mail_check::MailCheckFn>>,
+    ) -> Self {
+        self.mail_check = mail_check;
+        self
     }
 }
 
 const TASK_OBSERVATION_REVISION: &str = "tasks-v1";
 const TASK_OBSERVATION_POLL_MS: i64 = 30 * 60_000;
 
-fn sanitize_observation_batch(
+async fn sanitize_observation_batch(
     batch: nod_ports::ObservationBatch,
+    mail_check: Option<&Arc<dyn nod_providers::mail_check::MailCheckFn>>,
+    cancel: &CancellationToken,
 ) -> Result<nod_ports::ObservationBatch, String> {
     if batch.records.len() > 20 {
         return Err("The source returned an invalid observation batch.".to_string());
     }
     let secrets = crate::redaction::environment_secrets_from_process();
-    let records = batch
-        .records
-        .into_iter()
-        .map(
-            |nod_ports::ObservationRecord {
-                 id,
-                 version,
-                 available,
-                 error,
-                 url,
-                 data,
-             }| {
-                let stripped = crate::redaction::without_secret_keys(&Value::Object(data));
-                let redacted = crate::redaction::redact_value(&stripped, &secrets);
-                nod_ports::ObservationRecord {
-                    id,
-                    version,
-                    available,
-                    error,
-                    url,
-                    data: redacted.as_object().cloned().unwrap_or_default(),
-                }
-            },
+    let no_check = nod_providers::mail_check::NoMailCheck;
+    let mut records = Vec::with_capacity(batch.records.len());
+    for record in batch.records {
+        let nod_ports::ObservationRecord {
+            id,
+            version,
+            available,
+            error,
+            url,
+            data,
+        } = record;
+        // Mail-check masking first (upstream sanitize order),
+        // under the 10 s per-record deadline; a timeout or an
+        // aborted caller signal degrades to upstream's
+        // unavailable-record shape instead of passing mail
+        // through unchecked.
+        let checker: &dyn nod_providers::mail_check::MailCheckFn = match mail_check {
+            Some(checker) => checker.as_ref(),
+            None => &no_check,
+        };
+        let masked = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            nod_providers::mail_check::private_email_result(
+                &Value::Object(data),
+                checker,
+                cancel.clone(),
+            ),
         )
-        .collect();
+        .await;
+        let data = match masked {
+            Ok(masked) => masked.as_object().cloned().unwrap_or_default(),
+            Err(_) => {
+                if cancel.is_cancelled() {
+                    // Caller-stop dominates: surface through the
+                    // batch error path like the other readers.
+                    return Err("cancelled".to_string());
+                }
+                records.push(nod_ports::ObservationRecord {
+                    id,
+                    version: "unknown".to_string(),
+                    available: false,
+                    error: Some("unavailable".to_string()),
+                    url: None,
+                    data: Default::default(),
+                });
+                continue;
+            }
+        };
+        let stripped = crate::redaction::without_secret_keys(&Value::Object(data));
+        let redacted = crate::redaction::redact_value(&stripped, &secrets);
+        records.push(nod_ports::ObservationRecord {
+            id,
+            version,
+            available,
+            error,
+            url,
+            data: redacted.as_object().cloned().unwrap_or_default(),
+        });
+    }
     Ok(nod_ports::ObservationBatch {
         records,
         next_cursor: batch.next_cursor,
     })
+}
+
+/// Tools-mode sources skip the dispatch trust gate (upstream
+/// composition read wrapper: `source.tools` reads directly,
+/// `composition.ts:2085`; Gap-4 row 1). No tools-mode source is
+/// registered today (recorded catalog sources are
+/// `work:tasks`/`connections:*`); the `tools:` prefix is the
+/// registration shape the app-reads catalog will use, so the
+/// branch lands before those sources exist instead of after.
+pub fn source_skips_trust(source_id: &str) -> bool {
+    source_id.starts_with("tools:")
 }
 
 async fn task_observation_read(
@@ -5098,14 +5208,25 @@ impl ObservationReaderPort for ProductionObservationReader {
             serde_json::from_value(query).map_err(|_| "This source is unavailable.".to_string())?;
         let batch = if source_id == "work:tasks" {
             task_observation_read(&self.pool, &self.owner_id, &parsed, &cancel).await?
-        } else if source_id.starts_with("connections:") {
-            // Recorded connection reads fail closed until the
-            // integrations passthrough lands (see type docs).
-            return Err("This source is unavailable.".to_string());
+        } else if let Some(connection_id) = source_id.strip_prefix("connections:")
+            && let Ok(connection_id) = connection_id.parse::<Uuid>()
+        {
+            // Recorded-read passthrough (Gap-4 row 1): delegate
+            // to `Integrations::read_activity` (revision gate +
+            // mid-read recheck); unwired integrations keep the
+            // fail-closed unavailable text.
+            match &self.integrations {
+                Some(integrations) => {
+                    integrations
+                        .read_activity(connection_id, &parsed, cancel.clone())
+                        .await?
+                }
+                None => return Err("This source is unavailable.".to_string()),
+            }
         } else {
             return Err("This source is unavailable.".to_string());
         };
-        sanitize_observation_batch(batch)
+        sanitize_observation_batch(batch, self.mail_check.as_ref(), &cancel).await
     }
 }
 
@@ -10472,12 +10593,21 @@ impl ServerToolRegistry {
             }
         }
         // Trust gate (upstream composition read wrapper,
-        // `composition.ts` `options.read`): every source served
-        // today is non-`tools`, so the read is trust-checked
-        // before it runs; a confirm verdict skips the read with
-        // upstream's exact texts. No trust service wired (tests)
-        // keeps the read itself fail-closed upstream of here.
-        if let Some(trust) = &self.trust {
+        // `composition.ts` `options.read`): tools-mode sources
+        // (`tools:`) skip the gate entirely and record the
+        // `{kind:"read"}` basis post-read; every other source is
+        // trust-checked before it runs, a confirm verdict skips
+        // the read with upstream's exact texts, and the verdict
+        // basis is recorded post-read (Gap-4 row 1). No trust
+        // service wired (tests) keeps the read itself fail-closed
+        // upstream of here.
+        let mut basis_json = serde_json::json!({ "kind": "read" });
+        let trust_ref = if source_skips_trust(&source_id) {
+            None
+        } else {
+            self.trust.as_ref()
+        };
+        if let Some(trust) = trust_ref {
             let mut trust_args = query.clone();
             if let Some(object) = trust_args.as_object_mut() {
                 object.insert("source".to_string(), Value::String(label.clone()));
@@ -10502,7 +10632,10 @@ impl ServerToolRegistry {
                 )
                 .await
             {
-                Ok(crate::trust::TrustVerdict::Allow { .. }) => {}
+                Ok(crate::trust::TrustVerdict::Allow { basis, .. }) => {
+                    basis_json = serde_json::to_value(basis)
+                        .unwrap_or_else(|_| serde_json::json!({ "kind": "read" }));
+                }
                 Ok(crate::trust::TrustVerdict::Confirm { reason, .. }) => {
                     return ToolDispatch::Failed(
                         if reason == "rule" {
@@ -10518,9 +10651,29 @@ impl ServerToolRegistry {
         }
         let batch = match reader.read(&source_id, query, ctx.cancel.clone()).await {
             Ok(batch) => {
-                let mut failed = self.failed_reads.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(per) = failed.get_mut(&ctx.turn_id) {
-                    per.remove(&memo_key);
+                {
+                    let mut failed = self.failed_reads.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(per) = failed.get_mut(&ctx.turn_id) {
+                        per.remove(&memo_key);
+                    }
+                }
+                // Post-read ledger action (upstream
+                // `ledger.action(turnId, 'NOD_read_source', basis)`,
+                // Gap-4 row 1): tools-mode reads record the
+                // `{kind:"read"}` basis; trust-checked reads the
+                // verdict basis captured above.
+                if let Err(error) = crate::ledger::record_action(
+                    pool,
+                    owner_id.as_str(),
+                    ctx.turn_id,
+                    "NOD_read_source",
+                    &basis_json,
+                )
+                .await
+                {
+                    return ToolDispatch::Failed(format!(
+                        "read_source failed: {error}. The action did not run."
+                    ));
                 }
                 batch
             }
@@ -12967,12 +13120,17 @@ pub async fn build_tool_registry_with_services(
     // Gap binding gates (plan §1/§5/§6): `flights` binds only
     // when a provider port is supplied (production wires the
     // Google Flights port), `files` only when the local-files
-    // service exists (still unwired: service + approvals
-    // executor live outside this slice), `computer` only with
-    // a desktop helper (still unwired).
+    // service exists (Gap-4 row 17: composition wires it when a
+    // trash resolves; unwired keeps the def unbound, upstream's
+    // hosted-mode shape), `computer` only with a desktop helper
+    // (still unwired).
     let options = ToolBindOptions {
         include_delegate: true,
         include_flights: services.flights.is_some(),
+        include_files: services
+            .integrations
+            .as_ref()
+            .is_some_and(|integrations| integrations.local_files().is_some()),
         coordinator_plain_chat: true,
         ..ToolBindOptions::default()
     };
@@ -12983,9 +13141,8 @@ pub async fn build_tool_registry_with_services(
     // `delegate` itself drop out. `bind_tool_defs` also filters
     // `computer` out for children (upstream `parentTools` excludes
     // it too). `files`/`flights`/`computer` stay unbound for
-    // children too while their substrates are unwired (same
-    // gates as the main turn above; the dispatch arms fail
-    // closed if a caller reaches them anyway).
+    // children (same gates as the main turn above; the dispatch
+    // arms fail closed if a caller reaches them anyway).
     let child_defs = bind_tool_defs(
         &ToolBindOptions {
             is_delegate_child: true,
@@ -13587,6 +13744,19 @@ async fn execute_claimed_registered(
         {
             Ok(mut prompt) => {
                 prompt.session_resumed = session_load.resumed;
+                // Compact shaping (Gap-4 row 2, upstream
+                // `compactMemory`/`compactHistory`): small-window
+                // models (`budget.compact`) get the capped memory
+                // index and the two-exchange history window. The
+                // compact MCP-index budget stays server-side in
+                // `apply_prompt_context` (recorded seam).
+                let compact_prompt = ctx
+                    .context_window
+                    .is_some_and(|window| window > 0 && budget_for_window(window).compact);
+                if compact_prompt {
+                    prompt.memory_index = compact_memory_index(&prompt.memory_index);
+                    ctx.history = compact_history(&ctx.history);
+                }
                 apply_prompt_context(&mut ctx, &prompt);
                 // Layer 1 (+ layer-2 appendix): the real system
                 // prompt for every step of this turn. Defaults to
@@ -13604,6 +13774,19 @@ async fn execute_claimed_registered(
                     .collect();
                 let effective_defs = turn_defs.as_deref().unwrap_or(&built.defs);
                 ctx.system_prompt = system_prompt(&SystemPromptOptions {
+                    // Role derivation (Gap-4 row 2, upstream
+                    // `systemPrompt` tail selection): task-linked
+                    // turns take the task tail, background or
+                    // proactive turns the background tail, all
+                    // else chat.
+                    role: if claimed.task_id.is_some() {
+                        PromptRole::Task
+                    } else if turn_proactive || claimed.background {
+                        PromptRole::Background
+                    } else {
+                        PromptRole::Chat
+                    },
+                    compact: compact_prompt,
                     workspace_instructions: nod_providers::workspace::client::DEFAULT_INSTRUCTIONS
                         .to_string(),
                     learned_skill_names,
@@ -16174,6 +16357,84 @@ mod tests {
             effort: "auto".to_string(),
         };
         (cache, selection)
+    }
+
+    #[test]
+    fn tools_mode_sources_skip_trust_gate() {
+        assert!(source_skips_trust("tools:abc"));
+        assert!(!source_skips_trust("work:tasks"));
+        assert!(!source_skips_trust("connections:abc"));
+    }
+
+    #[tokio::test]
+    async fn sanitize_masks_mail_without_checker_and_keeps_plain_records() {
+        // Gap-4 rows 1/15: with no checker wired, upstream's
+        // noMailCheck withholds mail records unchecked; plain
+        // records pass through redaction untouched.
+        let batch = nod_ports::ObservationBatch {
+            records: vec![
+                nod_ports::ObservationRecord {
+                    id: "m1".to_string(),
+                    version: "v1".to_string(),
+                    available: true,
+                    error: None,
+                    url: None,
+                    data: serde_json::json!({ "from": "a@b.co", "body": "your code is 123456" })
+                        .as_object()
+                        .expect("object")
+                        .clone(),
+                },
+                nod_ports::ObservationRecord {
+                    id: "t1".to_string(),
+                    version: "v1".to_string(),
+                    available: true,
+                    error: None,
+                    url: None,
+                    data: serde_json::json!({ "title": "plain" })
+                        .as_object()
+                        .expect("object")
+                        .clone(),
+                },
+            ],
+            next_cursor: None,
+        };
+        let sanitized = sanitize_observation_batch(batch, None, &CancellationToken::new())
+            .await
+            .expect("sanitize");
+        let mail_message = sanitized.records[0].data.get("message").cloned();
+        assert_eq!(
+            mail_message,
+            Some(serde_json::Value::String(
+                nod_providers::mail_check::UNCHECKED_HIDDEN.to_string()
+            ))
+        );
+        assert!(!sanitized.records[0].data.contains_key("body"));
+        assert_eq!(
+            sanitized.records[1].data.get("title"),
+            Some(&serde_json::json!("plain"))
+        );
+    }
+
+    #[test]
+    fn steered_audio_intake_fails_closed_without_decode_worker() {
+        // Gap-4 row 12c/d: text-only steers take no audio entry;
+        // audio steers fail closed with upstream's missing-audio
+        // text until the sidecar decode worker lands.
+        let text_only = nod_ports::agent::SteeredMessage::new("hello");
+        assert!(
+            steered_audio_intake_entry(&text_only, "e1", 1)
+                .expect("text ok")
+                .is_none()
+        );
+        let with_audio = nod_ports::agent::SteeredMessage::with_audio(
+            "listen",
+            nod_ports::agent::AgentAudioInput::new(
+                vec![nod_ports::agent::AgentAudio::new("file-1", "audio/webm")],
+                "transcript",
+            ),
+        );
+        let error = steered_audio_intake_entry(&with_audio, "e2", 1).expect_err("audio gated");
+        assert!(error.contains("could not be sent to the model"), "{error}");
     }
 
     // G6: a valid `claude_cli` row resolves to relay access carrying

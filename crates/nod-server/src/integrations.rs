@@ -107,6 +107,10 @@ fn iso_from_unix_ms(milliseconds: i64) -> String {
 
 type ServiceResult<T> = Result<T, IntegrationError>;
 
+/// One `discovered_connections` catalog row as `query_as` reads it:
+/// `(id, service, name, display_name, account_name, paths, account_id)`.
+type DiscoveredConnectionRowTuple = (Uuid, String, String, Option<String>, String, Value, Uuid);
+
 fn service_error(status: u16, message: &str) -> IntegrationError {
     IntegrationError::new(status, message.to_string())
 }
@@ -371,6 +375,7 @@ pub struct Integrations {
     icons: Option<Arc<CachedIcons>>,
     state: Arc<IntegrationsState>,
     discovered_transport: Option<Arc<dyn DiscoveredTransport>>,
+    local_files: Option<Arc<crate::local_files::LocalFilesService>>,
     discovered_oauth: Option<Arc<dyn DiscoveredOAuth>>,
 }
 
@@ -433,6 +438,7 @@ impl Integrations {
                 connected_cli: RwLock::new(None),
             }),
             discovered_transport: None,
+            local_files: None,
             discovered_oauth: None,
         })
     }
@@ -450,6 +456,23 @@ impl Integrations {
         self.discovered_transport = Some(transport);
         self.discovered_oauth = Some(oauth);
         self
+    }
+
+    /// Wire the local-files service slice (Gap-4 row 17):
+    /// composition builds it only when a trash resolves
+    /// (row 16); absent keeps the hosted-mode executor 503.
+    pub fn with_local_files(
+        mut self,
+        local_files: Option<Arc<crate::local_files::LocalFilesService>>,
+    ) -> Self {
+        self.local_files = local_files;
+        self
+    }
+
+    /// The wired local-files service, when composition built one
+    /// (executor arms + keep-out routes + `files` bind gate).
+    pub fn local_files(&self) -> Option<Arc<crate::local_files::LocalFilesService>> {
+        self.local_files.clone()
     }
 
     /// Wire the connected-CLI runner (upstream
@@ -1335,6 +1358,7 @@ impl Integrations {
             state: self.state.clone(),
             discovered_transport: self.discovered_transport.clone(),
             discovered_oauth: self.discovered_oauth.clone(),
+            local_files: self.local_files.clone(),
         }
     }
 
@@ -3524,6 +3548,75 @@ impl Integrations {
         Ok(result)
     }
 
+    /// Recorded-activity read for one managed connection
+    /// (upstream `readActivity`, `integrations.ts:2104`; Gap-4
+    /// row 1): resolve the connection row + its activity reader,
+    /// check the caller's revision against the live identity
+    /// revision, read, then re-check the revision mid-read — a
+    /// moved source fails closed with upstream's changed text
+    /// instead of returning a batch read under a stale revision.
+    pub async fn read_activity(
+        &self,
+        connection_id: Uuid,
+        query: &nod_ports::ObservationQuery,
+        cancel: CancellationToken,
+    ) -> Result<nod_ports::ObservationBatch, String> {
+        const UNAVAILABLE: &str = "This source is unavailable.";
+        const CHANGED: &str = "The source changed before its read.";
+        let revision_of =
+            |row: &ConnectionRow, reader: &Arc<dyn nod_ports::ActivityReader>| -> String {
+                let account_id = row.account_id.as_deref().unwrap_or_default();
+                let identity = reader.identity(account_id, row.account_email.as_deref());
+                activity_revision_hex(
+                    &row.provider_id,
+                    row.configuration_id.as_deref(),
+                    &row.slug,
+                    &identity,
+                )
+            };
+        let rows = self
+            .connection_rows()
+            .await
+            .map_err(|error| error.message.clone())?;
+        let Some(row) = rows.iter().find(|row| row.id == connection_id) else {
+            return Err(UNAVAILABLE.to_string());
+        };
+        if row.account_id.is_none() || row.revoked || !self.configuration_matches(row) {
+            return Err(UNAVAILABLE.to_string());
+        }
+        let Some(reader) = self.provider.activity(&row.slug) else {
+            return Err(UNAVAILABLE.to_string());
+        };
+        let current = revision_of(row, &reader);
+        if query.revision.as_deref().is_some_and(|rev| rev != current) {
+            return Err(CHANGED.to_string());
+        }
+        if cancel.is_cancelled() {
+            return Err(UNAVAILABLE.to_string());
+        }
+        let account_id = row.account_id.clone().unwrap_or_default();
+        let batch = reader
+            .read(&account_id, query)
+            .await
+            .map_err(|error| error.to_string())?;
+        // Mid-read recheck: re-resolve the row and revision; a
+        // configuration/account change during the read discards
+        // the batch rather than serving it under the old revision.
+        let rows = self
+            .connection_rows()
+            .await
+            .map_err(|error| error.message.clone())?;
+        match rows.iter().find(|row| row.id == connection_id) {
+            Some(row)
+                if row.account_id.is_some()
+                    && !row.revoked
+                    && self.configuration_matches(row)
+                    && revision_of(row, &reader) == current => {}
+            _ => return Err(CHANGED.to_string()),
+        }
+        Ok(batch)
+    }
+
     /// Derived discovered status for one row (no polling —
     /// see `discovered_status`). Missing/replaced rows are
     /// still reported from `reconnect_required` alone;
@@ -3937,7 +4030,13 @@ impl Integrations {
     /// different bytes than were confirmed.
     pub async fn prepare(&self, action: &str, args: &Value) -> ServiceResult<Value> {
         if is_local_files_action(action) {
-            return Err(service_error(503, "Local files are unavailable."));
+            // Local-files slice (Gap-4 row 17): delegate when the
+            // service is wired; preserve the hosted-mode 503 text
+            // exactly when it is not.
+            return match &self.local_files {
+                Some(service) => service.prepare(action, args).await,
+                None => Err(service_error(503, "Local files are unavailable.")),
+            };
         }
         if is_connected_action(action) {
             if self.discovered_transport.is_none() {
@@ -3992,10 +4091,20 @@ impl Integrations {
         thread_id: Option<Uuid>,
     ) -> ServiceResult<Value> {
         if is_local_files_action(action) {
-            return Err(not_run_error(service_error(
-                503,
-                "Local files are unavailable.",
-            )));
+            // Local-files slice (Gap-4 row 17): delegate when
+            // wired (errors surface notRun like every other
+            // post-confirm dispatch failure); preserve the exact
+            // hosted-mode 503 notRun shape when unwired.
+            return match &self.local_files {
+                Some(service) => service
+                    .execute(action, args, cancel)
+                    .await
+                    .map_err(not_run_error),
+                None => Err(not_run_error(service_error(
+                    503,
+                    "Local files are unavailable.",
+                ))),
+            };
         }
         if is_connected_action(action) {
             return self
@@ -4130,17 +4239,17 @@ impl Integrations {
         failed
     }
 
-    /// Upstream `SEARCH_TOOLS` inline handling (managed
-    /// half): provider session search over the connected
-    /// accounts, offered-action memoisation, exact-name and
-    /// indexed-schema selection. The discovered half needs
-    /// the discovered catalog service, which has no Rust
-    /// server counterpart yet, so `discovered` is empty and
-    /// no `CONNECTED_*` pseudo-actions are advertised.
+    /// Upstream `SEARCH_TOOLS` inline handling: provider
+    /// session search over the connected accounts plus the
+    /// discovered catalog half (`discovered_search`, Gap-4
+    /// row 10) merged in, offered-action memoisation,
+    /// exact-name and indexed-schema selection, and the
+    /// `CONNECTED_*` pseudo-actions advertised whenever
+    /// discovered accounts exist (upstream `integrations.ts:1816`).
     async fn search_tools(
         &self,
         args: &Value,
-        _cancel: Option<CancellationToken>,
+        cancel: Option<CancellationToken>,
         work: &str,
     ) -> ServiceResult<Value> {
         let invalid = || {
@@ -4262,16 +4371,59 @@ impl Integrations {
                     }
                 }
             }
-            if !searched {
-                if let Some(failed) = failed {
-                    return Err(failed);
+            let discovered = self
+                .discovered_search(query, connection_id.as_deref(), cancel.clone())
+                .await?;
+            if !searched
+                && discovered.is_empty()
+                && (failed.is_some() || self.discovered_transport.is_none())
+            {
+                if let Some(failed) = &failed {
+                    return Err(failed.clone());
                 }
-                if self.discovered_transport.is_none() {
-                    return Err(IntegrationError::new(
-                        502,
-                        "No app tool catalog is available.",
-                    ));
-                }
+                return Err(IntegrationError::new(
+                    502,
+                    "No app tool catalog is available.",
+                ));
+            }
+            if !discovered.is_empty() {
+                tools.insert(
+                    "CONNECTED_HTTP".to_string(),
+                    json!({
+                        "description": "Call one saved HTTP API path.",
+                        "parameters": {
+                            "connectionId": "Saved account ID.",
+                            "pathId": "Saved path ID.",
+                            "method": "GET, POST, PUT, PATCH or DELETE.",
+                            "path": "Relative API path.",
+                            "body": "Optional JSON request body.",
+                        },
+                    }),
+                );
+                tools.insert(
+                    "CONNECTED_MCP_CALL".to_string(),
+                    json!({
+                        "description": "Call one discovered MCP tool.",
+                        "parameters": {
+                            "connectionId": "Saved account ID.",
+                            "pathId": "Saved path ID.",
+                            "tool": "Exact MCP tool name.",
+                            "input": "Exact tool arguments.",
+                        },
+                    }),
+                );
+                tools.insert(
+                    "CONNECTED_CLI".to_string(),
+                    json!({
+                        "description": "Run one saved CLI path with its Vault grant.",
+                        "parameters": {
+                            "connectionId": "Saved account ID.",
+                            "pathId": "Saved path ID.",
+                            "argv": "CLI arguments without the program name or a token.",
+                            "timeoutSeconds": "Optional runtime limit in seconds.",
+                        },
+                    }),
+                );
             }
             let accounts: Vec<Value> = inventory
                 .iter()
@@ -4328,7 +4480,7 @@ impl Integrations {
                 "tools": selected_tools,
                 "suggestions": suggestions,
                 "accounts": accounts,
-                "discovered": [],
+                "discovered": discovered,
             });
             if !exact_match && valid_action_shape(query) {
                 result["schemaError"] = json!(format!(
@@ -4353,6 +4505,231 @@ impl Integrations {
             Ok(value) => Ok(value),
             Err(error) => Err(Self::request_failure("App tool search failed", error)),
         }
+    }
+
+    /// Discovered SEARCH_TOOLS catalog half (upstream
+    /// `discovered-connections.ts` `search()`, Gap-4 row 10):
+    /// term-score the owner's discovered MCP catalogs per path,
+    /// slice matching tools (25), and shape account entries with
+    /// bundled-app description/documentation when the service is
+    /// a bundled catalog app (row 11). Per-path catalog failures
+    /// degrade to `unavailable: true` entries upstream-shaped;
+    /// only row loading/cancellation fail the whole search.
+    async fn discovered_search(
+        &self,
+        query: &str,
+        connection_id: Option<&str>,
+        cancel: Option<CancellationToken>,
+    ) -> ServiceResult<Vec<Value>> {
+        let Some(transport) = self.discovered_transport.clone() else {
+            return Ok(Vec::new());
+        };
+        let terms: Vec<String> = query
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_string)
+            .collect();
+        let words: Vec<String> = if terms.iter().any(|word| word.len() > 2) {
+            terms
+                .iter()
+                .filter(|word| word.len() > 2)
+                .cloned()
+                .collect()
+        } else {
+            terms.clone()
+        };
+        let score = |text: &str| -> usize {
+            let lowered = text.to_lowercase();
+            words
+                .iter()
+                .filter(|word| lowered.contains(word.as_str()))
+                .count()
+        };
+        let wanted: Option<Uuid> = connection_id.and_then(|id| id.parse().ok());
+        let rows: Vec<DiscoveredConnectionRowTuple> = sqlx::query_as(
+            "SELECT id,service,name,display_name,account_name,paths,account_id \
+                 FROM discovered_connections WHERE owner_id=$1 AND ($2::uuid IS NULL OR id=$2)",
+        )
+        .bind(&self.owner_id)
+        .bind(wanted)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut accounts = Vec::new();
+        for (id, service, name, display_name, account_name, paths, account_id) in rows {
+            if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+                return Err(service_error(
+                    502,
+                    "The app request was cancelled before it ran.",
+                ));
+            }
+            let row = DiscoveredRow {
+                id,
+                account_id,
+                paths: paths.clone(),
+                reconnect_required: false,
+            };
+            let mut path_values = Vec::new();
+            if let Some(paths) = paths.as_array() {
+                for path in paths {
+                    let kind = path.get("kind").and_then(Value::as_str).unwrap_or_default();
+                    let path_id = path.get("id").cloned().unwrap_or(Value::Null);
+                    if kind != "mcp" {
+                        let mut entry = json!({
+                            "id": path_id,
+                            "kind": kind,
+                            "endpoint": if kind == "cli" {
+                                path.get("command").cloned().unwrap_or(Value::Null)
+                            } else {
+                                path.get("endpoint").cloned().unwrap_or(Value::Null)
+                            },
+                        });
+                        if kind == "http" {
+                            let mut read_check = json!({
+                                "method": path.get("testMethod").and_then(Value::as_str).unwrap_or("GET"),
+                                "path": path.get("testPath").cloned().unwrap_or(Value::Null),
+                            });
+                            if let Some(body) = path.get("testBody") {
+                                read_check["body"] = body.clone();
+                            }
+                            entry["readCheck"] = read_check;
+                        } else if let Some(argv) = path.get("testArgv") {
+                            entry["readCheck"] = json!({ "argv": argv });
+                        }
+                        path_values.push(entry);
+                        continue;
+                    }
+                    let endpoint = path
+                        .get("endpoint")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let catalog = async {
+                        let token = self
+                            .discovered_token_for(&row, path, cancel.clone())
+                            .await
+                            .map_err(|error| {
+                                nod_ports::DiscoveredTransportError::new(error.message)
+                            })?;
+                        let headers = app_request_headers(path, &token);
+                        transport
+                            .list_tools(&endpoint, &headers, cancel.clone())
+                            .await
+                    }
+                    .await;
+                    match catalog {
+                        Ok(catalog) => {
+                            let account_match = score(&service)
+                                + score(&name)
+                                + score(display_name.as_deref().unwrap_or_default());
+                            let mut scored: Vec<(usize, &nod_ports::DiscoveredTool)> = catalog
+                                .tools
+                                .iter()
+                                .map(|tool| {
+                                    (
+                                        score(&format!(
+                                            "{} {}",
+                                            tool.name,
+                                            tool.description.as_deref().unwrap_or_default()
+                                        )),
+                                        tool,
+                                    )
+                                })
+                                .collect();
+                            scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+                            let matching: Vec<&nod_ports::DiscoveredTool> = scored
+                                .into_iter()
+                                .filter(|(points, _)| *points > 0)
+                                .map(|(_, tool)| tool)
+                                .collect();
+                            let available: Vec<&nod_ports::DiscoveredTool> =
+                                catalog.tools.iter().collect();
+                            let selected: Vec<&nod_ports::DiscoveredTool> = if !matching.is_empty()
+                                || wanted.is_none()
+                                || wanted.is_some() && account_match == 0
+                            {
+                                matching
+                            } else {
+                                available.clone()
+                            };
+                            let mut entry = json!({
+                                "id": path_id,
+                                "kind": kind,
+                                "endpoint": endpoint,
+                            });
+                            if let Some(instructions) = catalog
+                                .instructions
+                                .as_deref()
+                                .filter(|text| !text.is_empty())
+                            {
+                                entry["instructions"] = json!(instructions);
+                            }
+                            if account_match > 0 {
+                                entry["toolNames"] = json!(
+                                    available
+                                        .iter()
+                                        .take(200)
+                                        .map(|tool| tool.name.clone())
+                                        .collect::<Vec<_>>()
+                                );
+                                entry["toolCount"] = json!(available.len());
+                            }
+                            entry["tools"] = Value::Array(
+                                selected
+                                    .iter()
+                                    .take(25)
+                                    .map(|tool| {
+                                        let mut item = serde_json::Map::new();
+                                        item.insert("name".to_string(), json!(tool.name));
+                                        if let Some(description) = &tool.description {
+                                            item.insert(
+                                                "description".to_string(),
+                                                json!(description),
+                                            );
+                                        }
+                                        item.insert(
+                                            "inputSchema".to_string(),
+                                            tool.input_schema.clone(),
+                                        );
+                                        Value::Object(item)
+                                    })
+                                    .collect(),
+                            );
+                            path_values.push(entry);
+                        }
+                        Err(_) => {
+                            if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+                                return Err(service_error(
+                                    502,
+                                    "The app request was cancelled before it ran.",
+                                ));
+                            }
+                            path_values.push(json!({
+                                "id": path_id,
+                                "kind": kind,
+                                "endpoint": endpoint,
+                                "unavailable": true,
+                            }));
+                        }
+                    }
+                }
+            }
+            let mut account = json!({
+                "connectionId": id.to_string(),
+                "service": service,
+                "accountName": account_name,
+                "paths": path_values,
+            });
+            if let Some(display_name) = &display_name {
+                account["name"] = json!(display_name);
+            }
+            if let Some(app) = bundled_apps().get(&service) {
+                account["description"] = json!(app.description);
+                account["documentation"] = json!(app.contract_source);
+            }
+            accounts.push(account);
+        }
+        Ok(accounts)
     }
 
     /// Load one discovered connection row. `active_only`
@@ -6390,16 +6767,395 @@ pub fn routes() -> Router<AppState> {
 // ---- Discovered-connections HTTP (discovered-connections.ts) ------------------
 //
 // The bundled app catalog (`loadAppCatalog` over
-// `src/apps/*/plugin.json`) has no Rust port yet, so the
-// bundled map is empty here: every service takes the
-// manual/custom branch, `catalogApp` is false, and the
-// instance-address flow answers upstream's own
-// "does not take an address" error. The localhost-trusting
-// transport (`local(origin)`) likewise has no port, so
-// endpoint validation failures take upstream's no-local
-// branch. Analytics `track()` calls are omitted (the
+// `src/apps/*/plugin.json`, Gap-4 row 11) is vendored pinned to
+// upstream `23b3df84` under `assets/bundled_apps/` and loaded by
+// `bundled_apps()` below: structural validation is ported
+// (folder/name, semver, description, fixture-type, MCP
+// single-server rules, icon shape); full AJV JSON-schema
+// validation is NOT ported — vendored pinned copies are valid by
+// construction, and the loader still rejects tampered structural
+// fields with upstream's `App {name}:` error prefix. The
+// localhost-trusting transport (`local(origin)`) likewise has no
+// port, so endpoint validation failures take upstream's
+// no-local branch. Analytics `track()` calls are omitted (the
 // connection_changed capture has no Rust discovered-side
-// taxonomy yet); `verifyCli` remains the documented seam.
+// taxonomy yet); `verifyCli` remains the documented seam, and
+// direct-slug connect creation for bundled apps stays behind
+// this map as a follow-on slice (the map already feeds
+// `catalogApp`, the instance flow, and SEARCH_TOOLS fields).
+
+/// One vendored bundled app (upstream `BundledApp` metadata subset
+/// the server routes consume).
+#[derive(Debug, Clone)]
+pub struct BundledApp {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub categories: Vec<String>,
+    /// `contract.source` documentation URL (SEARCH_TOOLS field).
+    pub contract_source: String,
+    /// Fixed MCP endpoint, when the app pins one (`mcp.json`).
+    pub endpoint: Option<String>,
+    /// Owner-supplied instance path (`connection.endpoint.path`).
+    pub instance_path: Option<String>,
+    /// Joined OAuth scopes, when declared.
+    pub scope: Option<String>,
+    /// Vendored icon bytes + MIME type (validated at load).
+    pub icon: Option<(&'static str, &'static [u8])>,
+}
+
+fn bundled_name_valid(name: &str) -> bool {
+    // Upstream: /^[a-z][a-z0-9-]{0,38}[a-z0-9]$/ and no `--`.
+    let bytes = name.as_bytes();
+    (2..=40).contains(&bytes.len())
+        && bytes.first().is_some_and(u8::is_ascii_lowercase)
+        && bytes
+            .last()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.contains("--")
+}
+
+fn bundled_semver_valid(version: &str) -> bool {
+    // Structural semver: numeric core triple without leading
+    // zeros, optional `-prerelease`/`+build` dot-separated
+    // alphanumeric-hyphen identifiers.
+    fn ident(text: &str, numeric_no_zero: bool) -> bool {
+        !text.is_empty()
+            && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && (!numeric_no_zero
+                || text.len() == 1
+                || !text.starts_with('0')
+                || !text.bytes().all(|b| b.is_ascii_digit()))
+    }
+    let (core_pre, _build) = match version.split_once('+') {
+        Some((core, build)) => (core, Some(build)),
+        None => (version, None),
+    };
+    if let Some(build) = _build
+        && !build.split('.').all(|part| ident(part, true))
+    {
+        return false;
+    }
+    let (core, pre) = match core_pre.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (core_pre, None),
+    };
+    if let Some(pre) = pre
+        && !pre.split('.').all(|part| ident(part, true))
+    {
+        return false;
+    }
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part.len() == 1 || !part.starts_with('0'))
+        })
+}
+
+fn bundled_contract_type(contract: &Value) -> Option<&'static str> {
+    // Upstream zod union: the mcp variant defaults `type` to
+    // "mcp" and is discriminated by `tool`; http by `request`;
+    // cli by `argv`.
+    if let Some(explicit) = contract.get("type").and_then(Value::as_str) {
+        return match explicit {
+            "mcp" => Some("mcp"),
+            "http" => Some("http"),
+            "cli" => Some("cli"),
+            _ => None,
+        };
+    }
+    if contract.get("tool").is_some() {
+        Some("mcp")
+    } else if contract.get("request").is_some() {
+        Some("http")
+    } else if contract.get("argv").is_some() {
+        Some("cli")
+    } else {
+        None
+    }
+}
+
+fn validate_bundled_app(
+    folder: &str,
+    manifest: &Value,
+    app: &Value,
+    contract: &Value,
+    mcp: Option<&Value>,
+    icon: Option<(&str, usize)>,
+) -> Result<BundledApp, String> {
+    let err = |text: &str| format!("App {folder}: {text}");
+    let name = manifest
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if name != folder || !bundled_name_valid(name) {
+        return Err(err(
+            "name must match its folder and use two to 40 lowercase letters, digits, or single hyphens. Start with a letter and end with a letter or digit.",
+        ));
+    }
+    let version = manifest
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !bundled_semver_valid(version) {
+        return Err(err("set a semantic version in plugin.json."));
+    }
+    let description = manifest
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if description.trim().is_empty() || utf16_len(description) > 1000 {
+        return Err(err("add a description of up to 1,000 characters."));
+    }
+    let extension_app = manifest
+        .get("extensions")
+        .and_then(|ext| ext.get("io.n8n.nod"))
+        .and_then(|ext| ext.get("app"))
+        .and_then(Value::as_str);
+    if extension_app != Some("./io.n8n.nod/app.json") {
+        return Err(format!(
+            "App {folder}: invalid io.n8n.nod reference: extensions.io.n8n.nod.app must name ./io.n8n.nod/app.json"
+        ));
+    }
+    let author_name = manifest
+        .get("author")
+        .and_then(|author| author.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let serialized = format!("{manifest}{app}{contract}");
+    if author_name.trim().is_empty()
+        || serialized.contains("Replace with")
+        || serialized.contains("replace_with_")
+        || serialized.contains("replace-with-")
+    {
+        return Err(err(
+            "complete the maintainer, provider documentation, requirements, and limits.",
+        ));
+    }
+    let connection = app
+        .get("connection")
+        .ok_or_else(|| err("invalid app.json: connection is required."))?;
+    let connection_type = connection
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if bundled_contract_type(contract) != Some(connection_type) {
+        return Err(err("the read fixture must use the app connection type."));
+    }
+    if connection_type == "cli" {
+        if mcp.is_some() {
+            return Err(err("only MCP apps can include mcp.json."));
+        }
+        let environment = connection.get("environment");
+        if let Some(hints) = connection.get("hints").and_then(Value::as_object) {
+            for hint in hints.keys() {
+                let known = environment.and_then(|env| env.get(hint)).is_some();
+                if !known {
+                    return Err(format!(
+                        "App {folder}: hint {hint} names no environment field."
+                    ));
+                }
+            }
+        }
+    }
+    let mut endpoint: Option<String> = None;
+    let mut instance_path: Option<String> = None;
+    if connection_type == "mcp" {
+        instance_path = connection
+            .get("endpoint")
+            .and_then(|endpoint| endpoint.get("path"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(mcp) = mcp {
+            let servers = mcp
+                .get("mcpServers")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    err("mcp.json does not match Agent Plugins 1.0.0: mcpServers is required.")
+                })?;
+            if instance_path.is_some() || servers.len() != 1 {
+                return Err(err(
+                    "fixed apps need one MCP server; owner-supplied endpoints must omit mcp.json.",
+                ));
+            }
+            let server_name = connection
+                .get("server")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let selected = servers.get(server_name).ok_or_else(|| {
+                format!("App {folder}: mcp.json has no server named {server_name}.")
+            })?;
+            if selected.get("type").and_then(Value::as_str) != Some("streamable-http") {
+                return Err(err("the selected server must use streamable-http."));
+            }
+            if selected
+                .get("headers")
+                .and_then(Value::as_object)
+                .is_some_and(|headers| !headers.is_empty())
+            {
+                return Err(err(
+                    "fixed MCP headers are not supported. Use private connection setup for credentials.",
+                ));
+            }
+            endpoint = selected
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        } else if instance_path.is_none() {
+            return Err(err("add mcp.json for the selected server."));
+        }
+    }
+    if let Some(icon_value) = app.get("icon").and_then(Value::as_str) {
+        if !icon_value.starts_with("./io.n8n.nod/") {
+            return Err(err("keep the icon in ./io.n8n.nod/."));
+        }
+        let mime_ok = icon_value.ends_with(".svg")
+            || icon_value.ends_with(".png")
+            || icon_value.ends_with(".webp");
+        let (_, len) = icon.unwrap_or(("", 0));
+        if !mime_ok || len == 0 || len > 128 * 1024 {
+            return Err(err("use an SVG, PNG, or WebP icon of up to 128 KB."));
+        }
+    }
+    let scope = connection
+        .get("scopes")
+        .and_then(Value::as_array)
+        .map(|scopes| {
+            scopes
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|joined| !joined.is_empty());
+    Ok(BundledApp {
+        slug: name.to_string(),
+        name: app
+            .get("displayName")
+            .and_then(Value::as_str)
+            .unwrap_or(name)
+            .to_string(),
+        description: description.trim().to_string(),
+        categories: app
+            .get("categories")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        contract_source: contract
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        endpoint,
+        instance_path,
+        scope,
+        icon: None,
+    })
+}
+
+/// The vendored bundled catalog (upstream `bundledApps`), loaded
+/// once from pinned assets. A vendored-invalid catalog panics at
+/// first use exactly like upstream's boot-time throw; the unit
+/// tests pin the structural rejections on tampered inputs.
+pub fn bundled_apps() -> &'static std::collections::BTreeMap<String, BundledApp> {
+    static APPS: std::sync::OnceLock<std::collections::BTreeMap<String, BundledApp>> =
+        std::sync::OnceLock::new();
+    APPS.get_or_init(load_bundled_apps)
+}
+
+fn load_bundled_apps() -> std::collections::BTreeMap<String, BundledApp> {
+    fn parse(text: &str, slug: &str, file: &str) -> Value {
+        serde_json::from_str(text).unwrap_or_else(|error| {
+            panic!("App {slug}: could not read {file}: invalid JSON ({error})")
+        })
+    }
+    fn load_one(
+        slug: &str,
+        manifest_text: &str,
+        app_text: &str,
+        contract_text: &str,
+        mcp_text: Option<&str>,
+        icon_bytes: &'static [u8],
+        icon_path: &str,
+    ) -> BundledApp {
+        let manifest = parse(manifest_text, slug, "plugin.json");
+        let app = parse(app_text, slug, "io.n8n.nod/app.json");
+        let contract = parse(contract_text, slug, "io.n8n.nod/contract.json");
+        let mcp = mcp_text.map(|text| parse(text, slug, "mcp.json"));
+        let mut validated = validate_bundled_app(
+            slug,
+            &manifest,
+            &app,
+            &contract,
+            mcp.as_ref(),
+            Some((icon_path, icon_bytes.len())),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        if app.get("icon").and_then(Value::as_str).is_some() {
+            let mime = if icon_path.ends_with(".png") {
+                "image/png"
+            } else if icon_path.ends_with(".webp") {
+                "image/webp"
+            } else {
+                "image/svg+xml"
+            };
+            validated.icon = Some((mime, icon_bytes));
+        }
+        validated
+    }
+    let mut out = std::collections::BTreeMap::new();
+    let mut insert = |app: BundledApp| {
+        out.insert(app.slug.clone(), app);
+    };
+    insert(load_one(
+        "linear",
+        include_str!("../assets/bundled_apps/linear/plugin.json"),
+        include_str!("../assets/bundled_apps/linear/io.n8n.nod/app.json"),
+        include_str!("../assets/bundled_apps/linear/io.n8n.nod/contract.json"),
+        Some(include_str!("../assets/bundled_apps/linear/mcp.json")),
+        include_bytes!("../assets/bundled_apps/linear/io.n8n.nod/icon.svg"),
+        "./io.n8n.nod/icon.svg",
+    ));
+    insert(load_one(
+        "n8n",
+        include_str!("../assets/bundled_apps/n8n/plugin.json"),
+        include_str!("../assets/bundled_apps/n8n/io.n8n.nod/app.json"),
+        include_str!("../assets/bundled_apps/n8n/io.n8n.nod/contract.json"),
+        None,
+        include_bytes!("../assets/bundled_apps/n8n/io.n8n.nod/icon.svg"),
+        "./io.n8n.nod/icon.svg",
+    ));
+    insert(load_one(
+        "notion",
+        include_str!("../assets/bundled_apps/notion/plugin.json"),
+        include_str!("../assets/bundled_apps/notion/io.n8n.nod/app.json"),
+        include_str!("../assets/bundled_apps/notion/io.n8n.nod/contract.json"),
+        Some(include_str!("../assets/bundled_apps/notion/mcp.json")),
+        include_bytes!("../assets/bundled_apps/notion/io.n8n.nod/icon.svg"),
+        "./io.n8n.nod/icon.svg",
+    ));
+    insert(load_one(
+        "qontext",
+        include_str!("../assets/bundled_apps/qontext/plugin.json"),
+        include_str!("../assets/bundled_apps/qontext/io.n8n.nod/app.json"),
+        include_str!("../assets/bundled_apps/qontext/io.n8n.nod/contract.json"),
+        Some(include_str!("../assets/bundled_apps/qontext/mcp.json")),
+        include_bytes!("../assets/bundled_apps/qontext/io.n8n.nod/icon.svg"),
+        "./io.n8n.nod/icon.svg",
+    ));
+    out
+}
 
 fn is_manual_mcp_service(service: &str) -> bool {
     service.strip_prefix("mcp-").is_some_and(|rest| {
@@ -6832,7 +7588,10 @@ async fn discovery_view(service: &Integrations, raw_id: &str) -> ServiceResult<V
                 .unwrap_or_else(|| proposal.name.clone())
         ),
     );
-    out.insert("catalogApp".to_string(), json!(false));
+    out.insert(
+        "catalogApp".to_string(),
+        json!(bundled_apps().contains_key(&proposal.service)),
+    );
     out.insert(
         "oauthStatus".to_string(),
         match proposal.oauth_status.as_deref() {
@@ -6896,9 +7655,9 @@ async fn instance_handler(
 
 async fn instance_view(service: &Integrations, raw_id: &str, body: &Value) -> ServiceResult<Value> {
     // Upstream `instance()` after strict body parsing and the
-    // proposal read. The bundled catalog loader has no Rust
-    // port yet, so no service is an instance service today
-    // and every proposal takes upstream's own address error.
+    // proposal read (Gap-4 row 11): bundled instance apps take
+    // the address branch below; every other proposal keeps
+    // upstream's own address error.
     if !strict_subset(body, &["instanceUrl", "token", "returnTo"]) {
         return Err(bad_request());
     }
@@ -6928,11 +7687,182 @@ async fn instance_view(service: &Integrations, raw_id: &str, body: &Value) -> Se
         return Err(bad_request());
     }
     let id = Uuid::parse_str(raw_id).map_err(|_| bad_request())?;
-    let _proposal = load_proposal_pool(service, id).await?;
-    Err(service_error(
-        400,
-        "This connection does not take an address.",
-    ))
+    let proposal = load_proposal_pool(service, id).await?;
+    // Bundled-catalog branch (Gap-4 row 11, upstream `instance()`):
+    // only a bundled instance app with an untouched proposal
+    // takes an address; everything else keeps upstream's own
+    // "does not take an address" error.
+    let not_instance = || service_error(400, "This connection does not take an address.");
+    let Some(server) = bundled_apps().get(&proposal.service) else {
+        return Err(not_instance());
+    };
+    let paths_empty = proposal
+        .paths
+        .as_array()
+        .is_some_and(|paths| paths.is_empty());
+    let (Some(instance_path), true) = (server.instance_path.clone(), paths_empty) else {
+        return Err(not_instance());
+    };
+    let server_name = server.name.clone();
+    let Some(instance_url) = instance_url else {
+        return Err(bad_request());
+    };
+    let lowered_url = instance_url.to_lowercase();
+    if let Some(end) = lowered_url.find("://") {
+        let scheme = &lowered_url[..end];
+        let valid_scheme = scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+        if valid_scheme && !matches!(scheme, "http" | "https") {
+            return Err(service_error(
+                400,
+                &format!("Enter an http or https address for {server_name}."),
+            ));
+        }
+    }
+    if instance_url.contains(['?', '#']) {
+        return Err(service_error(
+            400,
+            &format!("Enter your {server_name} address without ? or #."),
+        ));
+    }
+    let schemeless = !lowered_url.starts_with("http://") && !lowered_url.starts_with("https://");
+    let candidate = if schemeless {
+        format!("https://{instance_url}")
+    } else {
+        instance_url.to_string()
+    };
+    let bad_address = || {
+        service_error(
+            400,
+            &format!("Enter your {server_name} address, such as https://you.app.n8n.cloud."),
+        )
+    };
+    let url = url::Url::parse(&candidate).map_err(|_| bad_address())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(bad_address());
+    }
+    let typed_path = url.path().trim_end_matches('/');
+    let service_path = if typed_path.ends_with(&instance_path) {
+        typed_path.to_string()
+    } else {
+        format!("{typed_path}{instance_path}")
+    };
+    let authority = match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{host}:{port}"),
+        (Some(host), None) => host.to_string(),
+        (None, _) => return Err(bad_address()),
+    };
+    let endpoint = format!("{}://{authority}{service_path}", url.scheme());
+    let host = url.host_str().unwrap_or_default().to_string();
+    // Validate through the SSRF-safe discovered transport (the
+    // localhost-trusting `local(origin)` fallback has no Rust
+    // port, so failures take upstream's no-local branch).
+    let validated = match &service.discovered_transport {
+        Some(transport) => transport.validate_endpoint(&endpoint).await,
+        None => Err(nod_ports::DiscoveredTransportError::new(
+            "transport unavailable",
+        )),
+    };
+    if validated.is_err() {
+        return Err(service_error(
+            400,
+            &format!("Use a public HTTPS address for {server_name}."),
+        ));
+    }
+    let path = json!({
+        "kind": "mcp",
+        "endpoint": endpoint,
+        "auth": if body.get("token").is_some() { "bearer" } else { "oauth" },
+        "id": proposal.id.to_string(),
+    });
+    let same: Option<Uuid> = if proposal.connection_id.is_some() {
+        None
+    } else {
+        let same_row = sqlx::query_as::<_, (Uuid,)>(
+            "SELECT id FROM discovered_connections WHERE owner_id=$1 AND service=$2 \
+             AND paths->0->>'endpoint'=$3 ORDER BY created_at LIMIT 1",
+        )
+        .bind(&service.owner_id)
+        .bind(&proposal.service)
+        .bind(&endpoint)
+        .fetch_optional(&service.pool)
+        .await?;
+        same_row.map(|(id,)| id)
+    };
+    let updated = sqlx::query(
+        "UPDATE discovered_connection_proposals SET paths=$3,account_name=$4,connection_id=COALESCE(connection_id,$5) \
+         WHERE id=$1 AND owner_id=$2 AND expires_at>now() AND paths='[]'::jsonb",
+    )
+    .bind(id)
+    .bind(&service.owner_id)
+    .bind(json!([path]).to_string())
+    .bind(&host)
+    .bind(same)
+    .execute(&service.pool)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(service_error(409, "This connection request expired."));
+    }
+    let token = body
+        .get("token")
+        .and_then(Value::as_str)
+        .map(|text| text.trim().to_string());
+    let return_to = body
+        .get("returnTo")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let unreachable = if proposal.service != "n8n" {
+        format!("{server_name} MCP setup failed.")
+    } else if token.is_some() {
+        format!(
+            "Nod could not use this token at {host}. Check the address and the token in {server_name} under Settings, Instance-level MCP."
+        )
+    } else {
+        format!(
+            "{server_name} did not answer at {host}. Check the address, and turn on MCP access in {server_name} under Settings, Instance-level MCP."
+        )
+    };
+    let next = match &token {
+        Some(token) => {
+            complete_view(
+                service,
+                raw_id,
+                &json!({ "token": token, "accountName": host }),
+            )
+            .await
+        }
+        None => authorize_view(service, raw_id, &json!({ "returnTo": return_to })).await,
+    };
+    match next {
+        Ok(view) => Ok(view),
+        Err(error) => {
+            let _ = sqlx::query(
+                "UPDATE discovered_connection_proposals SET paths='[]'::jsonb,oauth_status=NULL,oauth_error=NULL,oauth_state_hash=NULL \
+                 WHERE id=$1 AND owner_id=$2 AND (oauth_status IS NULL OR oauth_status IN ('pending','failed'))",
+            )
+            .bind(id)
+            .bind(&service.owner_id)
+            .execute(&service.pool)
+            .await;
+            let status = error.status_code;
+            if status < 500 && status != 409 && status != 422 {
+                return Err(error);
+            }
+            let detail = match &token {
+                Some(token) => redact_secrets(&error.message, std::slice::from_ref(token)),
+                None => error.message.clone(),
+            };
+            Err(service_error(422, &format!("{unreachable} {detail}")))
+        }
+    }
 }
 
 fn check_oauth_state(proposal: &Proposal, supplied_hash: Option<&str>) -> ServiceResult<Value> {
@@ -8197,6 +9127,97 @@ mod slice6_loop_tests {
         assert!(discovered_can_reconnect(true));
         assert_eq!(discovered_status(false), "connected");
         assert!(!discovered_can_reconnect(false));
+    }
+
+    #[test]
+    fn bundled_catalog_loads_vendored_apps() {
+        let apps = bundled_apps();
+        for slug in ["linear", "n8n", "notion", "qontext"] {
+            let app = apps.get(slug).unwrap_or_else(|| panic!("{slug} vendored"));
+            assert!(!app.description.is_empty(), "{slug}");
+            assert!(!app.contract_source.is_empty(), "{slug}");
+            assert_eq!(app.icon.map(|(mime, _)| mime), Some("image/svg+xml"));
+        }
+        let n8n = apps.get("n8n").expect("n8n");
+        assert_eq!(n8n.instance_path.as_deref(), Some("/mcp-server/http"));
+        let linear = apps.get("linear").expect("linear");
+        assert_eq!(
+            linear.endpoint.as_deref(),
+            Some("https://mcp.linear.app/mcp")
+        );
+        assert_eq!(linear.scope.as_deref(), Some("read write"));
+    }
+
+    #[test]
+    fn bundled_validation_rejects_tampered_manifests() {
+        let manifest = |name: &str, version: &str| {
+            json!({
+                "name": name,
+                "version": version,
+                "description": "Test app",
+                "extensions": { "io.n8n.nod": { "app": "./io.n8n.nod/app.json" } },
+                "author": { "name": "n8n" },
+            })
+        };
+        let app = json!({
+            "displayName": "Test",
+            "connection": { "type": "mcp", "server": "test", "authentication": ["oauth2"] },
+        });
+        let mcp_contract = json!({ "source": "https://example.com/docs", "tool": {} });
+        let mcp = json!({
+            "mcpServers": { "test": { "type": "streamable-http", "url": "https://example.com/mcp" } },
+        });
+        // Folder/name mismatch.
+        let error = validate_bundled_app(
+            "linear",
+            &manifest("other", "1.0.0"),
+            &app,
+            &mcp_contract,
+            Some(&mcp),
+            None,
+        )
+        .expect_err("name mismatch");
+        assert!(
+            error.starts_with("App linear: name must match its folder"),
+            "{error}"
+        );
+        // Bad semver.
+        let error = validate_bundled_app(
+            "linear",
+            &manifest("linear", "1.0"),
+            &app,
+            &mcp_contract,
+            Some(&mcp),
+            None,
+        )
+        .expect_err("bad semver");
+        assert!(error.contains("set a semantic version"), "{error}");
+        // Fixture-type mismatch (http contract under mcp connection).
+        let http_contract = json!({ "source": "https://example.com/docs", "request": {} });
+        let error = validate_bundled_app(
+            "linear",
+            &manifest("linear", "1.0.0"),
+            &app,
+            &http_contract,
+            Some(&mcp),
+            None,
+        )
+        .expect_err("fixture mismatch");
+        assert!(
+            error.contains("read fixture must use the app connection type"),
+            "{error}"
+        );
+        // Valid shape loads.
+        let loaded = validate_bundled_app(
+            "linear",
+            &manifest("linear", "1.0.0"),
+            &app,
+            &mcp_contract,
+            Some(&mcp),
+            None,
+        )
+        .expect("valid");
+        assert_eq!(loaded.endpoint.as_deref(), Some("https://example.com/mcp"));
     }
 
     #[test]

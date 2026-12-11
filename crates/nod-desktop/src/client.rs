@@ -113,6 +113,29 @@ pub struct ApprovalView {
     pub failure: Option<String>,
 }
 
+/// One file attachment on a message (desktop D12). Every field
+/// is optional and tolerated when absent: the server stores
+/// attachments as message JSON (`{id}` references into
+/// `/api/artifacts/{id}`) and older servers omit the array
+/// entirely, so unknown/missing shapes decode as "no usable
+/// file" instead of failing the whole page. The UI renders
+/// Save/Open only when `id` is present.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // `url` mirrors the server shape; actions key off `id`.
+pub struct AttachmentView {
+    #[serde(default)]
+    pub id: Option<Uuid>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub size: Option<i64>,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
 /// The only render model in slice 1 (`thread.rs` `MessageView`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +147,10 @@ pub struct MessageView {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<ApprovalView>,
+    /// Artifact attachments (desktop D12). Absent on servers
+    /// that do not serialize the column: defaults to empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentView>,
 }
 
 /// `GET /api/health` body. A booting or DB-less server answers 503
@@ -466,6 +493,85 @@ impl NodClient {
             .await
     }
 
+    /// Downloads one artifact's bytes (desktop D12):
+    /// `GET /api/artifacts/{id}` with the configured credential.
+    /// This is the GPUI-native equivalent of upstream's
+    /// `will-download` interception checks — the auth header +
+    /// owner-scoped server route replace origin/gesture gating
+    /// (the interception shape itself stays SEAM-DESIGN, no
+    /// webview). Size bounds live in the caller's staging path
+    /// (`state::ARTIFACT_MAX_BYTES`).
+    pub async fn download_artifact(&self, id: Uuid) -> Result<Vec<u8>, ClientError> {
+        let path = format!("/api/artifacts/{id}");
+        let response = self.send_checked(self.http.get(self.url(&path))).await?;
+        response
+            .bytes()
+            .await
+            .map(|bytes| bytes.to_vec())
+            .map_err(|e| ClientError::Transport(e.to_string()))
+    }
+
+    /// Feedback technical context (`GET /api/feedback/context`,
+    /// desktop D14). Returns the raw server value: the dialog
+    /// displays it for review but never edits it.
+    pub async fn fetch_feedback_context(&self) -> Result<Value, ClientError> {
+        self.get_json("/api/feedback/context").await
+    }
+
+    /// Creates a feedback report snapshot
+    /// (`POST /api/feedback/report`, desktop D14). The GPUI
+    /// dialog's direct-submission flow (`reportId: null`) does
+    /// not need a snapshot; this method exists for the
+    /// review-before-send surface and future wiring.
+    pub async fn create_feedback_report(&self, body: Value) -> Result<Value, ClientError> {
+        let response = self
+            .send_checked(self.http.post(self.url("/api/feedback/report")).json(&body))
+            .await?;
+        response
+            .json::<Value>()
+            .await
+            .map_err(|e| ClientError::Decode(e.to_string()))
+    }
+
+    /// Submits one feedback draft (`POST /api/feedback`, desktop
+    /// D14). `body` is built by
+    /// `state::FeedbackDraft::build_submission` with the exact
+    /// strict keys the server accepts. Returns the receipt.
+    pub async fn submit_feedback(&self, body: Value) -> Result<Value, ClientError> {
+        let response = self
+            .send_checked(self.http.post(self.url("/api/feedback")).json(&body))
+            .await?;
+        response
+            .json::<Value>()
+            .await
+            .map_err(|e| ClientError::Decode(e.to_string()))
+    }
+
+    /// Sends a previously created feedback draft
+    /// (`POST /api/feedback/drafts/{id}/send`, desktop D14).
+    pub async fn send_feedback_draft(
+        &self,
+        draft_id: &str,
+        report_id: Option<&str>,
+    ) -> Result<Value, ClientError> {
+        let path = format!("/api/feedback/drafts/{draft_id}/send");
+        let body = serde_json::json!({ "reportId": report_id });
+        let response = self
+            .send_checked(self.http.post(self.url(&path)).json(&body))
+            .await?;
+        response
+            .json::<Value>()
+            .await
+            .map_err(|e| ClientError::Decode(e.to_string()))
+    }
+
+    /// Feedback submission status (`GET /api/feedback/{id}`,
+    /// desktop D14), shown as the dialog's receipt state.
+    pub async fn fetch_feedback_status(&self, submission_id: &str) -> Result<Value, ClientError> {
+        let path = format!("/api/feedback/{submission_id}");
+        self.get_json(&path).await
+    }
+
     /// Stops the in-flight turn. Returns how many turns were cancelled.
     pub async fn stop_generation(&self) -> Result<u64, ClientError> {
         let response = self
@@ -760,5 +866,102 @@ mod tests {
             NodClient::new("http://127.0.0.1:4321/", Auth::Bearer("t".to_string())).unwrap();
         assert_eq!(client.base_url(), "http://127.0.0.1:4321");
         assert_eq!(client.url("/api/state"), "http://127.0.0.1:4321/api/state");
+    }
+
+    #[test]
+    fn message_attachments_parse_tolerantly() {
+        // Full attachment shape decodes.
+        let with = serde_json::json!({
+            "id": Uuid::new_v4(),
+            "role": "assistant",
+            "text": "here",
+            "turnId": null,
+            "createdAt": "2026-12-10T12:00:00Z",
+            "attachments": [{
+                "id": "123e4567-e89b-42d3-a456-426614174000",
+                "name": "report.pdf",
+                "mimeType": "application/pdf",
+                "size": 42,
+                "url": "/api/artifacts/123e4567-e89b-42d3-a456-426614174000"
+            }]
+        });
+        let view: MessageView = serde_json::from_value(with).unwrap();
+        assert_eq!(view.attachments.len(), 1);
+        let att = &view.attachments[0];
+        assert_eq!(att.name.as_deref(), Some("report.pdf"));
+        assert_eq!(att.size, Some(42));
+        assert!(att.id.is_some());
+        // Id-only reference (the server's stored shape) decodes.
+        let id_only = serde_json::json!({
+            "id": Uuid::new_v4(),
+            "role": "assistant",
+            "text": "here",
+            "turnId": null,
+            "createdAt": "2026-12-10T12:00:00Z",
+            "attachments": [{ "id": "123e4567-e89b-42d3-a456-426614174001" }]
+        });
+        let view: MessageView = serde_json::from_value(id_only).unwrap();
+        assert_eq!(view.attachments.len(), 1);
+        assert!(view.attachments[0].name.is_none());
+        // Absent attachments (older servers) default to empty.
+        let absent = serde_json::json!({
+            "id": Uuid::new_v4(),
+            "role": "user",
+            "text": "hi",
+            "turnId": null,
+            "createdAt": "2026-12-10T12:00:00Z"
+        });
+        let view: MessageView = serde_json::from_value(absent).unwrap();
+        assert!(view.attachments.is_empty());
+    }
+
+    #[tokio::test]
+    async fn download_artifact_gets_bytes_with_auth() {
+        let id = Uuid::new_v4();
+        let (base, captured, handle) = serve_once("200 OK", "file-bytes".to_string()).await;
+        let bytes = desktop_client(&base).download_artifact(id).await.unwrap();
+        handle.await.unwrap();
+        assert_eq!(bytes, b"file-bytes");
+        let sent = captured.lock().unwrap().clone();
+        assert!(
+            sent.contains(&format!("GET /api/artifacts/{id}")),
+            "download path: {sent}"
+        );
+        assert!(
+            sent.to_ascii_lowercase()
+                .contains("x-nod-desktop-token: test-desktop-token"),
+            "download must carry the credential: {sent}"
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_feedback_posts_to_feedback_route() {
+        let payload = json!({ "submissionId": "abc", "status": "sent" }).to_string();
+        let (base, captured, handle) = serve_once("200 OK", payload).await;
+        let body = json!({
+            "submissionId": Uuid::new_v4().to_string(),
+            "category": "bug",
+            "feedback": "it broke",
+            "appVersion": "1.35.5",
+            "appRelease": null,
+            "platform": "linux",
+            "development": false,
+            "source": "desktop",
+            "appModified": null,
+            "reportId": null,
+            "attachments": []
+        });
+        let receipt = desktop_client(&base).submit_feedback(body).await.unwrap();
+        handle.await.unwrap();
+        assert_eq!(receipt["status"], "sent");
+        let sent = captured.lock().unwrap().clone();
+        assert!(
+            sent.contains("POST /api/feedback "),
+            "feedback path: {sent}"
+        );
+        assert!(
+            sent.contains("\"source\":\"desktop\""),
+            "body source: {sent}"
+        );
     }
 }

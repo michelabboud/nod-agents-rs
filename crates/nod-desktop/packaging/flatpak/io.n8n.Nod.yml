@@ -1,0 +1,49 @@
+# Flatpak manifest for the GPUI desktop binary (desktop D9
+# pipeline half), adapted from upstream's flatpak/io.n8n.Nod.yml
+# shape to this repo's staging layout.
+#
+# Build input: a staged bundle directory produced by
+# ../stage-linux-bundle.sh (binaries + postgres/bin + dist/web at
+# its root), placed at ./staged-bundle beside this manifest
+# (the `dir` source below). Example:
+#   sh ../stage-linux-bundle.sh <bin> <web> <pg> staged-bundle <icons>
+#   flatpak-builder build-dir io.n8n.Nod.yml
+#
+# launch.rs resolves postgres/bin and dist/web exe-sibling, so
+# everything installs under /app/bin/ together. Signing of the
+# Flatpak (repo keys) is CLASSIFY-SEAM-EXTERNAL on owner release
+# identity (plan D9) — this manifest builds unsigned dev packs.
+app-id: io.n8n.Nod
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: nod-desktop
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --persist=.config/nod-desktop
+  - --filesystem=home
+  # nod:// deeplink registration in packaged builds (D15/D9):
+  # the staged bundle's .desktop entry carries
+  # MimeType=x-scheme-handler/nod; and is installed below.
+modules:
+  - name: nod-desktop
+    buildsystem: simple
+    sources:
+      # Staged bundle root from stage-linux-bundle.sh. Flatpak
+      # `dir` sources are resolved relative to this manifest;
+      # release pipelines copy/symlink the staging output here.
+      - type: dir
+        path: staged-bundle
+    build-commands:
+      - install -D -m755 staged-bundle/nod-desktop /app/bin/nod-desktop
+      - install -D -m755 staged-bundle/nod-server /app/bin/nod-server
+      - install -D -m755 staged-bundle/postgres/bin/initdb /app/bin/postgres/bin/initdb
+      - install -D -m755 staged-bundle/postgres/bin/postgres /app/bin/postgres/bin/postgres
+      - install -D -m755 staged-bundle/postgres/bin/psql /app/bin/postgres/bin/psql
+      - cp -r staged-bundle/dist /app/bin/dist
+      - install -D -m644 staged-bundle/share/applications/io.n8n.Nod.desktop /app/share/applications/io.n8n.Nod.desktop
+      - install -D -m644 staged-bundle/share/icons/hicolor/256x256/apps/io.n8n.Nod.png /app/share/icons/hicolor/256x256/apps/io.n8n.Nod.png

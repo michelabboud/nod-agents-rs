@@ -1,0 +1,30 @@
+# Pinned port of upstream `Dockerfile.workspace` @23b3df84 (Gap-4 row 13,
+# workspace half). Asset contents are verbatim from `src/providers/docker/*`;
+# only the COPY paths moved to this repo's `docker/workspace/` layout.
+# The browser image stays SEAM-EXTERNAL (Gap-4 row 13 remainder): it needs
+# the container-browser worker ported to Rust speaking
+# `nod-providers/src/browser/protocol.rs`; do not build it until then.
+FROM rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS rtk
+COPY docker/workspace/install-rtk.sh /tmp/install-rtk.sh
+RUN sh /tmp/install-rtk.sh
+
+FROM node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20
+ARG NOD_RUNTIME_REFRESH
+RUN apt-get update -o Acquire::Retries=3 && apt-get install -o Acquire::Retries=3 -y --no-install-recommends iptables python3 python-is-python3 python3-pip python3-venv python3-requests python3-bs4 pipx ffmpeg poppler-utils jq tesseract-ocr tesseract-ocr-eng tesseract-ocr-deu tesseract-ocr-por tesseract-ocr-spa tesseract-ocr-fra ca-certificates curl git unzip ripgrep libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji qpdf ghostscript zip xz-utils file sqlite3 tesseract-ocr-cat tesseract-ocr-ita tesseract-ocr-nld && rm -rf /var/lib/apt/lists/*
+COPY docker/workspace/workspace-video.txt /tmp/workspace-video.txt
+RUN python3 -m venv /opt/yt-dlp && /opt/yt-dlp/bin/pip install --no-cache-dir --require-hashes -r /tmp/workspace-video.txt && ln -s /opt/yt-dlp/bin/yt-dlp /usr/local/bin/yt-dlp
+COPY --chmod=555 docker/workspace/save-video.py /usr/local/bin/save-video
+COPY docker/workspace/workspace-artifacts.txt /tmp/workspace-artifacts.txt
+RUN python3 -m venv --system-site-packages /opt/nod-artifacts && /opt/nod-artifacts/bin/pip install --no-cache-dir --require-hashes -r /tmp/workspace-artifacts.txt
+COPY --from=rtk --chmod=555 /opt/rtk/bin/rtk /usr/local/bin/rtk
+COPY --from=rtk /opt/rtk/LICENSE /usr/share/doc/rtk/LICENSE
+RUN mkdir -p /workspace /home/node/.local/bin && chown -R node:node /workspace /home/node
+RUN groupadd --gid 1002 nod-connected && useradd --uid 1002 --gid 1002 --create-home --shell /usr/sbin/nologin nod-connected && chmod 700 /home/nod-connected
+COPY --chmod=555 docker/workspace/workspace-network.sh /usr/local/bin/nod-workspace-network
+USER node
+ENV LANG=C.UTF-8
+ENV NPM_CONFIG_PREFIX=/home/node/.local
+ENV PIPX_HOME=/home/node/.local/pipx
+ENV PIPX_BIN_DIR=/home/node/.local/bin
+ENV PATH=/opt/nod-artifacts/bin:/home/node/.local/bin:$PATH
+WORKDIR /workspace

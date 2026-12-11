@@ -865,20 +865,61 @@ pub async fn computer_use_keep_out_delete() -> ApiResult<Value> {
     ))
 }
 
-/// `GET /api/local-files/keep-out` (local-files.ts): the service is
-/// unavailable in this build, upstream's `{ available: false }`
-/// branch.
-pub async fn local_files_keep_out_get() -> ApiResult<Value> {
-    Ok(Json(json!({ "available": false, "paths": [] })))
+/// `GET /api/local-files/keep-out` (local-files.ts): wired
+/// service answers the live keep-out list; no service wired
+/// (hosted mode) keeps upstream's `{ available: false }` branch.
+pub async fn local_files_keep_out_get(State(state): State<AppState>) -> ApiResult<Value> {
+    let Some(service) = state
+        .integrations
+        .clone()
+        .and_then(|integrations| integrations.local_files())
+        .filter(|service| service.available())
+    else {
+        return Ok(Json(json!({ "available": false, "paths": [] })));
+    };
+    let paths = service
+        .kept_out()
+        .await
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, &error.message))?;
+    Ok(Json(json!({ "available": true, "paths": paths })))
 }
 
-/// `DELETE /api/local-files/keep-out` (local-files.ts): the
-/// unavailable branch answers 503 before body validation.
-pub async fn local_files_keep_out_delete() -> ApiResult<Value> {
-    Err(ApiError::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "Local files work only in the Nod desktop app.",
-    ))
+/// `DELETE /api/local-files/keep-out` (local-files.ts): removes
+/// one folder (`letIn`); no service wired answers 503 before
+/// body validation, upstream-shaped.
+pub async fn local_files_keep_out_delete(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Value> {
+    let Some(service) = state
+        .integrations
+        .clone()
+        .and_then(|integrations| integrations.local_files())
+        .filter(|service| service.available())
+    else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Local files work only in the Nod desktop app.",
+        ));
+    };
+    let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "Name the folder to let Nod into.");
+    let Some(object) = body.as_object() else {
+        return Err(invalid());
+    };
+    if object.keys().any(|key| key != "path") {
+        return Err(invalid());
+    }
+    let Some(path) = object.get("path").and_then(Value::as_str) else {
+        return Err(invalid());
+    };
+    if path.encode_utf16().count() > 4096 {
+        return Err(invalid());
+    }
+    let paths = service
+        .keep_out_remove(path)
+        .await
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, &error.message))?;
+    Ok(Json(json!({ "available": true, "paths": paths })))
 }
 
 #[cfg(test)]

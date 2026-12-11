@@ -89,6 +89,18 @@ pub struct AppState {
     pending_approval_answers: std::collections::HashSet<Uuid>,
     /// Last non-fatal error (send/refetch failure) for display.
     last_error: Option<String>,
+    /// Message a `nod://open…` deeplink (or second-instance IPC
+    /// request, desktop D15) asked the window to show. The GPUI
+    /// render consumes it as a highlight anchor; pixel scrolling
+    /// to the anchored message is a named manual-smoke remainder
+    /// (the message list has no scroll-offset handle yet).
+    scroll_target: Option<Uuid>,
+    /// Whether the desktop window currently holds keyboard focus
+    /// (desktop D6 foreground suppression). Updated by the view
+    /// from the compose field's focus each render — an interim
+    /// proxy until GPUI window-focus events are wired (named
+    /// remainder in `ui.rs`).
+    window_focused: bool,
 }
 
 impl Default for AppState {
@@ -112,6 +124,8 @@ impl AppState {
             sending: false,
             pending_approval_answers: std::collections::HashSet::new(),
             last_error: None,
+            scroll_target: None,
+            window_focused: false,
         }
     }
 
@@ -185,6 +199,7 @@ impl AppState {
                 turn_id: None,
                 created_at: String::new(),
                 approval: None,
+                attachments: Vec::new(),
             });
         }
         visible
@@ -362,6 +377,31 @@ impl AppState {
     /// settled, success or failure). Safe to call when not marked.
     pub fn finish_approval_answer(&mut self, approval_id: Uuid) {
         self.pending_approval_answers.remove(&approval_id);
+    }
+
+    /// Anchors the pending `nod://open…` focus request (desktop
+    /// D15) on a message id. The render highlights that message
+    /// once and clears the anchor via
+    /// [`AppState::take_scroll_target`].
+    pub fn request_scroll_to(&mut self, message_id: Uuid) {
+        self.scroll_target = Some(message_id);
+    }
+
+    pub fn scroll_target(&self) -> Option<Uuid> {
+        self.scroll_target
+    }
+
+    /// Takes (and clears) the pending scroll/focus anchor.
+    pub fn take_scroll_target(&mut self) -> Option<Uuid> {
+        self.scroll_target.take()
+    }
+
+    pub fn set_window_focused(&mut self, focused: bool) {
+        self.window_focused = focused;
+    }
+
+    pub fn window_focused(&self) -> bool {
+        self.window_focused
     }
 }
 
@@ -692,6 +732,1002 @@ pub fn default_config_path(
     }
 }
 
+// ---------------------------------------------------------------------
+// Desktop preferences store (desktop D11), first-run setup machine
+// (D5), notification preview/quiet hours (D6), deeplink + launch
+// argv grammar (D15), artifact staging rules (D12), and the
+// feedback draft (D14). All pure: the GPUI layer injects clock,
+// paths, and file bytes; nothing here touches the filesystem,
+// process env, or a display. Upstream shapes are ported from
+// `desktop/main/{settings,notifications,app-links,artifact-files,
+// feedback*}.mjs` in the local `~/projects/nod` checkout.
+// ---------------------------------------------------------------------
+
+fn default_theme_str() -> String {
+    "system".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_quiet_start() -> String {
+    "22:00".to_string()
+}
+
+fn default_quiet_end() -> String {
+    "07:00".to_string()
+}
+
+fn default_zoom() -> f32 {
+    1.0
+}
+
+/// Clamps a stored zoom factor into the upstream range 0.25–5
+/// (`settings.mjs` zoomFactor). NaN falls back to 1.0.
+pub fn clamped_zoom(zoom: f32) -> f32 {
+    if zoom.is_nan() {
+        1.0
+    } else {
+        zoom.clamp(0.25, 5.0)
+    }
+}
+
+/// GPUI-native desktop preferences (desktop D11): the upstream
+/// settings record's desktop-owned fields (theme, notifications +
+/// quiet hours feeding D6, launch-at-login + keep-awake feeding
+/// D7, zoom, computerDirectory). The remote token is NOT stored
+/// here — it stays in [`SavedConfig`] (0600 file; OS-keychain
+/// sealing via `keyring` is a named follow-up slice, plan D11).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopPrefs {
+    #[serde(default = "default_theme_str")]
+    pub theme: String,
+    #[serde(default = "default_true")]
+    pub notifications: bool,
+    #[serde(default)]
+    pub quiet_hours_enabled: bool,
+    #[serde(default = "default_quiet_start")]
+    pub quiet_start: String,
+    #[serde(default = "default_quiet_end")]
+    pub quiet_end: String,
+    #[serde(default)]
+    pub launch_at_login: bool,
+    #[serde(default)]
+    pub keep_awake: bool,
+    #[serde(default = "default_zoom")]
+    pub zoom: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_directory: Option<PathBuf>,
+}
+
+impl Default for DesktopPrefs {
+    fn default() -> Self {
+        Self {
+            theme: default_theme_str(),
+            notifications: true,
+            quiet_hours_enabled: false,
+            quiet_start: default_quiet_start(),
+            quiet_end: default_quiet_end(),
+            launch_at_login: false,
+            keep_awake: false,
+            zoom: 1.0,
+            computer_directory: None,
+        }
+    }
+}
+
+fn valid_hhmm(value: &str) -> bool {
+    let b = value.as_bytes();
+    b.len() == 5
+        && b[2] == b':'
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+}
+
+/// Quiet-hours test ported from upstream `isQuietTime`
+/// (`notifications.mjs`): `now_hhmm` is a local "HH:MM" (24h,
+/// zero-padded) string, compared lexicographically like upstream's
+/// en-GB formatted time. Disabled, equal bounds, or malformed
+/// bounds are never quiet.
+pub fn is_quiet_time(prefs: &DesktopPrefs, now_hhmm: &str) -> bool {
+    if !prefs.quiet_hours_enabled
+        || !valid_hhmm(now_hhmm)
+        || !valid_hhmm(&prefs.quiet_start)
+        || !valid_hhmm(&prefs.quiet_end)
+        || prefs.quiet_start == prefs.quiet_end
+    {
+        return false;
+    }
+    if prefs.quiet_start < prefs.quiet_end {
+        now_hhmm >= prefs.quiet_start.as_str() && now_hhmm < prefs.quiet_end.as_str()
+    } else {
+        now_hhmm >= prefs.quiet_start.as_str() || now_hhmm < prefs.quiet_end.as_str()
+    }
+}
+
+/// Notification gate (desktop D6): the notifications preference
+/// is on, the window is not focused (upstream foreground
+/// suppression), and quiet hours (D11 store) allow.
+pub fn should_notify(prefs: &DesktopPrefs, now_hhmm: &str, window_focused: bool) -> bool {
+    prefs.notifications && !window_focused && !is_quiet_time(prefs, now_hhmm)
+}
+
+/// On-disk settings envelope (schema version 2, like upstream's
+/// `settings.mjs` v2 record): the D4 connection config plus the
+/// D11 preferences, in the same `config.json` file (still `0600`).
+/// Legacy bare [`SavedConfig`] files parse as version 2 with
+/// default preferences — see [`parse_desktop_settings`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopSettings {
+    pub version: u32,
+    pub connection: SavedConfig,
+    pub prefs: DesktopPrefs,
+}
+
+impl DesktopSettings {
+    pub const VERSION: u32 = 2;
+
+    pub fn new(connection: SavedConfig, prefs: DesktopPrefs) -> Self {
+        Self {
+            version: Self::VERSION,
+            connection,
+            prefs,
+        }
+    }
+
+    pub fn from_saved(connection: SavedConfig) -> Self {
+        Self::new(connection, DesktopPrefs::default())
+    }
+}
+
+/// Parses a settings file: the version-2 envelope when present,
+/// otherwise the legacy bare connection config (D4 files written
+/// before D11) with default preferences. A version-2 envelope
+/// with an unknown version is malformed, never silently reset.
+pub fn parse_desktop_settings(json: &str) -> Result<DesktopSettings, ConfigError> {
+    if let Ok(settings) = serde_json::from_str::<DesktopSettings>(json) {
+        if settings.version != DesktopSettings::VERSION {
+            return Err(ConfigError::Malformed(format!(
+                "unsupported desktop settings version {}",
+                settings.version
+            )));
+        }
+        return Ok(settings);
+    }
+    // Legacy bare SavedConfig ({"mode": ...}) has no version field
+    // and fails the envelope parse above; fall back to it.
+    let is_envelope =
+        serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| v.get("version").is_some());
+    if is_envelope {
+        return Err(ConfigError::Malformed(
+            "desktop settings envelope is malformed".to_string(),
+        ));
+    }
+    parse_saved_config(json).map(DesktopSettings::from_saved)
+}
+
+pub fn desktop_settings_to_json(settings: &DesktopSettings) -> Result<String, ConfigError> {
+    serde_json::to_string_pretty(settings)
+        .map_err(|e| ConfigError::Malformed(format!("could not encode desktop settings: {e}")))
+}
+
+/// First-run gate (desktop D5): setup shows only when no saved
+/// config exists and no mode was forced by the environment.
+/// Returning users (saved local or remote config) boot straight
+/// to chat exactly as before.
+pub fn needs_first_run_setup(saved_exists: bool, env_mode_forced: bool) -> bool {
+    !saved_exists && !env_mode_forced
+}
+
+/// Status text for the guest-runtime step of the setup flow.
+/// WSL/Lima guest provisioning stays SEAM-EXTERNAL (desktop D3b,
+/// gated on D9 packaging); the GPUI setup shows this note and
+/// fails closed to local embedded mode — it never pretends a
+/// guest started.
+pub const GUEST_RUNTIME_UNAVAILABLE: &str =
+    "WSL/Lima guest runtime is not available in this build; local embedded mode is used.";
+
+/// GPUI SetupView state machine (desktop D5) over the existing
+/// `launch.rs` lifecycle: choose local/remote, confirm the
+/// storage (profile) directory, prepare (the launch lifecycle
+/// runs), then hand off to chat/onboarding. The `nod-setup://`
+/// protocol shape stays SEAM-DESIGN (`main.rs`); only the native
+/// GPUI flow is implemented here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupStep {
+    ChooseMode,
+    ChooseStorage,
+    Preparing,
+    Failed(String),
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupState {
+    pub step: SetupStep,
+    /// True when the user chose a remote server (the D4 SERVER
+    /// section then owns URL/token entry + probe).
+    pub remote: bool,
+    /// Confirmed storage directory override; `None` keeps the
+    /// platform-default profile root from `launch.rs`.
+    pub storage_dir: Option<PathBuf>,
+}
+
+impl Default for SetupState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SetupState {
+    pub fn new() -> Self {
+        Self {
+            step: SetupStep::ChooseMode,
+            remote: false,
+            storage_dir: None,
+        }
+    }
+
+    /// True while the setup panel replaces the chat area.
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.step,
+            SetupStep::ChooseMode | SetupStep::ChooseStorage | SetupStep::Preparing
+        )
+    }
+
+    pub fn choose_remote(&mut self, remote: bool) {
+        self.remote = remote;
+        self.step = SetupStep::ChooseStorage;
+    }
+
+    /// Local branch: record the storage choice and enter the
+    /// preparing phase (the caller launches via `launch.rs`).
+    pub fn confirm_storage(&mut self, storage_dir: Option<PathBuf>) {
+        self.storage_dir = storage_dir;
+        self.step = SetupStep::Preparing;
+    }
+
+    pub fn mark_ready(&mut self) {
+        self.step = SetupStep::Done;
+    }
+
+    pub fn fail(&mut self, message: impl Into<String>) {
+        self.step = SetupStep::Failed(message.into());
+    }
+
+    pub fn failed_message(&self) -> Option<&str> {
+        match &self.step {
+            SetupStep::Failed(message) => Some(message),
+            _ => None,
+        }
+    }
+}
+
+/// Percent-encodes like JS `encodeURIComponent` (unreserved set
+/// kept verbatim, everything else `%XX` over UTF-8 bytes). Used
+/// for the encoded secret variant in notification redaction.
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Upstream `redactPreview`: every secret of at least 8 chars, in
+/// both raw and percent-encoded form, becomes `[redacted]`.
+fn redact_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        if secret.chars().count() >= 8 {
+            out = out.replace(secret, "[redacted]");
+            let encoded = percent_encode(secret);
+            if encoded != *secret {
+                out = out.replace(&encoded, "[redacted]");
+            }
+        }
+    }
+    out
+}
+
+fn decode_named_entity(entity: &str) -> Option<String> {
+    let named = match entity.to_ascii_lowercase().as_str() {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        "nbsp" => " ",
+        _ => return None,
+    };
+    Some(named.to_string())
+}
+
+/// One `plain()` pass of upstream `assistantNotificationPreview`
+/// (`notifications.mjs`): entities decoded, comments/script/style
+/// and fenced code removed, links kept as their text, URLs reduced
+/// to hostnames, markdown markers stripped, control characters
+/// dropped, whitespace collapsed, secrets redacted at both ends.
+fn notification_plain(value: &str, secrets: &[&str]) -> String {
+    let source: String = redact_secrets(value, secrets)
+        .chars()
+        .take(16_384)
+        .collect();
+    // Entities: &name; / &#123; / &#x1F; — hand scan, no regex dep.
+    let mut decoded = String::with_capacity(source.len());
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(end) = source[i..].find(';')
+        {
+            let entity = &source[i + 1..i + end];
+            let replacement = if let Some(hex) = entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+            {
+                u32::from_str_radix(hex, 16)
+                    .ok()
+                    .filter(|&c| (1..=0x10ffff).contains(&c))
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string())
+            } else if let Some(dec) = entity.strip_prefix('#') {
+                dec.parse::<u32>()
+                    .ok()
+                    .filter(|&c| (1..=0x10ffff).contains(&c))
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string())
+            } else {
+                decode_named_entity(entity)
+            };
+            if let Some(replacement) = replacement {
+                decoded.push_str(&replacement);
+                i += end + 1;
+                continue;
+            }
+        }
+        let ch = source[i..].chars().next().unwrap_or('\0');
+        decoded.push(ch);
+        i += ch.len_utf8();
+    }
+    // Drop HTML comments, script/style blocks, and fenced code.
+    let mut no_blocks = String::with_capacity(decoded.len());
+    let mut rest = decoded.as_str();
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let comment = lower.find("<!--");
+        let script = lower.find("<script");
+        let style = lower.find("<style");
+        let fence = rest.find("```").map(|p| (p, 3usize));
+        let tilde = rest.find("~~~").map(|p| (p, 3usize));
+        let candidates: Vec<(usize, BlockKind)> = [
+            comment.map(|p| (p, BlockKind::Comment)),
+            script.map(|p| (p, BlockKind::TagBlock("script"))),
+            style.map(|p| (p, BlockKind::TagBlock("style"))),
+            fence.map(|(p, _)| (p, BlockKind::Fence("```"))),
+            tilde.map(|(p, _)| (p, BlockKind::Fence("~~~"))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let Some((start, kind)) = candidates.into_iter().min_by_key(|(p, _)| *p) else {
+            no_blocks.push_str(rest);
+            break;
+        };
+        no_blocks.push_str(&rest[..start]);
+        let after = match kind {
+            BlockKind::Comment => match rest[start..].find("-->") {
+                Some(end) => &rest[start + end + 3..],
+                None => "",
+            },
+            BlockKind::TagBlock(tag) => {
+                let close = format!("</{tag}>");
+                match rest[start..].to_ascii_lowercase().find(&close) {
+                    Some(end) => &rest[start + end + close.len()..],
+                    None => "",
+                }
+            }
+            BlockKind::Fence(marker) => match rest[start + marker.len()..].find(marker) {
+                Some(end) => &rest[start + marker.len() + end + marker.len()..],
+                None => "",
+            },
+        };
+        if after.is_empty() {
+            break;
+        }
+        rest = after;
+    }
+    // Per line: drop link-reference definitions, unwrap links and
+    // images to their text, strip tags, reduce bare URLs to the
+    // hostname, and strip leading markdown markers.
+    let mut lines: Vec<String> = Vec::new();
+    for line in no_blocks.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('[') && trimmed.contains("]:") {
+            continue;
+        }
+        let mut text = unwrap_links(line);
+        text = strip_tags(&text);
+        text = reduce_urls(&text);
+        text = strip_leading_markdown(&text);
+        lines.push(text);
+    }
+    let mut text = lines.join("\n");
+    // Inline emphasis/code markers removed, content kept (the
+    // upstream regex pass; marker runs handled left to right).
+    for marker in ["***", "**", "~~", "__", "*", "_", "`"] {
+        text = text.replace(marker, "");
+    }
+    text.retain(|c| !matches!(c, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}'..='\u{9f}'));
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    redact_secrets(&collapsed, secrets)
+}
+
+enum BlockKind<'a> {
+    Comment,
+    TagBlock(&'a str),
+    Fence(&'a str),
+}
+
+/// `[text](url)` / `![text](url)` / `[text][ref]` become `text`.
+fn unwrap_links(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    loop {
+        let Some(open) = rest.find('[') else {
+            out.push_str(rest);
+            break;
+        };
+        let Some(close_rel) = rest[open..].find(']') else {
+            out.push_str(rest);
+            break;
+        };
+        let close = open + close_rel;
+        let after = &rest[close + 1..];
+        if after.starts_with('(') {
+            if let Some(end) = after.find(')') {
+                out.push_str(&rest[..open]);
+                out.push_str(&rest[open + 1..close]);
+                rest = &after[end + 1..];
+                continue;
+            }
+        } else if after.starts_with('[')
+            && let Some(end) = after.find(']')
+        {
+            out.push_str(&rest[..open]);
+            out.push_str(&rest[open + 1..close]);
+            rest = &after[end + 1..];
+            continue;
+        }
+        out.push_str(&rest[..=close]);
+        rest = after;
+    }
+    out
+}
+
+/// Removes `<...>` tag spans (upstream `<[A-Za-z/!?][^>]*>`),
+/// keeping text outside tags.
+fn strip_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let Some(start) = rest.find('<') else {
+            out.push_str(rest);
+            break;
+        };
+        let next = rest[start + 1..].chars().next().unwrap_or('\0');
+        if (next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?'))
+            && let Some(end) = rest[start..].find('>')
+        {
+            out.push_str(&rest[..start]);
+            rest = &rest[start + end + 1..];
+            continue;
+        }
+        out.push_str(&rest[..=start]);
+        rest = &rest[start + 1..];
+    }
+    out
+}
+
+/// Bare `http(s)://…` URLs become their hostname (upstream
+/// `new URL(url).hostname`, falling back to the raw URL).
+fn reduce_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let http = rest.find("http://").map(|p| (p, 7usize));
+        let https = rest.find("https://").map(|p| (p, 8usize));
+        let Some((start, scheme_len)) = [http, https].into_iter().flatten().min_by_key(|(p, _)| *p)
+        else {
+            out.push_str(rest);
+            break;
+        };
+        let url_start = start + scheme_len;
+        let url_end = rest[url_start..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | '"'))
+            .map(|p| url_start + p)
+            .unwrap_or(rest.len());
+        let url = &rest[start..url_end];
+        out.push_str(&rest[..start]);
+        match reqwest::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+        {
+            Some(host) => out.push_str(&host),
+            None => out.push_str(url),
+        }
+        rest = &rest[url_end..];
+    }
+    out
+}
+
+fn strip_leading_markdown(line: &str) -> String {
+    let mut text = line.trim_start();
+    // Up to 3 spaces were already trimmed; headings, quotes, and
+    // list markers go (upstream regex on the raw line).
+    for _ in 0..7 {
+        let t = text.trim_start_matches('#');
+        if t.len() != text.len() {
+            text = t.trim_start();
+            continue;
+        }
+        if let Some(r) = text.strip_prefix("> ") {
+            text = r;
+            continue;
+        }
+        if let Some(r) = text
+            .strip_prefix("- ")
+            .or_else(|| text.strip_prefix("+ ").or_else(|| text.strip_prefix("* ")))
+        {
+            text = r;
+            continue;
+        }
+        break;
+    }
+    // Ordered list "12. " / "12) ".
+    let digits: usize = text.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 && digits < text.len() && matches!(text.as_bytes()[digits], b'.' | b')') {
+        let after = &text[digits + 1..];
+        if after.starts_with(' ') {
+            return after.trim_start().to_string();
+        }
+    }
+    text.to_string()
+}
+
+/// Notification body preview for an assistant message (desktop
+/// D6), upstream `assistantNotificationPreview`: plain-text
+/// extraction with secret redaction, truncated to 240 chars
+/// (239 + ellipsis). Empty text falls back to the attachment
+/// summary lines, then the generic line.
+pub fn notification_preview_for_message(
+    text: &str,
+    attachment_names: &[String],
+    secrets: &[&str],
+) -> String {
+    let mut plain = notification_plain(text, secrets);
+    if plain.is_empty() {
+        plain = match attachment_names.len() {
+            0 => "You have a new message from Nod.".to_string(),
+            1 => {
+                let name = notification_plain(&attachment_names[0], secrets);
+                if name.is_empty() {
+                    "Shared an attachment.".to_string()
+                } else {
+                    format!("Shared {name}")
+                }
+            }
+            n => format!("Shared {n} attachments."),
+        };
+    }
+    let chars: Vec<char> = plain.chars().collect();
+    if chars.len() > 240 {
+        let head: String = chars[..239].iter().collect();
+        format!("{}…", head.trim_end())
+    } else {
+        plain
+    }
+}
+
+/// Text-only notification preview (no attachment context).
+pub fn notification_preview(text: &str, secrets: &[&str]) -> String {
+    notification_preview_for_message(text, &[], secrets)
+}
+
+/// GPUI pages a `nod://open<path>` deeplink may target (desktop
+/// D15). Upstream checks its SPA page map (`app-links.mjs`); the
+/// GPUI equivalents are the setup/settings surfaces plus the
+/// prepared-issue route, which is validated as a UUID below.
+pub const DEEPLINK_PAGES: &[&str] = &[
+    "/",
+    "/settings",
+    "/settings/general",
+    "/settings/connection",
+    "/settings/notifications",
+    "/settings/computer-use",
+    "/welcome",
+];
+
+/// Parses a `nod://open<path>` value, ported 1:1 from upstream
+/// `appOpenPath` (`app-links.mjs`): the `nod://open` prefix must
+/// round-trip exactly, and the path must be a known page or
+/// `/prepared/<uuid>`. Anything else is `None` (ignored).
+pub fn parse_app_open_path(value: &str, pages: &[&str]) -> Option<String> {
+    let path = value.strip_prefix("nod://open")?;
+    if format!("nod://open{path}") != value {
+        return None;
+    }
+    if pages.contains(&path) {
+        return Some(path.to_string());
+    }
+    if let Some(id) = path.strip_prefix("/prepared/")
+        && Uuid::parse_str(id).is_ok()
+        && !id.contains('/')
+    {
+        return Some(path.to_string());
+    }
+    None
+}
+
+/// Parsed process launch arguments (desktop D15 argv grammar,
+/// ported from upstream `main.mjs` second-instance handling):
+/// `--quit`, `--background`, and the first `nod://open…` value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchArgs {
+    pub quit: bool,
+    pub background: bool,
+    pub deeplink: Option<String>,
+}
+
+/// Parses launch argv (excluding nothing — argv[0] is skipped
+/// when present by the caller's convention of passing full argv;
+/// a bare program name never matches any flag).
+pub fn parse_launch_args(argv: &[String], pages: &[&str]) -> LaunchArgs {
+    let mut out = LaunchArgs::default();
+    for arg in argv.iter().skip(1) {
+        match arg.as_str() {
+            "--quit" => out.quit = true,
+            "--background" => out.background = true,
+            value if out.deeplink.is_none() => {
+                out.deeplink = parse_app_open_path(value, pages);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Validates an artifact id from a message attachment (desktop
+/// D12): the staging cache is keyed by UUID only, mirroring
+/// upstream `artifact-files.mjs` `prepare` id validation — a
+/// non-UUID id can never become a filesystem path or a URL.
+pub fn validate_artifact_id(id: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(id.trim()).map_err(|_| "This file is unavailable.".to_string())
+}
+
+/// Download filename sanitization ported from
+/// `artifact-files.mjs`: basename across both separators,
+/// control characters dropped, `<>:"|?*` replaced with `_`,
+/// trailing dots/spaces trimmed, Windows device names
+/// (`con`, `prn`, `aux`, `nul`, `com1`…`lpt9`) prefixed with
+/// `_`, and empty/dot results falling back to `download`.
+pub fn safe_download_name(name: &str) -> String {
+    let base = name
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    let mut cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while cleaned.ends_with('.') || cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    let stem = cleaned.split('.').next().unwrap_or_default();
+    let lowered = stem.to_ascii_lowercase();
+    let numbered_device = lowered.len() == 4
+        && lowered.get(..3).is_some_and(|prefix| {
+            (prefix == "com" || prefix == "lpt")
+                && lowered[3..].chars().all(|c| ('1'..='9').contains(&c))
+        });
+    let reserved = matches!(lowered.as_str(), "con" | "prn" | "aux" | "nul") || numbered_device;
+    if reserved {
+        cleaned = format!("_{cleaned}");
+    }
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        cleaned = "download".to_string();
+    }
+    cleaned
+}
+
+/// Maximum staged/downloaded artifact size (upstream
+/// `artifact-files.mjs` streams abort past 90 MiB).
+pub const ARTIFACT_MAX_BYTES: u64 = 90 * 1024 * 1024;
+
+/// FIFO staging cache for downloaded artifacts (desktop D12):
+/// at most 8 entries, oldest evicted first (upstream holds an
+/// entry while a save/open is in flight; the GPUI port evicts
+/// strictly FIFO and returns the evicted path for removal).
+#[derive(Debug, Default)]
+pub struct StagingCache {
+    entries: std::collections::VecDeque<(Uuid, PathBuf)>,
+}
+
+impl StagingCache {
+    pub const CAPACITY: usize = 8;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, id: Uuid) -> Option<&PathBuf> {
+        self.entries
+            .iter()
+            .find(|(entry_id, _)| *entry_id == id)
+            .map(|(_, path)| path)
+    }
+
+    /// Records `path` for `id` (replacing any prior staging for
+    /// the same id). Returns the evicted oldest path when the
+    /// cache was full, for the caller to delete from disk.
+    pub fn insert(&mut self, id: Uuid, path: PathBuf) -> Option<PathBuf> {
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|(entry_id, _)| *entry_id == id)
+        {
+            existing.1 = path;
+            return None;
+        }
+        let evicted = if self.entries.len() >= Self::CAPACITY {
+            self.entries
+                .pop_front()
+                .map(|(_, evicted_path)| evicted_path)
+        } else {
+            None
+        };
+        self.entries.push_back((id, path));
+        evicted
+    }
+}
+
+/// Standard base64 encoding (with padding), kept local so the
+/// feedback submission path needs no new dependency — the
+/// server requires the canonical encoding (`feedback.rs`
+/// re-encodes and compares). Known-vector tested below.
+pub fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = u32::from_be_bytes([0, b[0], b[1], b[2]]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Attachment size ceiling for feedback submissions (desktop
+/// D14; upstream dialog caps screenshots at 2 MB and the server
+/// enforces the same bound).
+pub const FEEDBACK_ATTACHMENT_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// MIME type for a feedback attachment by filename extension —
+/// the server's supported set (`feedback.rs`
+/// `ATTACHMENT_MIME_TYPES` shapes). `None` refuses the file
+/// before any upload is attempted.
+pub fn feedback_mime_for_name(name: &str) -> Option<&'static str> {
+    let ext = name.rsplit('.').next()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "pdf" => Some("application/pdf"),
+        "txt" => Some("text/plain"),
+        "csv" => Some("text/csv"),
+        "json" => Some("application/json"),
+        _ => None,
+    }
+}
+
+/// Feedback dialog phase (desktop D14): review-before-send
+/// (`Ready` shows the exact submission shape summary), then
+/// Sending, then the server receipt or a recorded failure.
+/// Automatic screenshot capture stays SEAM-EXTERNAL (no GPUI
+/// 0.3 capture API; `main.rs`); the interim honest equivalent
+/// is an attached image via the D12 file picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedbackPhase {
+    Idle,
+    Ready,
+    Sending,
+    Sent(String),
+    Failed(String),
+}
+
+/// Pure feedback draft (desktop D14). The GPUI dialog fills
+/// category/text/attachment; [`FeedbackDraft::build_submission`]
+/// produces the exact strict-key body the server's
+/// `parse_submission` accepts (`POST /api/feedback`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeedbackDraft {
+    pub category: String,
+    pub text: String,
+    /// (name, mime type, raw bytes) of the attached image/file.
+    pub attachment: Option<(String, String, Vec<u8>)>,
+    pub phase: FeedbackPhase,
+}
+
+impl Default for FeedbackDraft {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FeedbackDraft {
+    pub fn new() -> Self {
+        Self {
+            category: "bug".to_string(),
+            text: String::new(),
+            attachment: None,
+            phase: FeedbackPhase::Idle,
+        }
+    }
+
+    pub fn set_category(&mut self, category: &str) {
+        if matches!(category, "bug" | "feature" | "other") {
+            self.category = category.to_string();
+            self.refresh_phase();
+        }
+    }
+
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        self.text = text.into();
+        self.refresh_phase();
+    }
+
+    /// Attaches picked file bytes after the size/MIME gates.
+    /// The filename must be a bare name (the server rejects
+    /// separators and control characters).
+    pub fn attach(&mut self, name: &str, mime_type: &str, bytes: Vec<u8>) -> Result<(), String> {
+        let bare = safe_download_name(name);
+        if bare != name || name.is_empty() || name.chars().count() > 160 {
+            return Err("Choose a supported attachment up to 2 MB.".to_string());
+        }
+        if bytes.is_empty() || bytes.len() > FEEDBACK_ATTACHMENT_MAX_BYTES {
+            return Err("Choose a supported attachment up to 2 MB.".to_string());
+        }
+        if feedback_mime_for_name(name) != Some(mime_type) {
+            return Err("Choose a supported attachment up to 2 MB.".to_string());
+        }
+        self.attachment = Some((name.to_string(), mime_type.to_string(), bytes));
+        self.refresh_phase();
+        Ok(())
+    }
+
+    pub fn detach(&mut self) {
+        self.attachment = None;
+        self.refresh_phase();
+    }
+
+    fn refresh_phase(&mut self) {
+        if matches!(self.phase, FeedbackPhase::Sending | FeedbackPhase::Sent(_)) {
+            return;
+        }
+        self.phase = if self.text.trim().is_empty() {
+            FeedbackPhase::Idle
+        } else {
+            FeedbackPhase::Ready
+        };
+    }
+
+    pub fn can_send(&self) -> bool {
+        self.phase == FeedbackPhase::Ready && !self.text.trim().is_empty()
+    }
+
+    /// Builds the strict-key submission body for
+    /// `POST /api/feedback`. `app_version` must be non-empty
+    /// (the server requires 1–100 chars); `report_id` is `null`
+    /// for a direct submission (the report-snapshot flow stays
+    /// a named remainder — see `ui.rs`).
+    pub fn build_submission(
+        &self,
+        app_version: &str,
+        platform: Option<&str>,
+        development: bool,
+    ) -> Result<serde_json::Value, String> {
+        let feedback = self.text.trim();
+        if feedback.is_empty() || feedback.chars().count() > 12_000 {
+            return Err("Describe the problem or suggestion first.".to_string());
+        }
+        if app_version.trim().is_empty() || app_version.chars().count() > 100 {
+            return Err("App version is unavailable.".to_string());
+        }
+        let attachments = match &self.attachment {
+            Some((name, mime, bytes)) => serde_json::json!([{
+                "name": name,
+                "mimeType": mime,
+                "data": base64_encode(bytes),
+            }]),
+            None => serde_json::json!([]),
+        };
+        Ok(serde_json::json!({
+            "submissionId": Uuid::new_v4().to_string(),
+            "category": self.category,
+            "feedback": feedback,
+            "appVersion": app_version,
+            "appRelease": null,
+            "platform": platform,
+            "development": development,
+            "source": "desktop",
+            "appModified": null,
+            "reportId": null,
+            "attachments": attachments,
+        }))
+    }
+
+    pub fn mark_sending(&mut self) {
+        self.phase = FeedbackPhase::Sending;
+    }
+
+    pub fn mark_sent(&mut self, receipt_summary: impl Into<String>) {
+        self.phase = FeedbackPhase::Sent(receipt_summary.into());
+    }
+
+    pub fn mark_failed(&mut self, message: impl Into<String>) {
+        self.phase = FeedbackPhase::Failed(message.into());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,6 +1741,7 @@ mod tests {
             turn_id: None,
             created_at: created_at.to_string(),
             approval: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -1223,5 +2260,265 @@ mod tests {
             default_config_path(Platform::Linux, Some("  "), None, None),
             tail
         );
+    }
+
+    #[test]
+    fn msg_helper_carries_empty_attachments() {
+        // (Compile-time anchor: MessageView gained `attachments`;
+        // the `msg` helper above sets it empty.)
+        let m = msg(
+            Uuid::new_v4(),
+            MessageRole::User,
+            "hi",
+            "2026-12-10T12:00:00Z",
+        );
+        assert!(m.attachments.is_empty());
+    }
+
+    #[test]
+    fn prefs_defaults_zoom_clamp_and_quiet_hours() {
+        let prefs = DesktopPrefs::default();
+        assert_eq!(prefs.theme, "system");
+        assert!(prefs.notifications);
+        assert!(!prefs.quiet_hours_enabled);
+        assert_eq!(clamped_zoom(0.1), 0.25);
+        assert_eq!(clamped_zoom(9.0), 5.0);
+        assert_eq!(clamped_zoom(f32::NAN), 1.0);
+        // Disabled hours are never quiet.
+        assert!(!is_quiet_time(&prefs, "23:00"));
+        let mut quiet = DesktopPrefs {
+            quiet_hours_enabled: true,
+            ..DesktopPrefs::default()
+        };
+        // Default window 22:00-07:00 wraps midnight.
+        assert!(is_quiet_time(&quiet, "22:00"));
+        assert!(is_quiet_time(&quiet, "03:30"));
+        assert!(!is_quiet_time(&quiet, "07:00"));
+        assert!(!is_quiet_time(&quiet, "12:00"));
+        quiet.quiet_start = "09:00".to_string();
+        quiet.quiet_end = "17:00".to_string();
+        assert!(is_quiet_time(&quiet, "09:00"));
+        assert!(!is_quiet_time(&quiet, "17:00"));
+        // Equal bounds and malformed values are never quiet.
+        quiet.quiet_end = "09:00".to_string();
+        assert!(!is_quiet_time(&quiet, "09:00"));
+        assert!(!is_quiet_time(&quiet, "9am"));
+        // should_notify combines preference, focus, quiet hours.
+        let mut prefs2 = DesktopPrefs {
+            quiet_hours_enabled: true,
+            ..DesktopPrefs::default()
+        };
+        assert!(should_notify(&prefs2, "12:00", false));
+        assert!(!should_notify(&prefs2, "12:00", true));
+        assert!(!should_notify(&prefs2, "23:00", false));
+        prefs2.notifications = false;
+        assert!(!should_notify(&prefs2, "12:00", false));
+    }
+
+    #[test]
+    fn desktop_settings_envelope_roundtrip_and_legacy_fallback() {
+        let prefs = DesktopPrefs {
+            notifications: false,
+            zoom: 1.5,
+            ..DesktopPrefs::default()
+        };
+        let settings = DesktopSettings::new(SavedConfig::Local, prefs.clone());
+        let json = desktop_settings_to_json(&settings).unwrap();
+        assert!(json.contains("\"version\": 2"), "json: {json}");
+        assert_eq!(parse_desktop_settings(&json).unwrap(), settings);
+        // Legacy bare config files parse with default prefs.
+        let legacy = "{\"mode\":\"local\"}";
+        let parsed = parse_desktop_settings(legacy).unwrap();
+        assert_eq!(parsed.connection, SavedConfig::Local);
+        assert_eq!(parsed.prefs, DesktopPrefs::default());
+        // Unknown envelope version is an error, never a reset.
+        let future = "{\"version\":99,\"connection\":{\"mode\":\"local\"},\"prefs\":{}}";
+        assert!(matches!(
+            parse_desktop_settings(future),
+            Err(ConfigError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn setup_machine_first_run_gate_and_transitions() {
+        assert!(needs_first_run_setup(false, false));
+        assert!(!needs_first_run_setup(true, false));
+        assert!(!needs_first_run_setup(false, true));
+        let mut setup = SetupState::new();
+        assert!(setup.is_active());
+        setup.choose_remote(false);
+        assert_eq!(setup.step, SetupStep::ChooseStorage);
+        setup.confirm_storage(Some(PathBuf::from("/data/profile")));
+        assert_eq!(setup.step, SetupStep::Preparing);
+        assert!(setup.is_active());
+        setup.fail("boom");
+        assert_eq!(setup.failed_message(), Some("boom"));
+        assert!(!setup.is_active());
+        setup.mark_ready();
+        assert_eq!(setup.step, SetupStep::Done);
+        // Fail-closed guest note (D3b SEAM-EXTERNAL, doc above):
+        // names the unavailable runtime and the local fallback.
+        assert!(GUEST_RUNTIME_UNAVAILABLE.contains("not available"));
+        assert!(GUEST_RUNTIME_UNAVAILABLE.contains("local embedded mode"));
+    }
+
+    #[test]
+    fn notification_preview_redacts_strips_and_truncates() {
+        let secret = "hunter2-secret-value";
+        let text = format!(
+            "# Hello **world** see https://example.com/a?x=1 and [docs](https://nod.example.com/guide) token {secret} <b>bold</b>"
+        );
+        let preview = notification_preview(&text, &[secret]);
+        assert!(!preview.contains(secret), "preview: {preview}");
+        assert!(preview.contains("[redacted]"), "preview: {preview}");
+        assert!(preview.contains("example.com"), "url hostname: {preview}");
+        assert!(preview.contains("docs"), "link text kept: {preview}");
+        assert!(!preview.contains('#'), "heading stripped: {preview}");
+        assert!(!preview.contains('*'), "emphasis stripped: {preview}");
+        assert!(preview.contains("bold"), "tag text kept: {preview}");
+        // Short secrets (<8 chars) are not redacted upstream.
+        let short = notification_preview("code abc1234 here", &["abc1234"]);
+        assert!(short.contains("abc1234"), "short secret kept: {short}");
+        // Attachment fallbacks mirror upstream lines.
+        assert_eq!(
+            notification_preview_for_message("", &["report.pdf".to_string()], &[]),
+            "Shared report.pdf"
+        );
+        assert_eq!(
+            notification_preview_for_message("", &["a".to_string(), "b".to_string()], &[]),
+            "Shared 2 attachments."
+        );
+        assert_eq!(
+            notification_preview("", &[]),
+            "You have a new message from Nod."
+        );
+        // Truncation: >240 chars becomes 239 + ellipsis.
+        let long = "x".repeat(300);
+        let preview = notification_preview(&long, &[]);
+        assert!(preview.ends_with('…'), "preview: {preview}");
+        assert_eq!(preview.chars().count(), 240);
+    }
+
+    #[test]
+    fn deeplink_and_launch_args_follow_upstream_grammar() {
+        let pages: &[&str] = &["/", "/settings/general"];
+        assert_eq!(
+            parse_app_open_path("nod://open/settings/general", pages).as_deref(),
+            Some("/settings/general")
+        );
+        assert_eq!(parse_app_open_path("nod://open/nope", pages), None);
+        let uuid = Uuid::new_v4();
+        assert_eq!(
+            parse_app_open_path(&format!("nod://open/prepared/{uuid}"), pages).as_deref(),
+            Some(format!("/prepared/{uuid}").as_str())
+        );
+        assert_eq!(
+            parse_app_open_path("nod://open/prepared/not-a-uuid", pages),
+            None
+        );
+        assert_eq!(
+            parse_app_open_path("https://example.com/settings", pages),
+            None
+        );
+        let argv: Vec<String> = [
+            "nod-desktop",
+            "--background",
+            &format!("nod://open/prepared/{uuid}"),
+            "--quit",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let parsed = parse_launch_args(&argv, pages);
+        assert!(parsed.background);
+        assert!(parsed.quit);
+        assert_eq!(parsed.deeplink, Some(format!("/prepared/{uuid}")));
+    }
+
+    #[test]
+    fn staging_cache_evicts_oldest_and_names_are_sanitized() {
+        let mut cache = StagingCache::new();
+        for i in 0..StagingCache::CAPACITY {
+            let id = Uuid::new_v4();
+            assert_eq!(cache.insert(id, PathBuf::from(format!("/tmp/{i}"))), None);
+        }
+        assert_eq!(cache.len(), StagingCache::CAPACITY);
+        let first = cache.entries.front().unwrap().1.clone();
+        let evicted = cache.insert(Uuid::new_v4(), PathBuf::from("/tmp/new"));
+        assert_eq!(evicted, Some(first));
+        assert_eq!(cache.len(), StagingCache::CAPACITY);
+        assert!(validate_artifact_id(&Uuid::new_v4().to_string()).is_ok());
+        assert!(validate_artifact_id("../etc/passwd").is_err());
+        assert_eq!(safe_download_name("/a/b/report.pdf"), "report.pdf");
+        assert_eq!(safe_download_name(r"C:\x\evil*.txt"), "evil_.txt");
+        assert_eq!(safe_download_name("con.txt"), "_con.txt");
+        assert_eq!(safe_download_name(""), "download");
+        assert_eq!(safe_download_name(".."), "download");
+    }
+
+    #[test]
+    fn feedback_draft_builds_strict_submission_and_gates_attachment() {
+        let mut draft = FeedbackDraft::new();
+        assert!(!draft.can_send());
+        draft.set_text("  The button overlaps text.  ");
+        assert!(draft.can_send());
+        let body = draft
+            .build_submission("1.35.5", Some("linux"), false)
+            .unwrap();
+        let object = body.as_object().unwrap();
+        let expected_keys = [
+            "submissionId",
+            "category",
+            "feedback",
+            "appVersion",
+            "appRelease",
+            "platform",
+            "development",
+            "source",
+            "appModified",
+            "reportId",
+            "attachments",
+        ];
+        for key in expected_keys {
+            assert!(object.contains_key(key), "missing {key} in {body}");
+        }
+        assert_eq!(object["category"], "bug");
+        assert_eq!(object["feedback"], "The button overlaps text.");
+        assert_eq!(object["source"], "desktop");
+        assert_eq!(object["attachments"], serde_json::json!([]));
+        // Attachment gates: bare name, supported MIME, size.
+        assert!(draft.attach("shot.png", "image/png", vec![1, 2, 3]).is_ok());
+        assert!(
+            draft.attach("../shot.png", "image/png", vec![1]).is_err(),
+            "path-y name refused"
+        );
+        assert!(
+            draft.attach("shot.png", "image/png", vec![]).is_err(),
+            "empty refused"
+        );
+        assert!(
+            draft.attach("shot.exe", "image/png", vec![1]).is_err(),
+            "unsupported extension refused"
+        );
+        // base64 known vectors (server re-encodes and compares).
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+    }
+
+    #[test]
+    fn scroll_target_takes_once() {
+        let mut state = AppState::new();
+        let id = Uuid::new_v4();
+        assert_eq!(state.take_scroll_target(), None);
+        state.request_scroll_to(id);
+        assert_eq!(state.scroll_target(), Some(id));
+        assert_eq!(state.take_scroll_target(), Some(id));
+        assert_eq!(state.take_scroll_target(), None);
+        assert!(!state.window_focused());
+        state.set_window_focused(true);
+        assert!(state.window_focused());
     }
 }

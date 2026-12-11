@@ -33,6 +33,7 @@ pub mod jobs;
 pub mod learned_skills;
 pub mod ledger;
 pub mod link_previews;
+pub mod local_files;
 pub mod memory;
 pub mod memory_learning;
 pub mod memory_lint;

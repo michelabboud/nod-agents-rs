@@ -30,6 +30,16 @@ serde_json.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
+# Gap-4 desktop pins (plan /tmp/nod-gap4-desktop-plan.md; currency verified
+# via cargo search 2026-12-10, playbook vetting remains the integrator's
+# gate before release): notify-rust 4.19.0 is already transitive via
+# gpui_platform_linux in Cargo.lock (promote-to-direct, no new transitive
+# crate); tray-icon 0.28.0 (D7 tray), rfd 0.18.0 (D12 file dialogs),
+# fs2 0.4.3 (D15 single-instance flock; successor fork fs4 noted in plan).
+notify-rust = "4.19.0"
+tray-icon = "0.28.0"
+rfd = "0.18.0"
+fs2 = "0.4.3"
 
 [dev-dependencies]
 # Headless #[gpui::test] support (no display/GPU needed for logic tests).

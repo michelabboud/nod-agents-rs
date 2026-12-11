@@ -52,6 +52,28 @@ pub const RECOVERY_CONTEXT: &str = "Earlier context remains in saved history or 
 /// and rebase (upstream `nod-audio-input`).
 pub const AUDIO_CUSTOM_TYPE: &str = "nod-audio-input";
 
+/// Retention projection text for one audio custom entry (Gap-4
+/// row 12b, upstream `audioContext`): the Rust history projection
+/// is text-only, so a projected recording always reads as its
+/// transcript — the entry text when present, else the details
+/// `fallback`. Edited entries are handled by the caller's
+/// context-edit application (upstream `context_edit` → text), and
+/// native wire parts are resolved from the details file ids at
+/// the provider boundary on the live-request path, never here.
+/// WAV normalization itself stays SEAM-EXTERNAL (row 12d: sidecar
+/// `decode` worker with the Kokoro/Whisper vendoring).
+fn audio_projected_text(text: &str, details: &Option<serde_json::Value>) -> String {
+    if !text.is_empty() {
+        return text.to_string();
+    }
+    details
+        .as_ref()
+        .and_then(|value| value.get("fallback"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
 /// One message after projection: context edits applied, pre-
 /// compaction history superseded by the latest compaction summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,8 +180,13 @@ pub fn project(entries: &[SessionEntry]) -> Vec<ProjectedMessage> {
             // `nod-audio-input`); unrelated custom padding never
             // enters model context.
             SessionEntryKind::Custom {
-                custom_type, text, ..
-            } if custom_type == AUDIO_CUSTOM_TYPE => SessionMessage::new("custom", text.clone()),
+                custom_type,
+                text,
+                details,
+                ..
+            } if custom_type == AUDIO_CUSTOM_TYPE => {
+                SessionMessage::new("custom", audio_projected_text(text, details))
+            }
             _ => continue,
         };
         match edit_for(entries, &entry.id) {
@@ -415,12 +442,15 @@ pub fn drop_failed_input(entries: &mut Vec<SessionEntry>) -> (usize, bool) {
                 is_compaction: false,
             }),
             SessionEntryKind::Custom {
-                custom_type, text, ..
+                custom_type,
+                text,
+                details,
+                ..
             } if custom_type == AUDIO_CUSTOM_TYPE => {
                 branch.push(ProjectedMessage {
                     entry_id: entry.id.clone(),
                     turn_id: entry.turn_id,
-                    message: SessionMessage::new("custom", text.clone()),
+                    message: SessionMessage::new("custom", audio_projected_text(text, details)),
                     is_compaction: false,
                 });
             }
@@ -914,6 +944,7 @@ mod tests {
                 custom_type: "synthetic-padding".to_string(),
                 text: "not context".to_string(),
                 recording: false,
+                details: None,
             },
         ));
         entries.push(SessionEntry::new(
@@ -954,5 +985,43 @@ mod tests {
             rebased.last().map(|entry| &entry.kind),
             Some(SessionEntryKind::ContextRestart { .. })
         ));
+    }
+
+    #[test]
+    fn audio_projection_uses_fallback_and_edits_win() {
+        // Retention projection (Gap-4 row 12b): empty entry text
+        // falls back to the details transcript; a context edit
+        // replaces the projected text outright (upstream
+        // `context_edit` handling).
+        let audio = SessionEntry::audio_message(
+            "a1",
+            "",
+            &nod_ports::agent::AgentAudioInput::new(
+                vec![nod_ports::agent::AgentAudio::new("file-1", "audio/webm")],
+                "fallback transcript",
+            ),
+            42,
+        )
+        .expect("valid audio payload");
+        let entries = vec![audio];
+        let projected = project(&entries);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].message.text, "fallback transcript");
+
+        let edited = vec![
+            SessionEntry::audio_message(
+                "a1",
+                "spoken words",
+                &nod_ports::agent::AgentAudioInput::new(
+                    vec![nod_ports::agent::AgentAudio::new("file-1", "audio/webm")],
+                    "fallback transcript",
+                ),
+                42,
+            )
+            .expect("valid audio payload"),
+            SessionEntry::replace_edit("e1", "a1", "owner correction"),
+        ];
+        let projected = project(&edited);
+        assert_eq!(projected[0].message.text, "owner correction");
     }
 }

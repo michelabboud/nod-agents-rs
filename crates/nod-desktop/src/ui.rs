@@ -41,14 +41,19 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::client::{
-    ApprovalAnswer, ApprovalState, ApprovalView, Auth, ClientError, MessageRole, NodClient,
-    StateResponse,
+    ApprovalAnswer, ApprovalState, ApprovalView, AttachmentView, Auth, ClientError, MessageRole,
+    NodClient, StateResponse,
 };
 use crate::launch::{PgProcess, ServerProcess};
 use crate::state::{
-    AppState, AppStatus, ConfigError, ModeChoice, ModeEnv, Platform, RemoteConnection, SavedConfig,
-    approval_approve_label, approval_decline_label, approval_is_destructive, default_config_path,
-    parse_saved_config, resolve_mode, saved_config_to_json,
+    ARTIFACT_MAX_BYTES, AppState, AppStatus, ConfigError, DEEPLINK_PAGES, DesktopPrefs,
+    DesktopSettings, FeedbackDraft, GUEST_RUNTIME_UNAVAILABLE, ModeChoice, ModeEnv, Platform,
+    RemoteConnection, SavedConfig, SetupState, StagingCache, approval_approve_label,
+    approval_decline_label, approval_is_destructive, clamped_zoom, default_config_path,
+    desktop_settings_to_json, feedback_mime_for_name, needs_first_run_setup,
+    notification_preview_for_message, parse_app_open_path, parse_desktop_settings,
+    parse_launch_args, parse_saved_config, resolve_mode, safe_download_name, saved_config_to_json,
+    should_notify,
 };
 
 actions!(
@@ -885,6 +890,37 @@ pub struct ChatView {
     refreshing: bool,
     launching: bool,
     loading_older: bool,
+    /// Desktop preferences store (D11); persisted with the
+    /// connection config as one version-2 settings file.
+    prefs: DesktopPrefs,
+    /// Settings file path (`config.json`), captured at build so
+    /// later env changes cannot redirect writes.
+    config_path: PathBuf,
+    /// Directory holding the D15 lockfile + IPC request file
+    /// (the settings file's parent directory).
+    instance_dir: PathBuf,
+    /// First-run setup machine (D5); active only on a true
+    /// first run (see `state::needs_first_run_setup`).
+    setup: SetupState,
+    /// Sidebar SETTINGS section expanded (D11).
+    show_settings: bool,
+    /// Feedback dialog panel visible (D14).
+    show_feedback: bool,
+    feedback_input: Entity<TextInput>,
+    feedback_draft: FeedbackDraft,
+    feedback_attachment_name: Option<String>,
+    _feedback_observer: Subscription,
+    /// Assistant message ids already seen by the notification
+    /// watcher (D6), so a refetch never re-notifies history.
+    seen_assistant: std::collections::HashSet<uuid::Uuid>,
+    /// Downloaded-artifact staging (D12), FIFO-capped.
+    staging: StagingCache,
+    /// System tray (D7); `None` when construction failed or in
+    /// headless tests (failure is logged, never faked).
+    tray: Option<crate::platform::Tray>,
+    /// Keep-awake hold (D7), driven by `prefs.keep_awake` and
+    /// the engine-working (sending) signal.
+    keep_awake: crate::platform::KeepAwake,
 }
 
 impl ChatView {
@@ -896,6 +932,10 @@ impl ChatView {
             Arc::new(Mutex::new(None)),
             AppState::new(),
             true,
+            DesktopPrefs::default(),
+            false,
+            None,
+            PathBuf::from("config.json"),
             cx,
         )
     }
@@ -908,10 +948,15 @@ impl ChatView {
             Arc::new(Mutex::new(None)),
             state,
             false,
+            DesktopPrefs::default(),
+            false,
+            None,
+            PathBuf::from("config.json"),
             cx,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         client: Option<NodClient>,
         mode: ModeChoice,
@@ -919,6 +964,10 @@ impl ChatView {
         pg_slot: Arc<Mutex<Option<PgProcess>>>,
         state: AppState,
         start_background: bool,
+        prefs: DesktopPrefs,
+        first_run: bool,
+        initial_path: Option<String>,
+        config_path: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
         let runtime = Arc::new(
@@ -940,7 +989,32 @@ impl ChatView {
         let remote_url_input =
             cx.new(|cx| TextInput::new_with_placeholder("Remote server URL", cx));
         let remote_token_input = cx.new(|cx| TextInput::new_with_placeholder("Remote token", cx));
+        let feedback_input =
+            cx.new(|cx| TextInput::new_with_placeholder("Describe the problem or suggestion…", cx));
+        let feedback_observer = cx.observe(&feedback_input, |this, input_entity, cx| {
+            let content = input_entity.read(cx).content_string();
+            this.feedback_draft.set_text(content);
+        });
         let needs_local_launch = matches!(mode, ModeChoice::Local) && client.is_none();
+        let instance_dir = config_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let tray = if start_background {
+            match crate::platform::Tray::new() {
+                Ok(tray) => Some(tray),
+                Err(error) => {
+                    eprintln!("nod-desktop: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let show_settings = initial_path
+            .as_deref()
+            .is_some_and(|path| path.starts_with("/settings"));
         let mut view = Self {
             client,
             mode,
@@ -957,18 +1031,51 @@ impl ChatView {
             refreshing: false,
             launching: false,
             loading_older: false,
-        };
-        if start_background {
-            if needs_local_launch {
-                view.launch_local(cx);
+            prefs,
+            config_path,
+            instance_dir,
+            setup: if first_run {
+                SetupState::new()
             } else {
+                let mut done = SetupState::new();
+                done.mark_ready();
+                done
+            },
+            show_settings,
+            show_feedback: false,
+            feedback_input,
+            feedback_draft: FeedbackDraft::new(),
+            feedback_attachment_name: None,
+            _feedback_observer: feedback_observer,
+            seen_assistant: std::collections::HashSet::new(),
+            staging: StagingCache::new(),
+            tray,
+            keep_awake: crate::platform::KeepAwake::new(),
+        };
+        if let Some(path) = &initial_path
+            && let Some(id) = path.strip_prefix("/prepared/")
+            && let Ok(uuid) = id.parse()
+        {
+            view.state.request_scroll_to(uuid);
+        }
+        if start_background {
+            // First run (D5) holds the launch until the user
+            // confirms the setup panel; every other boot is
+            // unchanged.
+            if needs_local_launch && !view.setup.is_active() {
+                view.launch_local(cx);
+            } else if view.client.is_some() {
                 view.refresh_all(cx);
             }
             view.start_events_task(cx);
             let poll_task = cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(POLL_INTERVAL).await;
-                    if this.update(cx, |view, cx| view.refresh_state(cx)).is_err() {
+                    let updated = this.update(cx, |view, cx| {
+                        view.poll_background(cx);
+                        view.refresh_state(cx);
+                    });
+                    if updated.is_err() {
                         break;
                     }
                 }
@@ -982,7 +1089,7 @@ impl ChatView {
         self.runtime.handle().clone()
     }
 
-    fn apply_boot(&mut self, outcome: BootOutcome) {
+    fn apply_boot(&mut self, outcome: BootOutcome, cx: &mut Context<Self>) {
         match outcome.session {
             Err(e) => {
                 self.state.fail(e.to_string());
@@ -995,7 +1102,12 @@ impl ChatView {
             Err(e) => self.state.record_error(e.to_string()),
         }
         match outcome.state {
-            Ok(state) => self.state.apply_state(state),
+            Ok(state) => {
+                let was_ready = self.state.is_ready();
+                self.state.apply_state(state);
+                self.notify_new_assistant(was_ready, cx);
+                self.update_keep_awake();
+            }
             Err(e) => {
                 if self.state.is_ready() {
                     self.state.record_error(e.to_string());
@@ -1041,12 +1153,16 @@ impl ChatView {
                         view.client = Some(launched.client);
                         view.mode = ModeChoice::Local;
                         view._events_task = None;
+                        view.setup.mark_ready();
                         view.state.begin_connect();
                         view.refresh_all(cx);
                         view.start_events_task(cx);
                     }
                     Err(e) => {
                         eprintln!("nod-desktop: local server failed to start: {e}");
+                        if matches!(view.setup.step, crate::state::SetupStep::Preparing) {
+                            view.setup.fail(e.to_string());
+                        }
                         view.state
                             .fail_start(format!("Local server failed to start: {e}"));
                     }
@@ -1068,8 +1184,9 @@ impl ChatView {
             return;
         }
         if self.client.is_none() {
-            let seed = resolve_seed();
+            let seed = resolve_seed(None);
             self.mode = seed.mode.clone();
+            self.prefs = seed.prefs.clone();
             if seed.state.is_starting_server() {
                 self.state.begin_start();
                 self.launch_local(cx);
@@ -1112,7 +1229,7 @@ impl ChatView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.refreshing = false;
-                view.apply_boot(outcome);
+                view.apply_boot(outcome, cx);
                 cx.notify();
             });
         })
@@ -1151,10 +1268,14 @@ impl ChatView {
                 match result {
                     Ok(_outcome) => {
                         view.state.mark_sent(client_message_id);
+                        view.update_keep_awake();
                         view.input.update(cx, |input, cx| input.clear(cx));
                         view.refresh_state(cx);
                     }
-                    Err(e) => view.state.mark_send_failed(e.to_string()),
+                    Err(e) => {
+                        view.state.mark_send_failed(e.to_string());
+                        view.update_keep_awake();
+                    }
                 }
                 cx.notify();
             });
@@ -1345,6 +1466,458 @@ impl ChatView {
         }
     }
 
+    /// Applies a preferences mutation (D11): clamps zoom,
+    /// persists the version-2 settings file (connection config
+    /// preserved), and runs the platform side effects for
+    /// changed toggles (login item D7, keep-awake D7). Persist
+    /// or platform failures are recorded in the banner and the
+    /// in-memory value stays — never a silent success.
+    fn mutate_prefs(&mut self, cx: &mut Context<Self>, mutate: impl FnOnce(&mut DesktopPrefs)) {
+        let old = self.prefs.clone();
+        mutate(&mut self.prefs);
+        self.prefs.zoom = clamped_zoom(self.prefs.zoom);
+        let settings = DesktopSettings::new(
+            SavedConfig::from_mode_choice(&self.mode),
+            self.prefs.clone(),
+        );
+        if let Err(error) = save_desktop_settings(&self.config_path, &settings) {
+            self.state.record_error(error.to_string());
+        }
+        if self.prefs.launch_at_login != old.launch_at_login
+            && let Ok(exe) = std::env::current_exe()
+            && let Err(error) = crate::platform::set_open_at_login(self.prefs.launch_at_login, &exe)
+        {
+            self.state.record_error(error);
+        }
+        self.update_keep_awake();
+        cx.notify();
+    }
+
+    /// Keep-awake hold (D7): held only while the preference is
+    /// on AND the engine reports working (a send in flight —
+    /// the interim engine-working signal available in the view;
+    /// upstream also gates on waiting-for-user and battery,
+    /// named manual-smoke remainders).
+    fn update_keep_awake(&mut self) {
+        let want = self.prefs.keep_awake && self.state.is_sending();
+        if let Err(error) = self.keep_awake.set_hold(want) {
+            self.state.record_error(error);
+        }
+    }
+
+    /// Current UTC "HH:MM" for the quiet-hours gate. Local-time
+    /// conversion needs a platform call GPUI does not expose
+    /// here; UTC is the documented interim (manual-smoke
+    /// remainder in `main.rs`), and the comparison itself is
+    /// the upstream-ported `state::is_quiet_time`.
+    fn now_hhmm_utc() -> String {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60)
+    }
+
+    /// Fires a desktop notification for the newest unseen
+    /// assistant message (D6), when prefs + quiet hours + the
+    /// foreground-suppression proxy allow. History on first
+    /// load only seeds the seen set. The notification itself
+    /// runs on the background executor (D-Bus call can block).
+    fn notify_new_assistant(&mut self, was_ready: bool, cx: &mut Context<Self>) {
+        let mut newest: Option<crate::client::MessageView> = None;
+        let mut current_ids: Vec<uuid::Uuid> = Vec::new();
+        for message in self.state.messages() {
+            if message.role == MessageRole::Assistant {
+                current_ids.push(message.id);
+                if !self.seen_assistant.contains(&message.id) {
+                    newest = Some(message.clone());
+                }
+            }
+        }
+        if self.seen_assistant.len() > 1000 {
+            self.seen_assistant.clear();
+        }
+        self.seen_assistant.extend(current_ids);
+        if !was_ready || newest.is_none() {
+            return;
+        }
+        let message = newest.unwrap();
+        let names: Vec<String> = message
+            .attachments
+            .iter()
+            .filter_map(|att| att.name.clone())
+            .collect();
+        if !should_notify(
+            &self.prefs,
+            &Self::now_hhmm_utc(),
+            self.state.window_focused(),
+        ) {
+            return;
+        }
+        // No secret list is passed: the desktop credential is
+        // never a message-content secret here, and inventing
+        // one would weaken the port. Redaction still runs.
+        let preview = notification_preview_for_message(&message.text, &names, &[]);
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = crate::platform::show_notification("Nod", &preview) {
+                    eprintln!("nod-desktop: {error}");
+                }
+            })
+            .detach();
+    }
+
+    /// Poll-tick background work (D7 tray actions, D15 IPC):
+    /// drained every poll interval alongside the state refetch.
+    fn poll_background(&mut self, cx: &mut Context<Self>) {
+        let action = self.tray.as_ref().and_then(|tray| tray.poll());
+        if let Some(action) = action {
+            self.handle_tray_action(action, cx);
+        }
+        if let Some(request) = crate::platform::take_instance_request(&self.instance_dir) {
+            self.apply_instance_request(request);
+            cx.notify();
+        }
+    }
+
+    fn handle_tray_action(&mut self, action: crate::platform::TrayAction, cx: &mut Context<Self>) {
+        use crate::platform::TrayAction;
+        match action {
+            TrayAction::Open => {
+                self.show_settings = false;
+                self.show_feedback = false;
+            }
+            TrayAction::Settings => self.show_settings = true,
+            TrayAction::Feedback => self.show_feedback = true,
+            TrayAction::CheckForUpdates => {
+                // D8 is CLASSIFY-SEAM-EXTERNAL on D9 signed
+                // releases (plan): report unavailable, honestly.
+                self.state.record_error(
+                    "Auto-update is unavailable until signed releases ship (desktop D8).",
+                );
+            }
+            TrayAction::TurnOff => {
+                self.stop_local_processes();
+                self.state.record_error(
+                    "Local server stopped from the tray. Use Retry server to start it again.",
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// Applies one second-instance IPC request (D15): `--quit`
+    /// stops the local processes; a `nod://open…` path opens
+    /// settings or anchors the scroll/focus highlight.
+    fn apply_instance_request(&mut self, request: serde_json::Value) {
+        if request.get("quit").and_then(serde_json::Value::as_bool) == Some(true) {
+            self.stop_local_processes();
+            self.state
+                .record_error("Quit requested by a second Nod instance; local server stopped.");
+            return;
+        }
+        let Some(raw_path) = request.get("path").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let Some(path) = parse_app_open_path(raw_path, DEEPLINK_PAGES) else {
+            return;
+        };
+        if path.starts_with("/settings") {
+            self.show_settings = true;
+        }
+        if let Some(id) = path.strip_prefix("/prepared/")
+            && let Ok(uuid) = id.parse()
+        {
+            self.state.request_scroll_to(uuid);
+        }
+    }
+
+    // -- First-run setup actions (D5) --------------------------------
+
+    fn setup_choose_local(&mut self, cx: &mut Context<Self>) {
+        self.setup.choose_remote(false);
+        cx.notify();
+    }
+
+    fn setup_choose_remote(&mut self, cx: &mut Context<Self>) {
+        self.setup.choose_remote(true);
+        cx.notify();
+    }
+
+    fn setup_pick_storage(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { rfd::FileDialog::new().pick_folder() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(dir) = picked {
+                    view.setup.storage_dir = Some(dir.clone());
+                    view.mutate_prefs(cx, |prefs| {
+                        prefs.computer_directory = Some(dir);
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn setup_continue(&mut self, cx: &mut Context<Self>) {
+        if self.setup.remote {
+            // Remote branch: the D4 SERVER section owns URL +
+            // token entry, probing, and saving. Hand off there
+            // instead of inventing a second credential flow.
+            self.setup.mark_ready();
+            self.show_settings = true;
+            self.state.record_error(
+                "Enter your remote server URL and token in SERVER, then Save remote server.",
+            );
+            cx.notify();
+            return;
+        }
+        self.setup
+            .confirm_storage(self.prefs.computer_directory.clone());
+        if let Some(dir) = &self.setup.storage_dir {
+            // launch.rs resolves the profile root from this env
+            // on every launch; setting it here makes the setup
+            // storage choice real for the local branch.
+            // SAFETY: this runs on the GPUI main thread before any
+            // concurrent env read that could race; the var is only
+            // read by launch resolution on the same thread.
+            unsafe { std::env::set_var(crate::launch::PROFILE_ROOT_ENV, dir) };
+        }
+        self.launch_local(cx);
+    }
+
+    // -- Attachment actions (D12) -------------------------------------
+
+    /// Save-as: system dialog first, then download over the
+    /// authenticated client path and write the chosen file.
+    fn save_attachment(&mut self, att: AttachmentView, cx: &mut Context<Self>) {
+        let Some(id) = att.id else {
+            self.state.record_error("This file is unavailable.");
+            cx.notify();
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            self.state.record_error("This file is unavailable.");
+            cx.notify();
+            return;
+        };
+        let default_name = safe_download_name(att.name.as_deref().unwrap_or("download"));
+        let handle = self.handle();
+        cx.spawn(async move |this, cx| {
+            let chosen = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_file_name(&default_name)
+                        .save_file()
+                })
+                .await;
+            let Some(path) = chosen else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match handle.block_on(client.download_artifact(id)) {
+                        Ok(bytes) if (bytes.len() as u64) <= ARTIFACT_MAX_BYTES => {
+                            std::fs::write(&path, &bytes).map_err(|e| e.to_string())
+                        }
+                        Ok(_) => Err("This file is too large.".to_string()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Err(error) = result {
+                    view.state.record_error(error);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Stages an attachment into the temp staging cache and
+    /// either opens it with the default application (Open) or
+    /// copies its path to the clipboard (Copy).
+    fn stage_attachment(&mut self, att: AttachmentView, copy_path: bool, cx: &mut Context<Self>) {
+        let Some(id) = att.id else {
+            self.state.record_error("This file is unavailable.");
+            cx.notify();
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            self.state.record_error("This file is unavailable.");
+            cx.notify();
+            return;
+        };
+        let name = safe_download_name(att.name.as_deref().unwrap_or("download"));
+        let handle = self.handle();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let dir = std::env::temp_dir().join("nod-files").join(id.to_string());
+                    let bytes = handle
+                        .block_on(client.download_artifact(id))
+                        .map_err(|e| e.to_string())?;
+                    if (bytes.len() as u64) > ARTIFACT_MAX_BYTES {
+                        return Err::<std::path::PathBuf, String>(
+                            "This file is too large.".to_string(),
+                        );
+                    }
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    let path = dir.join(&name);
+                    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+                    Ok(path)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(path) => {
+                        if let Some(evicted) = view.staging.insert(id, path.clone()) {
+                            let _ = std::fs::remove_file(evicted);
+                        }
+                        if copy_path {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                path.display().to_string(),
+                            ));
+                        } else if let Err(error) = crate::platform::open_path(&path) {
+                            view.state.record_error(error);
+                        }
+                    }
+                    Err(error) => view.state.record_error(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // -- Feedback dialog actions (D14) --------------------------------
+
+    fn pick_feedback_attachment(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .add_filter(
+                            "Images & documents",
+                            &["png", "jpg", "jpeg", "webp", "pdf", "txt", "csv", "json"],
+                        )
+                        .pick_file()
+                })
+                .await;
+            let Some(path) = picked else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let mime = feedback_mime_for_name(&name)
+                        .ok_or_else(|| "Choose a supported attachment up to 2 MB.".to_string())?;
+                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                    Ok::<(String, String, Vec<u8>), String>((name, mime.to_string(), bytes))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok((name, mime, bytes)) => {
+                        if let Err(error) = view.feedback_draft.attach(&name, &mime, bytes) {
+                            view.state.record_error(error);
+                        } else {
+                            view.feedback_attachment_name = Some(name);
+                        }
+                    }
+                    Err(error) => view.state.record_error(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn send_feedback(&mut self, cx: &mut Context<Self>) {
+        let text = self.feedback_input.read(cx).content_string();
+        self.feedback_draft.set_text(text);
+        if !self.feedback_draft.can_send() {
+            self.state
+                .record_error("Describe the problem or suggestion first.");
+            cx.notify();
+            return;
+        }
+        let body = match self.feedback_draft.build_submission(
+            env!("CARGO_PKG_VERSION"),
+            Some(std::env::consts::OS),
+            false,
+        ) {
+            Ok(body) => body,
+            Err(error) => {
+                self.state.record_error(error);
+                cx.notify();
+                return;
+            }
+        };
+        let submission_id = body
+            .get("submissionId")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let Some(client) = self.client.clone() else {
+            self.feedback_draft
+                .mark_failed("This file is unavailable.".to_string());
+            cx.notify();
+            return;
+        };
+        self.feedback_draft.mark_sending();
+        let handle = self.handle();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let receipt = handle.block_on(client.submit_feedback(body))?;
+                    let status = handle.block_on(client.fetch_feedback_status(&submission_id));
+                    Ok::<_, ClientError>((receipt, status))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok((receipt, status)) => {
+                        let receipt_status = receipt
+                            .get("status")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("sent");
+                        let status_text = match status {
+                            Ok(value) => value
+                                .get("status")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or(receipt_status)
+                                .to_string(),
+                            Err(_) => receipt_status.to_string(),
+                        };
+                        view.feedback_draft
+                            .mark_sent(format!("Sent ({status_text})"));
+                    }
+                    Err(error) => {
+                        view.feedback_draft.mark_failed(error.to_string());
+                        view.state.record_error(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Sidebar "Save remote server" (D4): validates the URL +
     /// token fields, probes `GET /api/session` with the new
     /// credential, and only then persists the saved config
@@ -1379,6 +1952,8 @@ impl ChatView {
             }
         };
         let saved = SavedConfig::from_mode_choice(&ModeChoice::Remote(connection.clone()));
+        let prefs_snapshot = self.prefs.clone();
+        let config_path = self.config_path.clone();
         let handle = self.handle();
         let probe_client = client.clone();
         cx.spawn(async move |this, cx| {
@@ -1388,7 +1963,10 @@ impl ChatView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 match result {
-                    Ok(session) => match save_saved_config(&saved_config_path(), &saved) {
+                    Ok(session) => match save_desktop_settings(
+                        &config_path,
+                        &DesktopSettings::new(saved, prefs_snapshot),
+                    ) {
                         Ok(()) => {
                             view.stop_local_processes();
                             view.client = Some(client);
@@ -1415,7 +1993,8 @@ impl ChatView {
     /// saved config, stops any remote-era state, and relaunches
     /// the bundled local server through the normal launch path.
     fn use_local_mode(&mut self, cx: &mut Context<Self>) {
-        if let Err(e) = save_saved_config(&saved_config_path(), &SavedConfig::Local) {
+        let settings = DesktopSettings::new(SavedConfig::Local, self.prefs.clone());
+        if let Err(e) = save_desktop_settings(&self.config_path, &settings) {
             self.state.record_error(e.to_string());
             cx.notify();
             return;
@@ -1487,7 +2066,12 @@ impl ChatView {
             let _ = this.update(cx, |view, cx| {
                 view.refreshing = false;
                 match result {
-                    Ok(state) => view.state.apply_state(state),
+                    Ok(state) => {
+                        let was_ready = view.state.is_ready();
+                        view.state.apply_state(state);
+                        view.notify_new_assistant(was_ready, cx);
+                        view.update_keep_awake();
+                    }
                     Err(e) => {
                         if view.state.is_ready() {
                             view.state.record_error(e.to_string());
@@ -1501,10 +2085,500 @@ impl ChatView {
         })
         .detach();
     }
+
+    fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
+        self.mutate_prefs(cx, |prefs| prefs.notifications = !prefs.notifications);
+    }
+
+    fn toggle_quiet_hours(&mut self, cx: &mut Context<Self>) {
+        self.mutate_prefs(cx, |prefs| {
+            prefs.quiet_hours_enabled = !prefs.quiet_hours_enabled;
+        });
+    }
+
+    fn toggle_launch_at_login(&mut self, cx: &mut Context<Self>) {
+        self.mutate_prefs(cx, |prefs| prefs.launch_at_login = !prefs.launch_at_login);
+    }
+
+    fn toggle_keep_awake(&mut self, cx: &mut Context<Self>) {
+        self.mutate_prefs(cx, |prefs| prefs.keep_awake = !prefs.keep_awake);
+    }
+
+    fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        self.show_settings = !self.show_settings;
+        cx.notify();
+    }
+
+    fn toggle_feedback(&mut self, cx: &mut Context<Self>) {
+        self.show_feedback = !self.show_feedback;
+        cx.notify();
+    }
+
+    fn pref_row(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        label: &str,
+        value: String,
+        action: fn(&mut Self, &mut Context<Self>),
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(TEXT_PRIMARY))
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().text_color(rgb(TEXT_MUTED)).child(value))
+                    .child(
+                        div()
+                            .id(format!("{id}-toggle"))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(BG_USER_MSG))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(BORDER)))
+                            .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+                            .child("Toggle"),
+                    ),
+            )
+    }
+
+    /// Sidebar SETTINGS section (D11): persisted preferences
+    /// with the platform toggles (D6 quiet hours, D7 login item
+    /// + keep-awake), feedback entry (D14), and the honest
+    ///   update check (D8 seam). Theme/zoom/computer-directory
+    ///   are stored values shown read-only here; applying zoom
+    ///   scaling needs a GPUI window-scale hook (manual-smoke
+    ///   remainder in `main.rs`).
+    fn render_settings_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let on_off = |value: bool| if value { "On" } else { "Off" }.to_string();
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("SETTINGS"),
+            )
+            .child(
+                div()
+                    .id("settings-toggle")
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(BG_USER_MSG))
+                    .text_color(rgb(TEXT_PRIMARY))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(BORDER)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx)))
+                    .child(if self.show_settings {
+                        "Hide settings"
+                    } else {
+                        "Show settings"
+                    }),
+            );
+        if self.show_settings {
+            let computer_dir = self
+                .prefs
+                .computer_directory
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "default".to_string());
+            section = section
+                .child(self.pref_row(
+                    cx,
+                    "pref-notifications",
+                    "Notifications",
+                    on_off(self.prefs.notifications),
+                    Self::toggle_notifications,
+                ))
+                .child(self.pref_row(
+                    cx,
+                    "pref-quiet-hours",
+                    "Quiet hours",
+                    format!(
+                        "{} ({}–{})",
+                        on_off(self.prefs.quiet_hours_enabled),
+                        self.prefs.quiet_start,
+                        self.prefs.quiet_end
+                    ),
+                    Self::toggle_quiet_hours,
+                ))
+                .child(self.pref_row(
+                    cx,
+                    "pref-launch-at-login",
+                    "Launch at login",
+                    on_off(self.prefs.launch_at_login),
+                    Self::toggle_launch_at_login,
+                ))
+                .child(self.pref_row(
+                    cx,
+                    "pref-keep-awake",
+                    "Keep awake while working",
+                    on_off(self.prefs.keep_awake),
+                    Self::toggle_keep_awake,
+                ))
+                .child(div().text_sm().text_color(rgb(TEXT_MUTED)).child(format!(
+                    "Theme: {} · Zoom: {:.0}% · Data folder: {}",
+                    self.prefs.theme,
+                    clamped_zoom(self.prefs.zoom) * 100.0,
+                    computer_dir
+                )))
+                .child(
+                    div()
+                        .id("feedback-toggle")
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(BG_USER_MSG))
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(BORDER)))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_feedback(cx)))
+                        .child("Report a bug / feedback"),
+                )
+                .child(
+                    div()
+                        .id("updates-button")
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(BG_USER_MSG))
+                        .text_color(rgb(TEXT_MUTED))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(BORDER)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.handle_tray_action(
+                                crate::platform::TrayAction::CheckForUpdates,
+                                cx,
+                            )
+                        }))
+                        .child("Check for updates"),
+                );
+        }
+        section
+    }
+
+    /// Feedback dialog panel (D14): category, text, optional
+    /// picked-image attachment (auto-capture is SEAM-EXTERNAL),
+    /// review-before-send phase line, and Send. Nothing is
+    /// submitted until Send is clicked.
+    fn render_feedback_panel(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let phase_line = match &self.feedback_draft.phase {
+            crate::state::FeedbackPhase::Idle => String::new(),
+            crate::state::FeedbackPhase::Ready => {
+                "Ready for review — nothing has been sent yet.".to_string()
+            }
+            crate::state::FeedbackPhase::Sending => "Sending…".to_string(),
+            crate::state::FeedbackPhase::Sent(summary) => summary.clone(),
+            crate::state::FeedbackPhase::Failed(error) => format!("Not sent: {error}"),
+        };
+        let attachment_label = self
+            .feedback_attachment_name
+            .clone()
+            .unwrap_or_else(|| "No attachment".to_string());
+        let category_button = |cx: &mut Context<Self>,
+                               id: &'static str,
+                               label: &'static str,
+                               category: &'static str,
+                               selected: bool| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(if selected { BG_ACCENT } else { BG_USER_MSG }))
+                .text_color(rgb(if selected {
+                    TEXT_ON_ACCENT
+                } else {
+                    TEXT_PRIMARY
+                }))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(BORDER)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.feedback_draft.set_category(category);
+                    cx.notify();
+                }))
+                .child(label)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .bg(rgb(BG_PANEL))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child("Bug report / feedback"),
+                    )
+                    .child(
+                        div()
+                            .id("feedback-close")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .text_color(rgb(TEXT_MUTED))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_feedback(cx)))
+                            .child("Close"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(category_button(
+                        cx,
+                        "feedback-category-bug",
+                        "Bug",
+                        "bug",
+                        self.feedback_draft.category == "bug",
+                    ))
+                    .child(category_button(
+                        cx,
+                        "feedback-category-feature",
+                        "Feature",
+                        "feature",
+                        self.feedback_draft.category == "feature",
+                    ))
+                    .child(category_button(
+                        cx,
+                        "feedback-category-other",
+                        "Other",
+                        "other",
+                        self.feedback_draft.category == "other",
+                    )),
+            )
+            .child(self.feedback_input.clone())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(attachment_label),
+                    )
+                    .child(
+                        div()
+                            .id("feedback-attach")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(BG_USER_MSG))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(BORDER)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_feedback_attachment(cx)
+                            }))
+                            .child("Attach image…"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("Automatic screenshot capture is not available in this build — attach an image instead."),
+            )
+            .child(div().text_sm().text_color(rgb(TEXT_PRIMARY)).child(phase_line))
+            .child(
+                div()
+                    .id("feedback-send")
+                    .px_4()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(BG_ACCENT))
+                    .text_color(rgb(TEXT_ON_ACCENT))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0xb4befe)))
+                    .on_click(cx.listener(|this, _, _, cx| this.send_feedback(cx)))
+                    .child("Review & send"),
+            )
+    }
+
+    /// GPUI SetupView panel (D5): mode + storage choices over
+    /// the launch lifecycle. Remote continues into the D4
+    /// SERVER section; local launches the bundled server.
+    fn render_setup_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let storage_label = self
+            .setup
+            .storage_dir
+            .clone()
+            .or_else(|| self.prefs.computer_directory.clone())
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "default profile directory".to_string());
+        let step_text = match &self.setup.step {
+            crate::state::SetupStep::ChooseMode => {
+                "Choose how to run Nod. You can change this later in SERVER.".to_string()
+            }
+            crate::state::SetupStep::ChooseStorage => {
+                if self.setup.remote {
+                    "Enter your server in the SERVER section, then continue.".to_string()
+                } else {
+                    format!("Local data folder: {storage_label}")
+                }
+            }
+            crate::state::SetupStep::Preparing => "Preparing Nod…".to_string(),
+            crate::state::SetupStep::Failed(message) => message.clone(),
+            crate::state::SetupStep::Done => String::new(),
+        };
+        let mut panel = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_6()
+            .child(
+                div()
+                    .text_xl()
+                    .text_color(rgb(TEXT_PRIMARY))
+                    .child("Set up Nod"),
+            )
+            .child(div().text_color(rgb(TEXT_MUTED)).child(step_text));
+        match &self.setup.step {
+            crate::state::SetupStep::ChooseMode => {
+                panel = panel
+                    .child(
+                        div()
+                            .id("setup-local")
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(BG_ACCENT))
+                            .text_color(rgb(TEXT_ON_ACCENT))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0xb4befe)))
+                            .on_click(cx.listener(|this, _, _, cx| this.setup_choose_local(cx)))
+                            .child("Run the bundled server on this computer"),
+                    )
+                    .child(
+                        div()
+                            .id("setup-remote")
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(BG_USER_MSG))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(BORDER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.setup_choose_remote(cx)))
+                            .child("Connect to a remote Nod server"),
+                    );
+            }
+            crate::state::SetupStep::ChooseStorage => {
+                if !self.setup.remote {
+                    panel = panel.child(
+                        div()
+                            .id("setup-storage")
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(BG_USER_MSG))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(BORDER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.setup_pick_storage(cx)))
+                            .child("Choose storage folder…"),
+                    );
+                }
+                panel = panel
+                    .child(
+                        div()
+                            .id("setup-continue")
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(BG_ACCENT))
+                            .text_color(rgb(TEXT_ON_ACCENT))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0xb4befe)))
+                            .on_click(cx.listener(|this, _, _, cx| this.setup_continue(cx)))
+                            .child("Continue"),
+                    )
+                    .child(
+                        div()
+                            .id("setup-back")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .text_color(rgb(TEXT_MUTED))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.setup = SetupState::new();
+                                cx.notify();
+                            }))
+                            .child("Back"),
+                    );
+            }
+            crate::state::SetupStep::Failed(_) => {
+                panel = panel.child(
+                    div()
+                        .id("setup-retry")
+                        .px_4()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(BG_ACCENT))
+                        .text_color(rgb(TEXT_ON_ACCENT))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0xb4befe)))
+                        .on_click(cx.listener(|this, _, _, cx| this.setup_continue(cx)))
+                        .child("Retry"),
+                );
+            }
+            _ => {}
+        }
+        panel.child(
+            div()
+                .text_sm()
+                .text_color(rgb(TEXT_MUTED))
+                .child(GUEST_RUNTIME_UNAVAILABLE),
+        )
+    }
 }
 
 impl Render for ChatView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Foreground-suppression proxy for D6 (see AppState
+        // window_focused docs) and the D15 scroll anchor: both
+        // are consumed once per render without notifying.
+        let focused = self.input.read(cx).focus_handle.is_focused(window);
+        self.state.set_window_focused(focused);
+        let scroll_target = self.state.take_scroll_target();
         let visible = self.state.visible_messages();
         let status_color = match self.state.status() {
             AppStatus::Error(_) | AppStatus::ServerFailed(_) => rgb(0xf38ba8),
@@ -1686,6 +2760,7 @@ impl Render for ChatView {
                             .child("Use local server"),
                     ),
             )
+            .child(self.render_settings_section(cx))
             .child(div().flex_1())
             .child(
                 div()
@@ -1867,7 +2942,76 @@ impl Render for ChatView {
                     }
                     None => div(),
                 };
-                div()
+                // Attachment file actions (D12): name + Save /
+                // Open / Copy per artifact. Rows render from
+                // MessageView.attachments; servers that do not
+                // serialize them yet simply show no rows.
+                let mut attachments_div = div().flex().flex_col().gap_1();
+                for att in &msg.attachments {
+                    let att_name = att.name.clone().unwrap_or_else(|| "download".to_string());
+                    let att_for_save = att.clone();
+                    let att_for_open = att.clone();
+                    let att_for_copy = att.clone();
+                    let att_key = att
+                        .id
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|| "none".to_string());
+                    attachments_div = attachments_div.child(
+                        div()
+                            .mt_1()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_sm().text_color(rgb(TEXT_MUTED)).child(att_name))
+                            .child(
+                                div()
+                                    .id(format!("att-save-{att_key}"))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(BG_USER_MSG))
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(BORDER)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.save_attachment(att_for_save.clone(), cx)
+                                    }))
+                                    .child("Save"),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("att-open-{att_key}"))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(BG_USER_MSG))
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(BORDER)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.stage_attachment(att_for_open.clone(), false, cx)
+                                    }))
+                                    .child("Open"),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("att-copy-{att_key}"))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(BG_USER_MSG))
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(BORDER)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.stage_attachment(att_for_copy.clone(), true, cx)
+                                    }))
+                                    .child("Copy path"),
+                            ),
+                    );
+                }
+                let mut bubble = div()
                     .w_full()
                     .flex()
                     .flex_col()
@@ -1883,6 +3027,15 @@ impl Render for ChatView {
                     .child(div().text_sm().text_color(rgb(TEXT_MUTED)).child(header))
                     .child(div().text_color(rgb(TEXT_PRIMARY)).child(msg.text.clone()))
                     .child(approval_div)
+                    .child(attachments_div);
+                if scroll_target == Some(msg.id) {
+                    // D15 deeplink focus anchor: highlight once.
+                    // Pixel scrolling needs a scroll handle the
+                    // message list does not expose yet (named
+                    // manual-smoke remainder in main.rs).
+                    bubble = bubble.border_1().border_color(rgb(BG_ACCENT));
+                }
+                bubble
             }));
 
         let send_label = if self.state.is_sending() {
@@ -1917,12 +3070,27 @@ impl Render for ChatView {
                     .child(send_label),
             );
 
-        let main_column = div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .child(messages)
-            .child(compose);
+        let feedback_panel = if self.show_feedback {
+            self.render_feedback_panel(cx)
+        } else {
+            // Zero-size placeholder keeps the column type stable.
+            div()
+        };
+        let main_column = if self.setup.is_active() || self.setup.failed_message().is_some() {
+            div()
+                .flex_1()
+                .flex()
+                .flex_row()
+                .child(self.render_setup_panel(cx))
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .child(messages)
+                .child(feedback_panel)
+                .child(compose)
+        };
 
         div()
             .size_full()
@@ -1956,6 +3124,20 @@ pub struct RunSeed {
     pub pg: Arc<Mutex<Option<PgProcess>>>,
     pub state: AppState,
     pub start_background: bool,
+    /// Persisted preferences (D11) from the settings file.
+    pub prefs: DesktopPrefs,
+    /// True only on a genuine first run (D5): no saved config
+    /// and no env-forced mode. The view holds its launch until
+    /// the setup panel continues.
+    pub first_run: bool,
+    /// Already-parsed `nod://open…` path from this process's
+    /// argv (D15), applied at window build.
+    pub initial_path: Option<String>,
+    /// False with `--background` (D15): do not activate the
+    /// window on open.
+    pub activate_on_open: bool,
+    /// Settings file path, captured for every later persist.
+    pub config_path: PathBuf,
 }
 
 /// Opens the single chat window for `seed` and runs the GPUI app
@@ -1972,6 +3154,11 @@ pub fn run(seed: RunSeed) {
         pg,
         state,
         start_background,
+        prefs,
+        first_run,
+        initial_path,
+        activate_on_open,
+        config_path,
     } = seed;
     let server_slot = Arc::clone(&server);
     let pg_slot = Arc::clone(&pg);
@@ -2010,6 +3197,10 @@ pub fn run(seed: RunSeed) {
                         Arc::clone(&pg),
                         state.clone(),
                         start_background,
+                        prefs.clone(),
+                        first_run,
+                        initial_path.clone(),
+                        config_path.clone(),
                         cx,
                     )
                 });
@@ -2019,7 +3210,7 @@ pub fn run(seed: RunSeed) {
             },
         )
         .detach_and_log_err(cx);
-        cx.activate(true);
+        cx.activate(activate_on_open);
     });
     if let Ok(mut slot) = server_slot.lock()
         && let Some(mut process) = slot.take()
@@ -2069,7 +3260,10 @@ fn saved_config_path() -> PathBuf {
 
 /// Reads and parses the saved config. A missing file is `Ok(None)`;
 /// a malformed or unreadable file is a typed error naming the path
-/// (surfaced in the window, never silently ignored).
+/// (surfaced in the window, never silently ignored). Legacy D4
+/// bare-config reader, kept for the file-format tests; production
+/// paths read [`load_desktop_settings`].
+#[allow(dead_code)]
 fn load_saved_config(path: &Path) -> Result<Option<SavedConfig>, ConfigError> {
     match std::fs::read_to_string(path) {
         Ok(json) => parse_saved_config(&json).map(Some),
@@ -2083,7 +3277,10 @@ fn load_saved_config(path: &Path) -> Result<Option<SavedConfig>, ConfigError> {
 /// Called by the sidebar remote-server settings section (D4) on
 /// save / use-local; token secrecy on disk is the 0600 file (OS
 /// keystore sealing is a labelled follow-up — see
-/// `save_remote_connection`).
+/// `save_remote_connection`). Legacy bare-config writer kept
+/// for the file-format tests; production paths write
+/// [`save_desktop_settings`].
+#[allow(dead_code)]
 fn save_saved_config(path: &Path, config: &SavedConfig) -> Result<(), ConfigError> {
     let json = saved_config_to_json(config)?;
     if let Some(parent) = path.parent()
@@ -2120,6 +3317,70 @@ fn save_saved_config(path: &Path, config: &SavedConfig) -> Result<(), ConfigErro
     Ok(())
 }
 
+/// Reads the version-2 settings envelope (D11), accepting
+/// legacy bare D4 configs. A missing file is the default
+/// (local mode, default prefs); malformed content is a typed
+/// error naming the path.
+fn load_desktop_settings(path: &Path) -> Result<DesktopSettings, ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(json) => parse_desktop_settings(&json),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(DesktopSettings::from_saved(SavedConfig::Local))
+        }
+        Err(e) => Err(ConfigError::Io(format!("{}: {e}", path.display()))),
+    }
+}
+
+/// Writes the version-2 settings envelope with the same
+/// on-disk hygiene as the D4 config: parent directory `0700`,
+/// file `0600` on Unix (the envelope still carries the remote
+/// token; keychain sealing is the named D11 follow-up).
+fn save_desktop_settings(path: &Path, settings: &DesktopSettings) -> Result<(), ConfigError> {
+    let json = desktop_settings_to_json(settings)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| ConfigError::Io(format!("{}: {e}", parent.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
+        file.write_all(json.as_bytes())
+            .and_then(|()| file.write_all(b"\n"))
+            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, format!("{json}\n"))
+            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
+    }
+    Ok(())
+}
+
+/// Directory holding the instance lockfile + IPC request file
+/// (D15): the settings file's parent directory.
+fn instance_dir() -> PathBuf {
+    let path = saved_config_path();
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 fn error_seed(
     server: Arc<Mutex<Option<ServerProcess>>>,
     pg: Arc<Mutex<Option<PgProcess>>>,
@@ -2136,6 +3397,11 @@ fn error_seed(
         pg,
         state,
         start_background: false,
+        prefs: DesktopPrefs::default(),
+        first_run: false,
+        initial_path: None,
+        activate_on_open: true,
+        config_path: saved_config_path(),
     }
 }
 
@@ -2144,12 +3410,13 @@ fn error_seed(
 /// Retry re-resolves (the file may have been fixed meanwhile).
 /// Local mode seeds `StartingServer` with no client; the view's
 /// launch task spawns the bundled server (see `launch_local`).
-fn resolve_seed() -> RunSeed {
+fn resolve_seed(initial_path: Option<String>) -> RunSeed {
     let server = Arc::new(Mutex::new(None));
     let pg = Arc::new(Mutex::new(None));
     let path = saved_config_path();
-    let saved = match load_saved_config(&path) {
-        Ok(saved) => saved,
+    let saved_exists = path.exists();
+    let settings = match load_desktop_settings(&path) {
+        Ok(settings) => settings,
         Err(e) => {
             return error_seed(
                 server,
@@ -2159,19 +3426,25 @@ fn resolve_seed() -> RunSeed {
             );
         }
     };
+    let saved = settings.connection.clone();
+    let prefs = settings.prefs.clone();
     let env = ModeEnv {
         mode: env_value("NOD_DESKTOP_MODE"),
         url: env_value("NOD_DESKTOP_URL"),
         token: env_value("NOD_DESKTOP_TOKEN"),
     };
-    let mode = match resolve_mode(&env, saved.as_ref()) {
+    let env_forced = env.mode.is_some() || env.url.is_some();
+    let mode = match resolve_mode(&env, Some(&saved)) {
         Ok(mode) => mode,
         Err(e) => return error_seed(server, pg, ModeChoice::Local, e.to_string()),
     };
+    let first_run = needs_first_run_setup(saved_exists, env_forced);
     match &mode {
         ModeChoice::Local => {
             let mut state = AppState::new();
-            state.begin_start();
+            if !first_run {
+                state.begin_start();
+            }
             RunSeed {
                 client: None,
                 mode,
@@ -2179,6 +3452,11 @@ fn resolve_seed() -> RunSeed {
                 pg,
                 state,
                 start_background: true,
+                prefs,
+                first_run,
+                initial_path,
+                activate_on_open: true,
+                config_path: path,
             }
         }
         ModeChoice::Remote(connection) => {
@@ -2193,6 +3471,11 @@ fn resolve_seed() -> RunSeed {
                     pg,
                     state: AppState::new(),
                     start_background: true,
+                    prefs,
+                    first_run: false,
+                    initial_path,
+                    activate_on_open: true,
+                    config_path: path,
                 },
                 Err(e) => error_seed(server, pg, mode, e.to_string()),
             }
@@ -2206,8 +3489,45 @@ fn resolve_seed() -> RunSeed {
 /// against it; remote mode uses the saved/env URL + Bearer token
 /// and spawns nothing. Any resolution failure still opens the
 /// window with the reason in its banner and a Retry button.
+///
+/// Single-instance (D15): the flock is taken before any window
+/// opens. A second instance writes its parsed argv request
+/// (`--quit` / `--background` / `nod://open…`) to the IPC file
+/// and exits without opening a window, like upstream; the
+/// primary applies it on its poll tick. Lock-acquisition
+/// failure fails open with a logged reason (a stale lock file
+/// must never brick the app — flock itself cannot go stale,
+/// only a live holder blocks).
 pub fn run_from_env() {
-    run(resolve_seed());
+    let argv: Vec<String> = std::env::args().collect();
+    let parsed = parse_launch_args(&argv, DEEPLINK_PAGES);
+    let dir = instance_dir();
+    match crate::platform::try_acquire_instance(&dir) {
+        Ok(crate::platform::InstanceAcquire::Secondary) => {
+            if let Err(error) = crate::platform::write_instance_request(
+                &dir,
+                parsed.deeplink.as_deref(),
+                parsed.quit,
+                parsed.background,
+            ) {
+                eprintln!("nod-desktop: could not notify the running instance: {error}");
+            }
+            return;
+        }
+        Ok(crate::platform::InstanceAcquire::Primary(lock)) => {
+            // Process-lifetime lock: leaked deliberately so the
+            // file stays locked until exit (drop would unlock).
+            std::mem::forget(lock);
+        }
+        Err(error) => {
+            eprintln!("nod-desktop: single-instance lock unavailable ({error}); starting anyway");
+        }
+    }
+    let mut seed = resolve_seed(parsed.deeplink.clone());
+    if parsed.background {
+        seed.activate_on_open = false;
+    }
+    run(seed);
 }
 
 #[cfg(test)]
@@ -2233,6 +3553,7 @@ mod tests {
             turn_id: None,
             created_at: "2026-12-10T12:00:00Z".to_string(),
             approval: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -2488,5 +3809,143 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_settings_file_roundtrip() {
+        let unique = format!(
+            "nod-desktop-settings-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let path = dir.join("nod-desktop").join("config.json");
+        // Missing file is the default (local + default prefs).
+        let loaded = load_desktop_settings(&path).unwrap();
+        assert_eq!(loaded.connection, SavedConfig::Local);
+        assert_eq!(loaded.prefs, DesktopPrefs::default());
+
+        let settings = DesktopSettings::new(
+            SavedConfig::Local,
+            DesktopPrefs {
+                notifications: false,
+                quiet_hours_enabled: true,
+                ..DesktopPrefs::default()
+            },
+        );
+        save_desktop_settings(&path, &settings).unwrap();
+        assert_eq!(load_desktop_settings(&path).unwrap(), settings);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(file_mode & 0o777, 0o600, "settings file must be 0600");
+        }
+        // Legacy bare file still loads through the envelope path.
+        std::fs::write(&path, "{\"mode\":\"local\"}\n").unwrap();
+        let legacy = load_desktop_settings(&path).unwrap();
+        assert_eq!(legacy.connection, SavedConfig::Local);
+        assert_eq!(legacy.prefs, DesktopPrefs::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn first_run_build_activates_setup_and_holds_launch(cx: &mut TestAppContext) {
+        let view = cx.new(|cx| {
+            ChatView::build(
+                None,
+                ModeChoice::Local,
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(None)),
+                AppState::new(),
+                false,
+                DesktopPrefs::default(),
+                true,
+                None,
+                PathBuf::from("config.json"),
+                cx,
+            )
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.setup.is_active(), "first run shows the setup panel");
+            assert!(!view.launching, "launch is held until setup continues");
+        });
+        // Continuing the local branch enters Preparing and
+        // starts the (single-flight) launch attempt.
+        view.update(cx, |view, cx| view.setup_continue(cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(
+                view.setup.step,
+                crate::state::SetupStep::Preparing
+            ));
+            assert!(view.launching);
+        });
+    }
+
+    #[gpui::test]
+    fn mutate_prefs_persists_settings_file(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let unique = format!(
+            "nod-desktop-prefs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let config_path = std::env::temp_dir()
+            .join(unique)
+            .join("nod-desktop")
+            .join("config.json");
+        let view = cx.new(|cx| {
+            ChatView::build(
+                Some(test_client()),
+                ModeChoice::Local,
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(None)),
+                ready_state(vec![]),
+                false,
+                DesktopPrefs::default(),
+                false,
+                None,
+                config_path.clone(),
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| view.toggle_notifications(cx));
+        let loaded = load_desktop_settings(&config_path).unwrap();
+        assert!(!loaded.prefs.notifications, "toggle persisted: {loaded:?}");
+        assert_eq!(loaded.connection, SavedConfig::Local);
+        let _ = std::fs::remove_dir_all(config_path.parent().unwrap().parent().unwrap());
+    }
+
+    #[gpui::test]
+    fn instance_request_applies_settings_and_scroll_anchor(cx: &mut TestAppContext) {
+        let view =
+            cx.new(|cx| ChatView::with_initial_state(test_client(), ready_state(vec![]), cx));
+        let target = uuid::Uuid::new_v4();
+        view.update(cx, |view, _cx| {
+            view.apply_instance_request(serde_json::json!({
+                "path": format!("nod://open/prepared/{target}"),
+                "quit": false,
+                "background": false,
+            }));
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.state.scroll_target(), Some(target));
+        });
+        view.update(cx, |view, _cx| {
+            view.apply_instance_request(serde_json::json!({
+                "path": "nod://open/settings/general",
+                "quit": false,
+                "background": false,
+            }));
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.show_settings);
+        });
     }
 }

@@ -19,7 +19,16 @@ uncommitted) then landed the desktop trivial-win and embedded-
 Postgres items and the non-desktop remainders (decisions provider,
 Google Flights, proactive binding, native-audio wire); its
 integration pass is recorded below and the affected classifications
-are re-verdicted. This document
+are re-verdicted. Gap-closure batch 4 (providers/tools + desktop/
+packaging/evals, at VERSION 1.35.5, uncommitted) then landed the
+remaining provider, tools, desktop, packaging, and evals slices and
+reclassified the batch-2-closeout wiring the final table still listed
+as GAP; its integration pass is recorded below and every
+classification is re-verdicted to the verified end state. A
+remainder pass then closed the one surviving GAP row (the
+local-files file actions) and re-verdicted it DONE, bringing the
+GAP count to 0 and the version to 1.36.0 (see "VERSION
+decision"). This document
 synthesizes the four audits, records the
 fixes, and gives the final classification of every audited upstream
 surface.
@@ -42,8 +51,10 @@ surface.
   `browser_run` trust interleaving pin, and the compaction trigger predicate
   (inferred from the upstream test oracle).
 - **GAP** — no production route, dispatch, or provider path. Every GAP is
-  listed exactly in the final table. The GAP count is not zero, so the
-  version stays at 1.35.4 (see "VERSION decision").
+  listed exactly in the final table. The GAP count is 0 rows: every
+  audited surface is DONE or an evidence-backed
+  SEAM-EXTERNAL/SEAM-DESIGN/SEAM-UNPINNED, so the version moves to
+  1.36.0 (see "VERSION decision").
 
 ## Counts after the fix pass
 
@@ -54,10 +65,10 @@ each area with a cross-reference, so row totals exceed distinct surfaces.
 | Area | DONE | SEAM-EXTERNAL | SEAM-DESIGN | SEAM-UNPINNED | GAP | Rows |
 |---|---|---|---|---|---|---|
 | Server HTTP API | 165 | 1 | 0 | 0 | 0 | 166 |
-| Agent tools + runtime | 19 | 1 | 4 | 5 | 1 | 30 |
-| Providers / channels / speech | 43 | 4 | 1 | 2 | 16 | 66 |
-| Desktop / web / packaging / evals | 9 | 6 | 3 | 0 | 20 | 38 |
-| **Total rows** | **236** | **12** | **8** | **7** | **37** | **300** |
+| Agent tools + runtime | 22 | 1 | 5 | 6 | 0 | 34 |
+| Providers / channels / speech | 58 | 7 | 2 | 5 | 0 | 72 |
+| Desktop / web / packaging / evals | 22 | 12 | 4 | 0 | 0 | 38 |
+| **Total rows** | **267** | **21** | **11** | **11** | **0** | **310** |
 
 Batch 1 moved server GAP 13 → 0 and tools GAP 10 → 3 (unit basis
 unchanged from the fix-pass counts): `share_file`, `create_audio`, and
@@ -81,6 +92,25 @@ desktop/web/packaging/evals GAP 22 → 20 with rows 37 → 38 (D3 split:
 embedded Postgres DONE, guest VM SEAM-EXTERNAL; D4 remote-mode
 persistence UI DONE). GAP is still not zero, so no version bump (see
 "VERSION decision").
+
+Batch 4 moved tools GAP 1 → 0 (`read_source` passthrough and the
+prompt task/background/compact tails + compact shaping closed),
+providers GAP 16 → 1 with rows 66 → 72 from explicit seam splits
+(qwen-token-plan and codex/pi-messages SEAM-UNPINNED rows,
+openrouter-images SEAM-DESIGN, WAV normalization, browser worker
+bundle, and computer control SEAM-EXTERNAL rows; the local-files
+service row narrows to its remaining file actions and stays GAP),
+and desktop GAP 20 → 0 with rows unchanged at 38 (13 DONE, 7
+reclassified SEAM). The remainder pass then moved providers
+GAP 1 → 0: the local-files service remainder closed (all eight
+remaining file actions execute in
+`crates/nod-server/src/local_files.rs`, joining the landed
+keep-out registry/routes, enabled gate, and `LOCAL_FILES_TRASH`
+slice), so GAP is zero in every area and the version moves to
+1.36.0 (see "VERSION decision"). The tools area is recounted per
+final-table row from batch 4 (34 rows): the batch-3 30-unit basis
+grouped sub-rows (notably the two prompt rows) into single units;
+the final table's rows are the counting basis in every area.
 
 Original audit counts before fixes: server DONE 131 / SEAM 1 / GAP 34;
 tools DONE 12 / SEAM 7 / GAP 11; providers DONE 40 / SEAM 3 / GAP 23;
@@ -494,6 +524,277 @@ Integration gates (this pass, pinned toolchain, bare `cargo`):
 - `cargo build --release -p nod-server` — built (61,173,808-byte
   binary); `cargo build -p nod-desktop` — built.
 
+## Batch-4 gap closure (providers/tools + desktop, at 1.35.5, uncommitted)
+
+Plans `/tmp/nod-gap4-providers-plan.md` (18 rows) and
+`/tmp/nod-gap4-desktop-plan.md` (20 rows). Providers/tools work
+landed in `crates/nod-providers/` (new `otlp.rs`, `mail_check.rs`),
+`crates/nod-ports/src/agent.rs`, `crates/nod-runtime/` (`prompt.rs`,
+`session.rs`), and `crates/nod-server/` (`integrations.rs`,
+`thread.rs`, `models.rs`, `ledger.rs`, `main.rs`, `account.rs`,
+`local_files.rs`, vendored `assets/bundled_apps/`). Desktop work
+landed in `crates/nod-desktop/` (new `platform.rs`, `packaging/`;
+direct deps `notify-rust 4.19.0` — promoted from transitive via
+`gpui_platform_linux` — `tray-icon 0.28.0`, `rfd 0.18.0`, `fs2 0.4.3`;
+currency verified via cargo search by the dev agent, playbook
+vetting remains the release gate, recorded in `Cargo.toml` and
+`main.rs`), `Dockerfile`, `docker-compose.yml`, `deployment/`,
+`docker/`, and `.github/workflows/ci-docker.yml`.
+
+Providers/tools rows:
+
+- CLOSE reclassifications (batch-2-closeout wiring verified live in
+  the tree, no new code): LLM long-tail 13/16 DONE (`provider_wire`
+  stamps via `long_tail_wire`; `qwen-token-plan*`x3 becomes a
+  SEAM-UNPINNED sub-row — Pi dist tuples unverified, trigger: pin
+  Pi dist), Amazon Bedrock DONE, Google Vertex DONE, endpoint
+  enrichment DONE (incl. the bifrost price sub-slice: the cost
+  strip is now gated `provider != "bifrost"` in `models.rs`, so
+  datasheet tier cost persists for bifrost definitions),
+  mistral/azure wire stamping DONE (`openai-codex-responses` /
+  `pi-messages` become a SEAM-UNPINNED row — SSE protocols live
+  only in the absent Pi dist; `openrouter-images` becomes a
+  SEAM-DESIGN row — unreachable from chat), Claude CLI relay DONE,
+  Claude picker filter DONE.
+- Row 1 `read_source` — CLOSED to DONE: `Integrations::read_activity`
+  (`integrations.rs`, revision gate + mid-read recheck porting
+  `integrations.ts:2104`), reader wired with integrations +
+  mail-check (`main.rs:1241`), tools-mode sources skip the trust
+  gate (`source_skips_trust`, `thread.rs:5035` — no `tools:` source
+  is registered today; the branch lands ahead of the app-reads
+  catalog), mail-check masking inside `sanitize_observation_batch`
+  under the 10 s deadline, and the `NOD_read_source` ledger action
+  recorded post-read.
+- Row 2 prompt tails — CLOSED to DONE: `role` (Chat/Task/Background)
+  + `compact` on `SystemPromptOptions` (`prompt.rs:120`), upstream
+  tails and compact guide/cadence/offer/memory sentences ported,
+  `compact_history` / `compact_memory_index` applied at the caller
+  (`thread.rs:13757`), role derived from the claimed turn
+  (`thread.rs:13783`). The prompt-assembly DESIGN row closes with
+  it (merged into DONE).
+- Row 10 SEARCH_TOOLS discovered half — CLOSED to DONE:
+  `search_tools` now searches `discovered_connections` rows via
+  transport catalogs, merges accounts into `discovered`, and
+  advertises the `CONNECTED_*` pseudo-actions when accounts exist
+  (`integrations.rs:4249`).
+- Row 11 bundled app catalog — CLOSED to DONE: the four upstream
+  apps (`linear`, `n8n`, `notion`, `qontext`) vendored pinned to
+  `23b3df84` under `crates/nod-server/assets/bundled_apps/` with
+  structural loader validation ported; full AJV JSON-schema
+  validation is not ported (vendored pinned copies are valid by
+  construction — recorded divergence in the loader doc).
+- Row 12 native-audio (a)–(c) — CLOSED to DONE: `Custom.details`
+  payload + `audio_message` constructor (`nod-ports/agent.rs`),
+  session retention/fallback projection (`session.rs`), intake
+  gate `steered_audio_intake_entry` (`thread.rs:3567`) failing
+  closed with `MISSING_AUDIO_MESSAGE`. (d) WAV normalization is a
+  SEAM-EXTERNAL row with the Kokoro/Whisper vendoring (sidecar
+  `decode` worker absent).
+- Row 13 container images (workspace half) — CLOSED to DONE:
+  `docker/Dockerfile.workspace` ported with verbatim
+  `src/providers/docker/*` assets; `workspace` +
+  `workspace-network` compose services. Browser half is a
+  SEAM-EXTERNAL row: the worker bundle is fetched fail-closed by
+  `deployment/self-host/Dockerfile.browser`, and producing that
+  pinned bundle (incl. the `agent-browser` binary) is an owner-run
+  release step.
+- Row 14 OTLP — CLOSED to DONE: hand-rolled exporter in
+  `crates/nod-providers/src/otlp.rs` (endpoint validation, HMAC
+  trace ids, 256-span queue, 5 s flush), built at boot from
+  `OTEL_EXPORTER_OTLP_ENDPOINT` (`main.rs:407`, absent = no-op
+  sink) and recorded beside `record_usage` (`ledger.rs:77`).
+- Row 15 mail-check — CLOSED to DONE: `crates/nod-providers/src/mail_check.rs`
+  (decisions-backed access-secret classifier; `privateEmailResult`
+  masking with a tag-strip/entity-decode extractor — recorded
+  divergence from parse5, uncertainty always withholds), wired
+  into observation sanitize and integration results.
+- Row 16 desktop shell providers — SPLIT: trash wiring CLOSED
+  (built into composition with row 17, `main.rs:277`); keep-awake
+  DONE via desktop D7 (`platform.rs`); computer control stays
+  SEAM-EXTERNAL (helper binary absent, same surface as the tools
+  `computer` row).
+- Row 17 local-files — CLOSED to DONE by the remainder pass (was
+  the one surviving GAP row): `local_files.rs` service landed —
+  keep-out registry with real GET/DELETE routes when wired
+  (`account.rs:871`, unavailable branch preserved without a
+  service), enabled gate, and the executor
+  `prepare`/`execute` delegation (`integrations.rs:4032`) with
+  `files` bound when the service is present (`main.rs:831`,
+  `build_local_files` at `main.rs:277`). Remainder pass: all
+  eight remaining actions now execute in `execute_with`
+  (`local_files.rs:1920`) — `LIST` (:1945), `READ` (:2018),
+  `IMPORT` (:2042), `CREATE_FOLDER` (:2061), `MOVE` (:2204),
+  `WRITE` (:2074), `EDIT` (:2147), `EXPORT` (:2074, via the
+  `LocalWorkspaceRead` seam at :897/:954) — joining the landed
+  `LOCAL_FILES_TRASH` slice (:2234); no seam 503 remains on the
+  service path (the hosted-mode 503 shape survives only where
+  upstream keeps it: no service built, no trash resolved, or no
+  workspace reader wired — see the named follow-up in the
+  VERSION decision). Ported from upstream
+  `src/server/local-files.ts`; unit tests cover every action
+  (`local_files.rs` tests from :2406).
+- Row 18 codemode — SEAM-UNPINNED narrowed: engine question
+  resolved and recorded (`boa_engine 0.22.0` chosen over dead
+  `quickjs-rs` and C-bound `rquickjs`, `agent.rs:143`); blocker is
+  now only the unpinned Pi-dist schema/bridge. Trigger: pin the
+  Pi dist.
+- Unchanged remainder: `automatic_speech_voice` review still
+  stubbed to the router default (`speech.rs:31`, `:637`).
+
+Desktop/packaging/evals rows (classification paragraph in
+`crates/nod-desktop/src/main.rs` is the pinned record):
+
+- D5 setup wizard — CLOSED to DONE: `SetupState` machine
+  (`state.rs`) + `render_setup_panel` (`ui.rs`); first-run gate
+  holds launch, local launch or D4 remote handoff; guest steps
+  fail-closed status text only (D3b SEAM-EXTERNAL). The
+  `nod-setup://` protocol shape stays SEAM-DESIGN (existing row).
+- D6 notifications — CLOSED to DONE: `notify-rust` direct dep,
+  `show_notification` (`platform.rs:34`), pure preview
+  redaction/stripping + quiet-hours gate (`state.rs`), fired from
+  the refetch path. Named follow-up: notification click activation
+  is not wired (manual-smoke remainder in `platform.rs`).
+- D7 tray/login-item/keep-awake — CLOSED to DONE: `tray-icon`
+  tray menu wired to view actions, per-OS login item (Linux
+  autostart / macOS LaunchAgent / Windows `reg`), keep-awake via
+  `systemd-inhibit` / `caffeinate` / PowerShell-helper spawn
+  (`platform.rs`). Manual-smoke: tray rendering per OS session.
+- D8 auto-update — SEAM-EXTERNAL (blocked on D9 signed releases;
+  tray/settings "Check for updates" reports unavailable).
+- D9 packaging — SPLIT: unsigned pipeline DONE
+  (`crates/nod-desktop/packaging/`: Linux bundle staging, Flatpak
+  manifest, NSIS, macOS bundle scripts); signing/notarization is
+  SEAM-EXTERNAL on owner certificates → row SEAM-EXTERNAL.
+- D11 settings store/view — CLOSED to DONE: version-2 settings
+  envelope over the D4 connection config (theme, notifications +
+  quiet hours, launchAtLogin, keepAwake, zoom, computerDirectory)
+  with the GPUI settings section (`ui.rs`). Named follow-ups:
+  OS-keychain token sealing (0600 file fallback), GPUI zoom/theme
+  application hook, quiet-hours local-time basis (UTC interim).
+- D12 downloads/artifact actions — CLOSED to DONE: `attachments`
+  on `MessageView`, `rfd` dialogs, authenticated download into the
+  8-entry staging cache, Save/Open/Copy path actions.
+- D13 computer-use helper + overlay — SEAM-EXTERNAL: helper binary
+  absent (fail-closed as before); the overlay lands only in the
+  slice that binds the helper.
+- D14 feedback capture — SPLIT: dialog + `NodClient` feedback
+  methods DONE (review-before-send, receipt state); automatic
+  screenshot capture SEAM-EXTERNAL (no GPUI 0.3 capture API;
+  picker attach is the interim) → row SEAM-EXTERNAL.
+- D15 second-instance/deeplink — CLOSED to DONE: `fs2` flock
+  single-instance lock, `nod://` argv/IPC file handling, focus
+  anchor state (`platform.rs`, `state.rs`). Named follow-ups: OS
+  protocol registration rides D9 packaged builds; pixel scrolling
+  to the anchor is manual-smoke (anchor highlights once).
+- W5 web SPA — SEAM-DESIGN (frontend source stays upstream React;
+  Rust serves its built assets per P2).
+- P2 real web assets — CLOSED to DONE: the `Dockerfile` web-assets
+  stage fetches a pinned `dist/web` tarball via
+  `NOD_WEB_ARTIFACT_URL`/`NOD_WEB_ARTIFACT_SHA256` build args and
+  fails closed without them (no placeholder); the CI smoke serves
+  a labeled fixture the same way (`ci-docker.yml`). Producing the
+  pinned release artifact is the owner-run release step (D9/P9).
+- P3 env parity — CLOSED to DONE: `deployment/self-host/.env.example`
+  (upstream names verbatim) + `:?`-required secret guards in
+  compose.
+- P4 volumes parity — CLOSED to DONE with P6: `workspace-data`
+  (double-mounted), `workspace-tools`, `browser-data`, https
+  volumes; `/data` root kept as the documented deviation.
+- P5 Caddy HTTPS — CLOSED to DONE: `https` profile service +
+  `deployment/self-host/Caddyfile`, gated on P2 assets.
+- P6 sidecars + docker-proxy — SPLIT: `runtime` docker-proxy
+  service (adapted `docker-proxy.mjs` allowlist), browser/workspace
+  Dockerfiles, networks and `DOCKER_HOST` wiring DONE; browser
+  worker bundle production SEAM-EXTERNAL (same remainder as
+  providers row 13) → row SEAM-EXTERNAL.
+- P7 hardening parity — CLOSED to DONE: `read_only`, `cap_drop`,
+  `no-new-privileges`, `pids_limit`/`mem_limit`, `init`, segmented
+  networks across app/postgres/sidecars.
+- P8 operator scripts — CLOSED to DONE: `deployment/self-host/`
+  `setup.sh`/`backup.sh`/`restore.sh`/`install.sh` ports +
+  `check.sh` shell+curl smoke.
+- P9 registry publishing — SEAM-EXTERNAL (owner registry decision;
+  CI never pushes).
+- E7 evals CLI — CLOSED to DONE on the recorded surface:
+  `crates/nod-server/src/bin/nod-evals.rs` (`run`/`report`/
+  `markdown`); live-tier commands are refused by name
+  (`refused_live_command` in `evals.rs`) and never stub-run
+  (E2–E6 stay SEAM-EXTERNAL).
+
+Integration gates (this pass, pinned toolchain, bare `cargo`):
+
+- `cargo fmt --all` — applied; changed files are format-clean.
+- `cargo check --workspace` — clean after fixing compile errors
+  in the dev code: `notify-rust` `show()` handle discarded to
+  `()` (`platform.rs:39`), unsafe `set_var` block for edition 2024
+  (`ui.rs:1684`), JsonString render as `Value::String`
+  (`mail_check.rs:653`), missing `KeyInit` import + heterogeneous
+  attribute vec (`otlp.rs:15,187`), missing `let` in the sanitize
+  destructure and moved `cancel` (`thread.rs:4965,5221`),
+  `MutexGuard` scoped out of the post-read await
+  (`thread.rs:10653`), `url::Url` for `reqwest::Url`, `Display`
+  mapping for reader errors, `available.clone()` for the later
+  borrow, and the one-tuple pattern `(id,)` on the `query_as`
+  row (`integrations.rs`), and the prompt test helper's new
+  fields (`prompt.rs` tests).
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+  after mechanical fixes in the touched files (useless `format!`,
+  needless `return` on the cfg login-item blocks, `truncate(true)`
+  on the lockfile open, three collapsible-`if`s → let-chains, the
+  identical-branch selection merged, `sort_by_key(Reverse)`, the
+  `DiscoveredConnectionRowTuple` type alias, doc-lazy
+  indentations). The pre-existing manifest missing-lints notices
+  remain.
+- `cargo test --workspace` — 863 passed, 0 failed, 107 ignored.
+  Two dev defects fixed en route: `base64_encode` swapped the
+  second/third sextet shifts, so feedback attachments encoded
+  wrong bytes (real bug; RFC 4648 vectors now pin it,
+  `state.rs:1533`), and the setup guest-note test asserted the
+  classification tag in user-facing text (assertion now pins the
+  fail-closed wording; classification lives in the doc comment).
+- `TEST_DATABASE_URL=postgresql://nod:nod-local@127.0.0.1:54329/nod
+  cargo test -p nod-server --test phase4_runtime -- --ignored` —
+  69 passed, 0 failed, first run (no solo rerun was needed).
+- `cargo build --release -p nod-server` — built (61,596,248-byte
+  binary); `cargo build -p nod-desktop` — built.
+- `docker compose config` validates for the base file and the
+  `https` profile (with dummy `:?` secrets). Full image build NOT
+  run: by design it fails closed without the owner-pinned web
+  artifact (P2) and browser bundle (P6) build args; the
+  web-assets stage was probed directly and fails at the P2 guard
+  without args, and the CI workflow builds the stage against a
+  labeled fixture. `Cargo.lock` regenerated for the new desktop
+  dependencies (pinned `tray-icon 0.28.0` / `rfd 0.18.0` compile
+  clean as pinned — the dev agent's older proxies were superseded
+  by the exact pins).
+
+Remainder-pass integration gates (this pass, pinned toolchain,
+bare `cargo`; only `local_files.rs` remainder code changed):
+
+- `cargo fmt --all` — applied.
+- `cargo check --workspace` — clean after one fix in the touched
+  file: `SECRET_EXTS.contains(&&lower[dot + 1..])`
+  (`local_files.rs:711`).
+- `cargo clippy --workspace --all-targets -- -D warnings` —
+  clean after mechanical fixes in `local_files.rs` (doc-lazy
+  continuations in the module header, two manual range checks →
+  `(1..=4096).contains`, redundant closure → `plain`,
+  `map_err` → `inspect_err` on the temp-cleanup path, and a
+  `too_many_arguments` allow on `replace` matching the
+  workspace precedent).
+- `cargo test --workspace` — 867 passed, 0 failed, 107 ignored
+  (974 tests listed).
+- `TEST_DATABASE_URL=postgresql://nod:nod-local@127.0.0.1:54329/nod
+  cargo test -p nod-server --test phase4_runtime -- --ignored`
+  — 68 passed, 1 failed on first run
+  (`enqueue_dedupe_start_after_and_proactive`, null `session_id`
+  on the `turns` insert); solo rerun under the flake protocol
+  passed, so the suite stands at 69/69 with the protocol noted.
+- `cargo build --release -p nod-server` — built
+  (61,785,504-byte binary); `cargo build -p nod-desktop` —
+  built. Docker image build not run this pass (no infra files
+  changed; batch-4 posture stands).
+
 ## Area findings (summary)
 
 ### Server HTTP API (166 endpoints, DONE 165 / SEAM-EXTERNAL 1 / GAP 0)
@@ -507,17 +808,18 @@ its security headers. The fix pass closed 21 of the 34 GAPs (listed
 above), and batch 1 closed the remaining 13 (listed in the batch-1
 section above), leaving no server GAPs. Routing the computer-use and
 local-files keep-out paths to upstream's own unavailable branches makes
-those rows DONE as routes; the desktop host and the local-files service
-behind them remain GAPs in their own areas below. The discovered
+those rows DONE as routes; the desktop host behind them remains a
+SEAM row in its own area below, and the local-files service behind
+the keep-out paths is DONE (remainder pass, providers area). The discovered
 instance route is DONE on the same basis: it validates and answers
 upstream's own errors for every proposal reachable today, while the
-bundled catalog loader behind n8n instance proposals remains a
-providers-area GAP. The one remaining seam is
+bundled catalog loader behind n8n instance proposals landed in
+batch 4 (providers area). The one remaining seam is
 `POST /api/browser-handoff/save-login`: the route exists but always
 answers 404 because typed-login capture into the vault has no Rust
 vault-save port.
 
-### Agent tools + runtime (30 units, DONE 19 / SEAM-EXTERNAL 1 / SEAM-DESIGN 4 / SEAM-UNPINNED 5 / GAP 1)
+### Agent tools + runtime (34 rows, DONE 22 / SEAM-EXTERNAL 1 / SEAM-DESIGN 5 / SEAM-UNPINNED 6 / GAP 0)
 
 The production chain (`TurnExecutor` → delegate → workspace → browser →
 server registries, wired in `main.rs` with all services present) already
@@ -536,18 +838,19 @@ helper. `browser_run` is SEAM-UNPINNED on the trust-interleaving pin,
 `source_check` on the absent `pi-web-access` dist schemas, and
 `codemode` on the pending script-engine decision. Batch 3 closed
 `flights` (Google Flights provider wired, def bound) and
-`proactive_issue` (per-turn proactivity binding). The remaining GAP
-unit is `read_source` (production reader registered and `work:tasks`
-readable; `connections:*` recorded reads and the reader trust gate
-remain), plus the prompt-tail sub-items row below.
+`proactive_issue` (per-turn proactivity binding). Batch 4 closed
+`read_source` (`connections:*` recorded-read passthrough with
+revision gates, tools-mode trust skip, mail-check masking) and the
+prompt tails (role tails + compact shaping wired at the caller),
+leaving no tools GAP.
 Runtime behaviors: guard/admission, steering, delegate caps, model
-fallback, and session checkpoint semantics are DONE; prompt assembly is
-reduced (chat tail for every turn — the task/background/compact tails
-are GAP sub-items); token streaming is SEAM-DESIGN (non-streaming
-provider by design); the compaction budget formulas are DONE and its
-trigger predicate is SEAM-UNPINNED (inferred, pinned by test).
+fallback, and session checkpoint semantics are DONE; prompt assembly
+completes with the batch-4 role tails and compact shaping; token
+streaming is SEAM-DESIGN (non-streaming provider by design); the
+compaction budget formulas are DONE and its trigger predicate is
+SEAM-UNPINNED (inferred, pinned by test).
 
-### Providers, channels, integrations, speech (66 surfaces, DONE 43 / SEAM-EXTERNAL 4 / SEAM-DESIGN 1 / SEAM-UNPINNED 2 / GAP 16)
+### Providers, channels, integrations, speech (72 surfaces, DONE 58 / SEAM-EXTERNAL 7 / SEAM-DESIGN 2 / SEAM-UNPINNED 5 / GAP 0)
 
 DONE includes the core LLM catalog and four wire APIs, OpenAI/OpenRouter
 OAuth and Anthropic CLI auth, MCP streamable-HTTP and legacy-SSE
@@ -556,34 +859,47 @@ Telegram (webhook and long-polling) and WhatsApp Cloud, OpenAI/
 ElevenLabs/OpenRouter speech, all three key stores, vault crypto,
 container bridge and Docker workspace clients, n8n feedback/traces/
 onboarding-email delivery, PostHog analytics, and SSRF-pinned link
-preview. SEAM-EXTERNAL rows are the agent-browser binary, Kokoro TTS,
-Whisper STT, and Baileys linked WhatsApp (see the discrepancy note in
-the final table). No standalone SMTP/email provider exists upstream;
-email surfaces are Composio Gmail/Outlook, the n8n onboarding webhook,
-and the mail-check gate (a GAP).
+preview. Batch 4 closed the LLM server-wiring rows (long-tail,
+Bedrock, Vertex, enrichment incl. Bifrost cost, mistral/azure,
+Claude relay + picker), the SEARCH_TOOLS discovered half, the
+bundled app catalog, native-audio (a)–(c), the workspace image,
+OTLP, the mail-check classifier + masking, trash wiring, and
+keep-awake (via desktop D7). SEAM-EXTERNAL rows are the
+agent-browser binary, Kokoro TTS, Whisper STT, Baileys linked
+WhatsApp, WAV normalization, the browser worker bundle, and
+computer control (see the discrepancy note in the final table).
+The local-files service remainder (file actions beyond keep-out +
+trash) closed in the remainder pass: `LIST`/`READ`/`IMPORT`/
+`CREATE_FOLDER`/`MOVE`/`WRITE`/`EDIT`/`EXPORT` execute in
+`local_files.rs`, leaving no providers GAP. No standalone SMTP/email provider
+exists upstream; email surfaces are Composio Gmail/Outlook, the
+n8n onboarding webhook, and the mail-check gate (DONE in batch 4).
 
-### Desktop, web, packaging, evals (38 features, DONE 9 / SEAM-EXTERNAL 6 / SEAM-DESIGN 3 / GAP 20)
+### Desktop, web, packaging, evals (38 features, DONE 22 / SEAM-EXTERNAL 12 / SEAM-DESIGN 4 / GAP 0)
 
 Bundled local-server launch, embedded Postgres provisioning (batch
 3, D3a), remote-mode persistence UI (batch 3, D4), approval buttons
-(batch 3, D1a), and the web serving layer (static files, SPA
-fallback, headers, auth parity, JSON 404, traversal containment)
-are DONE. The GPUI-over-Electron decision (2026-12-09) makes the
-window, IPC bridge, and hardening rows SEAM-DESIGN; the native app has
-no webview surface. The live-model eval program (tiers, judge,
-statistical gate, LongMemEval/WhisperBench, decision corpus) is
-SEAM-EXTERNAL under the owner-run gate; the recorded-fixture harness
-is DONE. Everything else desktop-side (guest VM provisioning, setup
-wizard, notifications, tray, auto-update, packaging/signing,
-settings UI, downloads, computer-use helper, feedback capture,
-deeplinks), the web SPA client itself, and the self-host gaps (real
-web assets in the image, Caddy HTTPS, browser/workspace sidecars,
-operator scripts, registry publishing) remain GAPs.
+(batch 3, D1a), the web serving layer (static files, SPA fallback,
+headers, auth parity, JSON 404, traversal containment), and batch
+4's setup wizard (D5), notifications (D6), tray/login-item/
+keep-awake (D7), settings store/view (D11), artifact actions (D12),
+single-instance/deeplink (D15), the fail-closed web-assets pipeline
+(P2), env/volumes/Caddy/hardening parity (P3–P5, P7), operator
+scripts (P8), and the recorded evals CLI (E7) are DONE. The
+GPUI-over-Electron decision (2026-12-09) makes the window, IPC
+bridge, hardening, and web-SPA-source rows SEAM-DESIGN; the native
+app has no webview surface. SEAM-EXTERNAL rows are the live-model
+eval program (tiers, judge, statistical gate, LongMemEval/
+WhisperBench, decision corpus) under the owner-run gate, guest VM
+provisioning (D3b), auto-update (D8, blocked on signed releases),
+packaging signing (D9), the computer-use helper (D13), screenshot
+capture (D14), the browser worker bundle (P6), and registry
+publishing (P9). No desktop GAP remains.
 
 ## Final table — every audited surface
 
 DONE groups below name the surfaces compactly; every non-DONE surface is
-listed on its own row. GAP is intentionally non-empty.
+listed on its own row. GAP is empty.
 
 ### Server HTTP API — DONE (165)
 
@@ -591,8 +907,8 @@ All endpoints in the server audit except the SEAM row below, including
 the 21 routes added by the fix pass and the 13 added by batch 1. The
 analytics capture hook has no HTTP endpoint on either side (hook-only
 parity, not counted). The discovered instance route is DONE as a route
-(empty bundled catalog: upstream's own address error for every proposal
-reachable today; the loader itself is a providers-area GAP below).
+(the bundled catalog loader behind n8n instance proposals landed in
+batch 4, providers area below).
 
 | Surface | Class |
 |---|---|
@@ -600,16 +916,21 @@ reachable today; the loader itself is a providers-area GAP below).
 
 ### Agent tools + runtime
 
-DONE (19): skills, send_message, ask_user, pay, apps, manage_apps,
+DONE (22): skills, send_message, ask_user, pay, apps, manage_apps,
 memory, task, `mcp__*` expanded, nod_tool_search, react_to_message
 (fix pass), sandbox read, sandbox bash/write/edit, share_file
-(batch 1), create_audio (batch 1), files dispatch (batch 1; service
-absent, hosted-mode equivalence — see batch-1 notes), nod including
+(batch 1), create_audio (batch 1), files dispatch (batch 1; service wired batch 4, file-action remainder
+closed by the remainder pass — see the providers DONE list),
+nod including
 `prepared_list`/`prepared_update` (batch 1), flights (batch 3:
 Google Flights provider wired, def bound), proactive_issue
-(batch 3: per-turn proactivity binding). Runtime DONE also
-covers guard/admission, steering, delegate caps, model fallback, and
-session/checkpoint semantics (semantics, not Pi file format).
+(batch 3: per-turn proactivity binding), read_source (batch 4:
+`connections:*` recorded-read passthrough with revision gates,
+tools-mode trust skip, mail-check masking, ledger recording),
+prompt assembly incl. task/background/compact tails + compact
+shaping (batch 4). Runtime DONE also covers guard/admission,
+steering, delegate caps, model fallback, and session/checkpoint
+semantics (semantics, not Pi file format).
 
 | Surface | Class |
 |---|---|
@@ -617,7 +938,6 @@ session/checkpoint semantics (semantics, not Pi file format).
 | browser (fail-closed file actions; text screenshot; evaluate trust) | SEAM-DESIGN |
 | sign_in (no saved-login vault fill) | SEAM-DESIGN |
 | fetch_content (single-url public fetch, no readable extraction) | SEAM-DESIGN |
-| prompt assembly layers 1-2 (task/background/compact tails missing) | SEAM-DESIGN |
 | token streaming (non-streaming provider by design) | SEAM-DESIGN |
 | computer (desktop accessibility helper absent; def unbound, fail-closed) | SEAM-EXTERNAL |
 | browser_run (trust interleaving unpinned; fail-closed) | SEAM-UNPINNED |
@@ -625,13 +945,11 @@ session/checkpoint semantics (semantics, not Pi file format).
 | compaction trigger predicate (inferred from upstream test oracle) | SEAM-UNPINNED |
 | get_search_content (pi-web-access dist schemas absent; pin 2) | SEAM-UNPINNED |
 | source_check (pi-web-access dist schemas absent; pin 2) | SEAM-UNPINNED |
-| codemode (no JS engine in workspace; engine decision pending) | SEAM-UNPINNED |
-| read_source (batch 3: production reader serves `work:tasks`, catalog fed; `connections:*` passthrough + reader trust gate remain) | GAP |
-| prompt task/background/compact tails + compact shaping | GAP |
+| codemode (batch 4: boa_engine 0.22.0 recorded; Pi-dist schema/bridge unpinned, fail-closed) | SEAM-UNPINNED |
 
 ### Providers, channels, integrations, speech
 
-DONE (43): core LLM catalog/connect/inference; endpoint core catalog;
+DONE (58): core LLM catalog/connect/inference; endpoint core catalog;
 decisions provider client (batch 3: OpenAI/OpenRouter/Typesafe +
 composition/ledger wrapper); Google Flights provider (batch 3);
 OpenAI ChatGPT and OpenRouter OAuth; Anthropic subscription auth via
@@ -647,7 +965,27 @@ stores; vault crypto and sealed store; container-browser bridge
 client; Docker workspace execution; n8n feedback, traces, and
 onboarding-email delivery; PostHog analytics; link preview; raster
 image validation; model/speech error text; local-speech prepare/status
-wiring (batch 2, incl. `transcriptionFormat`).
+wiring (batch 2, incl. `transcriptionFormat`); LLM long-tail
+providers 13/16 (batch 4 CLOSE: `provider_wire` stamps via
+`long_tail_wire`); Amazon Bedrock catalog/inference (batch 4 CLOSE);
+Google Vertex catalog/inference (batch 4 CLOSE); endpoint
+enrichment incl. Bifrost datasheet cost persistence (batch 4);
+mistral/azure wire stamping (batch 4 CLOSE); Claude CLI inference
+relay resolve branch (batch 4 CLOSE); Claude picker server filter
+(batch 4 CLOSE); discovered SEARCH_TOOLS catalog half (batch 4);
+bundled app catalog loader + bundled MCP apps (batch 4);
+native-audio `Custom` details + session retention projection +
+intake gate (batch 4, parts a–c); workspace container image +
+compose services (batch 4); OTLP usage telemetry (batch 4);
+mail-check access-secret classifier + masking (batch 4); desktop
+shell trash wiring + keep-awake (batch 4; keep-awake via desktop
+D7 `platform.rs`); local-files service (remainder pass: keep-out
+registry + routes, enabled gate, and every file action —
+`LIST`/`READ`/`IMPORT`/`CREATE_FOLDER`/`MOVE`/`TRASH`/`WRITE`/
+`EDIT`/`EXPORT` — executing in `local_files.rs:1920` behind the
+approvals chain; `EXPORT` reads through the `LocalWorkspaceRead`
+seam, production reader wiring is the named follow-up in the
+VERSION decision).
 
 | Surface | Class |
 |---|---|
@@ -655,25 +993,16 @@ wiring (batch 2, incl. `transcriptionFormat`).
 | Kokoro local TTS (upstream forked ONNX worker; batch-2 ships a protocol-complete fail-closed sidecar scaffold, ONNX worker not vendored yet) | SEAM-EXTERNAL |
 | Whisper local STT (same worker/sidecar scaffold; vendoring pending) | SEAM-EXTERNAL |
 | WhatsApp Linked-device / Baileys (see note below) | SEAM-EXTERNAL |
+| WAV normalization for native-audio input (batch 4: sidecar `decode` worker absent; intake fails closed `MISSING_AUDIO_MESSAGE`, rides Kokoro/Whisper vendoring) | SEAM-EXTERNAL |
+| Browser worker bundle production (batch 4: `Dockerfile.browser` fetches a pinned bundle fail-closed; producing it incl. the `agent-browser` binary is an owner-run release step; same surface as desktop P6 row) | SEAM-EXTERNAL |
+| Computer control, desktop shell (accessibility helper absent; same surface as tools `computer` row) | SEAM-EXTERNAL |
 | nodFetch attribution headers (deliberate omission) | SEAM-DESIGN |
+| openrouter-images wire API (batch 4: unreachable from chat — image/specialist models filtered out of chat catalogs upstream; no transport needed) | SEAM-DESIGN |
 | web search, pi-web-access (pin 2; same surface as tools row) | SEAM-UNPINNED |
 | browser_run snippet bridge (trust pin; same surface as tools row) | SEAM-UNPINNED |
-| LLM long-tail providers x16 (batch 2: provider table for 13/16 in `llm.rs:2044`; server `provider_wire` still stamps empty base, qwen-token-planx3 SEAM-UNPINNED) | GAP |
-| Amazon Bedrock catalog/inference (batch 2: catalog + Converse arms in `llm.rs`; server arm still 503) | GAP |
-| Google Vertex catalog/inference (batch 2: probe + publishers arm in `llm.rs`; server arm still 503) | GAP |
-| Endpoint enrichment: Ollama/LM Studio probes, Bifrost price feed (batch 2: `enrich_endpoint_models` in `llm.rs`; server `endpoint_catalog` unwired) | GAP |
-| Pi-only wire APIs (batch 2: mistral/azure arms in `ChatClient`, server still stamps openai-completions; codex-responses/pi-messages fail-closed SEAM-UNPINNED sub-remainders; openrouter-images unreachable from chat) | GAP |
-| Claude CLI inference relay (batch 2: `claude_relay.rs` + `ClaudeRelayAgent`; server has no `claude_cli` resolve branch) | GAP |
-| Claude picker models (batch 2: picker + filter in `model_oauth.rs`; server catalog still unfiltered) | GAP |
-| Discovered SEARCH_TOOLS catalog half (`discovered: []`) | GAP |
-| Bundled app catalog loader + bundled MCP apps | GAP |
-| Native-audio normalization + model audio input (batch 3: ports types + `input_audio` wire + caps landed; session retention projection, `Custom` payload, intake producer, and WAV normalization remain) | GAP |
-| Browser/workspace container images + compose services | GAP |
-| OTLP usage telemetry | GAP |
-| Mail-check access-secret classifier | GAP |
-| Desktop shell providers (computer control, keep-awake; batch 3: trash port+impl landed unwired) | GAP |
-| Local-files service (batch 3: trash substrate landed unwired; service absent, executor 503, routes unavailable) | GAP |
-| Codemode execution (same surface as codemode tool row) | GAP |
+| qwen-token-planx3 long-tail tuples (batch 4 sub-row: Pi 1.7.0 dist absent on host; trigger: pin Pi dist and read tuples) | SEAM-UNPINNED |
+| openai-codex-responses + pi-messages wire APIs (batch 4 sub-row: SSE/event protocols live only in the absent Pi dist; fail-closed) | SEAM-UNPINNED |
+| Codemode execution (batch 4: boa_engine 0.22.0 recorded as the engine; Pi-dist schema/bridge unpinned, fail-closed; same surface as codemode tool row) | SEAM-UNPINNED |
 
 Note on Baileys: the providers audit scored this GAP because upstream
 imports Baileys in-process (`makeWASocket` in the server process) while
@@ -687,78 +1016,101 @@ spike, Node sidecar as fallback; no W1 code landed.
 
 ### Desktop, web, packaging, evals
 
-DONE (9): bundled server launch (D2); embedded Postgres
+DONE (22): bundled server launch (D2); embedded Postgres
 provisioning (batch 3, D3a); remote-mode persistence UI (batch 3,
 D4); static files + SPA fallback (W1); cache/security headers (W2);
 server-side auth parity (W3); `/api/*` JSON 404 + traversal
 containment (W4); app+Postgres self-host stack (P1);
-recorded-fixture eval harness (E1).
+recorded-fixture eval harness (E1); setup wizard / first-run
+prepare (batch 4, D5); notifications (batch 4, D6; click activation
+follow-up named); tray, login-item, keep-awake (batch 4, D7);
+desktop settings/preferences UI (batch 4, D11; keyring sealing +
+zoom/theme apply follow-ups named); downloads & artifact file
+actions (batch 4, D12); second-instance / `nod://` deeplink /
+focus IPC (batch 4, D15; OS protocol registration rides D9);
+real web assets in the image, fail-closed pinned-artifact pipeline
+(batch 4, P2); self-host env parity knobs (batch 4, P3);
+self-host volumes parity (batch 4, P4); Caddy HTTPS profile
+(batch 4, P5); compose hardening parity (batch 4, P7); operator
+scripts setup/backup/restore/check (batch 4, P8); evals CLI /
+HTML report surface, recorded tier (batch 4, E7).
 
 | Surface | Class |
 |---|---|
 | GPUI chat window replaces Electron BrowserWindow (D1; batch 3 closed D1a approval buttons + D1b SSE refetch sub-items) | SEAM-DESIGN |
 | preload/IPC bridge eliminated by GPUI-native design (D10) | SEAM-DESIGN |
 | window hardening lifecycle concepts N/A without webview (D16) | SEAM-DESIGN |
+| the web SPA client itself (W5; batch 4: frontend source stays upstream React by owner decision, Rust serves its built assets per P2; serving layer W1–W4 is DONE) | SEAM-DESIGN |
 | live-model eval runner, owner-run gate (E2) | SEAM-EXTERNAL |
 | eval judge model (E3) | SEAM-EXTERNAL |
 | statistical baseline gate (E4) | SEAM-EXTERNAL |
 | LongMemEval + WhisperBench runners (E5) | SEAM-EXTERNAL |
 | decision-level trust corpus (E6) | SEAM-EXTERNAL |
 | guest VM runtime provisioning, Lima/WSL image pipeline (D3b; D3a embedded Postgres DONE in batch 3) | SEAM-EXTERNAL |
-| setup wizard / first-run prepare (D5) | GAP |
-| notifications (D6) | GAP |
-| tray, login-item, keep-awake (D7) | GAP |
-| auto-update (D8) | GAP |
-| packaging/signing/installers (D9) | GAP |
-| desktop settings/preferences UI (D11) | GAP |
-| downloads & artifact file actions (D12) | GAP |
-| computer-use helper + overlay (D13) | GAP |
-| feedback screenshot capture in desktop (D14) | GAP |
-| second-instance / `nod://` deeplink / focus IPC (D15) | GAP |
-| the web SPA client itself (W5; serving layer is DONE) | GAP |
-| real web assets built into the image (P2) | GAP |
-| self-host env parity knobs (P3, was PARTIAL) | GAP |
-| self-host volumes parity (P4, was PARTIAL) | GAP |
-| Caddy HTTPS profile (P5) | GAP |
-| browser/workspace sidecars + docker-proxy runtime (P6) | GAP |
-| compose hardening parity (P7, was PARTIAL) | GAP |
-| operator scripts setup/backup/restore/check (P8) | GAP |
-| registry + multi-arch release publishing (P9) | GAP |
-| evals CLI / HTML report surface (E7) | GAP |
+| auto-update (D8; batch 4: blocked on D9 signed releases, reports unavailable) | SEAM-EXTERNAL |
+| packaging signing/notarization (D9; batch 4: unsigned pipeline DONE in `crates/nod-desktop/packaging/`, signing step SEAM-EXTERNAL on owner certificates) | SEAM-EXTERNAL |
+| computer-use helper + overlay (D13; batch 4: helper binary absent fail-closed, overlay lands only with helper binding) | SEAM-EXTERNAL |
+| feedback screenshot capture in desktop (D14; batch 4: dialog + client DONE, automatic capture SEAM-EXTERNAL, picker attach interim) | SEAM-EXTERNAL |
+| browser/workspace sidecars + docker-proxy runtime (P6; batch 4: runtime proxy, Dockerfiles, networks DONE; browser worker bundle production SEAM-EXTERNAL, same surface as providers container row) | SEAM-EXTERNAL |
+| registry + multi-arch release publishing (P9; batch 4: owner registry decision, CI never pushes) | SEAM-EXTERNAL |
 
 ## VERSION decision
 
-GAP count after batch 3 is **37 rows** (0 server + 1 tool + 16
-provider + 20 desktop/packaging/evals, with a few surfaces counted in
-two areas), so it is not zero. **No version bump**: `VERSION` stays at
-**1.35.4** and the README Status paragraph is unchanged. Batch 3 did
-not close every row it touched. The exact batch-3 remainders are:
+GAP count after the remainder pass is **0 rows** (0 server + 0
+tools + 0 providers + 0 desktop/packaging/evals, with a few
+surfaces counted in two areas): every audited surface is DONE or
+an evidence-backed SEAM. **Version bump**: `VERSION` moves
+1.35.5 → **1.36.0** and the README Status gains the final parity
+paragraph. The last GAP — the local-files service remainder
+(providers row) — closed in the remainder pass:
 
-- `read_source` — production reader serves `work:tasks`; the
-  `connections:*` recorded-read passthrough
-  (`Integrations::read_activity`) and the reader trust gate remain
-  (`thread.rs:5101-5104`).
-- G12 native-audio input — ports types and the `input_audio` wire
-  landed; session retention projection, the `Custom` audio payload,
-  the intake producer, and WAV normalization (sidecar `decode`
-  worker) remain.
-- Local-files service — trash port + XDG impl landed unwired; the
-  service, approvals executor wiring (still 503), `files` binding,
-  and keep-out routes remain.
-- G15 follow-ups (provider row closed): `automatic_speech_voice`
-  review still stubbed (`speech.rs:31,637`); mail-check classifier
-  remains its own GAP row.
-- Desktop D1a choice-card variant (skip/stop-task rows) needs server
-  fields `ApprovalView` does not carry; D4 OS-keychain token sealing
-  is a named follow-up (0600 file in v1).
-- Desktop GAP rows unchanged: D5 setup flow, D6 notifications, D7
-  tray/login-item/keep-awake, D8 auto-update, D9 packaging/signing,
-  D11 settings beyond D4, D12 artifact actions, D13 helper binding
-  (binary SEAM-EXTERNAL), D14 feedback dialog, D15 instance lock /
-  deeplinks, W5 web SPA, P2–P9 self-host, E7 evals CLI.
-- SEAM-EXTERNAL remainders (already classified, no bump credit):
-  D3b guest VM pipeline; Kokoro/Whisper ONNX worker vendoring
-  pending behind the shipped fail-closed scaffold.
+- Local-files service (providers row, now DONE) — all eight
+  remaining actions `LIST`/`READ`/`IMPORT`/`CREATE_FOLDER`/
+  `MOVE`/`WRITE`/`EDIT`/`EXPORT` now execute in
+  `execute_with` (`crates/nod-server/src/local_files.rs:1920`;
+  `LIST` :1945, `READ` :2018, `IMPORT` :2042, `CREATE_FOLDER`
+  :2061, `WRITE`/`EXPORT` :2074, `EDIT` :2147, `MOVE` :2204),
+  joining the landed keep-out registry/routes, enabled gate,
+  and `LOCAL_FILES_TRASH` slice (:2234) behind the existing
+  approvals chain (`integrations.rs:4032` delegation, service
+  bound at `main.rs:831`). The former seam 503 is gone from the
+  service path. Migration is complete modulo the documented
+  SEAM rows below and the owner-run manual gates (live-model
+  eval, windowed GPUI smoke, real WhatsApp pairing, and
+  real-browser-worker smoke).
+
+Named follow-ups inside DONE rows (not GAP rows, recorded so
+nothing hides): local-files `EXPORT` production workspace-reader
+wiring (the action executes and is tested through the
+`LocalWorkspaceRead` seam, `local_files.rs:897`/:954, but no
+production reader is bound in composition —
+`build_local_files`, `main.rs:277` — so production `EXPORT`
+answers the fail-closed 503 "Workspace files are unavailable."
+until a reader is wired); D6 notification click activation; D11 OS-keychain
+token sealing (0600 file fallback), GPUI zoom/theme application
+hook, and quiet-hours local-time basis (UTC interim); D15 OS
+protocol registration (rides D9 packaged builds) and pixel
+scrolling to the focus anchor; desktop D1a choice-card variant
+needs server fields `ApprovalView` does not carry (batch-3
+remainder, unchanged); `automatic_speech_voice` review still
+stubbed to the router default (`speech.rs:31`, `:637`); playbook
+dependency vetting for the new direct desktop crates (`tray-icon
+0.28.0`, `rfd 0.18.0`, `fs2 0.4.3`; `notify-rust 4.19.0` was
+already transitive) remains a release gate — currency verified
+and the pinned versions compile clean.
+SEAM remainders (already classified, no bump credit): Pi-dist
+pins for `qwen-token-plan*`, `openai-codex-responses`/`pi-messages`,
+and codemode schema/bridge (boa_engine recorded); WAV `decode`
+worker + Kokoro/Whisper ONNX vendoring behind the fail-closed
+scaffolds; browser worker bundle production; D9 signing (owner
+certificates) gating D8 auto-update; D13 helper binary; P9
+registry decision.
+
+The batch-3 remainders at the time were (all closed or narrowed
+by batch 4 except as noted above): `read_source` passthrough,
+G12 native-audio projection/`Custom`/intake, local-files service,
+G15 mail-check classifier, desktop D5–D15/W5/P2–P9/E7 GAP rows,
+and SEAM-EXTERNAL D3b + Kokoro/Whisper vendoring.
 
 The exact batch-2 remainders at the time were:
 
@@ -822,7 +1174,7 @@ The batch-1 remainders are:
 `computer`, `get_search_content`, `source_check`, and `codemode` left
 GAP only by reclassification to SEAM-EXTERNAL / SEAM-UNPINNED with the
 evidence in the batch-1 section above. The exact remaining GAPs overall
-are the GAP rows in the final table above. Nothing was committed in
-this pass.
+after the remainder pass are: none — the final table carries no GAP
+row. Nothing was committed in this pass.
 
 

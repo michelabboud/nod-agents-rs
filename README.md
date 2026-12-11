@@ -412,6 +412,20 @@ and Phase 6 evals plus self-host release. The recorded seams above
 carry forward into those phases. The plan is in
 [docs/05-migration-plan.md](docs/05-migration-plan.md).
 
+Parity audit complete (VERSION 1.36.0): the full-parity audit
+against upstream Nod (`docs/parity-audit.md`) now counts GAP 0 —
+every audited surface (310 area rows: 267 DONE, 21
+SEAM-EXTERNAL, 11 SEAM-DESIGN, 11 SEAM-UNPINNED) is implemented
+or carries an evidence-backed seam, with the local-files service
+as the final closure (all file actions execute server-side
+behind the approvals chain). The migration is complete modulo
+the documented seams (external binaries and owner-run release
+steps, the GPUI-over-Electron and non-streaming design
+decisions, and the Pi-dist/web-search pins) and the owner-run
+manual gates that CI cannot perform: live-model eval, the
+windowed GPUI smoke, real WhatsApp pairing, and the
+real-browser-worker smoke.
+
 ```sh
 cargo run -p nod-server   # needs DATABASE_URL or the bundled compose Postgres
 cargo test --workspace

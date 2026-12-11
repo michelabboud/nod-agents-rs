@@ -1,15 +1,31 @@
-# Self-host stack (Phase 6 slice 2, Part A): nod-server + PostgreSQL.
+# Self-host stack (gap-4 P3–P7): nod-server + PostgreSQL + the
+# P6 sidecars (docker-proxy runtime, browser, workspace) and the
+# optional P5 Caddy HTTPS profile.
 #
-# Dev-only database lives in docker-compose.yaml (project nod-agents-rs-local,
-# publishes 127.0.0.1:54329). NOTE: Compose precedence picks
-# docker-compose.yaml over this file, so run this stack explicitly with
-#   docker compose -f docker-compose.yml up -d --build
+# Dev-only database lives in docker-compose.yaml (project
+# nod-agents-rs-local, publishes 127.0.0.1:54329). NOTE: Compose
+# precedence picks docker-compose.yaml over this file, so run
+# this stack explicitly with
+#   docker compose -f docker-compose.yml --env-file deployment/self-host/.env up -d --build
+# Generate that env file with deployment/self-host/setup.sh
+# (secrets are `:?`-required below; there is no plaintext default).
 #
-# Host-port trap: with no NOD_PUBLIC_URL the server allow-lists only the
-# Host authorities localhost:4310, 127.0.0.1:4310, [::1]:4310. Publishing a
-# different host port passes /api/health but 403s every protected API route,
-# so the publish below keeps the same number on both sides. Behind Caddy
-# (later slice) drop the publish and set NOD_PUBLIC_URL=https://<domain>.
+# Host-port trap: with no NOD_PUBLIC_URL the server allow-lists
+# only the Host authorities matching the published port, so the
+# publish maps ${PORT} on both sides. Behind Caddy (https
+# profile) drop the publish intent by setting
+# NOD_PUBLIC_URL=https://<domain> and enabling the profile.
+#
+# Documented deviations from upstream deployment/self-host:
+# - Data root is /data (upstream /var/lib/nod); NOD_DATA_ROOT
+#   makes the name cosmetic, and the workspace double-mount
+#   lands at /data/workspaces instead of /var/lib/nod/workspaces.
+# - postgres carries read_only/tmpfs/pids/mem hardening but not
+#   cap_drop/no-new-privileges: the postgres:17-alpine entrypoint
+#   steps down via gosu (CAP_SETUID) during first init. Upstream
+#   likewise leaves its postgres service unhardened.
+# - The app image needs the P2 web artifact build args
+#   (NOD_WEB_ARTIFACT_URL/-SHA256) or the build fails closed.
 name: nod-agents-rs
 
 services:
@@ -18,56 +34,256 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: nod
-      # Local default matches .env.example / the dev compose file. Override
-      # NOD_POSTGRES_PASSWORD in the environment (or a .env file) anywhere
-      # beyond a local machine. The port is not published, so the database
-      # is reachable only from the app service on the compose network.
-      POSTGRES_PASSWORD: ${NOD_POSTGRES_PASSWORD:-nod-local}
+      POSTGRES_PASSWORD: ${NOD_POSTGRES_PASSWORD:?Run deployment/self-host/setup.sh first}
       POSTGRES_DB: nod
     volumes:
       - postgres-data:/var/lib/postgresql/data
+    tmpfs:
+      - /var/run/postgresql:size=64m,uid=70,gid=70,mode=0755
+      - /tmp:size=64m
+    read_only: true
+    pids_limit: 256
+    mem_limit: ${NOD_POSTGRES_MEMORY:-1g}
+    networks: [backend]
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U nod -d nod']
       interval: 5s
       timeout: 3s
       retries: 30
 
+  # P6 docker-proxy runtime: allowlist proxy on the internal
+  # control network (upstream docker-proxy.mjs, adapted in
+  # deployment/self-host/). The app reaches Docker ONLY here.
+  runtime:
+    image: node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20
+    restart: unless-stopped
+    init: true
+    command: ['node', '/app/docker-proxy.mjs']
+    environment:
+      WORKSPACE_CONTAINER: nod-workspace-${COMPOSE_PROJECT_NAME:-nod-agents-rs}
+      BROWSER_CONTAINER: nod-browser-${COMPOSE_PROJECT_NAME:-nod-agents-rs}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./deployment/self-host/docker-proxy.mjs:/app/docker-proxy.mjs:ro
+    networks: [control]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 128m
+
+  # P6 browser sidecar (chromium + agent-browser worker bundle;
+  # bundle fetched pinned+checksummed, see Dockerfile.browser).
+  browser:
+    build:
+      context: .
+      dockerfile: deployment/self-host/Dockerfile.browser
+      args:
+        NOD_BROWSER_BUNDLE_URL: ${NOD_BROWSER_BUNDLE_URL:-}
+        NOD_BROWSER_BUNDLE_SHA256: ${NOD_BROWSER_BUNDLE_SHA256:-}
+    image: nod-browser:${NOD_VERSION:-1.35.5}
+    container_name: nod-browser-${COMPOSE_PROJECT_NAME:-nod-agents-rs}
+    hostname: nod-browser
+    restart: unless-stopped
+    init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    pids_limit: 1024
+    mem_limit: ${NOD_BROWSER_MEMORY:-3g}
+    shm_size: 512m
+    volumes:
+      - browser-data:/data
+    tmpfs:
+      - /tmp:size=512m
+      - /home/node:uid=1000,gid=1000,mode=700,size=256m
+    networks: [browser]
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          'const s=require("node:net").connect("/data/control.sock");s.on("connect",()=>{s.end();process.exit(0)});s.on("error",()=>process.exit(1))',
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # P6 workspace sidecar + its netns guardian (upstream shapes:
+  # workspace runs on workspace-network's namespace; only the
+  # guardian holds NET_ADMIN).
+  workspace:
+    build:
+      context: .
+      dockerfile: deployment/self-host/Dockerfile.workspace
+    image: nod-workspace:${NOD_VERSION:-1.35.5}
+    container_name: nod-workspace-${COMPOSE_PROJECT_NAME:-nod-agents-rs}
+    hostname: nod-workspace
+    restart: unless-stopped
+    init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 512
+    mem_limit: ${NOD_WORKSPACE_MEMORY:-2g}
+    volumes:
+      - workspace-data:/workspace
+      - workspace-tools:/home/node
+    network_mode: service:workspace-network
+    depends_on:
+      workspace-network:
+        condition: service_healthy
+        restart: true
+    command: ['sleep', 'infinity']
+
+  workspace-network:
+    build:
+      context: .
+      dockerfile: deployment/self-host/Dockerfile.workspace
+    image: nod-workspace:${NOD_VERSION:-1.35.5}
+    pull_policy: never
+    dns: [1.1.1.1, 8.8.8.8]
+    user: root
+    restart: unless-stopped
+    init: true
+    entrypoint: /usr/local/bin/nod-workspace-network
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs:
+      - /tmp:size=1m
+    pids_limit: 32
+    mem_limit: 64m
+    networks: [workspace]
+    healthcheck:
+      test: ['CMD', 'test', '-f', '/tmp/network-ready']
+      interval: 2s
+      timeout: 3s
+      retries: 10
+
   app:
     build:
       context: .
       dockerfile: Dockerfile
       args:
-        # Image version comes from the VERSION file (1.34.0 at time of writing).
-        NOD_VERSION: ${NOD_VERSION:-1.34.0}
-    image: nod-agents-rs:${NOD_VERSION:-1.34.0}
+        # Image version: keep the default in sync with the VERSION
+        # file (setup.sh exports it from ../../VERSION).
+        NOD_VERSION: ${NOD_VERSION:-1.35.5}
+        # P2 fail-closed web assets (see Dockerfile web-assets stage).
+        NOD_WEB_ARTIFACT_URL: ${NOD_WEB_ARTIFACT_URL:-}
+        NOD_WEB_ARTIFACT_SHA256: ${NOD_WEB_ARTIFACT_SHA256:-}
+        NOD_WEB_VERSION: ${NOD_WEB_VERSION:-}
+    image: nod-agents-rs:${NOD_VERSION:-1.35.5}
     restart: unless-stopped
+    init: true
     stop_grace_period: 15s
     environment:
-      DATABASE_URL: postgresql://nod:${NOD_POSTGRES_PASSWORD:-nod-local}@postgres:5432/nod
+      DATABASE_URL: postgresql://nod:${NOD_POSTGRES_PASSWORD:?Run deployment/self-host/setup.sh first}@postgres:5432/nod
+      NODE_ENV: production
+      NOD_ENVIRONMENT: production
       NOD_HOST: "0.0.0.0"
-      PORT: "4310"
+      PORT: ${PORT:-4310}
       NOD_DATA_ROOT: /data
       NOD_WEB_ROOT: /app/dist/web
-      NODE_ENV: production
-      DATABASE_POOL_MAX: "12"
-      # Runtime-only secrets; never baked into the image. Empty = the server
-      # falls back to its file key store / auto-generated access key under /data.
-      NOD_VAULT_KEY: ${NOD_VAULT_KEY:-}
-      NOD_PUBLIC_URL: ${NOD_PUBLIC_URL:-}
+      DATABASE_POOL_MAX: ${DATABASE_POOL_MAX:-12}
+      # P3 required secrets (setup.sh contract): no defaults.
+      NOD_AUTH_TOKEN: ${NOD_AUTH_TOKEN:?Run deployment/self-host/setup.sh first}
+      NOD_VAULT_KEY: ${NOD_VAULT_KEY:?Run deployment/self-host/setup.sh first}
+      NOD_PUBLIC_URL: ${NOD_PUBLIC_URL:-http://localhost:${PORT:-4310}}
+      NOD_ANALYTICS_ENABLED: ${NOD_ANALYTICS_ENABLED:-false}
+      NOD_FEEDBACK_ENABLED: ${NOD_FEEDBACK_ENABLED:-}
+      # P6: Docker only via the allowlist proxy on control.
+      DOCKER_HOST: tcp://runtime:2375
+      WORKSPACE_CONTAINER: nod-workspace-${COMPOSE_PROJECT_NAME:-nod-agents-rs}
+      BROWSER_CONTAINER: nod-browser-${COMPOSE_PROJECT_NAME:-nod-agents-rs}
+    ports:
+      - '${NOD_BIND_ADDRESS:-127.0.0.1}:${PORT:-4310}:${PORT:-4310}'
+    volumes:
+      - nod-data:/data
+      # P4 double-mount: the server's workspaces dir IS the
+      # workspace container's /workspace.
+      - workspace-data:/data/workspaces
+    tmpfs:
+      - /tmp:uid=10001,gid=10001,mode=1777,size=256m
+      - /home/nod:uid=10001,gid=10001,mode=0700,size=64m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 512
+    mem_limit: ${NOD_SERVER_MEMORY:-2g}
+    networks: [backend, control, outbound]
     depends_on:
       postgres:
         condition: service_healthy
-    ports:
-      - "127.0.0.1:4310:4310"
-    volumes:
-      - nod-data:/data
+      runtime:
+        condition: service_started
+      browser:
+        condition: service_healthy
+      workspace:
+        condition: service_started
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4310/api/health || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${PORT:-4310}/api/health || exit 1"]
       interval: 10s
       timeout: 3s
       retries: 12
       start_period: 15s
 
+  # P5 Caddy HTTPS profile (upstream shape, digest-pinned;
+  # proxy target app:4310 in deployment/self-host/Caddyfile).
+  https:
+    image: caddy:2.11.7-alpine@sha256:eb4d35b7452d1ab6171fbdbe8d9275b2301dad6dad92115d91e19fb9b24d510f
+    profiles: [https]
+    restart: unless-stopped
+    entrypoint: /bin/sh
+    command:
+      - -ec
+      - |
+        origin=$${NOD_PUBLIC_URL%/}
+        case "$$origin" in
+          https://*) authority=$${origin#https://}; authority=$${authority%:443} ;;
+          *) echo 'The HTTPS profile requires an https:// origin on port 443.' >&2; exit 1 ;;
+        esac
+        case "$$authority" in
+          ''|*[!a-zA-Z0-9.-]*) echo 'The HTTPS profile requires a DNS or IPv4 host on port 443. Use an existing proxy for other ports or IPv6.' >&2; exit 1 ;;
+        esac
+        export NOD_PUBLIC_URL="$$origin"
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    environment:
+      NOD_PUBLIC_URL: ${NOD_PUBLIC_URL:-http://localhost:${PORT:-4310}}
+      PORT: ${PORT:-4310}
+    ports:
+      - '80:80'
+      - '443:443'
+      - '443:443/udp'
+    volumes:
+      - ./deployment/self-host/Caddyfile:/etc/caddy/Caddyfile:ro
+      - https-data:/data
+      - https-config:/config
+    networks: [outbound]
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:2019/config/']
+      interval: 5s
+      timeout: 3s
+      retries: 6
+
+networks:
+  backend:
+    internal: true
+  control:
+    internal: true
+  outbound:
+  browser:
+  workspace:
+
 volumes:
-  postgres-data:
   nod-data:
+  postgres-data:
+  workspace-data:
+  workspace-tools:
+  browser-data:
+  https-data:
+  https-config:

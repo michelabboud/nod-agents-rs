@@ -44,9 +44,25 @@ serialized by `suite_report_json` as pretty JSON with stable field
 order and no timestamps, so repeated runs are byte-identical. Exit
 codes: `EXIT_PASS` (0) when all scenarios pass, `EXIT_FAIL` (1) when
 any fail, `EXIT_ERROR` (2) for load/parse errors, which never reach a
-report and are mapped by the caller. There is no server subcommand and
-no standalone binary yet; `main.rs` stays a pure server binary (the
-research decision rejected entangling evals with server composition).
+report and are mapped by the caller.
+
+Standalone recorded CLI (E7, gap-4): `crates/nod-server/src/bin/nod-evals.rs`
+links the harness library only; the server binary stays pure.
+
+```bash
+cargo run -p nod-server --bin nod-evals -- run crates/nod-server/evals/fixtures \
+  > report.json        # PASS/FAIL lines on stderr; pure JSON report on stdout
+cargo run -p nod-server --bin nod-evals -- report report.json --out report.html
+cargo run -p nod-server --bin nod-evals -- markdown report.json   # CI summary
+```
+
+`report` renders one self-contained HTML file (inline SVG bars, no
+external resources); `markdown` is the CI-summary form. Both carry
+the recorded-only line: recorded output never implies a live result.
+Upstream's live commands (doctor/models/refs/compare/gate/merge/
+runs/tiers/judge, LongMemEval/WhisperBench) are E2–E6 SEAM-EXTERNAL
+owner-run surface — the CLI refuses them by name and never stub-runs
+a live model.
 
 ## Corpus format
 

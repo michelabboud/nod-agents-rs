@@ -2920,13 +2920,20 @@ impl Models {
                         Some(compat),
                         Some(128_000),
                     );
-                    // Decision pin (plan G4): the cost strip is
-                    // kept, so enriched Bifrost prices still do not
-                    // persist into specs (price sub-remainder);
-                    // context/vision/tools-drop enrichment lands.
-                    for definition in &mut definitions {
-                        if let Some(spec) = definition.spec.as_object_mut() {
-                            spec.remove("cost");
+                    // Cost strip (plan G4, Gap-4 row 6 remainder):
+                    // compatible-endpoint rows keep no persisted
+                    // cost, but Bifrost definitions keep the
+                    // datasheet tier cost `enrich_endpoint_models`
+                    // stamped (upstream `bifrostCost` feeds catalog
+                    // cost, `models.ts:107`). `build_definitions`
+                    // carries `DiscoveredModel.cost` into the spec,
+                    // so gating the strip on the provider closes
+                    // the divergence without inventing prices.
+                    if provider != "bifrost" {
+                        for definition in &mut definitions {
+                            if let Some(spec) = definition.spec.as_object_mut() {
+                                spec.remove("cost");
+                            }
                         }
                     }
                     return Ok(definitions);
@@ -5801,7 +5808,8 @@ mod tests {
 
     // G4: Ollama-shaped stub through `endpoint_catalog` — list,
     // version, ps (loaded cap wins), studio miss, show (num_ctx
-    // min); cost stays stripped per the decision pin.
+    // min); cost stays stripped for compatible rows (Gap-4 row
+    // 6: bifrost rows keep datasheet cost; this row is not one).
     #[tokio::test]
     async fn endpoint_catalog_ollama_enrichment_via_stub() {
         let (base, captured, handle) = serve_stub(vec![

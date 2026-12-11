@@ -817,7 +817,7 @@ pub fn settle_name(status: SettleStatus) -> &'static str {
 
 /// One named assertion outcome. `detail` always states the
 /// expected and actual values on failure.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckResult {
     pub name: String,
     pub passed: bool,
@@ -844,7 +844,7 @@ impl CheckResult {
 
 /// Per-scenario verdict: passed exactly when every check (and
 /// the fixture-exhaustion guard) passed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioReport {
     pub id: String,
     pub passed: bool,
@@ -854,7 +854,7 @@ pub struct ScenarioReport {
 /// A whole suite run, in input (loaded) order. Carries no
 /// timestamps or run-specific ids, so the JSON report is
 /// byte-identical across repeated runs of the same fixtures.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuiteReport {
     pub total: usize,
     pub passed: usize,
@@ -897,6 +897,165 @@ pub fn suite_report_json(report: &SuiteReport) -> Result<String, ScenarioError> 
         source_path: "suite report".to_string(),
         message: error.to_string(),
     })
+}
+
+// ---------------------------------------------------------------------
+// Recorded-harness CLI surface (desktop/packaging/evals row E7).
+// The `nod-evals` binary (`src/bin/nod-evals.rs`) exposes ONLY
+// the recorded surface: `run`, `report`, `markdown`. Upstream's
+// live commands (doctor/models/refs/compare/gate/merge/runs/
+// tiers/judge/…) stay E2–E6 SEAM-EXTERNAL owner-run surface and
+// are refused by name — never stub-run against a live model.
+// Hard rule preserved from docs/evals.md: recorded output never
+// implies a live result, so every rendering carries that line.
+// ---------------------------------------------------------------------
+
+/// Live-tier command names the recorded CLI refuses by name
+/// (upstream E2–E6 surface: doctor-with-fix, tiers, judge,
+/// gate statistics, LongMemEval/WhisperBench runners).
+pub const LIVE_EVAL_COMMANDS: &[&str] = &[
+    "doctor",
+    "models",
+    "refs",
+    "compare",
+    "gate",
+    "merge",
+    "runs",
+    "proactivity-report",
+    "tiers",
+    "tier",
+    "judge",
+    "live",
+    "canary",
+    "pr",
+    "full",
+    "release",
+];
+
+/// Refusal text for a live-tier command name, or `None` when
+/// the name is not a refused live command. The message names
+/// the seam so an operator never mistakes refusal for a stub.
+pub fn refused_live_command(name: &str) -> Option<String> {
+    if LIVE_EVAL_COMMANDS.contains(&name) {
+        Some(format!(
+            "'{name}' is part of the owner-run live eval surface (E2-E6, \
+             SEAM-EXTERNAL) and is not implemented in the recorded harness; \
+             recorded output never implies a live result"
+        ))
+    } else {
+        None
+    }
+}
+
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// CI-summary markdown rendering of a saved suite report (E7
+/// `markdown` command): totals, one row per scenario, and the
+/// failed checks inline. Deterministic: input order, no
+/// timestamps.
+pub fn render_report_markdown(report: &SuiteReport) -> String {
+    let mut out = String::new();
+    out.push_str("# Nod recorded evals\n\n");
+    out.push_str(&format!(
+        "{} passed, {} failed, {} total.\n\n",
+        report.passed, report.failed, report.total
+    ));
+    out.push_str(
+        "Recorded harness output — not a live-model result. \
+         Live-model evals are owner-run only (E2-E6).\n\n",
+    );
+    out.push_str("| Scenario | Result | Failed checks |\n");
+    out.push_str("|---|---|---|\n");
+    for result in &report.results {
+        let verdict = if result.passed { "PASS" } else { "FAIL" };
+        let failed: Vec<String> = result
+            .checks
+            .iter()
+            .filter(|check| !check.passed)
+            .map(|check| format!("{}: {}", check.name, check.detail))
+            .collect();
+        out.push_str(&format!(
+            "| {} | {} | {} |\n",
+            result.id,
+            verdict,
+            failed.join("; ").replace('|', "\\|")
+        ));
+    }
+    out
+}
+
+/// Self-contained HTML rendering of a saved suite report (E7
+/// `report` command): one file, inline SVG bars, no external
+/// scripts or stylesheets. Scenario ids and check details are
+/// HTML-escaped (fixtures are authored data, not trusted HTML).
+pub fn render_report_html(report: &SuiteReport) -> String {
+    let total = report.total.max(1) as f64;
+    let pass_pct = (report.passed as f64 / total * 100.0).round();
+    let fail_pct = (report.failed as f64 / total * 100.0).round();
+    let mut rows = String::new();
+    for result in &report.results {
+        let verdict = if result.passed { "PASS" } else { "FAIL" };
+        let verdict_class = if result.passed { "pass" } else { "fail" };
+        let mut failed_items = String::new();
+        for check in result.checks.iter().filter(|check| !check.passed) {
+            failed_items.push_str(&format!(
+                "<li><code>{}</code>: {}</li>",
+                html_escape(&check.name),
+                html_escape(&check.detail)
+            ));
+        }
+        let failed_block = if failed_items.is_empty() {
+            String::new()
+        } else {
+            format!("<ul>{failed_items}</ul>")
+        };
+        rows.push_str(&format!(
+            "<tr><td><code>{}</code></td><td class=\"{}\">{}</td><td>{}</td></tr>\n",
+            html_escape(&result.id),
+            verdict_class,
+            verdict,
+            failed_block
+        ));
+    }
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <title>Nod recorded evals</title>\n\
+         <style>body{{font-family:system-ui,sans-serif;margin:2rem}}\
+         .pass{{color:#1a7f37}}.fail{{color:#cf222e}}\
+         table{{border-collapse:collapse}}td,th{{border:1px solid #d0d7de;padding:.35rem .6rem}}</style>\n\
+         </head>\n<body>\n<h1>Nod recorded evals</h1>\n\
+         <p>{passed} passed, {failed} failed, {total} total.</p>\n\
+         <p>Recorded harness output — not a live-model result. \
+         Live-model evals are owner-run only (E2-E6).</p>\n\
+         <svg width=\"480\" height=\"24\" role=\"img\" aria-label=\"pass and fail counts\">\n\
+         <rect x=\"0\" y=\"4\" width=\"{pass_w}\" height=\"16\" fill=\"#1a7f37\"/>\n\
+         <rect x=\"{pass_w}\" y=\"4\" width=\"{fail_w}\" height=\"16\" fill=\"#cf222e\"/>\n\
+         </svg>\n\
+         <p>Passed {pass_pct}% · Failed {fail_pct}%</p>\n\
+         <table>\n<thead><tr><th>Scenario</th><th>Result</th><th>Failed checks</th></tr></thead>\n\
+         <tbody>\n{rows}</tbody>\n</table>\n</body>\n</html>\n",
+        passed = report.passed,
+        failed = report.failed,
+        total = report.total,
+        pass_w = pass_pct * 4.8,
+        fail_w = fail_pct * 4.8,
+        pass_pct = pass_pct,
+        fail_pct = fail_pct,
+        rows = rows,
+    )
 }
 
 fn expect_eq<T: PartialEq + std::fmt::Debug>(
@@ -1807,5 +1966,79 @@ mod tests {
         let report = run_suite(&[failing]).await;
         assert_eq!(report.failed, 1);
         assert_eq!(exit_code(&report), EXIT_FAIL);
+    }
+
+    fn sample_report() -> SuiteReport {
+        SuiteReport::new(vec![
+            ScenarioReport {
+                id: "ok-<script>".to_string(),
+                passed: true,
+                checks: vec![CheckResult::pass(
+                    "settle",
+                    "expected succeeded, got succeeded",
+                )],
+            },
+            ScenarioReport {
+                id: "bad".to_string(),
+                passed: false,
+                checks: vec![
+                    CheckResult::pass("settle", "expected succeeded, got succeeded"),
+                    CheckResult::fail("assistant_text", "expected \"a|b\", got \"c\" & <d>"),
+                ],
+            },
+        ])
+    }
+
+    #[test]
+    fn report_renderings_escape_and_state_recorded_only() {
+        let report = sample_report();
+        let markdown = render_report_markdown(&report);
+        assert!(
+            markdown.contains("1 passed, 1 failed, 2 total."),
+            "{markdown}"
+        );
+        assert!(markdown.contains("| ok-<script> | PASS |"), "{markdown}");
+        assert!(markdown.contains("| bad | FAIL |"), "{markdown}");
+        assert!(markdown.contains("assistant_text"), "{markdown}");
+        assert!(
+            markdown.contains("not a live-model result"),
+            "recorded-only disclaimer: {markdown}"
+        );
+
+        let html = render_report_html(&report);
+        assert!(html.contains("<svg"), "inline SVG bars: {html}");
+        assert!(html.contains("ok-&lt;script&gt;"), "id escaped: {html}");
+        assert!(!html.contains("<script>"), "no script tags: {html}");
+        assert!(!html.contains("src="), "no external resources: {html}");
+        assert!(html.contains("&amp;"), "detail escaped: {html}");
+        assert!(
+            html.contains("not a live-model result"),
+            "recorded-only disclaimer: {html}"
+        );
+        // Deterministic: same input, same bytes.
+        assert_eq!(html, render_report_html(&report));
+        assert_eq!(markdown, render_report_markdown(&report));
+    }
+
+    #[test]
+    fn live_commands_refused_and_report_json_roundtrips() {
+        for name in ["gate", "judge", "doctor", "tiers", "live"] {
+            let refusal = refused_live_command(name).expect("live command refused");
+            assert!(refusal.contains(name), "{refusal}");
+            assert!(refusal.contains("SEAM-EXTERNAL"), "{refusal}");
+            assert!(refusal.contains("never implies a live result"), "{refusal}");
+        }
+        for name in ["run", "report", "markdown"] {
+            assert_eq!(
+                refused_live_command(name),
+                None,
+                "{name} is recorded surface"
+            );
+        }
+        // Saved reports parse back for the report/markdown commands.
+        let report = sample_report();
+        let json = suite_report_json(&report).expect("serializes");
+        let parsed: SuiteReport = serde_json::from_str(&json).expect("saved report parses");
+        assert_eq!(parsed, report);
     }
 }

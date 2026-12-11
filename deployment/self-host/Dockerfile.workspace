@@ -1,0 +1,25 @@
+# Workspace sidecar image (P6), adapted from upstream n8n-io/nod
+# Dockerfile.workspace (Apache-2.0), trimmed to inputs that exist
+# in this repo. Upstream additionally builds `rtk` from Rust
+# sources and installs yt-dlp/workspace-artifact Python venvs
+# from pinned requirement files under its src/providers/docker/
+# tree — those inputs are SEAM remainders (see README.md): add
+# them as pinned build-arg fetches when the extraction lands,
+# never as host copies. The network guardian
+# (workspace-network.sh, ported verbatim) is included; only the
+# workspace-network service runs it (NET_ADMIN holder).
+
+FROM node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20
+ARG NOD_RUNTIME_REFRESH
+RUN apt-get update -o Acquire::Retries=3 && apt-get install -o Acquire::Retries=3 -y --no-install-recommends iptables python3 python3-pip python3-venv python3-requests python3-bs4 pipx ffmpeg poppler-utils jq tesseract-ocr tesseract-ocr-eng tesseract-ocr-deu tesseract-ocr-por tesseract-ocr-spa tesseract-ocr-fra ca-certificates curl git unzip ripgrep libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji qpdf ghostscript zip xz-utils file sqlite3 \
+    && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /workspace /home/node/.local/bin && chown -R node:node /workspace /home/node
+RUN groupadd --gid 1002 nod-connected && useradd --uid 1002 --gid 1002 --create-home --shell /usr/sbin/nologin nod-connected && chmod 700 /home/nod-connected
+COPY --chmod=555 deployment/self-host/workspace-network.sh /usr/local/bin/nod-workspace-network
+USER node
+ENV LANG=C.UTF-8
+ENV NPM_CONFIG_PREFIX=/home/node/.local
+ENV PIPX_HOME=/home/node/.local/pipx
+ENV PIPX_BIN_DIR=/home/node/.local/bin
+ENV PATH=/home/node/.local/bin:$PATH
+WORKDIR /workspace

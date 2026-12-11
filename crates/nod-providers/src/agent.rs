@@ -139,6 +139,18 @@ pub fn tool_search_definition() -> ToolDef {
 /// The `codemode` definition (upstream Pi extension): compose tool
 /// calls in a short script. Execution stays behind the server tool
 /// registry; this is only the model-facing definition.
+///
+/// CLASSIFY-SEAM-UNPINNED (Gap-4 row 18, narrowed): the engine
+/// question is resolved — `quickjs-rs` is dead (0.0.0, 2023) and
+/// `boa_engine 0.22.0` (pure Rust, stable) is the recorded choice
+/// over `rquickjs 0.15.0` (C toolchain) — but codemode's schema +
+/// bridge globals (`searchTools`, `describeTool`, store/load) live
+/// in the Pi dist, absent on this host. Adding the engine now
+/// would ship a dead dependency with an invented tool surface.
+/// Trigger: pin the Pi dist, then embed boa behind the existing
+/// fail-closed dispatch arm (`thread.rs` codemode), bridging
+/// `searchTools`/`describeTool` onto the server registry so every
+/// nested call keeps validation/approval/stop checks.
 pub fn codemode_definition() -> ToolDef {
     ToolDef {
         name: "codemode".to_string(),

@@ -5,12 +5,34 @@
 # Builder and runtime Debian releases match so glibc symbols align;
 # the binary is dynamically linked glibc-only, so no Alpine/musl runtime.
 #
-# Web assets: no frontend build ships in this repo yet. The build stage
-# generates a placeholder dist/web/index.html so the server runs in
-# API-only mode (serving /api/; document paths plain-404). When a real
-# Vite client lands, replace the placeholder step with a node builder
-# stage that produces dist/web — do not copy a host-built dist/ in.
-# (README note deferred: README edits are outside this slice's files.)
+# Web assets (P2, gap-4): fail-closed pinned-artifact stage. The
+# build requires --build-arg NOD_WEB_ARTIFACT_URL (tarball whose root
+# holds index.html + hashed assets, i.e. the contents of dist/web)
+# and --build-arg NOD_WEB_ARTIFACT_SHA256; a missing or mismatched
+# artifact fails the build. There is NO placeholder fallback: an
+# API-only image must never silently ship as if it served the SPA.
+# Swap point (W5 stays SEAM-DESIGN): if the frontend source is ever
+# vendored into this repo, this fetch stage becomes a local
+# `vite build` stage (the upstream Dockerfile shape) with no other
+# change here. Never copy a host-built dist/ into the context.
+
+# --- web-assets: fetch + verify the pinned dist/web artifact (P2) ----------
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS web-assets
+ARG NOD_WEB_ARTIFACT_URL=""
+ARG NOD_WEB_ARTIFACT_SHA256=""
+ARG NOD_WEB_VERSION=""
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && if [ -z "$NOD_WEB_ARTIFACT_URL" ] || [ -z "$NOD_WEB_ARTIFACT_SHA256" ]; then \
+      echo "P2 fail-closed: pass --build-arg NOD_WEB_ARTIFACT_URL and --build-arg NOD_WEB_ARTIFACT_SHA256 (pinned dist/web tarball + sha256). No placeholder fallback exists." >&2; \
+      exit 1; \
+    fi \
+ && curl -fsSL "$NOD_WEB_ARTIFACT_URL" -o /tmp/web-assets.tar.gz \
+ && printf '%s  %s\n' "$NOD_WEB_ARTIFACT_SHA256" /tmp/web-assets.tar.gz | sha256sum -c - \
+ && mkdir -p /out \
+ && tar -xzf /tmp/web-assets.tar.gz -C /out \
+ && test -f /out/index.html
 
 # --- chef: prepare the dependency recipe from manifests only ---------------
 FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS chef
@@ -42,9 +64,10 @@ RUN cargo chef cook --recipe-path recipe.json --release -p nod-server
 # --- build: the nod-server binary only (never the GPUI desktop crate) -------
 FROM cook AS build
 COPY . .
-RUN cargo build --release --locked -p nod-server \
- && mkdir -p dist/web \
- && printf '%s\n' '<!doctype html><title>Nod</title><p>API-only build: web client not included in this image yet. The API is available under /api/.</p>' > dist/web/index.html
+# Real web assets from the verified P2 stage (fail-closed above);
+# copied after the context so no host dist/ can shadow them.
+COPY --from=web-assets /out ./dist/web
+RUN cargo build --release --locked -p nod-server
 
 # --- runtime: debian-slim, non-root -----------------------------------------
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
@@ -74,7 +97,9 @@ HEALTHCHECK --interval=10s --timeout=3s --retries=12 --start-period=15s \
 # final stage, because metadata instructions before the first FROM are
 # invalid. Kept last so a version bump does not bust the COPY layers.
 ARG NOD_VERSION
+ARG NOD_WEB_VERSION=""
 LABEL org.opencontainers.image.title="nod-agents-rs server" \
       org.opencontainers.image.version="${NOD_VERSION}" \
-      org.opencontainers.image.source="https://github.com/michelabboud/nod-agents-rs"
+      org.opencontainers.image.source="https://github.com/michelabboud/nod-agents-rs" \
+      io.github.michelabboud.nod.web-version="${NOD_WEB_VERSION}"
 ENTRYPOINT ["/app/nod-server"]

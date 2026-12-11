@@ -207,6 +207,87 @@ fn build_trust(
     })
 }
 
+/// Curator adapter onto the providers mail-check fallback port
+/// (Gap-4 row 15): the server `MemoryCurator` behind
+/// `mail_check::MailCurator` so `MailCheck` can fall back to the
+/// memory curator only when decisions are unconfigured.
+struct CuratorMailAdapter(std::sync::Arc<dyn nod_server::memory::MemoryCurator>);
+
+#[async_trait::async_trait]
+impl nod_providers::mail_check::MailCurator for CuratorMailAdapter {
+    fn configured(&self) -> bool {
+        self.0.configured()
+    }
+
+    async fn curate(
+        &self,
+        task: &str,
+        instructions: &str,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.0.curate(task, instructions, input).await
+    }
+}
+
+/// Mail-check classifier for observation sanitize (Gap-4 row 15,
+/// upstream `createMailCheck` wiring at `composition.ts:904`):
+/// main decisions first, memory curator fallback. `None` (no
+/// models service) leaves the reader on upstream's `noMailCheck`,
+/// which withholds mail unchecked rather than passing it through.
+fn build_mail_check(
+    state: &nod_server::AppState,
+    pool: sqlx::PgPool,
+    owner_id: String,
+) -> Option<std::sync::Arc<dyn nod_providers::mail_check::MailCheckFn>> {
+    let models = state.models.clone()?;
+    let typesafe_key = std::env::var("TYPESAFE_API_KEY")
+        .ok()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty());
+    let decisions: std::sync::Arc<dyn nod_ports::DecisionModel> =
+        std::sync::Arc::new(ResolvingDecisionModel::new(
+            models,
+            DecisionKind::Main,
+            pool.clone(),
+            owner_id.clone(),
+            typesafe_key,
+        ));
+    let curator: std::sync::Arc<dyn nod_providers::mail_check::MailCurator> = std::sync::Arc::new(
+        CuratorMailAdapter(build_memory_curator(state, pool, owner_id)),
+    );
+    Some(std::sync::Arc::new(
+        nod_providers::mail_check::MailCheck::new(Some(decisions), Some(curator)),
+    ))
+}
+
+/// Local-files service construction (Gap-4 rows 16/17):
+/// upstream gates the service on trash presence in desktop
+/// mode (`composition.ts:1118`); Rust wires the XDG trash where
+/// a home directory resolves (recorded divergence in
+/// `nod-ports/trash.rs`) and only then builds the service, so
+/// hosted/no-home deployments keep the executor's 503 shape.
+/// CLASSIFY rows sharing this composition slot:
+/// - computer control: SEAM-EXTERNAL (accessibility helper +
+///   overlay do not exist; building them is the desktop D13
+///   row, not wiring — no fake code).
+/// - keep-awake: CLASSIFY-SEAM pending the owner decision in
+///   the desktop decision doc (GPUI has no powerSaveBlocker
+///   equivalent in-tree; a vetted inhibitor crate or platform
+///   FFI is a new dependency/surface needing vetting first).
+async fn build_local_files(
+    pool: sqlx::PgPool,
+    owner_id: String,
+) -> Option<std::sync::Arc<nod_server::local_files::LocalFilesService>> {
+    let trash = std::sync::Arc::new(nod_providers::XdgTrash::new());
+    let ready = <nod_providers::XdgTrash as nod_ports::Trash>::ready(trash.as_ref()).await;
+    if !ready {
+        return None;
+    }
+    Some(std::sync::Arc::new(
+        nod_server::local_files::LocalFilesService::new(pool, owner_id, trash),
+    ))
+}
+
 fn build_approvals(
     state: &nod_server::AppState,
     pool: sqlx::PgPool,
@@ -319,6 +400,11 @@ async fn main() {
 }
 
 async fn run() -> anyhow::Result<()> {
+    // OTLP usage telemetry (Gap-4 row 14, upstream
+    // `composition.ts:534`): constructed once at boot from
+    // OTEL_EXPORTER_OTLP_ENDPOINT; absent env is a no-op sink and
+    // an invalid endpoint fails boot with upstream's text.
+    nod_providers::otlp::init_from_env().map_err(|error| anyhow::anyhow!(error))?;
     let config = Config::from_env().context("load server configuration")?;
 
     // Phase 5 slice 1 Part B: the static mount below serves
@@ -741,7 +827,8 @@ async fn run() -> anyhow::Result<()> {
         )
         .map_err(|error| anyhow::anyhow!("{error:?}"))
         .context("create integrations")?
-        .with_discovered(discovered_transport.clone(), discovered_oauth);
+        .with_discovered(discovered_transport.clone(), discovered_oauth)
+        .with_local_files(build_local_files(pool.clone(), config.owner_id.clone()).await);
         discovered_transport_for_tools = Some(discovered_transport);
         let integrations_service = std::sync::Arc::new(integrations_value);
         // Slice 6 wake wiring (research G6): the drain delivers
@@ -1135,11 +1222,11 @@ async fn run() -> anyhow::Result<()> {
                 feedback: state.feedback.clone(),
                 speech: state.speech.clone(),
                 // Google Flights provider + production
-                // observation reader (Gap §1/§2): wiring both
-                // binds the `flights` def and serves
-                // `read_source` over the work:tasks catalog
-                // source (connection reads fail closed until
-                // the integrations recorded-read passthrough).
+                // observation reader (Gap §1/§2, Gap-4 rows 1/15):
+                // wiring both binds the `flights` def and serves
+                // `read_source` over work:tasks plus recorded
+                // `connections:*` reads (read_activity passthrough
+                // below) with mail-check masking in sanitize.
                 flights: Some(std::sync::Arc::new(nod_server::thread::GoogleFlightsPort(
                     nod_providers::google_flights::GoogleFlights::new(),
                 ))),
@@ -1147,7 +1234,16 @@ async fn run() -> anyhow::Result<()> {
                     nod_server::thread::ProductionObservationReader::new(
                         pool.clone(),
                         config.owner_id.clone(),
-                    ),
+                    )
+                    // Gap-4 rows 1/15: recorded-read passthrough
+                    // over the same integrations handle + the
+                    // decisions-backed mail-check classifier.
+                    .with_integrations(state.integrations.clone())
+                    .with_mail_check(build_mail_check(
+                        &state,
+                        pool.clone(),
+                        config.owner_id.clone(),
+                    )),
                 )),
             },
         )

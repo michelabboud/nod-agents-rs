@@ -70,6 +70,41 @@ pub async fn record_usage(
     .bind(&usage.details)
     .execute(pool)
     .await?;
+    // OTLP usage telemetry (Gap-4 row 14, upstream `ledger.ts:428`
+    // `telemetry?.record(...)` beside the usage write): recorded
+    // only after the ledger row lands; a no-op sink when
+    // OTEL_EXPORTER_OTLP_ENDPOINT is unset.
+    nod_providers::otlp::global_record(&nod_providers::otlp::record_from_details(
+        &usage.id,
+        usage.turn_id.map(|turn| turn.to_string()).as_deref(),
+        &usage.details,
+        sanitize_cost(usage.cost_usd),
+    ));
+    Ok(())
+}
+
+/// Record one executed action with its trust basis (upstream
+/// `ledger.action`, `ledger.ts:693`): INSERT…SELECT over the turn
+/// row so a foreign turn records nothing. Name truncated to 200
+/// chars upstream-shaped.
+pub async fn record_action(
+    pool: &PgPool,
+    owner_id: &str,
+    turn_id: Uuid,
+    name: &str,
+    basis: &Value,
+) -> Result<(), sqlx::Error> {
+    let name: String = name.chars().take(200).collect();
+    sqlx::query(
+        "INSERT INTO app_actions(owner_id,turn_id,action,basis) \
+         SELECT $1,id,$3,$4::jsonb FROM turns WHERE id=$2 AND owner_id=$1",
+    )
+    .bind(owner_id)
+    .bind(turn_id)
+    .bind(name)
+    .bind(basis)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
