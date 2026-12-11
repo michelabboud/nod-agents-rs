@@ -907,6 +907,87 @@ pub trait LocalWorkspaceRead: Send + Sync {
     ) -> Result<Vec<u8>, IntegrationError>;
 }
 
+/// Production `LocalWorkspaceRead` over the slice-9 workspace
+/// artifact channel (upstream integrations-layer
+/// `readWorkspaceFile`): the `workspaceFile` reference names
+/// `<threadId>/<relative path>` (optionally in the container
+/// absolute form `/workspace/<threadId>/<relative path>`), and
+/// the bytes come from `Workspace::read_artifact`, so
+/// confinement is the landed artifact rules by construction —
+/// lexical escape rejection host-side (`workspace_relative`)
+/// plus the container `O_NOFOLLOW` dir-walk — with size and
+/// identity drift failing closed in the substrate before the
+/// caller's pin check runs.
+pub struct WorkspaceArtifactRead {
+    workspace: Arc<dyn nod_ports::Workspace>,
+}
+
+impl WorkspaceArtifactRead {
+    pub fn new(workspace: Arc<dyn nod_ports::Workspace>) -> Self {
+        Self { workspace }
+    }
+}
+
+/// Split a `workspaceFile` reference into `(thread_id, relative
+/// path)`; fail closed (plain raw-throw shape) on anything that
+/// cannot name a file inside a thread workspace. Lexical
+/// confinement of the relative path itself stays with the
+/// artifact substrate (`workspace_relative`).
+fn workspace_reference(reference: &str) -> Result<(String, String), IntegrationError> {
+    let bad = || {
+        plain(format!(
+            "The workspace file reference '{reference}' does not name a file in a task workspace."
+        ))
+    };
+    let rest = reference.strip_prefix("/workspace/").unwrap_or(reference);
+    let Some((thread_id, path)) = rest.split_once('/') else {
+        return Err(bad());
+    };
+    if path.is_empty() || !nod_providers::workspace::protocol::valid_thread_id(thread_id) {
+        return Err(bad());
+    }
+    Ok((thread_id.to_string(), path.to_string()))
+}
+
+/// Map an artifact-channel failure onto the executor's raw-throw
+/// shapes: missing files surface the substrate's verbatim
+/// upstream detail at 404, an unavailable workspace stays the
+/// fail-closed 503, cancellation mirrors the service's own
+/// cancelled shape, and everything else is a plain 400. The
+/// integrations caller marks every local-files error `notRun`.
+fn workspace_read_error(error: nod_ports::WorkspaceError) -> IntegrationError {
+    let code = error.code;
+    let message = error.detail.clone().unwrap_or_else(|| error.to_string());
+    match code {
+        nod_ports::WorkspaceErrorCode::Missing => IntegrationError::new(404, message),
+        nod_ports::WorkspaceErrorCode::Unavailable => IntegrationError::new(503, message),
+        nod_ports::WorkspaceErrorCode::Cancelled => {
+            IntegrationError::new(502, "The connected request was cancelled.")
+        }
+        _ => plain(message),
+    }
+}
+
+#[async_trait::async_trait]
+impl LocalWorkspaceRead for WorkspaceArtifactRead {
+    async fn read_workspace_file(
+        &self,
+        file: &Value,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Vec<u8>, IntegrationError> {
+        let reference = file
+            .get("workspaceFile")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let (thread_id, path) = workspace_reference(reference)?;
+        let signal = cancel.unwrap_or_default();
+        self.workspace
+            .read_artifact(&thread_id, &path, FILE_BYTES, None, signal)
+            .await
+            .map_err(workspace_read_error)
+    }
+}
+
 /// The local-files service (upstream `createLocalFiles`).
 pub struct LocalFilesService {
     pool: PgPool,
@@ -2294,6 +2375,68 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn workspace_reference_parsing() {
+        assert_eq!(
+            workspace_reference("thread-1/out/report.txt").expect("relative form"),
+            ("thread-1".to_string(), "out/report.txt".to_string())
+        );
+        assert_eq!(
+            workspace_reference("/workspace/thread-1/out/report.txt")
+                .expect("container absolute form"),
+            ("thread-1".to_string(), "out/report.txt".to_string())
+        );
+        // No thread segment, a bare thread dir, an invalid thread
+        // id, and a parent escape in the thread slot all fail
+        // closed before any read is attempted.
+        for bad in [
+            "a.txt",
+            "thread-1",
+            "/workspace/thread-1",
+            "../secret.txt",
+            "",
+        ] {
+            let error = workspace_reference(bad).expect_err("reference must fail closed");
+            assert_eq!(error.status_code, 400, "{bad}");
+        }
+        // An escape in the relative part parses here and is
+        // rejected by the artifact substrate's confinement.
+        assert_eq!(
+            workspace_reference("thread-1/../secret.txt").expect("relative escape parses"),
+            ("thread-1".to_string(), "../secret.txt".to_string())
+        );
+    }
+
+    #[test]
+    fn workspace_read_error_mapping() {
+        let missing = workspace_read_error(nod_providers::workspace::artifacts::artifact_failure(
+            "missing",
+        ));
+        assert_eq!(missing.status_code, 404);
+        assert_eq!(missing.message, "No file exists at that workspace path.");
+
+        let unavailable = workspace_read_error(nod_ports::WorkspaceError::unavailable("off"));
+        assert_eq!(unavailable.status_code, 503);
+        assert_eq!(unavailable.message, "off");
+
+        let cancelled = workspace_read_error(nod_ports::WorkspaceError::with_detail(
+            nod_ports::WorkspaceErrorCode::Cancelled,
+            "cancelled",
+        ));
+        assert_eq!(cancelled.status_code, 502);
+        assert_eq!(cancelled.message, "The connected request was cancelled.");
+
+        let escapes = workspace_read_error(nod_ports::WorkspaceError::not_run(
+            nod_ports::WorkspaceErrorCode::PathEscapes,
+            "Files must stay within the task workspace.",
+        ));
+        assert_eq!(escapes.status_code, 400);
+        assert_eq!(
+            escapes.message,
+            "Files must stay within the task workspace."
+        );
+    }
 
     struct FakeWorkspaceRead(Vec<u8>);
 

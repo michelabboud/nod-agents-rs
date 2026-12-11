@@ -277,15 +277,26 @@ fn build_mail_check(
 async fn build_local_files(
     pool: sqlx::PgPool,
     owner_id: String,
+    workspace: Option<std::sync::Arc<dyn nod_ports::Workspace>>,
 ) -> Option<std::sync::Arc<nod_server::local_files::LocalFilesService>> {
     let trash = std::sync::Arc::new(nod_providers::XdgTrash::new());
     let ready = <nod_providers::XdgTrash as nod_ports::Trash>::ready(trash.as_ref()).await;
     if !ready {
         return None;
     }
-    Some(std::sync::Arc::new(
-        nod_server::local_files::LocalFilesService::new(pool, owner_id, trash),
-    ))
+    let mut service = nod_server::local_files::LocalFilesService::new(pool, owner_id, trash);
+    // Production EXPORT workspace reader: bound over the same
+    // slice-9 workspace engine the sandbox tools use, so
+    // `LOCAL_FILES_EXPORT` reads through the landed artifact
+    // channel. Without an engine (no workspace container
+    // configured) no reader is bound and EXPORT keeps the
+    // fail-closed 503 "Workspace files are unavailable." shape.
+    if let Some(engine) = workspace {
+        service = service.with_workspace_read(std::sync::Arc::new(
+            nod_server::local_files::WorkspaceArtifactRead::new(engine),
+        ));
+    }
+    Some(std::sync::Arc::new(service))
 }
 
 fn build_approvals(
@@ -799,6 +810,15 @@ async fn run() -> anyhow::Result<()> {
             .context("initialize integration identity")?;
         let integration_provider: std::sync::Arc<dyn nod_ports::IntegrationProvider> =
             nod_providers::composio_provider::ComposioProvider::new(integration_proxy);
+        // Slice 9 workspace engine, built here (before the
+        // integrations service) so `build_local_files` below can
+        // bind the production EXPORT workspace reader over the
+        // same engine; `None` (no container configured) leaves
+        // EXPORT on its fail-closed 503 shape. Construction is
+        // lazy — nothing spawns until a command runs — and the
+        // same handle is consumed again beside the browser
+        // engine below.
+        let workspace_engine = build_workspace_engine(config.data_root.clone()).await;
         // Discovered transports (Phase 4 Slice 3): the
         // SSRF-safe public fetch behind the remote MCP/HTTP
         // transport and OAuth client the integrations
@@ -828,7 +848,14 @@ async fn run() -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!("{error:?}"))
         .context("create integrations")?
         .with_discovered(discovered_transport.clone(), discovered_oauth)
-        .with_local_files(build_local_files(pool.clone(), config.owner_id.clone()).await);
+        .with_local_files(
+            build_local_files(
+                pool.clone(),
+                config.owner_id.clone(),
+                workspace_engine.clone(),
+            )
+            .await,
+        );
         discovered_transport_for_tools = Some(discovered_transport);
         let integrations_service = std::sync::Arc::new(integrations_value);
         // Slice 6 wake wiring (research G6): the drain delivers
@@ -856,11 +883,12 @@ async fn run() -> anyhow::Result<()> {
         let browser_engine = build_browser_engine(config.data_root.clone()).await;
         state.browser.clone_from(&browser_engine);
         // Slice 9 Part B: workspace engine beside the browser
-        // engine (same fail-closed `None` default). The engines
-        // flow into the approvals slots here and, cloned below,
-        // into the browser/sandbox tool decorators composed by
-        // `build_tool_registry_with_services` (see that site).
-        let workspace_engine = build_workspace_engine(config.data_root.clone()).await;
+        // engine (same fail-closed `None` default), built above
+        // so the local-files EXPORT reader could bind it. The
+        // engines flow into the approvals slots here and, cloned
+        // below, into the browser/sandbox tool decorators
+        // composed by `build_tool_registry_with_services` (see
+        // that site).
         tool_browser_engine = browser_engine.clone();
         tool_workspace_engine = workspace_engine.clone();
         // Slice 10 closeout: the connected-CLI runner over

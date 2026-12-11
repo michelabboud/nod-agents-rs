@@ -6890,3 +6890,207 @@ async fn gap_share_file_versions_and_prepared_round_trip() {
 
     let _ = std::fs::remove_dir_all(&data_root);
 }
+
+/// Host-backed fake `Workspace` for the EXPORT composition test:
+/// `read_artifact` resolves `<root>/<threadId>/<relative>` with
+/// the landed lexical confinement (`workspace_relative`) and
+/// per-component symlink rejection, surfacing the container
+/// artifact program's `missing`/`symlink` tokens verbatim. The
+/// production confinement itself is covered in `nod-providers`;
+/// this fake only stands in for the engine handle composition
+/// binds.
+struct TempRootWorkspace {
+    root: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl nod_ports::Workspace for TempRootWorkspace {
+    fn connected_cli_available(&self) -> bool {
+        false
+    }
+
+    fn available(&self) -> bool {
+        true
+    }
+
+    async fn open(
+        &self,
+        _thread_id: &str,
+        _workspace_path: &std::path::Path,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::WorkspaceResult<Arc<dyn nod_ports::WorkspaceSession>> {
+        Err(nod_ports::WorkspaceError::unavailable(
+            "fake workspace: open unused",
+        ))
+    }
+
+    async fn read_artifact(
+        &self,
+        thread_id: &str,
+        path: &str,
+        max_bytes: usize,
+        _purpose: Option<nod_ports::ArtifactPurpose>,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::WorkspaceResult<Vec<u8>> {
+        let relative = nod_providers::workspace::workspace_relative(thread_id, path)?;
+        let mut target = self.root.join(thread_id);
+        for part in relative.split('/') {
+            target.push(part);
+            let meta = std::fs::symlink_metadata(&target)
+                .map_err(|_| nod_providers::workspace::artifacts::artifact_failure("missing"))?;
+            if meta.file_type().is_symlink() {
+                return Err(nod_providers::workspace::artifacts::artifact_failure(
+                    "symlink",
+                ));
+            }
+        }
+        let bytes = std::fs::read(&target)
+            .map_err(|_| nod_providers::workspace::artifacts::artifact_failure("missing"))?;
+        if bytes.len() > max_bytes {
+            return Err(nod_providers::workspace::artifacts::artifact_failure(
+                "too_large",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    async fn write_artifact(
+        &self,
+        _thread_id: &str,
+        _path: &str,
+        _bytes: &[u8],
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::WorkspaceResult<()> {
+        Err(nod_ports::WorkspaceError::unavailable(
+            "fake workspace: write unused",
+        ))
+    }
+
+    async fn dispose(
+        &self,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::WorkspaceResult<()> {
+        Ok(())
+    }
+}
+
+/// Production-composition EXPORT: the real `LocalFilesService`
+/// bound with the production `WorkspaceArtifactRead` (the same
+/// binding `build_local_files` performs in `main.rs`) reads a
+/// real file from a temp workspace root and writes it to the
+/// owner's folder; a missing workspace file fails closed with
+/// the upstream artifact detail at 404 and writes nothing, and
+/// a `../` escape in the reference is rejected before any read.
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn export_reads_through_production_workspace_reader() {
+    let (pool, owner) = setup("export-workspace-reader").await;
+    sqlx::query(
+        "INSERT INTO preferences(owner_id,local_files_enabled) VALUES($1,true) \
+         ON CONFLICT(owner_id) DO UPDATE SET local_files_enabled=true",
+    )
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .expect("enable local files");
+
+    let raw_root = std::env::temp_dir().join(format!("nod-export-reader-{}", Uuid::new_v4()));
+    let home = raw_root.join("home");
+    let data = raw_root.join("data");
+    let workspace_root = raw_root.join("workspaces");
+    let thread_id = "thread-export-1";
+    let source_dir = workspace_root.join(thread_id).join("out");
+    std::fs::create_dir_all(&source_dir).expect("mkdir workspace");
+    std::fs::create_dir_all(home.join("docs")).expect("mkdir home");
+    std::fs::create_dir_all(&data).expect("mkdir data");
+    let payload = b"exported via production reader".to_vec();
+    std::fs::write(source_dir.join("report.txt"), &payload).expect("write workspace file");
+
+    let engine: Arc<dyn nod_ports::Workspace> = Arc::new(TempRootWorkspace {
+        root: workspace_root,
+    });
+    let service = nod_server::local_files::LocalFilesService::new(
+        pool.clone(),
+        owner.clone(),
+        Arc::new(nod_providers::XdgTrash::with_root(raw_root.join("xdg"))),
+    )
+    .with_home(home.clone())
+    .with_data_root(data)
+    .with_workspace_read(Arc::new(
+        nod_server::local_files::WorkspaceArtifactRead::new(engine),
+    ));
+
+    let destination = home.join("docs").join("report.txt");
+    let exported = service
+        .execute(
+            "LOCAL_FILES_EXPORT",
+            &json!({
+                "file": {
+                    "workspaceFile": format!("{thread_id}/out/report.txt"),
+                    "mimeType": "text/plain",
+                    "size": payload.len(),
+                },
+                "path": destination.to_string_lossy(),
+            }),
+            None,
+        )
+        .await
+        .expect("export through production reader");
+    assert!(
+        exported["written"]
+            .as_str()
+            .expect("written path")
+            .ends_with("report.txt"),
+        "{exported}"
+    );
+    assert_eq!(
+        std::fs::read(&destination).expect("exported bytes"),
+        payload
+    );
+
+    let missing_destination = home.join("docs").join("missing.txt");
+    let missing = service
+        .execute(
+            "LOCAL_FILES_EXPORT",
+            &json!({
+                "file": {
+                    "workspaceFile": format!("{thread_id}/out/nope.txt"),
+                    "mimeType": "text/plain",
+                },
+                "path": missing_destination.to_string_lossy(),
+            }),
+            None,
+        )
+        .await
+        .expect_err("missing workspace file fails closed");
+    assert_eq!(missing.status_code, 404, "{missing:?}");
+    assert_eq!(
+        missing.message, "No file exists at that workspace path.",
+        "{missing:?}"
+    );
+    assert!(!missing_destination.exists(), "nothing written on failure");
+
+    let escape_destination = home.join("docs").join("escape.txt");
+    let escape = service
+        .execute(
+            "LOCAL_FILES_EXPORT",
+            &json!({
+                "file": {
+                    "workspaceFile": format!("{thread_id}/../../secret.txt"),
+                    "mimeType": "text/plain",
+                },
+                "path": escape_destination.to_string_lossy(),
+            }),
+            None,
+        )
+        .await
+        .expect_err("workspace escape fails closed");
+    assert_eq!(escape.status_code, 400, "{escape:?}");
+    assert!(
+        escape.message.contains("stay within the task workspace"),
+        "{escape:?}"
+    );
+    assert!(!escape_destination.exists(), "nothing written on escape");
+
+    let _ = std::fs::remove_dir_all(&raw_root);
+}

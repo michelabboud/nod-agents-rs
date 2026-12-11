@@ -629,8 +629,8 @@ Providers/tools rows:
   `LOCAL_FILES_TRASH` slice (:2234); no seam 503 remains on the
   service path (the hosted-mode 503 shape survives only where
   upstream keeps it: no service built, no trash resolved, or no
-  workspace reader wired — see the named follow-up in the
-  VERSION decision). Ported from upstream
+  workspace engine configured for the production
+  `WorkspaceArtifactRead` bound at `main.rs:296`). Ported from upstream
   `src/server/local-files.ts`; unit tests cover every action
   (`local_files.rs` tests from :2406).
 - Row 18 codemode — SEAM-UNPINNED narrowed: engine question
@@ -983,9 +983,14 @@ D7 `platform.rs`); local-files service (remainder pass: keep-out
 registry + routes, enabled gate, and every file action —
 `LIST`/`READ`/`IMPORT`/`CREATE_FOLDER`/`MOVE`/`TRASH`/`WRITE`/
 `EDIT`/`EXPORT` — executing in `local_files.rs:1920` behind the
-approvals chain; `EXPORT` reads through the `LocalWorkspaceRead`
-seam, production reader wiring is the named follow-up in the
-VERSION decision).
+approvals chain; `EXPORT` reads through the production
+`WorkspaceArtifactRead` (`local_files.rs:921`, bound in
+`build_local_files`, `main.rs:277`, over the slice-9 workspace
+engine when one is configured; the fail-closed 503
+"Workspace files are unavailable." shape survives only with no
+engine), covered by
+`export_reads_through_production_workspace_reader`
+(`phase4_runtime.rs:6986`)).
 
 | Surface | Class |
 |---|---|
@@ -1060,7 +1065,8 @@ GAP count after the remainder pass is **0 rows** (0 server + 0
 tools + 0 providers + 0 desktop/packaging/evals, with a few
 surfaces counted in two areas): every audited surface is DONE or
 an evidence-backed SEAM. **Version bump**: `VERSION` moves
-1.35.5 → **1.36.0** and the README Status gains the final parity
+1.35.5 → **1.36.0** (→ **1.36.1** for the `EXPORT` production
+reader wiring below) and the README Status gains the final parity
 paragraph. The last GAP — the local-files service remainder
 (providers row) — closed in the remainder pass:
 
@@ -1079,14 +1085,25 @@ paragraph. The last GAP — the local-files service remainder
   eval, windowed GPUI smoke, real WhatsApp pairing, and
   real-browser-worker smoke).
 
+The former `EXPORT` follow-up is closed at **1.36.0 → 1.36.1**:
+the production reader `WorkspaceArtifactRead`
+(`local_files.rs:921`, impl :972) is bound in composition by
+`build_local_files` (`main.rs:277`, binding :296) over the same
+slice-9 workspace engine the sandbox tools use, so production
+`EXPORT` resolves `<threadId>/<relative path>` (or the
+`/workspace/…` container form) through `Workspace::read_artifact`
+and the existing size/sha256 pin check; with no engine
+configured it keeps the fail-closed 503 "Workspace files are
+unavailable." shape. Covered by
+`export_reads_through_production_workspace_reader`
+(`phase4_runtime.rs:6986`: happy-path export via the production
+reader, missing file → 404 with nothing written, `../` escape →
+400 with nothing written) plus the `workspace_reference_parsing`
+and `workspace_read_error_mapping` unit tests in
+`local_files.rs`.
+
 Named follow-ups inside DONE rows (not GAP rows, recorded so
-nothing hides): local-files `EXPORT` production workspace-reader
-wiring (the action executes and is tested through the
-`LocalWorkspaceRead` seam, `local_files.rs:897`/:954, but no
-production reader is bound in composition —
-`build_local_files`, `main.rs:277` — so production `EXPORT`
-answers the fail-closed 503 "Workspace files are unavailable."
-until a reader is wired); D6 notification click activation; D11 OS-keychain
+nothing hides): D6 notification click activation; D11 OS-keychain
 token sealing (0600 file fallback), GPUI zoom/theme application
 hook, and quiet-hours local-time basis (UTC interim); D15 OS
 protocol registration (rides D9 packaged builds) and pixel
