@@ -163,12 +163,21 @@ pub struct Health {
 }
 
 /// `GET /api/session` body, trimmed to what the shell gates on.
-/// Unknown/extra fields from the server are ignored by serde, so this
-/// stays valid if the server adds fields. `theme` is one of
-/// `system|light|dark`; `onboarding_completed == false` routes to setup.
+/// The server wraps the account in `settings` (upstream
+/// `SessionResponse`); unknown/extra fields are ignored by serde,
+/// so this stays valid if the server adds fields. `theme` is one
+/// of `system|light|dark`; `onboarding_completed == false` routes
+/// to setup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
+    #[serde(default)]
+    pub settings: SessionSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSettings {
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default)]
@@ -694,23 +703,35 @@ mod tests {
     #[tokio::test]
     async fn fetch_session_sends_bearer_and_parses_gate_fields() {
         let payload = json!({
-            "theme": "dark",
-            "usageData": true,
-            "usageDataRevision": 1,
-            "traces": false,
-            "seenSurveys": [],
-            "teamBotsNotified": false,
-            "teamBotsDismissed": false,
-            "onboardingCompleted": false,
-            "preferences": {}
+            "user": {
+                "id": "local-development",
+                "name": "You",
+                "email": null,
+                "avatarUrl": null
+            },
+            "settings": {
+                "theme": "dark",
+                "onboardingCompleted": false,
+                "usageData": true,
+                "usageDataRevision": "1",
+                "traces": false,
+                "teamBotsNotified": false,
+                "teamBotsDismissed": false
+            },
+            "capabilities": {
+                "developer": false,
+                "turnTraces": false,
+                "traces": false,
+                "updatesEmail": false
+            }
         })
         .to_string();
         let (base, captured, handle) = serve_once("200 OK", payload).await;
         let client = NodClient::new(&base, Auth::Bearer("remote-token".to_string())).unwrap();
         let session = client.fetch_session().await.unwrap();
         handle.await.unwrap();
-        assert_eq!(session.theme, "dark");
-        assert!(!session.onboarding_completed);
+        assert_eq!(session.settings.theme, "dark");
+        assert!(!session.settings.onboarding_completed);
         let sent = captured.lock().unwrap().clone();
         assert!(
             sent.to_ascii_lowercase()

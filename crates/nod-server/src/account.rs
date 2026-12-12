@@ -443,36 +443,86 @@ pub fn apply_preferences_patch(
     Ok(next)
 }
 
+/// `GET /api/session` body (upstream `SessionResponse`,
+/// `src/shared/account.ts`): the local user, the account settings,
+/// and the capability flags. The web client's `validSession` gate
+/// requires exactly this wrapper; a flat settings object fails it
+/// and the UI reports "Your account could not be opened." The local
+/// user mirrors upstream composition (`name: "You"`, no email or
+/// avatar). Preferences ride their own `/api/preferences` routes,
+/// as upstream.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionResponse {
+    pub user: AccountUser,
+    pub settings: AccountSettingsView,
+    pub capabilities: SessionCapabilities,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUser {
+    pub id: String,
+    pub name: String,
+    pub email: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSettingsView {
     pub theme: String,
+    pub onboarding_completed: bool,
     pub usage_data: bool,
-    pub usage_data_revision: i64,
+    /// Upstream consent revision is a string; the DB stores a
+    /// bigint counter, serialized here in string form.
+    pub usage_data_revision: String,
     pub traces: bool,
-    pub seen_surveys: Vec<String>,
     pub team_bots_notified: bool,
     pub team_bots_dismissed: bool,
-    pub onboarding_completed: bool,
-    pub preferences: Preferences,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCapabilities {
+    pub developer: bool,
+    pub turn_traces: bool,
+    pub traces: bool,
+    pub updates_email: bool,
 }
 
 pub async fn session_response(
     pool: &PgPool,
     owner_id: &str,
+    traces_available: bool,
 ) -> Result<SessionResponse, sqlx::Error> {
     let row = read_settings(pool, owner_id).await?;
-    let preferences = read_preferences(pool, owner_id).await?;
     Ok(SessionResponse {
-        theme: row.settings.theme,
-        usage_data: row.settings.usage_data,
-        usage_data_revision: row.usage_data_revision,
-        traces: row.settings.traces,
-        seen_surveys: row.settings.seen_surveys,
-        team_bots_notified: row.settings.team_bots_notified,
-        team_bots_dismissed: row.settings.team_bots_dismissed,
-        onboarding_completed: row.onboarding_completed,
-        preferences,
+        user: AccountUser {
+            id: owner_id.to_string(),
+            name: "You".to_string(),
+            email: None,
+            avatar_url: None,
+        },
+        settings: AccountSettingsView {
+            theme: row.settings.theme,
+            onboarding_completed: row.onboarding_completed,
+            usage_data: row.settings.usage_data,
+            usage_data_revision: row.usage_data_revision.to_string(),
+            traces: row.settings.traces,
+            team_bots_notified: row.settings.team_bots_notified,
+            team_bots_dismissed: row.settings.team_bots_dismissed,
+        },
+        // No developer-id or turn-trace configuration exists in
+        // this port, and there is no updates-email profile, so
+        // those three stay false. `traces` mirrors upstream
+        // `adapters.traces.available`.
+        capabilities: SessionCapabilities {
+            developer: false,
+            turn_traces: false,
+            traces: traces_available,
+            updates_email: false,
+        },
     })
 }
 
@@ -482,7 +532,7 @@ fn bad_request(message: String) -> ApiError {
 
 async fn session_json(state: &AppState) -> ApiResult<SessionResponse> {
     let pool = state.require_pool()?;
-    session_response(pool, &state.owner_id)
+    session_response(pool, &state.owner_id, state.traces.is_some())
         .await
         .map(Json)
         .map_err(|e| ApiError::internal("session", e))
@@ -576,6 +626,13 @@ pub async fn patch_account(
         row.settings.usage_data = value;
     }
     if let Some(value) = bool_field(&body, "traces").map_err(bad_request)? {
+        // Upstream rejects enabling traces the server cannot
+        // capture (`adapters.traces.available` false).
+        if value && state.traces.is_none() {
+            return Err(bad_request(
+                "Conversation traces are not available here.".to_string(),
+            ));
+        }
         row.settings.traces = value;
     }
     if let Some(value) = bool_field(&body, "teamBotsNotified").map_err(bad_request)? {

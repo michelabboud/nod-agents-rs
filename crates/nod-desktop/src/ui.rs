@@ -3560,8 +3560,10 @@ mod tests {
     fn ready_state(messages: Vec<MessageView>) -> AppState {
         let mut state = AppState::new();
         state.apply_session(crate::client::Session {
-            theme: "system".to_string(),
-            onboarding_completed: true,
+            settings: crate::client::SessionSettings {
+                theme: "system".to_string(),
+                onboarding_completed: true,
+            },
         });
         state.apply_configuration(Configuration {
             llm_ready: true,
@@ -3646,8 +3648,10 @@ mod tests {
     fn banner_and_status_follow_state() {
         let mut state = AppState::new();
         state.apply_session(crate::client::Session {
-            theme: "system".to_string(),
-            onboarding_completed: false,
+            settings: crate::client::SessionSettings {
+                theme: "system".to_string(),
+                onboarding_completed: false,
+            },
         });
         state.apply_configuration(Configuration {
             llm_ready: false,

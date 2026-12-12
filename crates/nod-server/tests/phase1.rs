@@ -351,15 +351,25 @@ async fn http_account_and_preferences_flow() {
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
     }
 
-    // Session defaults for a missing row: usageData true, revision 1.
+    // Session defaults for a missing row: usageData true, revision
+    // "1" (string, as upstream). The body is the upstream
+    // SessionResponse wrapper the web client's validSession gate
+    // requires; preferences ride /api/preferences.
     let (status, body) = call(&app, Method::GET, "/api/session", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["usageData"], true);
-    assert_eq!(body["usageDataRevision"], 1);
-    assert_eq!(body["theme"], "system");
-    assert_eq!(body["onboardingCompleted"], false);
-    assert_eq!(body["preferences"]["quietStart"], "22:00");
-    assert_eq!(body["preferences"]["proactivePaused"], true);
+    assert!(body["user"]["id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_eq!(body["user"]["name"], "You");
+    assert_eq!(body["user"]["email"], serde_json::Value::Null);
+    assert_eq!(body["settings"]["usageData"], true);
+    assert_eq!(body["settings"]["usageDataRevision"], "1");
+    assert_eq!(body["settings"]["theme"], "system");
+    assert_eq!(body["settings"]["onboardingCompleted"], false);
+    assert_eq!(body["capabilities"]["developer"], false);
+    assert_eq!(body["capabilities"]["traces"], false);
+    let (status, body) = call(&app, Method::GET, "/api/preferences", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["quietStart"], "22:00");
+    assert_eq!(body["proactivePaused"], true);
 
     // Invalid quiet time is a 400 with the field named.
     let (status, body) = call(
@@ -383,14 +393,14 @@ async fn http_account_and_preferences_flow() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["quietStart"], "23:00");
     assert_eq!(body["timeZone"], "Europe/Paris");
-    let (status, body) = call(&app, Method::GET, "/api/session", None).await;
+    let (status, body) = call(&app, Method::GET, "/api/preferences", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["preferences"]["quietStart"], "23:00");
+    assert_eq!(body["quietStart"], "23:00");
 
     // Welcome flips onboardingCompleted; survey-seen records the survey.
     let (status, body) = call(&app, Method::POST, "/api/account/welcome", Some("{}")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["onboardingCompleted"], true);
+    assert_eq!(body["settings"]["onboardingCompleted"], true);
     let (status, body) = call(
         &app,
         Method::POST,
@@ -399,7 +409,10 @@ async fn http_account_and_preferences_flow() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["seenSurveys"], serde_json::json!(["onboarding-v1"]));
+    // seenSurveys is not part of the session settings upstream
+    // (it rides the analytics block); the response still carries
+    // the wrapped settings.
+    assert_eq!(body["settings"]["onboardingCompleted"], true);
 
     // Sleep notice never shows in this build (desktop state is Phase 5).
     let (status, body) = call(&app, Method::GET, "/api/sleep-notice", None).await;

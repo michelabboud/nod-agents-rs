@@ -165,7 +165,7 @@ impl AppState {
     pub fn needs_onboarding(&self) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|s| !s.onboarding_completed)
+            .is_some_and(|s| !s.settings.onboarding_completed)
     }
 
     /// Model readiness for the banner. `None` until configuration loads.
@@ -1747,8 +1747,10 @@ mod tests {
 
     fn session(onboarding_completed: bool) -> Session {
         Session {
-            theme: "system".to_string(),
-            onboarding_completed,
+            settings: crate::client::SessionSettings {
+                theme: "system".to_string(),
+                onboarding_completed,
+            },
         }
     }
 

@@ -2197,7 +2197,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.authed():
                 self.reply(401, {"error": "bad token"})
             else:
-                self.reply(200, {"theme": "system", "onboardingCompleted": True})
+                self.reply(200, {"user": {"id": "local-development", "name": "You", "email": None, "avatarUrl": None}, "settings": {"theme": "system", "onboardingCompleted": True}, "capabilities": {"developer": False, "turnTraces": False, "traces": False, "updatesEmail": False}})
         elif self.path == "/api/state":
             if not self.authed():
                 self.reply(401, {"error": "bad token"})
@@ -2284,7 +2284,7 @@ HTTPServer(("127.0.0.1", port), Handler).serve_forever()
 
         let client = process.client().unwrap();
         let session = client.fetch_session().await.unwrap();
-        assert!(session.onboarding_completed);
+        assert!(session.settings.onboarding_completed);
         let state = client.fetch_state().await.unwrap();
         assert!(state.messages.is_empty());
 
