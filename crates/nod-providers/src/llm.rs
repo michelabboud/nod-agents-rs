@@ -2030,64 +2030,107 @@ impl ChatClient {
                     .header("Authorization", self.auth_header()),
             )
             .await?;
+        Ok(Self::parse_openai_models(&parsed, per_million))
+    }
+
+    /// Parses an OpenAI-compatible model list. API-key responses
+    /// use `{data: [{id, ...}]}`; ChatGPT subscription (OAuth)
+    /// tokens answer `{models: [{slug, visibility, ...}]}` on the
+    /// same endpoint. Upstream `catalog()` (pi/models.ts) chooses
+    /// the array by login method and keeps subscription entries
+    /// whose visibility is absent or `list`; this parser accepts
+    /// both shapes so the one OpenAI catalog arm serves API-key
+    /// and subscription connections. Ids are deduped in order.
+    fn parse_openai_models(parsed: &Value, per_million: f64) -> Vec<DiscoveredModel> {
         let mut models = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         if let Some(items) = parsed.get("data").and_then(Value::as_array) {
             for item in items {
                 let Some(id) = item.get("id").and_then(Value::as_str) else {
                     continue;
                 };
-                let context_window = u64_field(item, "context_length")
-                    .or_else(|| u64_field(item, "context_window"))
-                    .or_else(|| u64_field(item, "max_model_len"));
-                let architecture = item.get("architecture").cloned().unwrap_or(Value::Null);
-                let mut modalities = string_list(architecture.get("input_modalities"));
-                if modalities.is_empty()
-                    && let Some(modality) = architecture.get("modality").and_then(Value::as_str)
-                {
-                    modalities = modality
-                        .split('+')
-                        .map(|part| match part {
-                            "text" => "text".to_string(),
-                            "image" => "image".to_string(),
-                            "audio" => "audio".to_string(),
-                            other => other.to_string(),
-                        })
-                        .collect();
+                if seen.insert(id.to_string()) {
+                    models.push(Self::discovered_openai_model(item, id, per_million));
                 }
-                let reasoning = item.get("reasoning").is_some_and(|value| {
-                    value.as_bool().unwrap_or(false) || value.get("supported_efforts").is_some()
-                });
-                let cost = item.get("pricing").and_then(|pricing| {
-                    let scale = |key: &str| -> Option<f64> {
-                        pricing
-                            .get(key)
-                            .and_then(|v| v.as_str())
-                            .and_then(|text| text.parse::<f64>().ok())
-                            .or_else(|| pricing.get(key).and_then(Value::as_f64))
-                            .map(|per_token| per_token * per_million)
-                    };
-                    match (scale("prompt"), scale("completion")) {
-                        (Some(input), Some(output)) => Some(ModelCost {
-                            input,
-                            output,
-                            cache_read: scale("input_cache_read").unwrap_or(0.0),
-                            cache_write: scale("input_cache_write").unwrap_or(0.0),
-                        }),
-                        _ => None,
-                    }
-                });
-                models.push(DiscoveredModel {
-                    id: id.to_string(),
-                    name: item.get("name").and_then(Value::as_str).map(str::to_string),
-                    context_window,
-                    max_tokens: None,
-                    cost,
-                    input_modalities: modalities,
-                    reasoning,
-                });
             }
         }
-        Ok(models)
+        if let Some(items) = parsed.get("models").and_then(Value::as_array) {
+            for item in items {
+                if let Some(visibility) = item.get("visibility").and_then(Value::as_str)
+                    && visibility != "list"
+                {
+                    continue;
+                }
+                let Some(id) = item
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("id").and_then(Value::as_str))
+                else {
+                    continue;
+                };
+                if seen.insert(id.to_string()) {
+                    models.push(Self::discovered_openai_model(item, id, per_million));
+                }
+            }
+        }
+        models
+    }
+
+    fn discovered_openai_model(item: &Value, id: &str, per_million: f64) -> DiscoveredModel {
+        let context_window = u64_field(item, "context_length")
+            .or_else(|| u64_field(item, "context_window"))
+            .or_else(|| u64_field(item, "max_model_len"));
+        let architecture = item.get("architecture").cloned().unwrap_or(Value::Null);
+        let mut modalities = string_list(architecture.get("input_modalities"));
+        if modalities.is_empty()
+            && let Some(modality) = architecture.get("modality").and_then(Value::as_str)
+        {
+            modalities = modality
+                .split('+')
+                .map(|part| match part {
+                    "text" => "text".to_string(),
+                    "image" => "image".to_string(),
+                    "audio" => "audio".to_string(),
+                    other => other.to_string(),
+                })
+                .collect();
+        }
+        let reasoning = item.get("reasoning").is_some_and(|value| {
+            value.as_bool().unwrap_or(false) || value.get("supported_efforts").is_some()
+        });
+        let cost = item.get("pricing").and_then(|pricing| {
+            let scale = |key: &str| -> Option<f64> {
+                pricing
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .and_then(|text| text.parse::<f64>().ok())
+                    .or_else(|| pricing.get(key).and_then(Value::as_f64))
+                    .map(|per_token| per_token * per_million)
+            };
+            match (scale("prompt"), scale("completion")) {
+                (Some(input), Some(output)) => Some(ModelCost {
+                    input,
+                    output,
+                    cache_read: scale("input_cache_read").unwrap_or(0.0),
+                    cache_write: scale("input_cache_write").unwrap_or(0.0),
+                }),
+                _ => None,
+            }
+        });
+        DiscoveredModel {
+            id: id.to_string(),
+            name: item
+                .get("name")
+                .or_else(|| item.get("displayName"))
+                .or_else(|| item.get("display_name"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            context_window,
+            max_tokens: None,
+            cost,
+            input_modalities: modalities,
+            reasoning,
+        }
     }
 
     /// Azure catalog probe (upstream `azureCatalog`): GET
@@ -3568,6 +3611,32 @@ mod tests {
         assert!(models[1].reasoning);
         assert!(models[1].input_modalities.iter().any(|m| m == "image"));
         handle.await.unwrap();
+    }
+
+    #[test]
+    fn openai_subscription_listing_parses_slug_shape() {
+        // ChatGPT subscription tokens answer {models:[{slug,
+        // visibility}]} on GET /models; API-key tokens answer
+        // {data:[{id}]}. Both shapes must parse, with the
+        // upstream visibility gate on subscription entries.
+        let subscription = json!({
+            "models": [
+                { "slug": "gpt-5-codex", "visibility": "list", "display_name": "GPT-5 Codex" },
+                { "slug": "gpt-5", "visibility": "list" },
+                { "slug": "gpt-hidden", "visibility": "hide" },
+                { "id": "gpt-legacy" },
+            ],
+        });
+        let models = ChatClient::parse_openai_models(&subscription, 1_000_000.0);
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["gpt-5-codex", "gpt-5", "gpt-legacy"]);
+        assert_eq!(models[0].name.as_deref(), Some("GPT-5 Codex"));
+
+        let api_key = json!({ "data": [{ "id": "m1", "context_length": 128000 }] });
+        let models = ChatClient::parse_openai_models(&api_key, 1_000_000.0);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "m1");
+        assert_eq!(models[0].context_window, Some(128_000));
     }
 
     #[test]
