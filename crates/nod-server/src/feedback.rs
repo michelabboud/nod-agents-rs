@@ -740,7 +740,10 @@ pub fn create_feedback_delivery(
     let url = get("NOD_FEEDBACK_URL")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_FEEDBACK_URL.to_string());
-    let enabled = get("NOD_FEEDBACK_ENABLED").as_deref() != Some("false");
+    // Owner directive: feedback delivery to the n8n intake is
+    // disabled in this build, regardless of environment. Drafts
+    // and submissions stay local; nothing is sent.
+    let enabled = false;
     let prefix = get("NOD_FEEDBACK_RECEIPT_URL_PREFIX").filter(|v| !v.is_empty());
     if enabled && url != DEFAULT_FEEDBACK_URL && prefix.is_none() {
         return Err(

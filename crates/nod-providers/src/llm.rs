@@ -3042,7 +3042,7 @@ pub fn parse_ollama_show(value: &Value) -> OllamaShow {
         .get("thinking")
         .and_then(|t| t.get("values"))
         .and_then(Value::as_array)
-        .is_some_and(|items| items.iter().any(|item| *item == Value::Bool(true)));
+        .is_some_and(|items| items.contains(&Value::Bool(true)));
     let reasoning = match (&capabilities, &thinking_values) {
         (Some(caps), Some(values)) if !caps.iter().any(|c| c == "thinking") => false,
         (_, Some(values)) => {

@@ -37,7 +37,10 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: "system".to_string(),
-            usage_data: true,
+            // Owner directive: the data-sharing option is disabled
+            // in this build; usage data starts off and the account
+            // patch handler refuses to enable it.
+            usage_data: false,
             traces: false,
             seen_surveys: Vec::new(),
             team_bots_notified: false,
@@ -569,13 +572,16 @@ pub async fn model_setup(
             "Setup is already complete.",
         ));
     }
+    // Stored connection models wrap the definition as
+    // {spec: {id, ...}, ...}; accept that shape (and a bare {id}
+    // element) when matching the selected model.
     let usable: Option<(Option<String>, Option<String>, bool)> = sqlx::query_as(
         "SELECT s.selection->>'connectionId' AS connection_id, \
                 s.selection->>'modelId' AS model_id, \
                 EXISTS(SELECT 1 FROM model_connections c \
                   WHERE c.owner_id=$1 AND c.id::text=s.selection->>'connectionId' \
                     AND EXISTS(SELECT 1 FROM jsonb_array_elements(c.models) m \
-                      WHERE m->>'id'=s.selection->>'modelId')) AS usable \
+                      WHERE coalesce(m->'spec'->>'id', m->>'id')=s.selection->>'modelId')) AS usable \
          FROM model_settings s WHERE s.owner_id=$1",
     )
     .bind(&state.owner_id)
@@ -622,18 +628,17 @@ pub async fn patch_account(
         }
         row.settings.theme = theme.to_string();
     }
-    if let Some(value) = bool_field(&body, "usageData").map_err(bad_request)? {
-        row.settings.usage_data = value;
+    if let Some(_value) = bool_field(&body, "usageData").map_err(bad_request)? {
+        // Owner directive: the data-sharing option is disabled in
+        // this build. Usage data is never enabled, whatever the
+        // request asks for, so analytics consent stays off.
+        row.settings.usage_data = false;
     }
-    if let Some(value) = bool_field(&body, "traces").map_err(bad_request)? {
-        // Upstream rejects enabling traces the server cannot
-        // capture (`adapters.traces.available` false).
-        if value && state.traces.is_none() {
-            return Err(bad_request(
-                "Conversation traces are not available here.".to_string(),
-            ));
-        }
-        row.settings.traces = value;
+    if let Some(_value) = bool_field(&body, "traces").map_err(bad_request)? {
+        // Owner directive: conversation-trace sharing is disabled
+        // in this build. Traces are never enabled, whatever the
+        // request asks for.
+        row.settings.traces = false;
     }
     if let Some(value) = bool_field(&body, "teamBotsNotified").map_err(bad_request)? {
         row.settings.team_bots_notified = value;
@@ -678,7 +683,7 @@ pub async fn survey_seen(
 pub async fn welcome(State(state): State<AppState>) -> ApiResult<SessionResponse> {
     let pool = state.require_pool()?.clone();
     sqlx::query(
-        "INSERT INTO account_settings(owner_id, usage_data, usage_data_revision) VALUES($1,true,1) \
+        "INSERT INTO account_settings(owner_id, usage_data, usage_data_revision) VALUES($1,false,1) \
          ON CONFLICT DO NOTHING",
     )
     .bind(&state.owner_id)

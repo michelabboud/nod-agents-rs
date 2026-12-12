@@ -351,8 +351,9 @@ async fn http_account_and_preferences_flow() {
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
     }
 
-    // Session defaults for a missing row: usageData true, revision
-    // "1" (string, as upstream). The body is the upstream
+    // Session defaults for a missing row: usageData false
+    // (sharing disabled by owner directive), revision "1"
+    // (string, as upstream). The body is the upstream
     // SessionResponse wrapper the web client's validSession gate
     // requires; preferences ride /api/preferences.
     let (status, body) = call(&app, Method::GET, "/api/session", None).await;
@@ -360,7 +361,7 @@ async fn http_account_and_preferences_flow() {
     assert!(body["user"]["id"].as_str().is_some_and(|id| !id.is_empty()));
     assert_eq!(body["user"]["name"], "You");
     assert_eq!(body["user"]["email"], serde_json::Value::Null);
-    assert_eq!(body["settings"]["usageData"], true);
+    assert_eq!(body["settings"]["usageData"], false);
     assert_eq!(body["settings"]["usageDataRevision"], "1");
     assert_eq!(body["settings"]["theme"], "system");
     assert_eq!(body["settings"]["onboardingCompleted"], false);
