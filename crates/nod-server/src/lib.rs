@@ -208,6 +208,10 @@ pub struct ApiError {
 }
 
 impl ApiError {
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
     fn new(status: StatusCode, message: &str) -> Self {
         Self {
             status,
@@ -290,7 +294,7 @@ async fn health(State(state): State<AppState>) -> Response {
 fn effective_configuration(state: &AppState) -> Configuration {
     match &state.models {
         Some(models) => models.configuration_for(&state.configuration),
-        None => state.configuration.clone(),
+        None => models::configuration_without_model(&state.configuration),
     }
 }
 

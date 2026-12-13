@@ -93,7 +93,7 @@ pub async fn read_settings(pool: &PgPool, owner_id: &str) -> Result<SettingsRow,
     read_settings_on_conn(&mut conn, owner_id).await
 }
 
-pub async fn save_settings_on_conn(
+async fn save_settings_on_conn(
     conn: &mut sqlx::PgConnection,
     owner_id: &str,
     settings: &Settings,
@@ -119,16 +119,7 @@ pub async fn save_settings_on_conn(
     Ok(())
 }
 
-pub async fn save_settings(
-    pool: &PgPool,
-    owner_id: &str,
-    settings: &Settings,
-) -> Result<(), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    save_settings_on_conn(&mut conn, owner_id, settings).await
-}
-
-async fn lock_account_tx(
+pub(crate) async fn lock_account_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     owner_id: &str,
 ) -> Result<(), sqlx::Error> {
@@ -301,7 +292,7 @@ pub async fn read_preferences(pool: &PgPool, owner_id: &str) -> Result<Preferenc
     read_preferences_on_conn(&mut conn, owner_id).await
 }
 
-pub async fn upsert_preferences_on_conn(
+async fn upsert_preferences_on_conn(
     conn: &mut sqlx::PgConnection,
     owner_id: &str,
     prefs: &Preferences,
@@ -338,15 +329,6 @@ pub async fn upsert_preferences_on_conn(
     .execute(&mut *conn)
     .await?;
     Ok(())
-}
-
-pub async fn upsert_preferences(
-    pool: &PgPool,
-    owner_id: &str,
-    prefs: &Preferences,
-) -> Result<(), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    upsert_preferences_on_conn(&mut conn, owner_id, prefs).await
 }
 
 fn valid_hhmm(value: &str) -> bool {
@@ -630,50 +612,15 @@ pub async fn model_setup(
             "Setup is already complete.",
         ));
     }
-    if let Some(models) = &state.models {
-        models
-            .onboarding_usable()
-            .map_err(|message| ApiError::new(StatusCode::CONFLICT, message))?;
-        return Ok(Json(serde_json::json!({ "ok": true })));
-    }
-    // Stored connection models wrap the definition as
-    // {spec: {id, ...}, ...}; accept that shape (and a bare {id}
-    // element) when matching the selected model.
-    let usable: Option<(Option<String>, Option<String>, bool)> = sqlx::query_as(
-        "SELECT s.selection->>'connectionId' AS connection_id, \
-                s.selection->>'modelId' AS model_id, \
-                EXISTS(SELECT 1 FROM model_connections c \
-                  WHERE c.owner_id=$1 AND c.id::text=s.selection->>'connectionId' \
-                    AND c.status='connected' \
-                    AND EXISTS(SELECT 1 FROM jsonb_array_elements(c.models) m \
-                      WHERE coalesce(m->'spec'->>'id', m->>'id')=s.selection->>'modelId')) AS usable \
-         FROM model_settings s WHERE s.owner_id=$1",
-    )
-    .bind(&state.owner_id)
-    .fetch_optional(&pool)
-    .await
-    .map_err(|e| ApiError::internal("model_setup_state", e))?;
-    let (connection_id, model_id, configured) = match &usable {
-        Some((connection, model, usable_flag)) => (
-            connection.clone(),
-            model.clone(),
-            *usable_flag && connection.is_some() && model.is_some(),
-        ),
-        None => (None, None, false),
-    };
-    let _ = connection_id;
-    if !configured {
-        return Err(ApiError::new(
+    let models = state.models.as_ref().ok_or_else(|| {
+        ApiError::new(
             StatusCode::CONFLICT,
             "Connect an AI provider before continuing.",
-        ));
-    }
-    if model_id.as_deref().unwrap_or("").is_empty() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "Choose an AI model before continuing.",
-        ));
-    }
+        )
+    })?;
+    models
+        .onboarding_usable()
+        .map_err(|message| ApiError::new(StatusCode::CONFLICT, message))?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -816,25 +763,36 @@ pub async fn patch_preferences(
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> ApiResult<Preferences> {
-    let pool = state.require_pool()?.clone();
+    let pool = state.require_pool()?;
+    update_preferences(pool, &state.owner_id, &body)
+        .await
+        .map(Json)
+}
+
+/// Apply a partial preferences update while excluding other row writers.
+pub async fn update_preferences(
+    pool: &PgPool,
+    owner_id: &str,
+    patch: &Value,
+) -> Result<Preferences, ApiError> {
     let mut tx = pool
         .begin()
         .await
         .map_err(|e| ApiError::internal("patch_preferences_tx", e))?;
-    lock_account_tx(&mut tx, &state.owner_id)
+    lock_account_tx(&mut tx, owner_id)
         .await
         .map_err(|e| ApiError::internal("patch_preferences_lock", e))?;
-    let current = read_preferences_on_conn(tx.as_mut(), &state.owner_id)
+    let current = read_preferences_on_conn(tx.as_mut(), owner_id)
         .await
         .map_err(|e| ApiError::internal("patch_preferences_read", e))?;
-    let next = apply_preferences_patch(&current, &body).map_err(bad_request)?;
-    upsert_preferences_on_conn(tx.as_mut(), &state.owner_id, &next)
+    let next = apply_preferences_patch(&current, patch).map_err(bad_request)?;
+    upsert_preferences_on_conn(tx.as_mut(), owner_id, &next)
         .await
         .map_err(|e| ApiError::internal("patch_preferences_save", e))?;
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("patch_preferences_commit", e))?;
-    Ok(Json(next))
+    Ok(next)
 }
 
 pub async fn onboarding_profile(

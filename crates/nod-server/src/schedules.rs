@@ -135,7 +135,9 @@ impl From<jobs::JobError> for ServiceError {
         match error {
             jobs::JobError::Db(inner) => ServiceError::db(inner),
             jobs::JobError::Cron(message) => ServiceError::internal(&message),
-            jobs::JobError::LostClaim => ServiceError::internal("job claim ownership lost"),
+            jobs::JobError::LostClaim | jobs::JobError::LeaseUnconfirmed => {
+                ServiceError::internal(&error.to_string())
+            }
         }
     }
 }

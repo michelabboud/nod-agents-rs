@@ -433,6 +433,40 @@ async fn http_account_and_preferences_flow() {
     assert_eq!(body["show"], false);
 }
 
+struct ArtifactTestDirectory(std::path::PathBuf);
+
+impl ArtifactTestDirectory {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("nod-artifacts-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for ArtifactTestDirectory {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            eprintln!(
+                "could not remove artifact test directory {:?}: {error}",
+                self.0
+            );
+        }
+    }
+}
+
+#[test]
+fn artifact_fixture_removes_files_on_unwind() {
+    let fixture = ArtifactTestDirectory::new();
+    let path = fixture.0.clone();
+    std::fs::write(path.join("test-content"), "artifact").unwrap();
+    let unwind = std::panic::catch_unwind(move || {
+        let _fixture = fixture;
+        panic!("synthetic fixture failure");
+    });
+    assert!(unwind.is_err());
+    assert!(!path.try_exists().unwrap(), "{path:?} leaked");
+}
+
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
 async fn http_artifacts_flow() {
@@ -450,7 +484,7 @@ async fn http_artifacts_flow() {
     nod_server::db::initialize_database(&pool, &owner)
         .await
         .expect("initialize schema");
-    let data_root = std::env::temp_dir().join(format!("nod-artifacts-test-{}", Uuid::new_v4()));
+    let data_root = ArtifactTestDirectory::new();
 
     let mut state = nod_server::AppState::new(
         Some(pool.clone()),
@@ -458,7 +492,7 @@ async fn http_artifacts_flow() {
         std::path::PathBuf::from("dist/web"),
     );
     state.owner_id.clone_from(&owner);
-    state.data_root.clone_from(&data_root);
+    state.data_root.clone_from(&data_root.0);
     let app = nod_server::router(state);
 
     async fn call_raw(
@@ -682,8 +716,6 @@ async fn http_artifacts_flow() {
         .await
         .expect("final sweep check");
     assert_eq!(count, 0, "sweep should delete the row after file removal");
-
-    let _ = std::fs::remove_dir_all(&data_root);
 }
 
 #[tokio::test]
@@ -992,14 +1024,15 @@ async fn http_ledger_and_model_setup_flow() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Seed a usable selected model; setup completes and saves nothing.
+    // Stored catalog membership cannot stand in for a live model service.
     let connection_id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO model_connections(id,owner_id,provider,method,label,models) \
-         VALUES($1,$2,'openai','api_key','OpenAI','[{\"id\":\"m1\"}]')",
+        "INSERT INTO model_connections(id,owner_id,provider,method,label,models,status) \
+         VALUES($1,$2,'openai','api_key','OpenAI',$3,'connected')",
     )
     .bind(connection_id)
     .bind(&owner)
+    .bind(serde_json::json!([{"id": "m1", "api": "openai-completions", "baseUrl": "https://example.invalid/v1"}]))
     .execute(&pool)
     .await
     .expect("insert connection");
@@ -1008,13 +1041,13 @@ async fn http_ledger_and_model_setup_flow() {
          ON CONFLICT(owner_id) DO UPDATE SET selection=excluded.selection",
     )
     .bind(&owner)
-    .bind(serde_json::json!({ "connectionId": connection_id, "modelId": "m1" }))
+    .bind(serde_json::json!({ "connectionId": connection_id, "modelId": "m1", "effort": "medium" }))
     .execute(&pool)
     .await
     .expect("insert selection");
     let (status, body) = call(&app, Method::POST, "/api/account/model-setup", Some("{}")).await;
-    assert_eq!(status, StatusCode::OK, "model-setup: {body}");
-    assert_eq!(body["ok"], true);
+    assert_eq!(status, StatusCode::CONFLICT, "model-setup: {body}");
+    assert_eq!(body["error"], "Connect an AI provider before continuing.");
 
     // After welcome, setup is already complete.
     let (status, _) = call(&app, Method::POST, "/api/account/welcome", Some("{}")).await;
@@ -5086,6 +5119,75 @@ async fn models_service_model_setup_and_live_configuration() {
     let (status, body) = call(&app, Method::POST, "/api/account/model-setup", Some("{}")).await;
     assert_eq!(status, StatusCode::OK, "model-setup: {body}");
     assert_eq!(body["ok"], true);
+
+    // A working backup in the historical bare format is the same candidate
+    // used by the factory when the primary requires reconnection.
+    let legacy_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO model_connections(id,owner_id,provider,method,label,models,status) \
+         VALUES($1,$2,'openai','api_key','Backup',$3,'connected')",
+    )
+    .bind(legacy_id)
+    .bind(&owner)
+    .bind(serde_json::json!([{
+        "id": "m-legacy", "api": "openai-completions", "baseUrl": "https://example.invalid/v1"
+    }]))
+    .execute(&pool)
+    .await
+    .unwrap();
+    nod_server::vault::grant_put(
+        &pool,
+        &keys,
+        &owner,
+        &legacy_id.to_string(),
+        &serde_json::json!({"type": "api_key", "key": "sk-backup"}).to_string(),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE model_settings SET backups=$2 WHERE owner_id=$1")
+        .bind(&owner)
+        .bind(serde_json::json!([{"connectionId": legacy_id, "modelId": "m-legacy", "effort": "medium"}]))
+        .execute(&pool).await.unwrap();
+    sqlx::query("UPDATE model_connections SET status='reconnect' WHERE id=$1")
+        .bind(conn_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    models.reload().await.unwrap();
+    let (status, cfg) = call(&app, Method::GET, "/api/configuration", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cfg["llmReady"], true);
+    assert_eq!(cfg["model"], "m-legacy");
+    let (status, _) = call(&app, Method::POST, "/api/account/model-setup", Some("{}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(thread::production_agent_factory(Some(models.clone()))().is_some());
+
+    let interaction = format!("/api/interactions/{}/select", Uuid::new_v4());
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        &interaction,
+        Some(r#"{"optionIds":["option"]}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    nod_server::vault::grant_remove(&pool, &owner, &legacy_id.to_string())
+        .await
+        .unwrap();
+    models.reload().await.unwrap();
+    let (status, cfg) = call(&app, Method::GET, "/api/configuration", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cfg["llmReady"], false);
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        &interaction,
+        Some(r#"{"optionIds":["option"]}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], "model_required");
 }
 
 #[tokio::test]
@@ -5138,14 +5240,24 @@ async fn concurrent_account_and_survey_seen_preserve_both_updates() {
             assert_eq!(resp.status(), StatusCode::OK);
         }));
     }
+    handles.push(tokio::spawn(async move {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/account/welcome")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }));
     for handle in handles {
         handle.await.expect("concurrent task completed");
     }
 
-    let settings = nod_server::account::read_settings(&pool, &owner)
+    let row = nod_server::account::read_settings(&pool, &owner)
         .await
-        .expect("read final settings")
-        .settings;
+        .expect("read final settings");
+    assert!(row.onboarding_completed);
+    let settings = row.settings;
     assert_eq!(settings.theme, "dark");
     assert!(settings.team_bots_dismissed);
     for i in 0..8 {
@@ -5160,9 +5272,8 @@ async fn concurrent_account_and_survey_seen_preserve_both_updates() {
 
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
-async fn jobs_claim_token_rejects_stale_claim_and_process_one_heartbeats() {
-    use nod_server::jobs::{self, JobError, JobFailure, JobHandler};
-    use std::sync::Arc;
+async fn jobs_claim_token_rejects_stale_claim() {
+    use nod_server::jobs::{self, JobError};
 
     let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
     let pool = PgPoolOptions::new()
@@ -5174,8 +5285,10 @@ async fn jobs_claim_token_rejects_stale_claim_and_process_one_heartbeats() {
         .expect("initialize schema");
 
     let queue = format!("f12-q-{}", Uuid::new_v4());
-    let mut first_opts = jobs::SendOptions::default();
-    first_opts.retry_limit = Some(1);
+    let first_opts = jobs::SendOptions {
+        retry_limit: Some(1),
+        ..Default::default()
+    };
     let job_id = jobs::send(&pool, &queue, serde_json::json!({}), &first_opts)
         .await
         .expect("enqueue job");
@@ -5227,46 +5340,266 @@ async fn jobs_claim_token_rejects_stale_claim_and_process_one_heartbeats() {
     jobs::complete(&pool, &job2)
         .await
         .expect("current claim completes");
+}
 
-    // process_one automatically heartbeats slow jobs so reclaim_expired leaves them intact.
-    struct SlowHandler;
-    #[async_trait::async_trait]
-    impl JobHandler for SlowHandler {
-        async fn handle(&self, _job: &jobs::Job) -> Result<(), JobFailure> {
-            tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
-            Ok(())
+const JOB_TEST_LEASE_SECS: i32 = 3;
+
+struct HeldJob {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    dropped: tokio::sync::Notify,
+    panic_after_release: bool,
+}
+
+impl HeldJob {
+    fn new(panic_after_release: bool) -> Self {
+        Self {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            dropped: tokio::sync::Notify::new(),
+            panic_after_release,
         }
     }
-    let slow_queue = format!("f12-slow-{}", Uuid::new_v4());
-    let mut opts = jobs::SendOptions::default();
-    opts.expire_in_seconds = Some(3);
-    let slow_id = jobs::send(&pool, &slow_queue, serde_json::json!({}), &opts)
-        .await
-        .expect("enqueue slow job");
+}
 
-    let handler = Arc::new(SlowHandler);
-    let reclaim_pool = pool.clone();
-    let reclaim_q = slow_queue.clone();
-    let reclaimer = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        jobs::reclaim_expired(
-            &reclaim_pool,
-            Some(&reclaim_q),
-            time::OffsetDateTime::now_utc(),
-        )
+#[async_trait::async_trait]
+impl nod_server::jobs::JobHandler for HeldJob {
+    async fn handle(
+        &self,
+        _job: &nod_server::jobs::Job,
+    ) -> Result<(), nod_server::jobs::JobFailure> {
+        struct ReportDrop<'a>(&'a tokio::sync::Notify);
+
+        impl Drop for ReportDrop<'_> {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        let _drop = ReportDrop(&self.dropped);
+        self.entered.notify_one();
+        self.release.notified().await;
+        assert!(!self.panic_after_release, "test handler panicked");
+        Ok(())
+    }
+}
+
+async fn enqueue_lease_test_job() -> (sqlx::PgPool, String, Uuid) {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    nod_server::db::initialize_database(&pool, "f12-jobs-owner")
         .await
-        .expect("reclaim during slow job")
-    });
-    let ran = jobs::process_one(&pool, &slow_queue, None, handler.as_ref())
+        .unwrap();
+    let queue = format!("f12-lease-{}", Uuid::new_v4());
+    let opts = nod_server::jobs::SendOptions {
+        expire_in_seconds: Some(JOB_TEST_LEASE_SECS),
+        retry_limit: Some(1),
+        ..Default::default()
+    };
+    let id = nod_server::jobs::send(&pool, &queue, serde_json::json!({}), &opts)
         .await
-        .expect("process_one slow job");
+        .unwrap();
+    (pool, queue, id)
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn quick_handler_does_not_wait_for_the_first_renewal() {
+    use nod_server::jobs;
+    use std::time::Duration;
+
+    let (pool, queue, id) = enqueue_lease_test_job().await;
+    // Give renewal a long interval so the timeout tests whether completion waits for it.
+    sqlx::query("UPDATE nod_jobs SET expire_in_secs = 60 WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let handler = HeldJob::new(false);
+    handler.release.notify_one();
+    let ran = tokio::time::timeout(
+        Duration::from_secs(5),
+        jobs::process_one(&pool, &queue, None, &handler),
+    )
+    .await
+    .expect("settlement must not wait for the 15-second heartbeat")
+    .unwrap();
     assert!(ran);
-    let reclaimed_count = reclaimer.await.expect("reclaim task");
-    assert_eq!(reclaimed_count, 0, "auto-heartbeat must prevent reclaim");
-    let final_state: String = sqlx::query_scalar("SELECT state FROM nod_jobs WHERE id = $1")
-        .bind(slow_id)
-        .fetch_one(&pool)
+    assert_eq!(
+        jobs::get_job_by_id(&pool, &queue, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "completed"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn legacy_zero_expiry_job_can_finish_with_a_short_lease() {
+    use nod_server::jobs;
+
+    let (pool, queue, id) = enqueue_lease_test_job().await;
+    sqlx::query("UPDATE nod_jobs SET expire_in_secs = 0 WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
         .await
-        .expect("read slow job state");
-    assert_eq!(final_state, "completed");
+        .unwrap();
+    let handler = HeldJob::new(false);
+    handler.release.notify_one();
+    assert!(
+        jobs::process_one(&pool, &queue, None, &handler)
+            .await
+            .unwrap()
+    );
+    let job = jobs::get_job_by_id(&pool, &queue, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.state, "completed");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn running_job_renews_beyond_original_expiry() {
+    use nod_server::jobs;
+    use std::time::Duration;
+    use time::OffsetDateTime;
+
+    let (pool, queue, id) = enqueue_lease_test_job().await;
+    let handler = HeldJob::new(false);
+    let try_reclaim = async {
+        handler.entered.notified().await;
+        let job = jobs::get_job_by_id(&pool, &queue, id)
+            .await
+            .unwrap()
+            .unwrap();
+        let original_expiry =
+            job.started_at.unwrap() + time::Duration::seconds(i64::from(JOB_TEST_LEASE_SECS));
+        let until_expiry = (original_expiry - OffsetDateTime::now_utc()).whole_milliseconds();
+        tokio::time::sleep(Duration::from_millis(until_expiry.max(0) as u64 + 100)).await;
+        let now = OffsetDateTime::now_utc();
+        assert!(now > original_expiry);
+        assert_eq!(
+            jobs::reclaim_expired(&pool, Some(&queue), now)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            jobs::get_job_by_id(&pool, &queue, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
+        handler.release.notify_one();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            jobs::process_one(&pool, &queue, None, &handler),
+            try_reclaim
+        )
+    })
+    .await
+    .expect("worker and reclaimer finished");
+    assert!(outcome.unwrap());
+    assert_eq!(
+        jobs::get_job_by_id(&pool, &queue, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "completed"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn handler_panic_stops_renewal_and_job_can_be_reclaimed() {
+    use nod_server::jobs;
+    use std::{sync::Arc, time::Duration};
+
+    let (pool, queue, id) = enqueue_lease_test_job().await;
+    let handler = Arc::new(HeldJob::new(true));
+    let worker = tokio::spawn({
+        let (pool, queue, handler) = (pool.clone(), queue.clone(), handler.clone());
+        async move { jobs::process_one(&pool, &queue, None, handler.as_ref()).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), handler.entered.notified())
+        .await
+        .expect("handler started");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let renewed: bool =
+                sqlx::query_scalar("SELECT heartbeat_at > started_at FROM nod_jobs WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            if renewed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("worker renewed at least once before the panic");
+    handler.release.notify_one();
+    assert!(worker.await.unwrap_err().is_panic());
+    tokio::time::sleep(
+        Duration::from_secs(JOB_TEST_LEASE_SECS as u64) + Duration::from_millis(200),
+    )
+    .await;
+    let now = time::OffsetDateTime::now_utc();
+    assert_eq!(
+        jobs::reclaim_expired(&pool, Some(&queue), now)
+            .await
+            .unwrap(),
+        1
+    );
+    let job = jobs::claim_next(&pool, &queue, None, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.id, id);
+    jobs::complete(&pool, &job).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn ownership_loss_drops_handler_without_settling_replacement_claim() {
+    use nod_server::jobs;
+    use std::time::Duration;
+
+    let (pool, queue, id) = enqueue_lease_test_job().await;
+    let handler = HeldJob::new(false);
+    let replace_claim = async {
+        handler.entered.notified().await;
+        let replacement = Uuid::new_v4();
+        let stored: Uuid = sqlx::query_scalar(
+            "UPDATE nod_jobs SET claim_id = $2 WHERE id = $1 AND state = 'active' RETURNING claim_id",
+        ).bind(id).bind(replacement).fetch_one(&pool).await.unwrap();
+        assert_eq!(stored, replacement);
+        handler.dropped.notified().await;
+        replacement
+    };
+    let (outcome, replacement) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            jobs::process_one(&pool, &queue, None, &handler),
+            replace_claim
+        )
+    })
+    .await
+    .expect("ownership loss must stop the held handler");
+    assert!(matches!(outcome, Err(jobs::JobError::LostClaim)));
+    let job = jobs::get_job_by_id(&pool, &queue, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.claim_id, Some(replacement));
+    assert_eq!(job.state, "active");
+    jobs::complete(&pool, &job).await.unwrap();
 }

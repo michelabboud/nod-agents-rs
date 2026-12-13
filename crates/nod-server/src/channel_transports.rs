@@ -3039,6 +3039,7 @@ mod tests {
 
     fn lazy_pool() -> PgPool {
         sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(100))
             .connect_lazy("postgres://nod:nod@127.0.0.1:1/nod")
             .expect("lazy pool parses")
     }
@@ -3064,16 +3065,20 @@ mod tests {
         assert_eq!(transport.channel_id(), "whatsapp");
         assert_eq!(transport.presence_ms(), 4_000);
         assert_eq!(transport.account_id(), "");
-        let posted = transport
-            .post(&OutboundMessage::text_only("whatsapp:49151", "hi"))
-            .await;
-        assert!(posted.is_err());
-        let reacted = transport
-            .react("whatsapp:49151", "wamid.1", Some("👍"))
-            .await;
-        assert!(reacted.is_err());
-        let present = transport.presence("whatsapp:49151", "wamid.1").await;
-        assert!(present.is_err());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let posted = transport
+                .post(&OutboundMessage::text_only("whatsapp:49151", "hi"))
+                .await;
+            assert!(posted.is_err());
+            let reacted = transport
+                .react("whatsapp:49151", "wamid.1", Some("👍"))
+                .await;
+            assert!(reacted.is_err());
+            let present = transport.presence("whatsapp:49151", "wamid.1").await;
+            assert!(present.is_err());
+        })
+        .await
+        .expect("unreachable test database must fail promptly");
     }
 
     #[tokio::test]

@@ -2735,15 +2735,39 @@ mod tests {
         Ok(ProxyExecuteResponse { status, data })
     }
 
+    struct TestRoot(std::path::PathBuf);
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                eprintln!("could not remove Composio test root {:?}: {error}", self.0);
+            }
+        }
+    }
+
+    struct TestProvider {
+        provider: Arc<ComposioProvider>,
+        root: TestRoot,
+    }
+
+    impl std::ops::Deref for TestProvider {
+        type Target = Arc<ComposioProvider>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.provider
+        }
+    }
+
     async fn make_proxy(
         browser: Option<Arc<dyn nod_ports::IntegrationConnectionBrowser>>,
         initialize: bool,
-    ) -> Arc<ComposioProxy> {
+    ) -> (Arc<ComposioProxy>, TestRoot) {
         let root = std::env::temp_dir().join(format!(
             "nod-composio-provider-test-{}",
             uuid::Uuid::new_v4()
         ));
-        std::fs::create_dir_all(&root).expect("temp root");
+        std::fs::create_dir(&root).expect("temp root");
+        let root = TestRoot(root);
         let key_store: Arc<dyn nod_ports::CredentialKeyStore> = Arc::new(EnvironmentKeyStore::new(
             "test",
             // Canonical base64 of 32 bytes ([7u8; 32]).
@@ -2755,7 +2779,7 @@ mod tests {
             ComposioProxy::new(
                 None,
                 "owner-1".to_string(),
-                root.clone(),
+                root.0.clone(),
                 key_store,
                 checkpoint,
                 browser,
@@ -2765,10 +2789,10 @@ mod tests {
         if initialize {
             proxy.initialize().await.expect("identity initialize");
         }
-        proxy
+        (proxy, root)
     }
 
-    async fn make_provider(api: Arc<FakeApi>, initialize: bool) -> Arc<ComposioProvider> {
+    async fn make_provider(api: Arc<FakeApi>, initialize: bool) -> TestProvider {
         make_provider_with(api, initialize, None).await
     }
 
@@ -2776,11 +2800,14 @@ mod tests {
         api: Arc<FakeApi>,
         initialize: bool,
         browser: Option<Arc<FakeBrowser>>,
-    ) -> Arc<ComposioProvider> {
+    ) -> TestProvider {
         let browser: Option<Arc<dyn nod_ports::IntegrationConnectionBrowser>> =
             browser.map(|browser| browser as Arc<dyn nod_ports::IntegrationConnectionBrowser>);
-        let proxy = make_proxy(browser, initialize).await;
-        ComposioProvider::with_api(proxy, api)
+        let (proxy, root) = make_proxy(browser, initialize).await;
+        TestProvider {
+            provider: ComposioProvider::with_api(proxy, api),
+            root,
+        }
     }
 
     fn test_session(provider: &Arc<ComposioProvider>, enabled: &[&str]) -> ComposioSession {
@@ -2800,6 +2827,19 @@ mod tests {
             "http://localhost:4317/api/apps/callback?state={}",
             "a".repeat(43)
         )
+    }
+
+    #[tokio::test]
+    async fn provider_fixture_removes_its_initialized_root_on_unwind() {
+        let fixture = make_provider(Arc::new(FakeApi::default()), true).await;
+        let path = fixture.root.0.clone();
+        assert!(path.is_dir());
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _fixture = fixture;
+            panic!("synthetic fixture failure");
+        }));
+        assert!(unwind.is_err());
+        assert!(!path.try_exists().unwrap(), "{path:?} leaked");
     }
 
     #[tokio::test]
@@ -3187,9 +3227,12 @@ mod tests {
         );
     }
 
-    async fn make_poll_provider(api: Arc<FakeApi>) -> Arc<ComposioProvider> {
-        let proxy = make_proxy(None, false).await;
-        ComposioProvider::with_options(proxy, api, Some(Arc::new(|_| 0)))
+    async fn make_poll_provider(api: Arc<FakeApi>) -> TestProvider {
+        let (proxy, root) = make_proxy(None, false).await;
+        TestProvider {
+            provider: ComposioProvider::with_options(proxy, api, Some(Arc::new(|_| 0))),
+            root,
+        }
     }
 
     fn gmail_message(id: &str, thread_id: &str) -> Value {
