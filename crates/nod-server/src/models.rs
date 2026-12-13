@@ -169,6 +169,17 @@ impl ModelDefinition {
             })
             .unwrap_or_default()
     }
+
+    fn normalize_endpoint_efforts(&mut self) {
+        // Older endpoint catalogs used "none" for the API's "off" choice.
+        if let Some(efforts) = self.choice.get_mut("efforts").and_then(Value::as_array_mut) {
+            for effort in efforts {
+                if effort.as_str() == Some("none") {
+                    *effort = json!("off");
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -637,16 +648,22 @@ impl Models {
                     }
                 }
             }
+            let mut models: Vec<ModelDefinition> = models
+                .as_array()
+                .map(|items| items.iter().map(ModelDefinition::from_value).collect())
+                .unwrap_or_default();
+            if matches!(provider.as_str(), "compatible" | "bifrost") {
+                for model in &mut models {
+                    model.normalize_endpoint_efforts();
+                }
+            }
             connections.push(ModelRecord {
                 id,
                 provider,
                 method,
                 label,
                 status,
-                models: models
-                    .as_array()
-                    .map(|items| items.iter().map(ModelDefinition::from_value).collect())
-                    .unwrap_or_default(),
+                models,
                 managed,
                 credential,
                 request_failures: failures,
@@ -3197,6 +3214,9 @@ impl Models {
                         Some(compat),
                         Some(128_000),
                     );
+                    for definition in &mut definitions {
+                        definition.normalize_endpoint_efforts();
+                    }
                     // Cost strip (plan G4, Gap-4 row 6 remainder):
                     // compatible-endpoint rows keep no persisted
                     // cost, but Bifrost definitions keep the
@@ -3378,16 +3398,11 @@ impl Models {
             ));
         };
         let mut credential = json!({ "type": "endpoint", "url": url });
-        let mut secrets = vec![url.clone()];
-        if let Some(key) = map
+        let submitted_key = map
             .get("key")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|key| !key.is_empty())
-        {
-            credential["key"] = json!(key);
-            secrets.push(key.to_string());
-        }
+            .filter(|key| !key.is_empty());
         // Capture the vault version before discovery so even a change back to
         // the original key invalidates an older result.
         let mut tx = self.begin_model_transaction().await?;
@@ -3397,6 +3412,16 @@ impl Models {
             .iter()
             .find(|row| same_account(row, provider, "api_key", &credential));
         let previous = connection_version(existing, &versions);
+        let mut secrets = vec![url];
+        if let Some(key) = submitted_key.or_else(|| {
+            existing
+                .and_then(|row| row.credential.as_ref())
+                .map(credential_key)
+                .filter(|key| !key.is_empty())
+        }) {
+            credential["key"] = json!(key);
+            secrets.push(key.to_string());
+        }
         tx.commit().await?;
         let (_, definitions) = self
             .acquire_catalog(provider, Some(&credential))
@@ -6286,6 +6311,7 @@ mod tests {
         assert_eq!(definitions.len(), 1);
         assert_eq!(definitions[0].spec["contextWindow"], json!(8192));
         assert_eq!(definitions[0].spec["api"], "openai-completions");
+        assert_eq!(definitions[0].choice["efforts"], json!(["off"]));
         assert_eq!(
             definitions[0].spec["compat"]["maxTokensField"],
             "max_tokens"
