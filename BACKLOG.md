@@ -10,6 +10,15 @@ Work that was found or postponed and is not done. One line per item: date, sourc
 - 2026-12-13 · models lane · open — **A crash or restart during a token refresh can still need a new sign-in.** If the process ends after the provider accepted the old refresh token and before the new one is saved, the new one is lost. Stop and cancel are handled.
 - 2026-12-13 · services lane · open — **Schedules: a cancellation during the cleanup after a run** can leave the browser session uncleared until the next run.
 - 2026-12-13 · round 1 review · accepted — **History requests with only a timestamp** skip messages that share that exact timestamp. Clients that send timestamp and id are not affected.
+- 2026-12-13 · coordinator · open, next task — **The effort setting has no effect.** The level a user picks for a model is checked, saved and shown, but no provider request carries it, so every turn runs at the provider's default. Each request format needs its own field. Older than 1.36.6.
+- 2026-12-13 · round 3 review · open — **`bash` stays blocked after an action with an unknown result**, even for commands that only read. Other reading tools work.
+- 2026-12-13 · round 3 review · open — **Some database and service errors reach the model in their original wording.** No secret was found in them.
+- 2026-12-13 · round 3 review · open — **A speech request that fails or times out is reported as "did not run"**, although the provider may have charged for it.
+- 2026-12-13 · round 3 review · open — **A failed browser `open` or `reload` is recorded as having no effect**, although the page may have loaded.
+- 2026-12-13 · round 3 review · open — **The model is not told when the owner dismisses its question.**
+- 2026-12-13 · round 3 review · open — **A turn that waits for the owner records its messages twice in the session log**, as chat rows and inside the tool calls.
+- 2026-12-13 · round 3 review · open — **A notice about an uncertain action can appear in a chat just after it was cleared.** The model does not see it.
+- 2026-12-13 · round 3 review · open — **A connected service can redirect a confirmed request, body included, to another host.** Credentials are removed first.
 
 ## Verification gaps
 
