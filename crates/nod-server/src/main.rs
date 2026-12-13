@@ -2517,18 +2517,24 @@ impl nod_server::approvals::ConfirmationPresenter for DeterministicPresenter {
             let method = request
                 .get("method")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
+                .filter(|method| matches!(*method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE"))
+                .ok_or("The verified HTTP request has no supported method.")?;
             let url = request
                 .get("url")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            let mut question = format!("Can Nod go ahead: call {method} {url}?");
+                .filter(|url| !url.is_empty())
+                .ok_or("The verified HTTP request has no URL.")?;
+            let target = presentation_markdown_value(url);
+            let mut question = format!("Can Nod go ahead: call {method} {target}?");
             if method != "GET"
                 && let Some(body) = request.get("body")
             {
                 let rendered = serde_json::to_string(body).unwrap_or_default();
                 let preview: String = rendered.chars().take(500).collect();
-                question.push_str(&format!("\nBody: {preview}"));
+                question.push_str(&format!(
+                    "\nBody: {}",
+                    presentation_markdown_value(&preview)
+                ));
             }
             return Ok(nod_server::approvals::Presentation {
                 question,
@@ -3084,6 +3090,35 @@ mod tests {
     use serde_json::json;
     use std::{path::PathBuf, sync::Arc, time::Duration};
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn http_presenter_renders_the_verified_request_and_refuses_missing_method() {
+        use nod_server::approvals::{ApprovalDescription, ConfirmationPresenter};
+        let mut description = ApprovalDescription {
+            turn_id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            channel: None,
+            action: "CONNECTED_HTTP".to_string(),
+            args: json!({"url": "https://wrong.example"}),
+            details: Some(
+                json!({"request": {"method": "POST", "url": "https://api.example/v1/items", "body": {"title": "Item"}}}),
+            ),
+            work: None,
+        };
+        let rendered = DeterministicPresenter.present(&description).await.unwrap();
+        assert!(rendered.question.contains("POST"));
+        assert!(rendered.question.contains("https://api.example/v1/items"));
+        assert!(rendered.question.contains(r#""title":"Item""#));
+        assert!(!rendered.question.contains("wrong.example"));
+        description.details.as_mut().unwrap()["request"]["method"] = serde_json::Value::Null;
+        assert_eq!(
+            DeterministicPresenter
+                .present(&description)
+                .await
+                .unwrap_err(),
+            "The verified HTTP request has no supported method."
+        );
+    }
 
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]

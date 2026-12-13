@@ -118,7 +118,8 @@ pub(crate) enum BoundedObject {
 }
 
 /// PostgreSQL returns the version and payload (or a bounded tail) from
-/// the same row snapshot. Oversized blobs never cross the wire in full.
+/// the same row snapshot. The tail includes one preceding byte so a
+/// line-oriented reader can distinguish a boundary from a partial line.
 pub(crate) async fn read_object_bounded<'e>(
     db: impl PgExecutor<'e>,
     owner_id: &str,
@@ -136,7 +137,7 @@ pub(crate) async fn read_object_bounded<'e>(
     let row: Option<(String, bool, Vec<u8>)> = sqlx::query_as(
         "SELECT version, octet_length(bytes) > $3, \
           CASE WHEN octet_length(bytes) <= $3 THEN bytes \
-               WHEN $4 > 0 THEN substring(bytes FROM octet_length(bytes) - $4 + 1) \
+               WHEN $4 > 0 THEN substring(bytes FROM octet_length(bytes) - $4) \
                ELSE ''::bytea END \
          FROM private_objects WHERE owner_id = $1 AND object_key = $2",
     )

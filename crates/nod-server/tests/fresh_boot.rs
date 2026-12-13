@@ -486,7 +486,7 @@ async fn failed_turn_trigger_replacement_keeps_the_old_trigger() {
 
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres that may CREATE DATABASE"]
-async fn create_audio_returns_unknown_when_commit_is_unconfirmed() {
+async fn create_audio_reports_unsaved_audio_when_commit_definitely_rolls_back() {
     use nod_ports::speech::{
         GeneratedAudio, SpeechAudioInput, SpeechProvider, SpeechProviderError,
         SpeechSynthesisOptions, SpeechUsageReporter,
@@ -537,7 +537,7 @@ async fn create_audio_returns_unknown_when_commit_is_unconfirmed() {
             .await.expect("claim").remove(0);
         sqlx::raw_sql(
             "CREATE FUNCTION interrupt_audio_commit() RETURNS trigger LANGUAGE plpgsql AS $$
-                 BEGIN RAISE EXCEPTION 'audio commit failure'; END
+                 BEGIN RAISE EXCEPTION 'audio commit failure' USING ERRCODE = '23514'; END
              $$;
              CREATE CONSTRAINT TRIGGER interrupt_audio_commit AFTER INSERT ON messages
              DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.role = 'assistant')
@@ -569,9 +569,14 @@ async fn create_audio_returns_unknown_when_commit_is_unconfirmed() {
                 is_delegate_child: false,
             },
         ).await;
-        assert!(matches!(outcome, ToolDispatch::OutcomeUnknown(text) if text.contains("may have completed")));
+        assert!(matches!(outcome, ToolDispatch::FailedAfterWrite(text) if text.contains("The audio was generated but was not saved.")));
         let messages: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE owner_id = $1 AND role = 'assistant'")
             .bind(owner).fetch_one(&pool).await.expect("read committed rows");
         assert_eq!(messages, 0, "the deferred failure happens at COMMIT");
+        let artifacts: i64 = sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE owner_id=$1")
+            .bind(owner).fetch_one(&pool).await.expect("read committed artifact rows");
+        assert_eq!(artifacts, 0);
+        let artifact_dir = nod_server::artifacts::owner_directory(&temp.0, owner);
+        assert!(std::fs::read_dir(artifact_dir).expect("read artifact directory").next().is_none());
     }).await;
 }

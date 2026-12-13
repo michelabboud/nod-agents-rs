@@ -15,3 +15,5 @@ Settlement inserts the exact session entries into a `session_appends` table in i
 
 ## Consequences
 One additive table. A session with pending rows costs one extra write at its next load. Turns that were lost before this change are not recovered.
+
+**2026-12-13.** Cancellation and recovery also queue the visible turn messages and interruption notice in the transaction that closes the turn. A waiting turn appends its new notice and removes any newly hidden confirmation from the model context. Its previous settlement already recorded the visible messages.

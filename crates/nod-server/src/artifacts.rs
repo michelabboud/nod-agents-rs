@@ -643,12 +643,13 @@ pub async fn sweep_eligible(pool: &PgPool, owner_id: &str) -> Result<u64, Artifa
            AND (a.deleting_at IS NOT NULL OR a.expires_at<=now()) \
            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.owner_id=a.owner_id \
              AND m.attachments @> jsonb_build_array(jsonb_build_object('id',a.id::text))) \
-         ORDER BY a.created_at LIMIT 100",
+         ORDER BY a.created_at, a.id LIMIT 100",
     )
     .bind(owner_id)
     .fetch_all(pool)
     .await?;
     let mut removed = 0;
+    let mut unlink_error = None;
     for id in ids {
         let mut tx = pool.begin().await?;
         let path: Option<String> = sqlx::query_scalar(
@@ -668,7 +669,10 @@ pub async fn sweep_eligible(pool: &PgPool, owner_id: &str) -> Result<u64, Artifa
             if let Err(error) = tokio::fs::remove_file(path).await
                 && error.kind() != std::io::ErrorKind::NotFound
             {
-                return Err(error.into());
+                tracing::warn!(event = "artifact_unlink_failed", artifact_id = %id, %error);
+                unlink_error.get_or_insert(error);
+                tx.rollback().await?;
+                continue;
             }
             let done = sqlx::query("DELETE FROM artifacts WHERE id=$1 AND owner_id=$2")
                 .bind(id)
@@ -679,7 +683,7 @@ pub async fn sweep_eligible(pool: &PgPool, owner_id: &str) -> Result<u64, Artifa
         }
         tx.commit().await?;
     }
-    Ok(removed)
+    unlink_error.map_or(Ok(removed), |error| Err(error.into()))
 }
 
 /// Keep only attachments whose live rows and stored files are present.
@@ -710,7 +714,9 @@ pub(crate) async fn lock_publishable_attachments(
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                tracing::warn!(event = "staged_artifact_metadata_failed", artifact_id = %id, %error);
+            }
         }
     }
     Ok(staged

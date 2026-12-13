@@ -1913,6 +1913,33 @@ impl Approvals {
     /// Allowed actions execute immediately through the executor;
     /// others persist a pending approval + confirmation message.
     pub async fn request(&self, req: &ApprovalRequest) -> Result<RequestOutcome, ApprovalError> {
+        let prepared = self.prepare_request(req).await.map_err(|mut error| {
+            error.not_run = true;
+            error.message = self.failure_reason(&error.message);
+            error
+        })?;
+        let (executor, context) = match prepared {
+            PreparedRequest::Immediate(outcome) => return Ok(outcome),
+            PreparedRequest::Execute { executor, context } => (executor, context),
+        };
+        match executor.execute(&req.action, &req.args, &context).await {
+            Ok(result) => Ok(RequestOutcome::Completed(Some(result))),
+            Err(ExecFailure::NotRun(message)) => Err(ApprovalError {
+                status: 500,
+                message: self.failure_reason(&message),
+                not_run: true,
+            }),
+            Err(ExecFailure::Failed(message)) => {
+                Err(ApprovalError::plain(&self.failure_reason(&message)))
+            }
+        }
+    }
+
+    // All failures up to this boundary happen before the action executor runs.
+    async fn prepare_request(
+        &self,
+        req: &ApprovalRequest,
+    ) -> Result<PreparedRequest<'_>, ApprovalError> {
         if !req.args.is_object() {
             return Err(ApprovalError::plain("The action has no arguments to save."));
         }
@@ -2040,15 +2067,19 @@ impl Approvals {
             None::<String>,
         );
         let inspected_fresh = match &first {
-            Inspect::Cached { result, .. } => return Ok(RequestOutcome::Completed(result.clone())),
+            Inspect::Cached { result, .. } => {
+                return Ok(PreparedRequest::Immediate(RequestOutcome::Completed(
+                    result.clone(),
+                )));
+            }
             Inspect::Pending {
                 approval_id,
                 question: pending_question,
             } => {
-                return Ok(RequestOutcome::Pending {
+                return Ok(PreparedRequest::Immediate(RequestOutcome::Pending {
                     approval_id: *approval_id,
                     question: pending_question.clone(),
-                });
+                }));
             }
             Inspect::Fresh { repeated_scope, .. } => {
                 if *repeated_scope {
@@ -2236,17 +2267,16 @@ impl Approvals {
         tx.commit().await.map_err(ApprovalError::db)?;
 
         match save_outcome {
-            SaveOutcome::Cached(result) if question.is_none() => {
-                Ok(RequestOutcome::Completed(result))
-            }
-            SaveOutcome::Cached(result) => Ok(RequestOutcome::Completed(result)),
+            SaveOutcome::Cached(result) => Ok(PreparedRequest::Immediate(
+                RequestOutcome::Completed(result),
+            )),
             SaveOutcome::Pending {
                 approval_id,
                 question: pending_question,
-            } => Ok(RequestOutcome::Pending {
+            } => Ok(PreparedRequest::Immediate(RequestOutcome::Pending {
                 approval_id,
                 question: pending_question,
-            }),
+            })),
             SaveOutcome::Ready { author_message_id } => {
                 let executor = self
                     .executor
@@ -2277,20 +2307,21 @@ impl Approvals {
                         not_run: true,
                     });
                 }
-                match executor.execute(&req.action, &req.args, &context).await {
-                    Ok(result) => Ok(RequestOutcome::Completed(Some(result))),
-                    Err(ExecFailure::NotRun(message)) => Err(ApprovalError {
-                        status: 500,
-                        message: self.failure_reason(&message),
-                        not_run: true,
-                    }),
-                    Err(ExecFailure::Failed(message)) => {
-                        Err(ApprovalError::plain(&self.failure_reason(&message)))
-                    }
-                }
+                Ok(PreparedRequest::Execute {
+                    executor: executor.as_ref(),
+                    context: Box::new(context),
+                })
             }
         }
     }
+}
+
+enum PreparedRequest<'a> {
+    Immediate(RequestOutcome),
+    Execute {
+        executor: &'a dyn ActionExecutor,
+        context: Box<ExecContext>,
+    },
 }
 
 enum SaveOutcome {
@@ -2925,6 +2956,9 @@ impl Approvals {
         wait_for_send: bool,
     ) -> Result<(), ApprovalError> {
         let mut tx = self.pool.begin().await.map_err(ApprovalError::db)?;
+        thread::lock_thread(&mut tx, &self.owner_id)
+            .await
+            .map_err(ApprovalError::db)?;
         let pending = sqlx::query(
             "SELECT a.id,a.action,a.turn_id,a.confirmation_message_id,u.source \
              FROM approvals a JOIN turns u ON u.id=a.turn_id AND u.owner_id=a.owner_id \
@@ -3018,7 +3052,7 @@ impl Approvals {
         for task in &tasks {
             let message_id = Uuid::new_v4();
             sqlx::query(
-                "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text) VALUES($1,$2,$3,$4,'assistant',$5)",
+                "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,stream_id) VALUES($1,$2,$3,$4,'assistant',$5,'schedule-changed:' || $4::uuid)",
             )
             .bind(message_id)
             .bind(&self.owner_id)
@@ -3036,14 +3070,19 @@ impl Approvals {
                 .await
                 .map_err(ApprovalError::db)?;
         }
-        sqlx::query(
-            "UPDATE turns SET status='cancelled',finished_at=now() WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND status IN ('running','waiting')",
+        let cancelled: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE turns SET status='cancelled',finished_at=now(),lease_expires_at=NULL,
+             fence_token=fence_token+1
+             WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND status IN ('running','waiting') RETURNING id",
         )
         .bind(&self.owner_id)
         .bind(&turn_ids)
-        .execute(tx.as_mut())
+        .fetch_all(tx.as_mut())
         .await
         .map_err(ApprovalError::db)?;
+        thread::record_cancelled_turns(tx.as_mut(), &self.owner_id, &cancelled)
+            .await
+            .map_err(ApprovalError::db)?;
         tx.commit().await.map_err(ApprovalError::db)?;
         Ok(())
     }

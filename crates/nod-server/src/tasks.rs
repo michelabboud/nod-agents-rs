@@ -491,6 +491,7 @@ impl TaskRuntime for ThreadTaskRuntime {
                 .await?;
             }
         }
+        crate::thread::record_cancelled_turns(conn, &self.owner_id, &ids).await?;
         let task_id_rows: Vec<(Option<Uuid>,)> = sqlx::query_as(
             "SELECT DISTINCT task_id FROM turns \
              WHERE thread_id=$1 AND owner_id=$2 AND ($3::uuid IS NULL OR session_id=$3) \
