@@ -150,7 +150,10 @@ impl ToolDispatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolWriteOutcome {
     NoEffect,
+    /// A confirmation was published, but the requested action has not run.
+    AwaitingConfirmation,
     Completed,
+    FailedAfterWrite,
     Unknown,
 }
 
@@ -413,7 +416,9 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         def(
             "proactive_issue",
             "List, read, prepare, or resolve a private proactive update. Put action and all its fields directly in input. The server checks evidence and controls notification delivery. It never sends the draft to another person.",
-            json!({"type":"object","properties":{"input":{"type":"object"}},"required":["input"]}),
+            json!({"type":"object","properties":{"input":{"type":"object","properties":{
+                "action":{"type":"string","enum":["list","read","save","resolve"]}
+            },"required":["action"]}},"required":["input"]}),
             false,
             false,
         ),
@@ -517,7 +522,25 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         def(
             "nod",
             "Nod's own docs, schedules, models, usage, chat apps, limits, prepared work and bug reports. Read current values before a change. Change only the requested fields.",
-            action_args_schema(),
+            action_enum_schema(&[
+                "models_get",
+                "model_select",
+                "schedule_list",
+                "schedule_create",
+                "schedule_update",
+                "schedule_pause",
+                "schedule_cancel",
+                "schedule_record_observation",
+                "usage_get",
+                "limits_update",
+                "docs_search",
+                "docs_read",
+                "channels_get",
+                "prepared_list",
+                "prepared_update",
+                "bug_report_draft",
+                "bug_report_send",
+            ]),
             false,
             false,
         ),
@@ -1480,7 +1503,7 @@ mod tests {
             ("skills", json!({"action": "list"})),
             ("send_message", json!({"text": "done"})),
             ("read_source", json!({"input": {"sourceId": "src-1"}})),
-            ("proactive_issue", json!({"input": {}})),
+            ("proactive_issue", json!({"input": {"action": "list"}})),
             ("delegate", json!({"title": "task", "instruction": "do it"})),
             ("ask_user", json!({"question": "Which city?"})),
             ("react_to_message", json!({"messageId": "m1", "reaction": "👍"})),

@@ -1738,12 +1738,9 @@ impl LocalFilesService {
         cancel: &Option<CancellationToken>,
     ) -> Result<(), IntegrationError> {
         if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
-            return Err(IntegrationError::new(
-                502,
-                "The connected request was cancelled.",
-            ));
+            return Err(not_run(Self::cancelled()));
         }
-        self.trash_ready().await?;
+        self.trash_ready().await.map_err(not_run)?;
         self.trash.put(source).await.map_err(plain)
     }
 }
@@ -1792,16 +1789,16 @@ impl LocalFilesService {
         cancel: &Option<CancellationToken>,
     ) -> Result<Option<&'static str>, IntegrationError> {
         if is_text && data.len() > WRITE_BYTES {
-            return Err(plain(
+            return Err(not_run(plain(
                 "The file text must be at most 1 MB. Nothing was changed.",
-            ));
+            )));
         }
         if previous.is_some() {
-            self.trash_ready().await?;
+            self.trash_ready().await.map_err(not_run)?;
         }
         let folder = path.parent().unwrap_or(Path::new("/")).to_path_buf();
         let temporary = folder.join(format!(".nod-{}.tmp", uuid::Uuid::new_v4()));
-        write_new_file(&temporary, data)?;
+        write_new_file(&temporary, data).map_err(not_run)?;
         let Some(previous) = previous else {
             return place_checked(rules, &temporary, path, keep)
                 .inspect_err(|_error| {
@@ -1847,6 +1844,8 @@ impl LocalFilesService {
         }
         if step.is_ok() {
             step = self.to_trash(path, cancel).await;
+        } else {
+            step = step.map_err(not_run);
         }
         if let Err(error) = step {
             let _ = std::fs::remove_file(&temporary);
@@ -2018,9 +2017,9 @@ impl LocalFilesService {
         if action == "LOCAL_FILES_KEEP_OUT" {
             return Err(invalid(action, "unknown action"));
         }
-        let parsed = validate(action, args, &self.home)?;
+        let parsed = validate(action, args, &self.home).map_err(not_run)?;
         if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
-            return Err(Self::cancelled());
+            return Err(not_run(Self::cancelled()));
         }
         let rules = self.rules();
         let text_of = |path: &Path| path.to_string_lossy().into_owned();
@@ -2151,11 +2150,12 @@ impl LocalFilesService {
             }
             "LOCAL_FILES_CREATE_FOLDER" => {
                 let requested = parsed.path.as_deref().unwrap_or_default();
-                let path = destination_checked(&rules, action, keep, requested, None)?;
+                let path =
+                    destination_checked(&rules, action, keep, requested, None).map_err(not_run)?;
                 let shown = text_of(&path);
                 std::fs::create_dir(&path).map_err(|error| {
                     if error.kind() == std::io::ErrorKind::AlreadyExists {
-                        taken_error(&shown)
+                        not_run(taken_error(&shown))
                     } else {
                         io_plain(&error)
                     }
@@ -2164,14 +2164,15 @@ impl LocalFilesService {
             }
             "LOCAL_FILES_WRITE" | "LOCAL_FILES_EXPORT" => {
                 let requested = parsed.path.as_deref().unwrap_or_default();
-                let path = destination_checked(&rules, action, keep, requested, None)?;
+                let path =
+                    destination_checked(&rules, action, keep, requested, None).map_err(not_run)?;
                 let shown = text_of(&path);
-                let previous = regular_file_checked(&rules, &path)?;
+                let previous = regular_file_checked(&rules, &path).map_err(not_run)?;
                 if previous.is_some() && parsed.overwrite != Some(true) {
-                    return Err(IntegrationError::new(
+                    return Err(not_run(IntegrationError::new(
                         409,
                         format!("{shown} already exists. Set overwrite to replace it."),
-                    ));
+                    )));
                 }
                 let (data, is_text): (Vec<u8>, bool) = if action == "LOCAL_FILES_WRITE" {
                     (
@@ -2186,17 +2187,20 @@ impl LocalFilesService {
                 } else {
                     let file = parsed.file.clone().unwrap_or(Value::Null);
                     let Some(reader) = &self.workspace_read else {
-                        return Err(IntegrationError::new(
+                        return Err(not_run(IntegrationError::new(
                             503,
                             "Workspace files are unavailable.",
-                        ));
+                        )));
                     };
-                    let bytes = reader.read_workspace_file(&file, cancel.clone()).await?;
+                    let bytes = reader
+                        .read_workspace_file(&file, cancel.clone())
+                        .await
+                        .map_err(not_run)?;
                     if bytes.is_empty() || bytes.len() > FILE_BYTES {
-                        return Err(plain(format!(
+                        return Err(not_run(plain(format!(
                             "The file must be between 1 byte and {} MB.",
                             FILE_BYTES / 1024 / 1024
-                        )));
+                        ))));
                     }
                     if let Some(pin) = file.get("sha256").and_then(Value::as_str) {
                         let size_ok =
@@ -2206,12 +2210,12 @@ impl LocalFilesService {
                                 .get("workspaceFile")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default();
-                            return Err(IntegrationError::new(
+                            return Err(not_run(IntegrationError::new(
                                 409,
                                 format!(
                                     "{reference} changed after this action was confirmed, so nothing was written."
                                 ),
-                            ));
+                            )));
                         }
                     }
                     (bytes, false)
@@ -2237,29 +2241,30 @@ impl LocalFilesService {
             }
             "LOCAL_FILES_EDIT" => {
                 let requested = parsed.path.as_deref().unwrap_or_default();
-                let path = target_checked(&rules, action, keep, requested)?;
+                let path = target_checked(&rules, action, keep, requested).map_err(not_run)?;
                 let shown = text_of(&path);
-                let Some(info) = regular_file_checked(&rules, &path)? else {
+                let Some(info) = regular_file_checked(&rules, &path).map_err(not_run)? else {
                     return Err(IntegrationError::new(
                         404,
                         format!("{shown} does not exist."),
                     ));
                 };
                 if info.len() > WRITE_BYTES as u64 {
-                    return Err(plain("Only files up to 1 MB can be edited."));
+                    return Err(not_run(plain("Only files up to 1 MB can be edited.")));
                 }
-                let (_size, bytes) = read_local_file(&path, WRITE_BYTES, None, false)?;
+                let (_size, bytes) =
+                    read_local_file(&path, WRITE_BYTES, None, false).map_err(not_run)?;
                 if bytes.contains(&0) {
-                    return Err(plain(format!(
+                    return Err(not_run(plain(format!(
                         "{shown} is not a UTF-8 text file. Nothing was changed."
-                    )));
+                    ))));
                 }
                 let mut text = match String::from_utf8(bytes) {
                     Ok(text) => text,
                     Err(_) => {
-                        return Err(plain(format!(
+                        return Err(not_run(plain(format!(
                             "{shown} is not a UTF-8 text file. Nothing was changed."
-                        )));
+                        ))));
                     }
                 };
                 for (old_text, new_text) in parsed.edits.as_deref().unwrap_or(&[]) {
@@ -2269,9 +2274,9 @@ impl LocalFilesService {
                             .and_then(|rest| rest.find(old_text.as_str()).map(|i| at + 1 + i))
                     });
                     let Some(at) = first.filter(|_| second.is_none()) else {
-                        return Err(plain(format!(
+                        return Err(not_run(plain(format!(
                             "Each oldText must appear exactly once in {shown}. Nothing was changed."
-                        )));
+                        ))));
                     };
                     text.replace_range(at..at + old_text.len(), new_text);
                 }
@@ -2367,14 +2372,14 @@ impl LocalFilesService {
     ) -> Result<Value, IntegrationError> {
         if action == "LOCAL_FILES_KEEP_OUT" {
             if !self.available {
-                return Err(unavailable());
+                return Err(not_run(unavailable()));
             }
-            let input = self.keep_out_path(args)?;
+            let input = self.keep_out_path(args).map_err(not_run)?;
             let list = self.keep_out_add(&input).await?;
             return Ok(json!({ "keptOut": list }));
         }
-        self.assert_enabled().await?;
-        let keep = self.kept_out().await?;
+        self.assert_enabled().await.map_err(not_run)?;
+        let keep = self.kept_out().await.map_err(not_run)?;
         self.execute_with(action, args, &keep, &cancel).await
     }
 }

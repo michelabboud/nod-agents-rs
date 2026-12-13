@@ -4099,8 +4099,7 @@ impl Integrations {
     /// before that point is `notRun`. Discovered actions
     /// delegate to `discovered_execute` (with `thread_id`
     /// for the `CONNECTED_CLI` workspace runner, upstream
-    /// `turn.threadId`); `LOCAL_FILES_*` fails explicitly
-    /// as `notRun` (no Rust service exists for it yet).
+    /// `turn.threadId`); local-file errors keep the file service's verdict.
     pub async fn execute_approved(
         &self,
         action: &str,
@@ -4110,15 +4109,8 @@ impl Integrations {
         thread_id: Option<Uuid>,
     ) -> ServiceResult<Value> {
         if is_local_files_action(action) {
-            // Local-files slice (Gap-4 row 17): delegate when
-            // wired (errors surface notRun like every other
-            // post-confirm dispatch failure); preserve the exact
-            // hosted-mode 503 notRun shape when unwired.
             return match &self.local_files {
-                Some(service) => service
-                    .execute(action, args, cancel)
-                    .await
-                    .map_err(not_run_error),
+                Some(service) => service.execute(action, args, cancel).await,
                 None => Err(not_run_error(service_error(
                     503,
                     "Local files are unavailable.",
@@ -4585,6 +4577,8 @@ impl Integrations {
             let row = DiscoveredRow {
                 id,
                 account_id,
+                service: service.clone(),
+                account_name: account_name.clone(),
                 paths: paths.clone(),
                 reconnect_required: false,
             };
@@ -4760,10 +4754,10 @@ impl Integrations {
         active_only: bool,
     ) -> ServiceResult<Option<DiscoveredRow>> {
         let sql = if active_only {
-            "SELECT id,account_id,paths,reconnect_required FROM discovered_connections \
+            "SELECT id,account_id,service,account_name,paths,reconnect_required FROM discovered_connections \
              WHERE owner_id=$1 AND id=$2 AND NOT reconnect_required"
         } else {
-            "SELECT id,account_id,paths,reconnect_required FROM discovered_connections \
+            "SELECT id,account_id,service,account_name,paths,reconnect_required FROM discovered_connections \
              WHERE owner_id=$1 AND id=$2"
         };
         let row = sqlx::query(sql)
@@ -4774,6 +4768,8 @@ impl Integrations {
         Ok(row.as_ref().map(|row| DiscoveredRow {
             id: row.get("id"),
             account_id: row.get("account_id"),
+            service: row.get("service"),
+            account_name: row.get("account_name"),
             paths: row.get("paths"),
             reconnect_required: row.get("reconnect_required"),
         }))
@@ -4856,12 +4852,16 @@ impl Integrations {
         {
             request["body"] = body.clone();
         }
+        request["account"] = json!(if row.account_name.trim().is_empty() {
+            format!("{} ({})", row.service, row.id)
+        } else {
+            format!("{} ({})", row.account_name, row.service)
+        });
         let secrets = crate::redaction::environment_secrets_from_process();
+        let shown = crate::redaction::redact_value(&request, &secrets);
         Ok(json!({
-            "request": crate::redaction::redact_value(
-                &crate::redaction::without_secret_keys(&request),
-                &secrets,
-            ),
+            "requestComplete": http_redaction_preserves_request(&request, &shown),
+            "request": shown,
             "verifiedBinding": discovered_binding_string(&row),
         }))
     }
@@ -5388,12 +5388,68 @@ impl Integrations {
     }
 }
 
+/// Reject partial previews from the general-purpose redactor. Whole
+/// secret values may be masked, but non-secret fields must still be present.
+fn http_redaction_preserves_request(original: &Value, shown: &Value) -> bool {
+    let hidden = |value: &Value| value.as_str() == Some("[redacted]");
+    match (original, shown) {
+        (Value::Object(original), Value::Object(shown)) => {
+            let named_secret = original
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(crate::redaction::secret_field);
+            original.len() == shown.len()
+                && original.iter().all(|(key, value)| {
+                    shown.get(key).is_some_and(|shown| {
+                        if crate::redaction::secret_field(key) || (named_secret && key == "value") {
+                            hidden(shown)
+                        } else {
+                            http_redaction_preserves_request(value, shown)
+                        }
+                    })
+                })
+        }
+        (Value::Array(original), Value::Array(shown)) => {
+            original.len() == shown.len()
+                && original
+                    .iter()
+                    .zip(shown)
+                    .enumerate()
+                    .all(|(index, (value, shown))| {
+                        if index == 1
+                            && original[0]
+                                .as_str()
+                                .is_some_and(crate::redaction::secret_field)
+                        {
+                            hidden(shown)
+                        } else {
+                            http_redaction_preserves_request(value, shown)
+                        }
+                    })
+        }
+        (Value::String(original), Value::String(shown)) => {
+            original == shown
+                || ![
+                    "[truncated]",
+                    "data omitted]",
+                    "payload omitted]",
+                    "[binary omitted]",
+                ]
+                .iter()
+                .any(|marker| shown.contains(marker))
+        }
+        _ => original == shown,
+    }
+}
+
 /// One `discovered_connections` row as the execution
 /// adapter reads it.
 #[derive(Debug, Clone)]
 struct DiscoveredRow {
     id: Uuid,
     account_id: Uuid,
+    service: String,
+    account_name: String,
     paths: Value,
     #[allow(dead_code)]
     reconnect_required: bool,
@@ -8785,10 +8841,43 @@ mod execution_surface_tests {
     }
 
     #[test]
+    fn http_confirmation_allows_secret_masks_and_rejects_omitted_body_values() {
+        let request = json!({
+            "method": "POST",
+            "url": "https://example.test/items",
+            "account": "Work account",
+            "body": {
+                "apiToken": "fake-fixture-token",
+                "items": ["x".repeat(650), "end-of-body"],
+            }
+        });
+        let shown = crate::redaction::redact_value(&request, &[]);
+        assert!(http_redaction_preserves_request(&request, &shown));
+        assert_eq!(shown["body"]["apiToken"], "[redacted]");
+        assert_eq!(shown["body"]["items"][1], "end-of-body");
+        assert!(!shown.to_string().contains("fake-fixture-token"));
+
+        let binary = json!({"body": {"base64": "Y29udGVudA==" }});
+        let shown = crate::redaction::redact_value(&binary, &[]);
+        assert!(!http_redaction_preserves_request(&binary, &shown));
+
+        let request = json!({"body": Vec::from_iter(0..101)});
+        let shown = crate::redaction::redact_value(&request, &[]);
+        // The redactor keeps 100 values plus an omission marker.
+        assert_eq!(
+            request["body"].as_array().unwrap().len(),
+            shown["body"].as_array().unwrap().len()
+        );
+        assert!(!http_redaction_preserves_request(&request, &shown));
+    }
+
+    #[test]
     fn discovered_binding_string_shape() {
         let row = DiscoveredRow {
             id: Uuid::nil(),
             account_id: Uuid::nil(),
+            service: "example".to_string(),
+            account_name: "Test account".to_string(),
             paths: json!([{ "id": "p1", "kind": "http" }]),
             reconnect_required: false,
         };

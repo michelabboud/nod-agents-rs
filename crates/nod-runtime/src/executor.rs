@@ -147,6 +147,8 @@ pub struct SettlePlan {
     pub waiting: Option<WaitingOutcome>,
     pub ran_non_read_tool: bool,
     pub write_outcome_unknown: bool,
+    /// Calls and results observed through settlement, including a partial last batch.
+    pub tool_exchange: Vec<ToolExchange>,
     /// Session entries appended during execution (compaction
     /// entries, incl. saved-context fallbacks). The DB half
     /// records them with the fenced settlement; empty when no
@@ -168,6 +170,7 @@ impl SettlePlan {
             waiting: None,
             ran_non_read_tool,
             write_outcome_unknown: false,
+            tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
         }
     }
@@ -185,6 +188,7 @@ impl SettlePlan {
             waiting: None,
             ran_non_read_tool,
             write_outcome_unknown: false,
+            tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
         }
     }
@@ -202,6 +206,7 @@ impl SettlePlan {
             waiting: None,
             ran_non_read_tool,
             write_outcome_unknown: false,
+            tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
         }
     }
@@ -219,6 +224,7 @@ impl SettlePlan {
             waiting: None,
             ran_non_read_tool,
             write_outcome_unknown: false,
+            tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
         }
     }
@@ -236,6 +242,7 @@ impl SettlePlan {
             waiting: None,
             ran_non_read_tool: false,
             write_outcome_unknown: false,
+            tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
         }
     }
@@ -253,6 +260,7 @@ impl SettlePlan {
             waiting: Some(waiting),
             ran_non_read_tool,
             write_outcome_unknown: false,
+            tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
         }
     }
@@ -633,6 +641,7 @@ impl TurnExecutor {
     ) -> SettlePlan {
         let mut appended: Vec<SessionEntry> = Vec::new();
         let mut write_outcome_unknown = false;
+        let mut exchange = Vec::new();
         let mut plan = self
             .execute_loop(
                 agent,
@@ -649,9 +658,11 @@ impl TurnExecutor {
                 None,
                 &mut appended,
                 &mut write_outcome_unknown,
+                &mut exchange,
             )
             .await;
         plan.write_outcome_unknown = write_outcome_unknown;
+        plan.tool_exchange = exchange;
         plan
     }
 
@@ -681,6 +692,7 @@ impl TurnExecutor {
     ) -> SettlePlan {
         let mut appended: Vec<SessionEntry> = Vec::new();
         let mut write_outcome_unknown = false;
+        let mut exchange = Vec::new();
         let mut plan = self
             .execute_loop(
                 agent,
@@ -697,9 +709,11 @@ impl TurnExecutor {
                 summary_instructions,
                 &mut appended,
                 &mut write_outcome_unknown,
+                &mut exchange,
             )
             .await;
         plan.write_outcome_unknown = write_outcome_unknown;
+        plan.tool_exchange = exchange;
         plan.session_entries_appended = appended;
         plan
     }
@@ -721,6 +735,7 @@ impl TurnExecutor {
         summary_instructions: Option<&str>,
         appended: &mut Vec<SessionEntry>,
         write_outcome_unknown: &mut bool,
+        exchange: &mut Vec<ToolExchange>,
     ) -> SettlePlan {
         // An unstarted turn (zero/negative fence) never calls the model.
         if !TurnFence::new(i64::from(ctx.fence_token)).allows_write(i64::from(ctx.fence_token)) {
@@ -774,7 +789,6 @@ impl TurnExecutor {
         let mut progress = ToolProgress::new();
         let mut gate = AdmissionGate::new();
         let mut delegate_cap = delegate_child.then(DelegateStopCap::default);
-        let mut exchange: Vec<ToolExchange> = Vec::new();
         let mut total_usage: Option<Usage> = None;
         let mut ran_non_read_tool = false;
         let mut uncertain_calls: Vec<nod_ports::ToolCall> = Vec::new();
@@ -800,7 +814,7 @@ impl TurnExecutor {
                 cancel.clone(),
                 loop_history(ctx, &entries),
                 tool_defs,
-                &exchange,
+                exchange,
                 &step_steered,
                 &steer_queue,
             );
@@ -909,6 +923,15 @@ impl TurnExecutor {
                         call_id: waiting.pending_call.as_ref().map(|call| call.id.clone()),
                     });
                 }
+                let held: Vec<_> = waiting
+                    .pending_call
+                    .iter()
+                    .chain(&waiting.blocked_calls)
+                    .cloned()
+                    .collect();
+                if !held.is_empty() {
+                    exchange.push(ToolExchange::AssistantCalls(held));
+                }
                 return SettlePlan::waiting(waiting, total_usage, ran_non_read_tool);
             }
 
@@ -937,7 +960,11 @@ impl TurnExecutor {
             gate.begin_step();
             exchange.push(ToolExchange::AssistantCalls(calls.clone()));
 
-            let mut results: Vec<ToolResult> = Vec::new();
+            // Keep partial results if cancellation or a deadline exits this batch.
+            exchange.push(ToolExchange::Results(Vec::new()));
+            let Some(ToolExchange::Results(results)) = exchange.last_mut() else {
+                unreachable!("just appended a results exchange");
+            };
             let mut outcomes: Vec<(String, Option<String>)> = Vec::new();
             let mut pending_waiting: Option<WaitingOutcome> = None;
 
@@ -1113,12 +1140,13 @@ impl TurnExecutor {
                 let mut write_outcome = match &dispatched {
                     Ok(ToolDispatch::OutcomeUnknown(_)) => ToolWriteOutcome::Unknown,
                     Err(_) if entered_dispatch && can_write => ToolWriteOutcome::Unknown,
-                    Ok(ToolDispatch::FailedAfterWrite(_)) => ToolWriteOutcome::Completed,
-                    Ok(
-                        ToolDispatch::Completed(_)
-                        | ToolDispatch::Waiting { .. }
-                        | ToolDispatch::AppConfirmation,
-                    ) if can_write => ToolWriteOutcome::Completed,
+                    Ok(ToolDispatch::FailedAfterWrite(_)) => ToolWriteOutcome::FailedAfterWrite,
+                    Ok(ToolDispatch::AppConfirmation) if can_write => {
+                        ToolWriteOutcome::AwaitingConfirmation
+                    }
+                    Ok(ToolDispatch::Completed(_) | ToolDispatch::Waiting { .. }) if can_write => {
+                        ToolWriteOutcome::Completed
+                    }
                     _ => ToolWriteOutcome::NoEffect,
                 };
                 if let Some(attempt_id) = attempt_id
@@ -1137,6 +1165,15 @@ impl TurnExecutor {
                     *write_outcome_unknown = true;
                     uncertain_calls.push(call.clone());
                     ran_non_read_tool = true;
+                    let detail = match &dispatched {
+                        Ok(ToolDispatch::OutcomeUnknown(detail))
+                            if detail != crate::tools::WRITE_OUTCOME_UNKNOWN_TEXT =>
+                        {
+                            detail.as_str()
+                        }
+                        _ => crate::session::UNKNOWN_OUTCOME_TEXT,
+                    };
+                    results.push(ToolResult::error(call, bound_output(detail)));
                     if let Some(on_event) = on_event {
                         let error = match &dispatched {
                             Ok(ToolDispatch::OutcomeUnknown(text)) => text,
@@ -1179,16 +1216,12 @@ impl TurnExecutor {
                         );
                     }
                 };
-                ran_non_read_tool |= write_outcome == ToolWriteOutcome::Completed;
-                if cancel.is_cancelled() {
-                    return SettlePlan::cancelled(ran_non_read_tool);
-                }
-                if lease_lost
-                    .as_ref()
-                    .is_some_and(CancellationToken::is_cancelled)
-                {
-                    return SettlePlan::interrupted(ran_non_read_tool);
-                }
+                ran_non_read_tool |= matches!(
+                    write_outcome,
+                    ToolWriteOutcome::Completed
+                        | ToolWriteOutcome::FailedAfterWrite
+                        | ToolWriteOutcome::AwaitingConfirmation
+                );
 
                 match dispatched {
                     ToolDispatch::Completed(text) => {
@@ -1205,11 +1238,12 @@ impl TurnExecutor {
                             });
                         }
                         outcomes.push((call.name.clone(), None));
-                        results.push(ToolResult::success(call, content));
+                        if write_outcome != ToolWriteOutcome::Unknown {
+                            results.push(ToolResult::success(call, content));
+                        }
                     }
                     ToolDispatch::OutcomeUnknown(error) => {
                         outcomes.push((call.name.clone(), Some(error.clone())));
-                        results.push(ToolResult::error(call, bound_output(&error)));
                     }
                     ToolDispatch::Failed(error) | ToolDispatch::FailedAfterWrite(error) => {
                         if let Some(on_event) = on_event {
@@ -1220,7 +1254,9 @@ impl TurnExecutor {
                             });
                         }
                         outcomes.push((call.name.clone(), Some(error.clone())));
-                        results.push(ToolResult::error(call, bound_output(&error)));
+                        if write_outcome != ToolWriteOutcome::Unknown {
+                            results.push(ToolResult::error(call, bound_output(&error)));
+                        }
                     }
                     ToolDispatch::AppConfirmation => {
                         gate.mark_asked();
@@ -1238,7 +1274,6 @@ impl TurnExecutor {
                             blocked_calls: calls[index + 1..].to_vec(),
                         });
                         outcomes.push((call.name.clone(), None));
-                        results.push(ToolResult::success(call, crate::tools::CONFIRMATION_NOTICE));
                         break;
                     }
                     ToolDispatch::Waiting {
@@ -1305,6 +1340,15 @@ impl TurnExecutor {
                                 name: call.name.clone(),
                             });
                         }
+                        if cancel.is_cancelled() {
+                            return SettlePlan::cancelled(ran_non_read_tool);
+                        }
+                        if lease_lost
+                            .as_ref()
+                            .is_some_and(CancellationToken::is_cancelled)
+                        {
+                            return SettlePlan::interrupted(ran_non_read_tool);
+                        }
                         let mut plan = SettlePlan::succeeded(text, total_usage, ran_non_read_tool);
                         plan.assistant_presentation = presentation;
                         plan.assistant_reply_to = reply_to;
@@ -1314,8 +1358,15 @@ impl TurnExecutor {
                 }
             }
 
-            exchange.push(ToolExchange::Results(results));
-
+            if cancel.is_cancelled() {
+                return SettlePlan::cancelled(ran_non_read_tool);
+            }
+            if lease_lost
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return SettlePlan::interrupted(ran_non_read_tool);
+            }
             if let Some(waiting) = pending_waiting {
                 return SettlePlan::waiting(waiting, total_usage, ran_non_read_tool);
             }
@@ -1961,8 +2012,8 @@ pub trait DelegateSpawner: Send + Sync {
 /// and registry the caller supplies. The child shares the
 /// parent's cancel token (parent abort propagates) under its
 /// own child token so the 45s timeout can stop it alone; a
-/// timeout returns the upstream timed-out sentence as the
-/// answer, not an error.
+/// timeout returns the timed-out sentence unless the child
+/// already acted.
 pub struct ExecutorDelegateSpawner {
     pub agent: Arc<dyn Agent>,
     pub tools: Arc<dyn ToolRegistry>,
@@ -2046,10 +2097,17 @@ impl DelegateSpawner for ExecutorDelegateSpawner {
                 .is_some_and(|failure| failure.kind == ModelFailureKind::Timeout)
         {
             child_cancel.cancel();
-            return Ok(format!(
-                "Timed out after {} while working on \"{title}\". Use what other \
-                 subagents found or try one quick lookup.",
+            let timeout = format!(
+                "Timed out after {} while working on \"{title}\".",
                 format_delegate_timeout(self.timeout)
+            );
+            if plan.ran_non_read_tool {
+                return Err(DelegateError::AfterWrite(format!(
+                    "{timeout} A subagent action already ran."
+                )));
+            }
+            return Ok(format!(
+                "{timeout} Use what other subagents found or try one quick lookup."
             ));
         }
         let error = match plan.status {
@@ -3256,6 +3314,48 @@ mod tests {
             ToolDispatch::Completed(text)
                 if text.starts_with("Timed out after 20ms while working on \"fare check\"")
         ));
+    }
+
+    #[tokio::test]
+    async fn delegate_timeout_after_a_completed_write_reports_failed_after_write() {
+        struct WriteThenStall;
+        #[async_trait::async_trait]
+        impl Agent for WriteThenStall {
+            async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+                if request.tool_exchange.is_empty() {
+                    return Ok(AgentOutcome::tool_calls(
+                        vec![tool_call("edit-file", "edit")],
+                        None,
+                    ));
+                }
+                std::future::pending().await
+            }
+        }
+
+        let child_tools = Arc::new(registry_with(
+            "edit",
+            ToolDispatch::completed("file changed"),
+        ));
+        let mut spawner = ExecutorDelegateSpawner::new(
+            Arc::new(WriteThenStall),
+            child_tools.clone(),
+            vec![test_def("edit", false)],
+        );
+        spawner.timeout = Duration::from_millis(100);
+        let registry = DelegateToolRegistry::with_spawner(
+            Arc::new(FakeRegistry::new(HashMap::new())),
+            Arc::new(spawner),
+        );
+        let result = registry
+            .dispatch(
+                &delegate_call("edit", "Change one file"),
+                &delegate_ctx(false),
+            )
+            .await;
+
+        assert_eq!(*child_tools.calls.lock().unwrap(), ["edit"]);
+        assert!(matches!(result, ToolDispatch::FailedAfterWrite(text)
+            if text.contains("Timed out") && text.contains("A subagent action already ran.")));
     }
 
     #[test]

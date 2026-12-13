@@ -353,14 +353,13 @@ fn complete_malformed(entries: &mut Vec<SessionEntry>) -> usize {
     appended
 }
 
-/// Append persisted synthetic results for tool calls of the last
-/// projected assistant message that no `toolResult` answers.
-/// An `aborted`/`error` last assistant is left dangling on
-/// purpose (upstream parity). Idempotent: appended results answer
-/// every call on the next pass.
+/// Close unanswered calls at the end of the projected history.
+/// Older waiting turns recorded the question after the calls.
+/// Follow that question back to its own turn's calls. Otherwise
+/// leave an aborted or failed assistant entry as-is.
 pub fn close_interrupted_calls(entries: &mut Vec<SessionEntry>) -> usize {
     let projected = project(entries);
-    let Some((assistant_index, assistant)) = projected
+    let Some((mut assistant_index, mut assistant)) = projected
         .iter()
         .enumerate()
         .rev()
@@ -368,6 +367,31 @@ pub fn close_interrupted_calls(entries: &mut Vec<SessionEntry>) -> usize {
     else {
         return 0;
     };
+    if assistant.turn_id.is_some() && assistant.message.tool_calls.is_empty() {
+        let mut preceding = projected[..assistant_index]
+            .iter()
+            .enumerate()
+            .rev()
+            .take_while(|(_, message)| message.turn_id == assistant.turn_id)
+            .filter(|(_, message)| message.message.role == "assistant");
+        let legacy_question = match assistant.message.stop_reason.as_deref() {
+            Some("toolUse") => true,
+            Some("aborted") => preceding
+                .by_ref()
+                .find(|(_, message)| message.message.stop_reason.as_deref() == Some("toolUse"))
+                .is_some_and(|(_, message)| message.message.tool_calls.is_empty()),
+            _ => false,
+        };
+        if legacy_question
+            && let Some((index, message)) = preceding.find(|(_, message)| {
+                message.message.stop_reason.as_deref() == Some("toolUse")
+                    && !message.message.tool_calls.is_empty()
+            })
+        {
+            assistant_index = index;
+            assistant = message;
+        }
+    }
     if matches!(
         assistant.message.stop_reason.as_deref(),
         Some("aborted" | "error")
@@ -866,6 +890,42 @@ mod tests {
         let (again, second) = repair_on_load(repaired.clone());
         assert_eq!(again, repaired);
         assert_eq!(second, RepairReport::default());
+    }
+
+    #[test]
+    fn repair_closes_a_legacy_waiting_call_after_its_question_or_stop_notice() {
+        let turn_id = uuid::Uuid::new_v4();
+        for stopped in [false, true] {
+            let mut calls = assistant_with_calls("calls", Some("toolUse"));
+            calls.turn_id = Some(turn_id);
+            let mut entries = vec![
+                calls,
+                SessionEntry::message(
+                    "update",
+                    Some(turn_id),
+                    SessionMessage::assistant("Draft found.", Some("toolUse")),
+                ),
+                SessionEntry::message(
+                    "question",
+                    Some(turn_id),
+                    SessionMessage::assistant("Go ahead?", Some("toolUse")),
+                ),
+            ];
+            if stopped {
+                entries.push(SessionEntry::message(
+                    "stopped",
+                    Some(turn_id),
+                    SessionMessage::assistant("Stopped.", Some("aborted")),
+                ));
+            }
+            let (repaired, report) = repair_on_load(entries);
+            assert_eq!(report.closed_interrupted_calls, 2);
+            assert!(project(&repaired).iter().any(|entry| {
+                entry.message.tool_call_id.as_deref() == Some("call-2")
+                    && entry.message.text == UNKNOWN_OUTCOME_TEXT
+            }));
+            assert_eq!(repair_on_load(repaired).1, RepairReport::default());
+        }
     }
 
     #[test]
