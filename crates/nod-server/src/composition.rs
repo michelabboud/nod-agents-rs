@@ -63,6 +63,11 @@ pub enum ConfigError {
         value: String,
         reason: String,
     },
+    #[error("invalid {key}: {reason}")]
+    InvalidSensitiveValue {
+        key: &'static str,
+        reason: &'static str,
+    },
 }
 
 fn invalid(key: &str, value: &str, reason: &str) -> ConfigError {
@@ -147,11 +152,10 @@ impl Config {
         };
         let desktop_token = get("NOD_DESKTOP_AUTH_TOKEN").map(str::to_string);
         if desktop && !desktop_token.as_deref().is_some_and(valid_token_shape) {
-            return Err(invalid(
-                "NOD_DESKTOP_AUTH_TOKEN",
-                desktop_token.as_deref().unwrap_or(""),
-                "must be at least 43 characters of [A-Za-z0-9_-] in desktop mode",
-            ));
+            return Err(ConfigError::InvalidSensitiveValue {
+                key: "NOD_DESKTOP_AUTH_TOKEN",
+                reason: "must be at least 43 characters of [A-Za-z0-9_-] in desktop mode",
+            });
         }
         let auth_token = get("NOD_AUTH_TOKEN")
             .filter(|v| !v.is_empty())
@@ -159,11 +163,10 @@ impl Config {
         if let Some(raw) = &auth_token
             && !valid_token_shape(raw)
         {
-            return Err(invalid(
-                "NOD_AUTH_TOKEN",
-                raw,
-                "must be at least 43 characters of [A-Za-z0-9_-]",
-            ));
+            return Err(ConfigError::InvalidSensitiveValue {
+                key: "NOD_AUTH_TOKEN",
+                reason: "must be at least 43 characters of [A-Za-z0-9_-]",
+            });
         }
         let public_url = get("NOD_PUBLIC_URL")
             .filter(|v| !v.trim().is_empty())
@@ -173,11 +176,10 @@ impl Config {
                 || raw.starts_with("http://localhost")
                 || raw.starts_with("http://127.0.0.1");
             if !ok {
-                return Err(invalid(
-                    "NOD_PUBLIC_URL",
-                    raw,
-                    "must be an HTTPS URL or an HTTP localhost URL",
-                ));
+                return Err(ConfigError::InvalidSensitiveValue {
+                    key: "NOD_PUBLIC_URL",
+                    reason: "must be an HTTPS URL or an HTTP localhost URL",
+                });
             }
         }
         let burst_coalesce_ms = match get("NOD_BURST_COALESCE_MS") {
@@ -331,5 +333,39 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(short_token.to_string().contains("NOD_DESKTOP_AUTH_TOKEN"));
+    }
+
+    #[test]
+    fn sensitive_configuration_errors_name_the_rule_without_retaining_the_value() {
+        for (key, value, rule) in [
+            ("NOD_AUTH_TOKEN", "private-token", "at least 43 characters"),
+            (
+                "NOD_DESKTOP_AUTH_TOKEN",
+                "private-desktop-token",
+                "at least 43 characters",
+            ),
+            (
+                "NOD_PUBLIC_URL",
+                "http://private-user:private-password@example.com",
+                "must be an HTTPS URL or an HTTP localhost URL",
+            ),
+        ] {
+            let mut input = pairs(&[
+                ("NOD_DESKTOP", "true"),
+                (
+                    "NOD_DESKTOP_OWNER_ID",
+                    "550e8400-e29b-41d4-a716-446655440000",
+                ),
+                ("NOD_DESKTOP_AUTH_TOKEN", &"a".repeat(43)),
+            ]);
+            input.insert(key.into(), value.into());
+            let error = Config::from_pairs(&input).unwrap_err();
+            let message = error.to_string();
+            let debug = format!("{error:?}");
+            assert!(message.contains(key) && message.contains(rule));
+            for secret in [value, "private-user", "private-password"] {
+                assert!(!message.contains(secret) && !debug.contains(secret));
+            }
+        }
     }
 }

@@ -5835,3 +5835,225 @@ async fn ownership_loss_drops_handler_without_settling_replacement_claim() {
     assert_eq!(job.state, "active");
     jobs::complete(&pool, &job).await.unwrap();
 }
+
+async fn models_for_credential_test(
+    oauth: nod_providers::ModelOAuth,
+    events: nod_server::events::EventBus,
+) -> (
+    nod_server::models::Models,
+    sqlx::PgPool,
+    String,
+    std::sync::Arc<nod_server::vault::CheckedKeyStore>,
+) {
+    use nod_server::{models::Models, vault};
+    use std::sync::Arc;
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let owner = format!("model-credential-test-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .unwrap();
+    let keys = Arc::new(vault::CheckedKeyStore::new(
+        Arc::new(vault::EnvKeyStore {
+            value: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".into()),
+        }),
+        pool.clone(),
+        owner.clone(),
+    ));
+    let models = Models::new_with_oauth_client(
+        pool.clone(),
+        owner.clone(),
+        Some(keys.clone()),
+        events,
+        false,
+        "http://localhost".into(),
+        oauth,
+    );
+    models.initialize().await.unwrap();
+    (models, pool, owner, keys)
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn oauth_refresh_persists_rotated_token_after_in_flight_caller_is_dropped() {
+    use nod_server::events::{EventBus, ServerEvent};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let exchanges = Arc::new(AtomicUsize::new(0));
+    let router = axum::Router::new().route(
+        "/token",
+        axum::routing::post({
+            let (entered, release, exchanges) =
+                (entered.clone(), release.clone(), exchanges.clone());
+            move || async move {
+                if exchanges.fetch_add(1, Ordering::SeqCst) != 0 {
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(json!({"error": "invalid_grant"})),
+                    );
+                }
+                entered.notify_one();
+                release.notified().await;
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(json!({
+                        "access_token": "test-access-rotated",
+                        "refresh_token": "test-refresh-rotated",
+                        "expires_in": 3600,
+                        "scope": nod_providers::oauth::OPENAI_PLAN_SCOPE,
+                    })),
+                )
+            }
+        }),
+    );
+    let events = EventBus::new();
+    let oauth = nod_providers::ModelOAuth::new().with_openai_token_url(token_url);
+    let (models, pool, owner, keys) = models_for_credential_test(oauth, events.clone()).await;
+    let id = models
+        .save_connection(
+            "openai",
+            "subscription",
+            json!({
+                "type": "oauth", "access": "test-access-original", "refresh": "test-refresh-original",
+                "expires": 1, "accountId": "test-account", "clientId": "test-client",
+                "idToken": "test-id-token",
+            }),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let mut updates = events.subscribe();
+    let test = async {
+        let mut caller = Box::pin(models.read(id));
+        tokio::select! {
+            () = entered.notified() => {}
+            result = &mut caller => panic!("refresh completed before the provider responded: {result:?}"),
+        }
+        drop(caller);
+        release.notify_one();
+
+        // Wait for the write before calling Models::read again so another
+        // caller cannot make the persistence assertion pass by retrying it.
+        assert_eq!(updates.recv().await, Some(ServerEvent::Refresh));
+        let (stored, _) =
+            nod_server::vault::grant_read_versioned(&pool, &keys, &owner, &id.to_string())
+                .await
+                .unwrap()
+                .unwrap();
+        let stored: Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored["access"], "test-access-rotated");
+        assert_eq!(stored["refresh"], "test-refresh-rotated");
+        assert_eq!(models.read(id).await.unwrap(), Some(stored));
+        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(15), test) => result.expect("refresh must persist after caller stops"),
+        result = axum::serve(listener, router) => panic!("mock token server stopped: {result:?}"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn endpoint_key_replacement_keeps_choices_and_rejects_discovery_from_an_older_version() {
+    use axum::http::{HeaderMap, StatusCode, header};
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let router = axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get({
+            let (entered, release) = (entered.clone(), release.clone());
+            move |headers: HeaderMap| async move {
+                let context = match headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|key| key.to_str().ok())
+                {
+                    Some("Bearer original-test-key") => 8192,
+                    Some("Bearer replacement-test-key") => 16384,
+                    Some("Bearer stale-test-key") => {
+                        entered.notify_one();
+                        release.notified().await;
+                        32768
+                    }
+                    _ => return (StatusCode::UNAUTHORIZED, axum::Json(json!({}))),
+                };
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({"data": [
+                        {"id": "primary", "context_length": context},
+                        {"id": "backup", "context_length": context},
+                    ]})),
+                )
+            }
+        }),
+    );
+    let (models, _, _, _) = models_for_credential_test(
+        nod_providers::ModelOAuth::new(),
+        nod_server::events::EventBus::new(),
+    )
+    .await;
+    let test = async {
+        let endpoint = |key: &str| json!({"url": url, "key": key});
+        let original = endpoint("original-test-key");
+        let id = models.add_endpoint(&original).await.unwrap();
+        let selection = json!({"connectionId": id, "modelId": "primary", "effort": "none"});
+        let backups = json!([{"connectionId": id, "modelId": "backup", "effort": "none"}]);
+        models.select(&selection).await.unwrap();
+        models.set_backups(&backups).await.unwrap();
+
+        let stale = endpoint("stale-test-key");
+        let mut discovery = Box::pin(models.add_endpoint(&stale));
+        tokio::select! {
+            () = entered.notified() => {}
+            result = &mut discovery => panic!("discovery completed before the endpoint responded: {result:?}"),
+        }
+
+        let replacement = endpoint("replacement-test-key");
+        assert_eq!(models.add_endpoint(&replacement).await.unwrap(), id);
+        assert_eq!(
+            models.read(id).await.unwrap().unwrap()["key"],
+            replacement["key"]
+        );
+        let view = models.view().await.unwrap();
+        assert_eq!(view["connections"].as_array().unwrap().len(), 1);
+        assert_eq!(view["connections"][0]["models"][0]["contextWindow"], 16384);
+        assert_eq!(view["selection"], selection);
+        assert_eq!(view["backups"], backups);
+
+        // The credential value matches the first snapshot again, but the vault version does not.
+        assert_eq!(models.add_endpoint(&original).await.unwrap(), id);
+        release.notify_one();
+        let error = discovery.await.unwrap_err();
+        assert_eq!(error.status, 409);
+        assert_eq!(error.code.as_deref(), Some("catalog_credential_changed"));
+
+        assert_eq!(
+            models.read(id).await.unwrap().unwrap()["key"],
+            original["key"]
+        );
+        let view = models.view().await.unwrap();
+        assert_eq!(view["connections"].as_array().unwrap().len(), 1);
+        assert_eq!(view["connections"][0]["models"][0]["contextWindow"], 8192);
+        assert_eq!(view["selection"], selection);
+        assert_eq!(view["backups"], backups);
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(30), test) => result.expect("endpoint replacement and discovery must settle"),
+        result = axum::serve(listener, router) => panic!("mock endpoint stopped: {result:?}"),
+    }
+}
