@@ -60,6 +60,13 @@ jobs:
           key: ${{ runner.os }}-cargo-debug0-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-debug0-
+      - name: Check that the crates carry the product version
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 | jq -er --arg expected "$(cat VERSION)" '
+            [.packages[] | select(.version != $expected) | "\(.name) \(.version)"]
+            | if length == 0 then "Crate versions match VERSION (\($expected))"
+              else error("Expected VERSION \($expected) in every crate, got \(join(", "))") end
+          '
       - name: Check Compose version defaults and source launcher
         env:
           NOD_AUTH_TOKEN: ci-smoke-auth-token-not-a-real-secret-0123456789ab

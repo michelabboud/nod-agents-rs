@@ -34,16 +34,24 @@ the Rust server).
 
 ## Status
 
-Current version: **1.36.7** (`VERSION`). The migration is
+Current version: **1.36.8** (`VERSION`). The migration is
 complete by the parity standard recorded in
 [docs/parity-audit.md](docs/parity-audit.md): 310 audited upstream
 surfaces — 267 done in Rust, 43 carried as evidence-backed seams, zero
-gaps. Following the `1.36.6` code review
-([docs/code-review-1.36.6.md](docs/code-review-1.36.6.md)), all 26
-actionable findings (F1–F26) have been resolved and verified:
+gaps.
 
-- **No outbound telemetry/traces/feedback/onboarding-email to n8n:** PostHog analytics, n8n trace export, n8n feedback intake, and onboarding email delivery are disabled in this build regardless of persisted legacy settings or environment variables.
-- **Full runtime & concurrency hardening:** structured `/api/messages` intake and atomic attachment claiming, `send_message(intent: "final")` attachment settlement, write-tool overflow protection, fenced `nod_jobs` claim tokens, CAS session recovery & crash reconciliation, lazy OAuth/Claude CLI refresh, live configuration/context-window updates, desktop draft revision safety, composite keyset pagination, and fail-closed `PG_VERSION`/eval schema guards.
+Version 1.36.8 fixes the findings of the
+[1.36.6 code review](docs/code-review-1.36.6.md). The fixes were reviewed
+themselves, and what those reviews found was fixed too
+([docs/reviews](docs/reviews/)). Known open items are in
+[BACKLOG.md](BACKLOG.md).
+
+- **Nothing is sent to the upstream vendor.** Analytics, trace sharing,
+  feedback and onboarding email are off, whatever older saved settings or
+  environment variables say.
+- **Conversations and actions survive crashes.** An answer and its session
+  history are saved together. An action whose result is unknown is reported,
+  not repeated.
 
 What ships today:
 
@@ -103,6 +111,9 @@ needs the system X11/Wayland libraries on Linux.
 
 | Document | Contents |
 | --- | --- |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | How this codebase is put together, and where to look first |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each version |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup and the checks a change must pass |
 | [docs/01-original-nod.md](docs/01-original-nod.md) | What Nod is, who built it, and how the original repo is laid out |
 | [docs/02-workflows-and-diagrams.md](docs/02-workflows-and-diagrams.md) | Every user-visible workflow (W1–W14) with Mermaid diagrams |
 | [docs/03-architecture-and-inventory.md](docs/03-architecture-and-inventory.md) | Ports/providers map, full `/api` route inventory, database tables |

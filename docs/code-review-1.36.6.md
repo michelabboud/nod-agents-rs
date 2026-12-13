@@ -23,15 +23,17 @@ The parity audit remains useful as an inventory. Its `GAP=0` verdict does not es
 
 ---
 
-## Resolution Summary (post-1.36.6 fixes)
+## Resolution summary
 
-All 26 actionable findings below (F1–F26), along with shutting down outbound n8n telemetry/traces/feedback/onboarding-email defaults and adding lazy OAuth/Claude CLI refresh, have been implemented and verified against unit suites, Tier 2 Postgres tests, eval fixtures, and desktop/server builds:
+A first set of fixes was written right after this review. An earlier version of this section called all 26 findings "implemented and verified". That was wrong: those fixes had not been tested together, and independent reviews found that many were partial and that some added new defects.
 
-- **F1 / Outbound n8n shutdown & F8 (`usage_data`, `traces`, `capabilities`):** PostHog analytics, `N8nTraces`, `N8nOnboardingEmail`, and `N8nFeedback` outbound delivery are disabled in `main.rs`, `feedback.rs`, `account.rs`, `analytics.rs`, and `db.rs` startup normalization; `capabilities.traces` and `capabilities.feedback` mirror live availability (`false`).
-- **F2–F5 (Message intake, `send_message` attachments, overflow guard, `MessageView` parity):** `/api/messages` persists all structured fields and atomically claims attachments inside the locked thread transaction; `ToolDispatch::Final` carries staged attachments and clears staging only on commit; `execute_claimed_registered` refuses to restart after `ContextTooLarge` when `ran_non_read_tool` is set; server & desktop `MessageView` expose `displayText`, `replyToMessageId`, `presentation`, and `attachments`.
-- **F6–F16 (Sessions, models, jobs, accounts, execution, migrations):** `load_session` reconciles crash-after-settle messages without resurrecting compacted history; session blobs enforce `MAX_SESSION_BYTES` with CAS version preservation across oversized recovery; `Models` uses monotonic generation CAS and live `configuration_for` / `onboarding_usable` checks; `nod_jobs` uses fenced `claim_id` tokens with automatic heartbeats; `TurnExecutor` bounds tool dispatch by turn deadline/cancel/lease; `account.rs` serializes RMW endpoints with advisory locks; `db.rs` guards one-time `first_briefs` backfill inside a transaction with `schema_migrations`.
-- **F17–F20 (Desktop state, pagination, capability gating, Postgres init):** Desktop uses immutable `OutgoingDraft` revisions, sends `<createdAt>|<id>` keyset cursors while preserving loaded older pages across `/api/state` refreshes (`hasMore` emitted by server), disables live feedback submission UI when `capabilities.feedback` is false, and refuses to overwrite corrupt `state.json` or mint fresh credentials over an existing `PG_VERSION` directory.
-- **F21–F26 (Evals, tests, CI/packaging, runtime fallback & docs):** Eval scenarios enforce `#[serde(deny_unknown_fields)]`, non-empty expectations, non-empty directories, and unique IDs; weak tests strengthened; `CandidateFallbackAgent` scans past ill-fitting backups to later fitting candidates; `SessionRuntime` resolves live model context windows dynamically; CI/packaging workflows pinned and hardened; documentation reconciled.
+| Round | Result | Record |
+|---|---|---|
+| 1 | First fixes. Reviewed: not ready | [reviews/2026-12-13-f1-f26-fixes-review.md](reviews/2026-12-13-f1-f26-fixes-review.md) |
+| 2 | All confirmed findings fixed in four lanes. Reviewed: three blockers left | [reviews/2026-12-13-f1-f26-round-2-review.md](reviews/2026-12-13-f1-f26-round-2-review.md) |
+| 3 | Blockers and the remaining confirmed findings fixed in three lanes. Released as 1.36.8 | [CHANGELOG](../CHANGELOG.md) |
+
+How conversation history is now saved is described in [ADR 0001](adr/0001-durable-session-append.md). What is still open is in [BACKLOG.md](../BACKLOG.md).
 
 The original 1.36.6 review record follows unchanged for reference.
 
