@@ -3526,53 +3526,27 @@ impl Agent for CandidateFallbackAgent {
     }
 }
 
-/// What the capturing wrapper observed during one execution: the
-/// accumulated tool exchange as of the last step (plus the final
-/// step's calls, which no later request carries) and every steered
-/// text the model actually saw. Server-side session recording and
-/// `steered` turn-event persistence read this after the executor
-/// returns; the executor itself stays unchanged.
-#[derive(Debug, Default)]
-struct CapturedTurn {
-    exchange: Vec<ToolExchange>,
-    steered: Vec<String>,
-}
-
-/// Agent wrapper recording step observations for session append.
-/// Each request's `tool_exchange` is authoritative for completed
-/// rounds; the outcome's own calls are appended after the call so
-/// a waiting/terminal tool step still leaves its calls in the log
-/// for checkpoint repair to close.
+/// Capture the steered inputs the model actually received.
 struct CapturingAgent {
     inner: Arc<dyn Agent>,
-    captured: Arc<Mutex<CapturedTurn>>,
+    steered: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait::async_trait]
 impl Agent for CapturingAgent {
     async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
         {
-            let mut captured = self
-                .captured
+            let mut steered = self
+                .steered
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            captured.exchange = request.tool_exchange.clone();
-            for steered in &request.steered_messages {
-                if !captured.steered.contains(&steered.text) {
-                    captured.steered.push(steered.text.clone());
+            for message in &request.steered_messages {
+                if !steered.contains(&message.text) {
+                    steered.push(message.text.clone());
                 }
             }
         }
-        let outcome = self.inner.run_turn(request).await;
-        if let Ok(outcome) = &outcome
-            && !outcome.tool_calls.is_empty()
-            && let Ok(mut captured) = self.captured.lock()
-        {
-            captured
-                .exchange
-                .push(ToolExchange::AssistantCalls(outcome.tool_calls.clone()));
-        }
-        outcome
+        self.inner.run_turn(request).await
     }
 }
 
@@ -3990,10 +3964,21 @@ async fn load_session_in_tx(
     let (mut entries, restarted) = ensure_context_restart(entries, marker.as_deref());
     if rejected && !restarted {
         entries = salvage_session(entries);
+        drop_withdrawn_session_inputs(tx.as_mut(), owner_id, session_id, &mut entries).await?;
+        (entries, _) = repair_on_load(entries);
     }
-    if (!had_blob || (rejected && entries.is_empty() && restarted_at.is_none()))
-        && let Some(seed) = seed
-    {
+    if !had_blob || (rejected && !has_context(&entries)) {
+        // A damaged entry can have the same ID as a recoverable chat row.
+        entries = ensure_context_restart(Vec::new(), marker.as_deref()).0;
+        let Some(seed) = seed else {
+            // Only a claimed reader has the cutoff needed to reseed the log.
+            return Ok(SessionLoad {
+                entries,
+                version,
+                resumed: false,
+                context_restarted_at: restarted_at,
+            });
+        };
         entries.extend(
             fetch_seed_rows(
                 tx.as_mut(),
@@ -4105,6 +4090,7 @@ async fn load_session_in_tx(
 struct SessionAppend<'a> {
     exchange: &'a [ToolExchange],
     extra_entries: &'a [SessionEntry],
+    preserve_failure: bool,
 }
 
 /// Queue the exact captured context with the fenced settlement.
@@ -4113,6 +4099,7 @@ async fn queue_session_append(
     owner_id: &str,
     claimed: &ClaimedTurn,
     status: SettleStatus,
+    waiting: Option<&WaitingOutcome>,
     append: &SessionAppend<'_>,
 ) -> Result<(), sqlx::Error> {
     let user_rows: Vec<(Uuid, String)> = sqlx::query_as(
@@ -4126,20 +4113,42 @@ async fn queue_session_append(
     let stream_id = match status {
         SettleStatus::Succeeded => format!("assistant:{}", claimed.id),
         SettleStatus::Waiting => format!("waiting:{}", claimed.id),
+        SettleStatus::Cancelled => format!("tool-uncertain:{}", claimed.id),
         _ => format!("failure:{}", claimed.id),
     };
     let assistant_rows: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT id, text FROM messages WHERE owner_id=$1 AND turn_id=$2
          AND role='assistant' AND hidden_at IS NULL AND ($3 OR stream_id=$4)
-         ORDER BY created_at, id",
+         ORDER BY COALESCE(stream_id=$4, false), created_at, id",
     )
     .bind(owner_id)
     .bind(claimed.id)
-    .bind(status == SettleStatus::Waiting)
+    .bind(
+        matches!(status, SettleStatus::Waiting | SettleStatus::Cancelled)
+            || (status == SettleStatus::Failed && append.preserve_failure),
+    )
     .bind(stream_id)
     .fetch_all(tx.as_mut())
     .await?;
 
+    let published_question_call = waiting
+        .and_then(|waiting| {
+            waiting
+                .pending_call
+                .as_ref()
+                .zip(waiting.message.as_deref())
+        })
+        .filter(|(call, question)| {
+            call.name == "ask_user"
+                && assistant_rows.iter().any(|(_, text)| {
+                    text == question
+                        || text
+                            .strip_prefix(question)
+                            .and_then(|suffix| suffix.strip_prefix("\n\n"))
+                            == Some(WRITE_OUTCOME_UNKNOWN_TEXT)
+                })
+        })
+        .map(|(call, _)| call.id.as_str());
     let turn_id = claimed.id;
     let at_ms = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
     let mut new_entries: Vec<SessionEntry> = Vec::new();
@@ -4162,6 +4171,25 @@ async fn queue_session_append(
             ToolExchange::AssistantCalls(calls) => {
                 let mut message = SessionMessage::new("assistant", String::new());
                 message.tool_calls = calls.clone();
+                for call in &mut message.tool_calls {
+                    if call.name == "send_message"
+                        && let Some(args) = call.arguments.as_object_mut()
+                        && let Some(text) = args.get("text").and_then(Value::as_str)
+                        && assistant_rows
+                            .iter()
+                            .any(|(_, published)| published == text)
+                    {
+                        // The published row already carries these exact words.
+                        args.remove("text");
+                    }
+                }
+                // The published question represents the ask_user call in history.
+                message
+                    .tool_calls
+                    .retain(|call| Some(call.id.as_str()) != published_question_call);
+                if message.tool_calls.is_empty() {
+                    continue;
+                }
                 message.stop_reason = Some("toolUse".to_string());
                 new_entries.push(SessionEntry::message(
                     format!("turn:{turn_id}:calls:{index}"),
@@ -4177,7 +4205,7 @@ async fn queue_session_append(
                         SessionMessage::tool_result(
                             result.tool_call_id.clone(),
                             result.name.clone(),
-                            result.content.clone(),
+                            format!("{}: {}", result.name, result.content),
                             result.is_error,
                         ),
                     ));
@@ -4185,13 +4213,51 @@ async fn queue_session_append(
             }
         }
     }
-    // Executor-side compaction entries precede the final assistant entry.
-    new_entries.extend(append.extra_entries.iter().cloned());
+    if let Some(waiting) = waiting.filter(|_| !append.exchange.is_empty()) {
+        if let Some(call) = &waiting.pending_call
+            && Some(call.id.as_str()) != published_question_call
+            && !append.exchange.iter().any(|exchange| {
+                matches!(exchange, ToolExchange::Results(results)
+                    if results.iter().any(|result| result.tool_call_id == call.id))
+            })
+        {
+            new_entries.push(SessionEntry::message(
+                waiting_result_id(turn_id),
+                Some(turn_id),
+                SessionMessage::tool_result(
+                    &call.id,
+                    &call.name,
+                    format!(
+                        "{}: {}",
+                        call.name,
+                        nod_runtime::session::UNKNOWN_OUTCOME_TEXT
+                    ),
+                    true,
+                ),
+            ));
+        }
+        for (index, call) in waiting.blocked_calls.iter().enumerate() {
+            new_entries.push(SessionEntry::message(
+                format!("turn:{turn_id}:blocked:{index}"),
+                Some(turn_id),
+                SessionMessage::tool_result(
+                    &call.id,
+                    &call.name,
+                    format!("{} did not run because the turn paused first.", call.name),
+                    true,
+                ),
+            ));
+        }
+    }
+    // Failed model generations are dropped on load. Visible settlement notices
+    // after a write are complete messages and keep the preceding exchange intact.
     let stop_reason = match status {
-        SettleStatus::Succeeded => "stop",
         SettleStatus::Waiting => "toolUse",
+        SettleStatus::Succeeded | SettleStatus::Cancelled => "stop",
+        _ if append.preserve_failure => "stop",
         _ => "error",
     };
+    new_entries.extend(append.extra_entries.iter().cloned());
     if assistant_rows.is_empty() && stop_reason == "error" {
         new_entries.push(SessionEntry::message(
             format!("assistant:{turn_id}"),
@@ -4206,6 +4272,9 @@ async fn queue_session_append(
             SessionMessage::assistant(text, Some(stop_reason)),
         )
     }));
+    if status == SettleStatus::Cancelled {
+        new_entries.push(stopped_session_entry(turn_id));
+    }
 
     queue_session_entries(
         tx.as_mut(),
@@ -4257,6 +4326,55 @@ async fn queue_session_entries(
     Ok(())
 }
 
+fn waiting_result_id(turn_id: Uuid) -> String {
+    format!("turn:{turn_id}:waiting-synthetic")
+}
+
+fn stopped_session_entry(turn_id: Uuid) -> SessionEntry {
+    SessionEntry::message(
+        format!("turn-stopped:{turn_id}"),
+        Some(turn_id),
+        SessionMessage::assistant("This turn was stopped.", Some("aborted")),
+    )
+}
+
+/// Only the journal can recover tool effects without the executor's exchange.
+async fn interrupted_tool_notice(
+    conn: &mut PgConnection,
+    turn_id: Uuid,
+) -> Result<String, sqlx::Error> {
+    let (completed, partial, uncertain): (Vec<String>, Vec<String>, Vec<String>) = sqlx::query_as(
+        "SELECT ARRAY(SELECT DISTINCT e.summary FROM turn_events e
+                      WHERE e.turn_id=$1 AND e.type='tool_write_complete' AND e.summary<>'ask_user'
+                        AND NOT EXISTS (SELECT 1 FROM turn_events w
+                          WHERE w.turn_id=e.turn_id AND w.type='agent_waiting'
+                            AND w.summary='approval' AND w.detail=e.detail)
+                      ORDER BY e.summary),
+                ARRAY(SELECT DISTINCT summary FROM turn_events
+                      WHERE turn_id=$1 AND type='tool_write_failed_after_effect' ORDER BY summary),
+                ARRAY(SELECT DISTINCT summary FROM turn_events
+                      WHERE turn_id=$1 AND type IN ('tool_write_pending', 'tool_outcome_unknown')
+                        AND summary<>'ask_user' ORDER BY summary)",
+    )
+    .bind(turn_id)
+    .fetch_one(conn)
+    .await?;
+    let mut notices = Vec::new();
+    if !completed.is_empty() {
+        notices.push(format!("Already completed: {}.", completed.join(", ")));
+    }
+    if !partial.is_empty() {
+        notices.push(format!(
+            "Made changes before failing: {}.",
+            partial.join(", ")
+        ));
+    }
+    if !uncertain.is_empty() {
+        notices.push(format!("Outcome unknown: {}.", uncertain.join(", ")));
+    }
+    Ok(notices.join(" "))
+}
+
 /// Snapshot published messages when a terminal path has no executor exchange.
 async fn queue_interrupted_turn(
     conn: &mut PgConnection,
@@ -4297,12 +4415,33 @@ async fn queue_interrupted_turn(
             }
         })
         .collect();
-    if include_stop_notice {
+    let tool_notice = interrupted_tool_notice(conn, turn_id).await?;
+    if !tool_notice.is_empty() {
         entries.push(SessionEntry::message(
-            format!("turn-stopped:{turn_id}"),
+            format!("turn-interrupted-tools:{turn_id}"),
             Some(turn_id),
-            SessionMessage::assistant("This turn was stopped.", Some("aborted")),
+            SessionMessage::assistant(tool_notice, Some("stop")),
         ));
+    }
+    if include_stop_notice {
+        let approval_did_not_run: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM turns u
+             WHERE u.id=$1 AND u.owner_id=$2 AND u.waiting_reason='approval'
+               AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.turn_id=u.id AND a.owner_id=u.owner_id
+                               AND a.status IN ('executing','completed','uncertain')))",
+        )
+        .bind(turn_id)
+        .bind(owner_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if approval_did_not_run {
+            entries.push(SessionEntry::replace_edit(
+                format!("turn:{turn_id}:waiting-stopped"),
+                waiting_result_id(turn_id),
+                "The action did not run. This turn was stopped while waiting for confirmation.",
+            ));
+        }
+        entries.push(stopped_session_entry(turn_id));
     }
     queue_session_entries(
         conn,
@@ -13490,7 +13629,9 @@ impl ToolRegistry for JournaledToolRegistry<'_> {
     ) -> Result<(), String> {
         let event = match outcome {
             ToolWriteOutcome::NoEffect => "tool_write_no_effect",
+            ToolWriteOutcome::AwaitingConfirmation => "tool_confirmation_pending",
             ToolWriteOutcome::Completed => "tool_write_complete",
+            ToolWriteOutcome::FailedAfterWrite => "tool_write_failed_after_effect",
             ToolWriteOutcome::Unknown => "tool_outcome_unknown",
         };
         const JOURNAL_FINISH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -14051,14 +14192,15 @@ async fn settle_turn_with_append(
             }
         }
     }
-    if settle_status == SettleStatus::Cancelled {
+    if settle_status == SettleStatus::Cancelled && append.exchange.is_empty() {
         record_cancelled_turns(tx.as_mut(), owner_id, &[claimed.id]).await?;
-    } else if error_text == Some(INTERRUPTED_TEXT)
-        || assistant_text == Some(WRITE_OUTCOME_UNKNOWN_TEXT)
+    } else if append.exchange.is_empty()
+        && (error_text == Some(INTERRUPTED_TEXT)
+            || assistant_text == Some(WRITE_OUTCOME_UNKNOWN_TEXT))
     {
         queue_interrupted_turn(tx.as_mut(), owner_id, claimed.id, false).await?;
     } else {
-        queue_session_append(&mut tx, owner_id, claimed, settle_status, append).await?;
+        queue_session_append(&mut tx, owner_id, claimed, settle_status, None, append).await?;
     }
     tx.commit().await?;
     Ok(true)
@@ -14204,7 +14346,15 @@ async fn settle_waiting_with_append(
             .await?;
         }
     }
-    queue_session_append(&mut tx, owner_id, claimed, SettleStatus::Waiting, append).await?;
+    queue_session_append(
+        &mut tx,
+        owner_id,
+        claimed,
+        SettleStatus::Waiting,
+        Some(waiting),
+        append,
+    )
+    .await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -14647,7 +14797,7 @@ async fn execute_claimed_registered(
     // The capturing wrapper rides every attempt; tool events and
     // captures reset per attempt so only the settled attempt's
     // observations persist.
-    let captured_turn: Arc<Mutex<CapturedTurn>> = Arc::new(Mutex::new(CapturedTurn::default()));
+    let captured_steered = Arc::new(Mutex::new(Vec::new()));
     let journal = tools.as_ref().map(|built| JournaledToolRegistry {
         inner: built.registry.as_ref(),
         pool,
@@ -14659,12 +14809,12 @@ async fn execute_claimed_registered(
     loop {
         attempt += 1;
         tool_events = Arc::new(Mutex::new(Vec::new()));
-        if let Ok(mut captured) = captured_turn.lock() {
-            *captured = CapturedTurn::default();
+        if let Ok(mut steered) = captured_steered.lock() {
+            steered.clear();
         }
         let capturing = CapturingAgent {
             inner: agent.clone(),
-            captured: captured_turn.clone(),
+            steered: captured_steered.clone(),
         };
         plan = match (&tools, &journal) {
             (Some(built), Some(journal)) => {
@@ -14759,14 +14909,11 @@ async fn execute_claimed_registered(
     // `steered` rows (upstream steered execution event), before
     // the settle moves the fence. Texts the loop never drained
     // stay undrained-only (their rows land in the log below).
-    let captured_snapshot = captured_turn
+    let steered = captured_steered
         .lock()
-        .map(|captured| CapturedTurn {
-            exchange: captured.exchange.clone(),
-            steered: captured.steered.clone(),
-        })
+        .map(|texts| texts.clone())
         .unwrap_or_default();
-    for text in &captured_snapshot.steered {
+    for text in &steered {
         if let Err(error) = insert_steered_event(pool, owner_id, claimed, text).await {
             tracing::error!(
                 event = "steered_event_insert_failed",
@@ -14777,8 +14924,11 @@ async fn execute_claimed_registered(
     }
 
     let append = SessionAppend {
-        exchange: &captured_snapshot.exchange,
+        exchange: &plan.tool_exchange,
         extra_entries: &plan.session_entries_appended,
+        preserve_failure: plan.ran_non_read_tool
+            || uncertain_write
+            || plan.status == SettleStatus::Interrupted,
     };
     let failure = plan.failure;
     let mut outcome = ExecuteOutcome::default();
@@ -15388,7 +15538,8 @@ pub async fn requeue_read_only_retry(
            AND u.outside_action_at IS NULL \
            AND NOT EXISTS (SELECT 1 FROM turns x JOIN chain c ON c.id = x.id WHERE x.outside_action_at IS NOT NULL) \
            AND NOT EXISTS (SELECT 1 FROM turn_events e JOIN chain c ON c.id = e.turn_id \
-             WHERE e.type IN ('tool_write_pending', 'tool_outcome_unknown', 'tool_write_complete') \
+             WHERE e.type IN ('tool_write_pending', 'tool_outcome_unknown', 'tool_write_complete', \
+                         'tool_confirmation_pending', 'tool_write_failed_after_effect') \
                AND e.summary IS DISTINCT FROM 'ask_user') \
            AND NOT EXISTS (SELECT 1 FROM approvals a JOIN chain c ON c.id IN (a.turn_id, a.execution_turn_id) \
              WHERE a.owner_id = u.owner_id AND a.status IN ('confirmed','executing','uncertain','completed')) \
@@ -15968,6 +16119,497 @@ mod tests {
             issued_reads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             failed_reads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn failed_and_interrupted_settlements_keep_completed_and_uncertain_calls() {
+        struct TwoWrites {
+            interrupt: Option<CancellationToken>,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolRegistry for TwoWrites {
+            async fn dispatch(&self, call: &ToolCall, _: &ToolDispatchContext) -> ToolDispatch {
+                match call.id.as_str() {
+                    "completed" => ToolDispatch::completed("receipt A1"),
+                    "uncertain" => {
+                        if let Some(lease_lost) = &self.interrupt {
+                            lease_lost.cancel();
+                            std::future::pending().await
+                        } else {
+                            ToolDispatch::OutcomeUnknown(WRITE_OUTCOME_UNKNOWN_TEXT.to_string())
+                        }
+                    }
+                    other => panic!("unexpected call {other}"),
+                }
+            }
+        }
+
+        struct TryBoth;
+        #[async_trait::async_trait]
+        impl Agent for TryBoth {
+            async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+                if request.tool_exchange.is_empty() {
+                    Ok(AgentOutcome::tool_calls(
+                        vec![
+                            ToolCall {
+                                id: "completed".into(),
+                                name: "save_item".into(),
+                                arguments: serde_json::json!({}),
+                            },
+                            ToolCall {
+                                id: "uncertain".into(),
+                                name: "submit_item".into(),
+                                arguments: serde_json::json!({}),
+                            },
+                        ],
+                        None,
+                    ))
+                } else {
+                    Ok(AgentOutcome::failed(ModelFailure::simple(
+                        ModelFailureKind::Unknown,
+                    )))
+                }
+            }
+        }
+
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        for interrupted in [false, true] {
+            let owner = format!("settle-tool-exchange-{}", Uuid::new_v4());
+            crate::db::initialize_database(&pool, &owner).await.unwrap();
+            let submitted = submit_user_message(&pool, &owner, "save then submit", None, None, 0)
+                .await
+                .unwrap();
+            let claimed = claim_turns(&pool, &owner, submitted.thread_id)
+                .await
+                .unwrap()
+                .remove(0);
+            let (context, _) = load_turn_context_detailed(&pool, &owner, &claimed, None)
+                .await
+                .unwrap()
+                .unwrap();
+            let lease_lost = interrupted.then(CancellationToken::new);
+            let tools = TwoWrites {
+                interrupt: lease_lost.clone(),
+            };
+            let journal = JournaledToolRegistry {
+                inner: &tools,
+                pool: &pool,
+                owner_id: &owner,
+            };
+            let plan = TurnExecutor::default()
+                .execute_with_tools(
+                    &TryBoth,
+                    &journal,
+                    &context,
+                    CancellationToken::new(),
+                    lease_lost,
+                    &[],
+                    false,
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(
+                plan.status,
+                if interrupted {
+                    SettleStatus::Interrupted
+                } else {
+                    SettleStatus::Failed
+                }
+            );
+            assert!(plan.write_outcome_unknown);
+
+            let error = if interrupted {
+                INTERRUPTED_TEXT
+            } else {
+                "unknown"
+            };
+            assert!(
+                settle_turn_with_append(
+                    &pool,
+                    &owner,
+                    &claimed,
+                    "failed",
+                    Some(error),
+                    Some(WRITE_OUTCOME_UNKNOWN_TEXT),
+                    None,
+                    None,
+                    &[],
+                    &SessionAppend {
+                        exchange: &plan.tool_exchange,
+                        preserve_failure: true,
+                        ..SessionAppend::default()
+                    },
+                )
+                .await
+                .unwrap()
+            );
+
+            let next = submit_user_message(&pool, &owner, "what ran?", None, None, 0)
+                .await
+                .unwrap();
+            let next = claim_turns(&pool, &owner, next.thread_id)
+                .await
+                .unwrap()
+                .remove(0);
+            for _ in 0..2 {
+                let (context, loaded) = load_turn_context_detailed(&pool, &owner, &next, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    context
+                        .history
+                        .iter()
+                        .any(|m| m.role == "user" && m.text == "save then submit")
+                );
+                assert!(
+                    context
+                        .history
+                        .iter()
+                        .any(|m| m.role == "toolResult" && m.text == "save_item: receipt A1")
+                );
+                assert!(context.history.iter().any(|m| m.role == "toolResult"
+                    && m.text.starts_with("submit_item:")
+                    && m.text.contains("outcome is unknown")));
+                assert_eq!(
+                    context
+                        .history
+                        .iter()
+                        .filter(|m| m.text == WRITE_OUTCOME_UNKNOWN_TEXT)
+                        .count(),
+                    1
+                );
+                let projected = nod_runtime::session::project(&loaded.entries);
+                assert!(projected.iter().any(|entry| {
+                    entry
+                        .message
+                        .tool_calls
+                        .iter()
+                        .map(|call| call.id.as_str())
+                        .eq(["completed", "uncertain"])
+                }));
+                for (id, is_error) in [("completed", false), ("uncertain", true)] {
+                    assert!(projected.iter().any(|entry| {
+                        entry.message.tool_call_id.as_deref() == Some(id)
+                            && entry.message.is_error == is_error
+                    }));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn production_registry_classifies_every_builtin_tool_and_action() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut server = bare_registry();
+        server.mcp_targets.insert(
+            "mcp__example__tool".to_string(),
+            McpTarget {
+                connection_id: Uuid::new_v4().to_string(),
+                path_id: Uuid::new_v4().to_string(),
+                namespace: "example".to_string(),
+                original_tool: "tool".to_string(),
+            },
+        );
+        let browser = Arc::new(BrowserToolRegistry::new(Arc::new(server), None));
+        let workspace = Arc::new(WorkspaceToolRegistry::new(
+            browser,
+            None,
+            Default::default(),
+        ));
+        let registry = DelegateToolRegistry::new(workspace);
+        let mut defs: BTreeMap<_, _> = nod_runtime::tools::builtin_tool_defs()
+            .into_iter()
+            .chain(sandbox_tool_defs())
+            .chain([fetch_content_definition()])
+            .map(|def| (def.name.clone(), def))
+            .collect();
+
+        let read = Some(true);
+        let write = Some(false);
+        for (name, default_read) in [
+            ("ask_user", false),
+            ("browser_run", false),
+            ("create_audio", false),
+            ("delegate", false),
+            ("fetch_content", true),
+            ("flights", true),
+            ("pay", false),
+            ("react_to_message", false),
+            ("read_source", true),
+            ("share_file", false),
+            ("sign_in", false),
+            ("bash", false),
+            ("read", true),
+            ("write", false),
+            ("edit", false),
+        ] {
+            let def = defs.remove(name).unwrap();
+            assert_eq!(def.read_only, default_read, "{name} definition");
+            let call = ToolCall {
+                id: "case".into(),
+                name: name.into(),
+                arguments: serde_json::json!({}),
+            };
+            assert_eq!(registry.classify_read_only(&call).await, None, "{name}");
+        }
+
+        for (name, field, cases) in [
+            (
+                "browser",
+                "/properties/action",
+                &[
+                    ("open", write),
+                    ("snapshot", read),
+                    ("scroll", write),
+                    ("back", write),
+                    ("forward", write),
+                    ("reload", write),
+                    ("tab_list", read),
+                    ("tab_switch", write),
+                    ("screenshot", read),
+                    ("evaluate", write),
+                    ("click", write),
+                    ("fill", write),
+                    ("type", write),
+                    ("press", write),
+                    ("select", write),
+                    ("check", write),
+                    ("uncheck", write),
+                    ("hover", write),
+                    ("drag", write),
+                    ("upload", write),
+                    ("download", write),
+                    ("share_screenshot", write),
+                    ("accept_dialog", write),
+                    ("dismiss_dialog", write),
+                    ("handoff", write),
+                ][..],
+            ),
+            (
+                "files",
+                "/properties/action",
+                &[
+                    ("list", write),
+                    ("read", write),
+                    ("import", None),
+                    ("create_folder", None),
+                    ("move", None),
+                    ("trash", None),
+                    ("write", None),
+                    ("edit", None),
+                    ("export", None),
+                    ("keep_out", None),
+                ][..],
+            ),
+            (
+                "computer",
+                "/properties/action",
+                &[
+                    ("apps", None),
+                    ("open", None),
+                    ("snapshot", None),
+                    ("find", None),
+                    ("press", None),
+                    ("set_value", None),
+                    ("type", None),
+                    ("select", None),
+                    ("focus", None),
+                    ("key", None),
+                    ("screenshot", None),
+                    ("keep_out", None),
+                ][..],
+            ),
+            (
+                "manage_apps",
+                "/properties/action",
+                &[
+                    ("list", read),
+                    ("discover", read),
+                    ("connect", write),
+                    ("propose", write),
+                ][..],
+            ),
+            (
+                "memory",
+                "/properties/action",
+                &[
+                    ("memory_find", read),
+                    ("memory_read", read),
+                    ("history_search", read),
+                    ("notification_preferences_get", read),
+                    ("notification_preferences_update", write),
+                    ("memory_learn", write),
+                    ("memory_control", write),
+                    ("memory_forget", write),
+                ][..],
+            ),
+            (
+                "nod",
+                "/properties/action",
+                &[
+                    ("models_get", read),
+                    ("schedule_list", read),
+                    ("usage_get", read),
+                    ("docs_search", read),
+                    ("docs_read", read),
+                    ("channels_get", read),
+                    ("prepared_list", read),
+                    ("model_select", write),
+                    ("schedule_create", write),
+                    ("schedule_update", write),
+                    ("schedule_pause", write),
+                    ("schedule_cancel", write),
+                    ("schedule_record_observation", write),
+                    ("limits_update", write),
+                    ("bug_report_send", write),
+                    ("bug_report_draft", write),
+                    ("prepared_update", write),
+                ][..],
+            ),
+            (
+                "task",
+                "/properties/action",
+                &[
+                    ("list", read),
+                    ("reply", write),
+                    ("stop", write),
+                    ("start", write),
+                    ("update", write),
+                    ("finish", write),
+                ][..],
+            ),
+            (
+                "skills",
+                "/properties/action",
+                &[
+                    ("list", read),
+                    ("read", read),
+                    ("save", write),
+                    ("patch", write),
+                ][..],
+            ),
+            (
+                "proactive_issue",
+                "/properties/input/properties/action",
+                &[
+                    ("list", read),
+                    ("read", read),
+                    ("save", write),
+                    ("resolve", write),
+                ][..],
+            ),
+            (
+                "send_message",
+                "/properties/intent",
+                &[("update", None), ("final", None), ("handoff", None)][..],
+            ),
+        ] {
+            let def = defs.remove(name).unwrap();
+            assert!(!def.read_only, "{name} must default to write");
+            let declared: BTreeSet<_> = def
+                .parameters
+                .pointer(&format!("{field}/enum"))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap())
+                .collect();
+            let expected: BTreeSet<_> = cases.iter().map(|(action, _)| *action).collect();
+            assert_eq!(declared, expected, "{name} action coverage");
+
+            for (action, verdict) in cases {
+                let arguments = match name {
+                    "proactive_issue" => serde_json::json!({"input": {"action": action}}),
+                    "send_message" => serde_json::json!({"text": "update", "intent": action}),
+                    _ => serde_json::json!({"action": action}),
+                };
+                let call = ToolCall {
+                    id: "case".into(),
+                    name: name.into(),
+                    arguments,
+                };
+                assert_eq!(
+                    registry.classify_read_only(&call).await,
+                    *verdict,
+                    "{name}/{action}"
+                );
+            }
+        }
+
+        // Accounts and provider catalogs are dynamic. Without a trust
+        // verdict only tool search is classified read-only.
+        let apps = defs.remove("apps").unwrap();
+        assert!(!apps.read_only);
+        for (name, arguments, verdict) in [
+            ("apps", serde_json::json!({"action": "SEARCH_TOOLS"}), read),
+            (
+                "apps",
+                serde_json::json!({"action": "CONNECTED_HTTP", "args": {"method": "GET"}}),
+                write,
+            ),
+            (
+                "apps",
+                serde_json::json!({"action": "CONNECTED_HTTP", "args": {"method": "POST"}}),
+                write,
+            ),
+            (
+                "apps",
+                serde_json::json!({"action": "CONNECTED_CLI"}),
+                write,
+            ),
+            (
+                "apps",
+                serde_json::json!({"action": "CONNECTED_MCP_CALL"}),
+                write,
+            ),
+            (
+                "apps",
+                serde_json::json!({"action": "GMAIL_LIST_MESSAGES"}),
+                write,
+            ),
+            (
+                "apps",
+                serde_json::json!({"action": "GMAIL_SEND_EMAIL"}),
+                write,
+            ),
+            (
+                "apps",
+                serde_json::json!({"action": "LOCAL_FILES_LIST"}),
+                write,
+            ),
+            ("apps", serde_json::json!({}), write),
+            ("nod_tool_search", serde_json::json!({}), read),
+            ("mcp__example__tool", serde_json::json!({}), write),
+            ("mcp__example__unknown", serde_json::json!({}), None),
+            ("web_search", serde_json::json!({}), None),
+            ("source_check", serde_json::json!({}), None),
+            ("get_search_content", serde_json::json!({}), None),
+            ("codemode", serde_json::json!({}), None),
+        ] {
+            let call = ToolCall {
+                id: "case".into(),
+                name: name.into(),
+                arguments,
+            };
+            assert_eq!(
+                registry.classify_read_only(&call).await,
+                verdict,
+                "{call:?}"
+            );
+        }
+        assert!(
+            defs.is_empty(),
+            "tools missing expected verdicts: {:?}",
+            defs.keys()
+        );
     }
 
     fn dispatch_ctx() -> ToolDispatchContext {

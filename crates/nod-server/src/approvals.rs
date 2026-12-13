@@ -2665,6 +2665,7 @@ impl Approvals {
         let approval_id: Uuid = row.get("id");
         let action: String = row.get("action");
         let args: Value = row.get("args");
+        let details: Option<Value> = row.try_get("details").map_err(ApprovalError::db)?;
         let expected_revision: Option<i32> = row.try_get("expected_revision").unwrap_or(None);
         let instruction_change: Option<Value> = row.try_get("instruction_change").unwrap_or(None);
         let proactive: bool =
@@ -2676,8 +2677,12 @@ impl Approvals {
                 .map_err(ApprovalError::db)?
                 .unwrap_or(false);
         let refused: Option<String> = {
-            let mut refused = None;
-            if let Some(change) = &instruction_change
+            // Older HTTP questions omitted the account and could truncate the body.
+            let mut refused = (action == "CONNECTED_HTTP"
+                && details.as_ref().and_then(|value| value.get("requestComplete")) != Some(&Value::Bool(true)))
+                .then(|| "This HTTP approval was saved without a complete request preview. Ask for a new confirmation. The request was not sent.".to_string());
+            if refused.is_none()
+                && let Some(change) = &instruction_change
                 && let Err(error) =
                     validate_instruction_change(&mut tx, &self.owner_id, change).await
             {
@@ -2771,7 +2776,7 @@ impl Approvals {
                         thread_id: row.get("thread_id"),
                         turn_id,
                         source_message_id: row.try_get("source_message_id").unwrap_or(None),
-                        details: row.try_get("details").unwrap_or(None),
+                        details,
                         expected_revision,
                         basis: None,
                         instruction_change: enriched_change,

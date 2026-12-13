@@ -2506,14 +2506,24 @@ impl nod_server::approvals::ConfirmationPresenter for DeterministicPresenter {
     ) -> Result<nod_server::approvals::Presentation, String> {
         use nod_server::approvals::{approval_content, approval_title};
         if description.action == "CONNECTED_HTTP" {
-            let request = description
+            use nod_providers::format::telegram_text;
+            use nod_providers::telegram::TELEGRAM_TEXT_LIMIT;
+
+            let details = description
                 .details
                 .as_ref()
-                .and_then(|details| details.get("request"))
+                .ok_or("The HTTP confirmation has no verified request details.")?;
+            if details
+                .get("requestComplete")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+            {
+                return Err("Nod cannot show the complete HTTP request with secrets redacted. The request was not sent.".to_string());
+            }
+            let request = details
+                .get("request")
                 .filter(|value| value.is_object())
-                .ok_or_else(|| {
-                    "The HTTP confirmation has no verified request details.".to_string()
-                })?;
+                .ok_or("The HTTP confirmation has no verified request details.")?;
             let method = request
                 .get("method")
                 .and_then(serde_json::Value::as_str)
@@ -2524,17 +2534,30 @@ impl nod_server::approvals::ConfirmationPresenter for DeterministicPresenter {
                 .and_then(serde_json::Value::as_str)
                 .filter(|url| !url.is_empty())
                 .ok_or("The verified HTTP request has no URL.")?;
+            let account = request
+                .get("account")
+                .and_then(serde_json::Value::as_str)
+                .filter(|account| !account.trim().is_empty())
+                .ok_or("The verified HTTP request has no connected account.")?;
             let target = presentation_markdown_value(url);
-            let mut question = format!("Can Nod go ahead: call {method} {target}?");
+            let account_literal =
+                serde_json::to_string(account).map_err(|error| error.to_string())?;
+            let account = presentation_markdown_value(&account_literal);
+            let mut question = format!("Can Nod call {method} {target} using {account}?");
             if method != "GET"
                 && let Some(body) = request.get("body")
             {
-                let rendered = serde_json::to_string(body).unwrap_or_default();
-                let preview: String = rendered.chars().take(500).collect();
+                let rendered = serde_json::to_string(body).map_err(|error| error.to_string())?;
                 question.push_str(&format!(
                     "\nBody: {}",
-                    presentation_markdown_value(&preview)
+                    presentation_markdown_value(&rendered)
                 ));
+            }
+            // Keep the whole question and approval buttons in one Telegram message.
+            if question.encode_utf16().count() > TELEGRAM_TEXT_LIMIT
+                || telegram_text(&question).encode_utf16().count() > TELEGRAM_TEXT_LIMIT
+            {
+                return Err("The HTTP request is too long to show in one confirmation message. The request was not sent.".to_string());
             }
             return Ok(nod_server::approvals::Presentation {
                 question,
@@ -3101,12 +3124,15 @@ mod tests {
             action: "CONNECTED_HTTP".to_string(),
             args: json!({"url": "https://wrong.example"}),
             details: Some(
-                json!({"request": {"method": "POST", "url": "https://api.example/v1/items", "body": {"title": "Item"}}}),
+                json!({"requestComplete": true, "request": {"method": "POST",
+                    "url": "https://api.example/v1/items", "account": "Work account",
+                    "body": {"title": "Item"}}}),
             ),
             work: None,
         };
         let rendered = DeterministicPresenter.present(&description).await.unwrap();
         assert!(rendered.question.contains("POST"));
+        assert!(rendered.question.contains("Work account"));
         assert!(rendered.question.contains("https://api.example/v1/items"));
         assert!(rendered.question.contains(r#""title":"Item""#));
         assert!(!rendered.question.contains("wrong.example"));
@@ -3118,6 +3144,52 @@ mod tests {
                 .unwrap_err(),
             "The verified HTTP request has no supported method."
         );
+    }
+
+    #[tokio::test]
+    async fn http_confirmation_shows_the_full_body_or_refuses_before_approval() {
+        use nod_providers::{format::telegram_text, telegram::TELEGRAM_TEXT_LIMIT};
+        use nod_server::approvals::{ApprovalDescription, ConfirmationPresenter};
+
+        let mut description = ApprovalDescription {
+            turn_id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            channel: Some("telegram".to_string()),
+            action: "CONNECTED_HTTP".to_string(),
+            args: json!({}),
+            details: Some(json!({
+                "requestComplete": true,
+                "request": {
+                    "method": "PATCH",
+                    "url": "https://example.test/resource",
+                    "account": "Work account",
+                    "body": {"values": ["x".repeat(700), "end-of-body"]}
+                }
+            })),
+            work: None,
+        };
+        let preview = DeterministicPresenter.present(&description).await.unwrap();
+        let telegram = telegram_text(&preview.question);
+        assert!(telegram.contains("Work account"), "{telegram}");
+        assert!(telegram.contains(&"x".repeat(700)), "{telegram}");
+        assert!(telegram.contains("end-of-body"), "{telegram}");
+        assert!(telegram.encode_utf16().count() <= TELEGRAM_TEXT_LIMIT);
+
+        description.details.as_mut().unwrap()["request"]["body"] =
+            json!({"message": "🐈".repeat(TELEGRAM_TEXT_LIMIT / 2)});
+        let error = DeterministicPresenter
+            .present(&description)
+            .await
+            .unwrap_err();
+        assert!(error.contains("too long to show in one confirmation message"));
+        assert!(error.contains("request was not sent"));
+
+        description.details.as_mut().unwrap()["requestComplete"] = json!(false);
+        let error = DeterministicPresenter
+            .present(&description)
+            .await
+            .unwrap_err();
+        assert!(error.contains("cannot show the complete HTTP request"));
     }
 
     #[tokio::test]
