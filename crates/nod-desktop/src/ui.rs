@@ -3259,6 +3259,9 @@ impl Render for ChatView {
         } else {
             "Send"
         };
+        let send_button = div().id("send-button");
+        #[cfg(test)]
+        let send_button = send_button.debug_selector(|| "send-button".into());
         let compose = div()
             .w_full()
             .flex()
@@ -3271,8 +3274,7 @@ impl Render for ChatView {
             .border_color(rgb(BORDER))
             .child(div().flex_1().child(self.input.clone()))
             .child(
-                div()
-                    .id("send-button")
+                send_button
                     .h(px(38.))
                     .px_4()
                     .flex()
@@ -3874,16 +3876,23 @@ mod tests {
         });
     }
 
+    #[cfg(debug_assertions)]
     #[gpui::test]
-    fn send_button_path_preserves_draft_on_failure(cx: &mut TestAppContext) {
+    fn send_button_click_preserves_draft_on_failure(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
-        let view =
-            cx.new(|cx| ChatView::with_initial_state(test_client(), ready_state(vec![]), cx));
-        let input = view.read_with(cx, |view, _| view.input.clone());
-        input.update(cx, |input, cx| input.set_content("retry me", cx));
-        view.update(cx, |view, cx| view.send_draft(cx));
-        cx.run_until_parked();
-        view.read_with(cx, |view, cx| {
+        let (view, vcx) = cx.add_window_view(|_, cx| {
+            ChatView::with_initial_state(test_client(), ready_state(vec![]), cx)
+        });
+        let input = view.read_with(vcx, |view, _| view.input.clone());
+        input.update(vcx, |input, cx| input.set_content("retry me", cx));
+        let bounds = vcx
+            .debug_bounds("send-button")
+            .expect("send button is painted");
+        vcx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        view.read_with(vcx, |view, cx| {
+            assert!(view.state.last_error().is_some(), "click tried to send");
+            assert!(!view.state.is_sending());
             assert_eq!(view.state.draft(), "retry me");
             let content = view.input.read(cx).content_string();
             assert_eq!(content, "retry me", "input keeps text for retry");
@@ -3975,8 +3984,9 @@ mod tests {
         }
     }
 
+    #[cfg(debug_assertions)]
     #[gpui::test]
-    fn send_button_path_succeeds_and_echoes_against_loopback(cx: &mut TestAppContext) {
+    fn send_button_click_succeeds_and_echoes_against_loopback(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let thread_id = uuid::Uuid::new_v4();
         let msg_id = uuid::Uuid::new_v4();
@@ -4016,10 +4026,14 @@ mod tests {
             messages: vec![],
             has_more: false,
         });
-        let view = cx.new(|cx| ChatView::with_initial_state(client, initial, cx));
-        let input = view.read_with(cx, |view, _| view.input.clone());
-        input.update(cx, |input, cx| input.set_content("hello loopback", cx));
-        view.update(cx, |view, cx| view.send_draft(cx));
+        let (view, vcx) =
+            cx.add_window_view(|_, cx| ChatView::with_initial_state(client, initial, cx));
+        let input = view.read_with(vcx, |view, _| view.input.clone());
+        input.update(vcx, |input, cx| input.set_content("hello loopback", cx));
+        let bounds = vcx
+            .debug_bounds("send-button")
+            .expect("send button is painted");
+        vcx.simulate_click(bounds.center(), gpui::Modifiers::default());
         drive_until(cx, &view, |view| {
             view.refreshing && !view.state.is_sending()
         });

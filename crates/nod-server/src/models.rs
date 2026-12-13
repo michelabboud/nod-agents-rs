@@ -2308,7 +2308,7 @@ fn redact_catalog_error(error: ServiceError, secrets: &[String]) -> ServiceError
     ServiceError::bad_request(&message)
 }
 
-fn credential_key(credential: &Value) -> &str {
+pub(crate) fn credential_key(credential: &Value) -> &str {
     credential
         .get("key")
         .and_then(Value::as_str)
@@ -5378,8 +5378,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn readiness_skips_ineligible_models_and_uses_a_backup_without_a_primary() {
+    async fn readiness_and_factory_skip_ineligible_models_and_use_a_backup_without_a_primary() {
         let models = test_models();
+        let factory = crate::thread::production_agent_factory(Some(models.clone()));
         let key = json!({"type": "api_key", "key": "test-key"});
         let cases = [
             (Some(key.clone()), json!({"id": "m"})),
@@ -5418,6 +5419,7 @@ mod tests {
                 cache.rows = vec![row];
             }
             assert!(models.onboarding_usable().is_err(), "{definition}");
+            assert!(factory().is_none(), "{definition}");
             assert!(
                 !models
                     .configuration_for(&nod_shared::Configuration::default())
@@ -5427,7 +5429,7 @@ mod tests {
 
         let mut row = speech_record("openai", "api_key", "connected", Some(key));
         row.record.models.push(ModelDefinition::from_value(&json!({
-            "id": "m", "api": "openai-completions", "baseUrl": "https://example.invalid"
+            "id": "m", "api": "openai-completions", "baseUrl": "https://example.invalid", "contextWindow": 4096
         })));
         {
             let mut cache = models.cache.write().unwrap();
@@ -5439,6 +5441,7 @@ mod tests {
         let configuration = models.configuration_for(&nod_shared::Configuration::default());
         assert!(configuration.llm_ready);
         assert_eq!(configuration.model, "m");
+        assert_eq!(factory().expect("backup agent").context_window, Some(4096));
     }
 
     fn chatgpt_credential(expires: f64) -> Value {

@@ -166,14 +166,51 @@ fn cli_rejects_expectations_without_effective_checks() {
         serde_json::json!({}),
         serde_json::json!({"usage": {}}),
         serde_json::json!({"usage": {"input_tokens": null}, "compaction": {}}),
-        serde_json::json!({"compaction": {"summary_contains": ""}}),
-        serde_json::json!({"assistant_text": {"mode": "contains", "text": ""}}),
-        serde_json::json!({"assistant_text": {"mode": "regex", "pattern": ""}}),
-        serde_json::json!({"history_contains": [], "history_not_contains": [], "tool_results_seen": []}),
     ] {
         write_fixture(&dir.0, "01.json", expect);
         assert_cli_rejects(&dir.0, "scenario must declare at least one expectation");
     }
     write_fixture(&dir.0, "01.json", serde_json::json!({"assistant_text": {}}));
     assert_cli_rejects(&dir.0, "missing field `mode`");
+}
+
+#[test]
+fn cli_rejects_empty_substring_expectations_with_or_without_other_checks() {
+    use serde_json::json;
+
+    let dir = EvalDirectory::new();
+    let mut cases = Vec::new();
+    for field in [
+        "history_contains",
+        "history_not_contains",
+        "tool_results_seen",
+    ] {
+        for needles in [json!([]), json!([""]), json!(["", "x"])] {
+            cases.push((field, json!({field: needles})));
+        }
+    }
+    cases.extend([
+        (
+            "assistant_text.text",
+            json!({"assistant_text": {"mode": "contains", "text": ""}}),
+        ),
+        (
+            "assistant_text.pattern",
+            json!({"assistant_text": {"mode": "regex", "pattern": ""}}),
+        ),
+        (
+            "compaction.summary_contains",
+            json!({"compaction": {"summary_contains": ""}}),
+        ),
+        ("tool_calls", json!({"tool_calls": ["", "lookup"]})),
+        ("steered_seen", json!({"steered_seen": [""]})),
+    ]);
+    for (field, mut expect) in cases {
+        let diagnostic = format!("same-id: {field}");
+        write_fixture(&dir.0, "01.json", expect.clone());
+        assert_cli_rejects(&dir.0, &diagnostic);
+        expect["settle"] = json!("succeeded");
+        write_fixture(&dir.0, "01.json", expect);
+        assert_cli_rejects(&dir.0, &diagnostic);
+    }
 }

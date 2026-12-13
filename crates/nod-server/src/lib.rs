@@ -831,7 +831,15 @@ async fn select_interaction(
     axum::extract::Path(raw_id): axum::extract::Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult<Value> {
-    let id = raw_id;
+    let not_found = || {
+        interaction_error(
+            StatusCode::NOT_FOUND,
+            "Interaction not found.",
+            "not_found",
+            "not_found",
+        )
+    };
+    let id = Uuid::parse_str(&raw_id).map_err(|_| not_found())?;
     let option_ids: Vec<String> = body
         .get("optionIds")
         .and_then(Value::as_array)
@@ -878,7 +886,7 @@ async fn select_interaction(
          LEFT JOIN tasks t ON t.id = ci.task_id AND t.owner_id = ci.owner_id \
          WHERE ci.id = $1 AND ci.owner_id = $2 FOR UPDATE OF ci",
     )
-    .bind(&id)
+    .bind(id)
     .bind(&state.owner_id)
     .fetch_optional(tx.as_mut())
     .await
@@ -897,19 +905,9 @@ async fn select_interaction(
     )) = row
     else {
         tx.rollback().await.ok();
-        return Err(interaction_error(
-            StatusCode::NOT_FOUND,
-            "Interaction not found.",
-            "not_found",
-            "not_found",
-        ));
+        return Err(not_found());
     };
     let options: Vec<Value> = options.as_array().cloned().unwrap_or_default();
-    let option_by_id = |option_id: &str| {
-        options
-            .iter()
-            .find(|option| option.get("id").and_then(Value::as_str) == Some(option_id))
-    };
     // Already-selected replay with the same option set.
     if status == "selected"
         && let Some(existing) = selected_ids.as_ref().and_then(Value::as_array)
@@ -940,7 +938,7 @@ async fn select_interaction(
             "UPDATE card_interactions SET status = 'expired', updated_at = now() \
              WHERE id = $1 AND owner_id = $2",
         )
-        .bind(&id)
+        .bind(id)
         .bind(&state.owner_id)
         .execute(tx.as_mut())
         .await
@@ -964,7 +962,7 @@ async fn select_interaction(
             "UPDATE card_interactions SET status = 'superseded', updated_at = now() \
              WHERE id = $1 AND owner_id = $2",
         )
-        .bind(&id)
+        .bind(id)
         .bind(&state.owner_id)
         .execute(tx.as_mut())
         .await
@@ -985,9 +983,15 @@ async fn select_interaction(
             unique.push(oid.clone());
         }
     }
-    let selected: Vec<Value> = unique
-        .iter()
-        .filter_map(|oid| option_by_id(oid).cloned())
+    // Intake validates the answer text in the displayed option order.
+    let selected: Vec<Value> = options
+        .into_iter()
+        .filter(|option| {
+            option
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| unique.iter().any(|selected| selected == id))
+        })
         .collect();
     if unique.is_empty()
         || unique.len() != option_ids.len()
@@ -1006,7 +1010,7 @@ async fn select_interaction(
         "UPDATE card_interactions SET status = 'selected', selected_option_ids = $3::jsonb, \
          updated_at = now() WHERE id = $1 AND owner_id = $2",
     )
-    .bind(&id)
+    .bind(id)
     .bind(&state.owner_id)
     .bind(json!(unique.clone()))
     .execute(tx.as_mut())
@@ -1434,7 +1438,14 @@ async fn dismiss_interaction(
     State(state): State<AppState>,
     axum::extract::Path(raw_id): axum::extract::Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let id = raw_id;
+    let not_found = || {
+        ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "Interaction not found.",
+            "interaction_not_found",
+        )
+    };
+    let id = Uuid::parse_str(&raw_id).map_err(|_| not_found())?;
     let pool = state.require_pool()?.clone();
     let mut tx = pool
         .begin()
@@ -1443,20 +1454,16 @@ async fn dismiss_interaction(
     thread::lock_thread(&mut tx, &state.owner_id)
         .await
         .map_err(|e| ApiError::internal("dismiss_lock", e))?;
-    let row: Option<(String, String, bool)> = sqlx::query_as(
-        "SELECT status,message_id::text,(status='cancelled') FROM card_interactions WHERE id=$1 AND owner_id=$2",
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM card_interactions WHERE id=$1 AND owner_id=$2 FOR UPDATE",
     )
-    .bind(&id)
+    .bind(id)
     .bind(&state.owner_id)
     .fetch_optional(tx.as_mut())
     .await
     .map_err(|e| ApiError::internal("dismiss_read", e))?;
-    let Some((status, _message_id, already_cancelled)) = row else {
-        return Err(ApiError::with_code(
-            StatusCode::NOT_FOUND,
-            "Interaction not found.",
-            "interaction_not_found",
-        ));
+    let Some(status) = status else {
+        return Err(not_found());
     };
     if status != "cancelled" && status != "open" {
         return Err(ApiError::with_code(
@@ -1469,7 +1476,7 @@ async fn dismiss_interaction(
         sqlx::query(
             "UPDATE card_interactions SET status='cancelled',updated_at=now() WHERE id=$1 AND owner_id=$2",
         )
-        .bind(&id)
+        .bind(id)
         .bind(&state.owner_id)
         .execute(tx.as_mut())
         .await
@@ -1481,8 +1488,8 @@ async fn dismiss_interaction(
     state.events.refresh();
     Ok(Json(json!({
         "interactionId": id,
-        "status": if already_cancelled { "cancelled".to_string() } else { status },
-        "alreadyCancelled": already_cancelled,
+        "status": "cancelled",
+        "alreadyCancelled": status == "cancelled",
     })))
 }
 

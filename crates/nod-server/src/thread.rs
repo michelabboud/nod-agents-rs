@@ -139,20 +139,9 @@ pub fn production_agent_factory(models: Option<Arc<crate::models::Models>>) -> A
     Arc::new(move || {
         let models = models.as_ref()?;
         let cache = models.snapshot();
-        // The light-model selector needs the primary selection from this same cache.
-        let primary = cache.selection.clone()?;
-        let mut selections = vec![primary];
-        for backup in &cache.backups {
-            if !selections
-                .iter()
-                .any(|s| s.connection_id == backup.connection_id && s.model_id == backup.model_id)
-            {
-                selections.push(backup.clone());
-            }
-        }
         let mut candidates: Vec<Arc<dyn Agent>> = Vec::new();
         let mut windows = Vec::new();
-        for selection in selections {
+        for selection in models.chat_candidate_selections(&cache) {
             let Some(access) = resolve_chat_access(&cache, &selection) else {
                 continue;
             };
@@ -3363,28 +3352,14 @@ fn resolve_chat_access(
     cache: &crate::models::Cached,
     selection: &crate::models::Selection,
 ) -> Option<ChatAccess> {
-    let row = cache
-        .rows
-        .iter()
-        .find(|row| row.record.id == selection.connection_id)?;
-    if row.record.status != "connected" {
-        return None;
-    }
-    let definition = row
-        .record
-        .models
-        .iter()
-        .find(|model| model.id() == selection.model_id)?;
-    let credential = row.record.credential.as_ref()?;
+    let (row, definition) = crate::models::chat_candidate(cache, selection)?;
+    let credential = row.credential.as_ref()?;
     let spec = &definition.spec;
     let context_window = spec
         .get("contextWindow")
         .and_then(serde_json::Value::as_u64);
     if credential.get("type").and_then(serde_json::Value::as_str) == Some("claude_cli") {
-        // Claude-plan relay (plan G6): no wire key/base exists, so
-        // branch before the key/base checks below. An invalid
-        // credential fails closed to `None`, unchanged.
-        nod_providers::parse_claude_cli_credential(credential).ok()?;
+        // Claude-plan relay has no wire key or base URL.
         return Some(ChatAccess {
             kind: ChatKind::ClaudeRelay(nod_providers::claude_cli::claude_config_dir_from(
                 credential,
@@ -3397,23 +3372,6 @@ fn resolve_chat_access(
             context_window,
         });
     }
-    let api_key = credential
-        .get("key")
-        .and_then(serde_json::Value::as_str)
-        .filter(|key| !key.is_empty())
-        .or_else(|| credential.get("access").and_then(serde_json::Value::as_str))
-        .unwrap_or("")
-        .to_string();
-    if api_key.is_empty() {
-        return None;
-    }
-    let base_url = spec
-        .get("baseUrl")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    if base_url.is_empty() {
-        return None;
-    }
     Some(ChatAccess {
         kind: ChatKind::Wire,
         api: spec
@@ -3421,8 +3379,8 @@ fn resolve_chat_access(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("openai-completions")
             .to_string(),
-        base_url: base_url.to_string(),
-        api_key,
+        base_url: spec.get("baseUrl")?.as_str()?.to_string(),
+        api_key: crate::models::credential_key(credential).to_string(),
         workspace_id: credential
             .get("workspaceId")
             .and_then(serde_json::Value::as_str)
