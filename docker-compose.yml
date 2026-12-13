@@ -3,9 +3,9 @@
 # optional P5 Caddy HTTPS profile.
 #
 # Dev-only database lives in docker-compose.yaml (project
-# nod-agents-rs-local, publishes 127.0.0.1:54329). NOTE: Compose
-# precedence picks docker-compose.yaml over this file, so run
-# this stack explicitly with
+# nod-agents-rs-local, publishes 127.0.0.1:54329). Compose picks
+# this file by default, so name the other one with -f when you want it.
+# Start this stack with
 #   sh deployment/self-host/install.sh
 # Generate the required environment with deployment/self-host/setup.sh and
 # pin its web and browser artifact inputs before installing.

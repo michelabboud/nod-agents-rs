@@ -4,7 +4,7 @@ Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.3
 
 ## 1.36.8 — unreleased
 
-Fixes for the findings of the 1.36.6 review, done in two rounds. The evidence is in [docs/reviews](docs/reviews/).
+Fixes for the findings of the 1.36.6 review, done in three rounds. The evidence is in [docs/reviews](docs/reviews/).
 
 ### Fixed
 - **Conversations survive crashes.** Session entries are saved in the same transaction as the answer, so a crash can no longer lose a turn or bring a compacted one back. A session log that grew too large is archived and repaired, not replaced.

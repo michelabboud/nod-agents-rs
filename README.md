@@ -95,7 +95,8 @@ WhatsApp pairing, and the real-browser-worker smoke.
 automatically; without it, use `cargo +1.100.0 ...`.
 
 ```sh
-docker compose up -d postgres   # dev database on 127.0.0.1:54329
+# dev database on 127.0.0.1:54329
+docker compose -f docker-compose.yaml up -d postgres
 DATABASE_URL=postgresql://nod:nod-local@127.0.0.1:54329/nod cargo run --locked -p nod-server --bin nod-server
 cargo test --workspace
 ```

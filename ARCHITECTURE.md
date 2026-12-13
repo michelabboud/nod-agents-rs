@@ -35,7 +35,7 @@ Cargo enforces these arrows. Vendor SDKs stay in `nod-providers`, product policy
 
 ## Concurrency rules
 
-- One advisory lock per owner orders changes to the thread; account and model settings have their own.
+- One lock per owner, a row in `nod_locks`, orders changes to the thread. Account and model settings have their own locks.
 - The in-memory model cache is replaced only by newer database state.
 - Job handlers can be dropped when their claim is lost, so their effects must be transactional or safe to repeat.
 

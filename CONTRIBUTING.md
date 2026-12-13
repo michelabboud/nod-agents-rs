@@ -6,7 +6,7 @@ Rust is pinned in `rust-toolchain.toml`. You need Docker for the development dat
 
 ```sh
 cp .env.example .env
-docker compose up -d postgres
+docker compose -f docker-compose.yaml up -d postgres
 cargo run --locked -p nod-server --bin nod-server
 ```
 
@@ -29,7 +29,7 @@ The database tests write to the database you name. Use a disposable one, never t
 - Keep the crate boundaries in [ARCHITECTURE.md](ARCHITECTURE.md).
 - A fix comes with a test that fails without it. Tests remove the files they create.
 - A new direct dependency needs a reason, a check of its health and advisories, and a note under `docs/reports/`.
-- `VERSION` is the product version. Update it, the Compose defaults and `CHANGELOG.md` together; CI checks that they agree. The tag `checkpoint/<VERSION>` marks each finished task.
+- `VERSION` is the product version. Update it together with the version in `Cargo.toml` (then run `cargo update --workspace`), the Compose defaults and `CHANGELOG.md`. CI checks all of them except the changelog. The tag `checkpoint/<VERSION>` marks each finished task.
 - AI-assisted commits carry a `Co-Authored-By` trailer.
 
 Contributions are licensed under Apache-2.0.

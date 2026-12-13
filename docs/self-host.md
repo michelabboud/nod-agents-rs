@@ -6,9 +6,10 @@ The Compose stack runs the app, PostgreSQL, browser and workspace sidecars,
 and an optional Caddy HTTPS profile. The server applies the database schema
 at boot.
 
-The self-host launcher selects `docker-compose.yml`. The default
+The self-host launcher selects `docker-compose.yml`. The
 `docker-compose.yaml` project is a separate database for developing on the
-host at `127.0.0.1:54329`.
+host at `127.0.0.1:54329`. Name that file when you want it (`-f
+docker-compose.yaml`), because Compose picks the `.yml` file by default.
 
 ## Quickstart
 
