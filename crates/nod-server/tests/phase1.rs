@@ -5777,18 +5777,27 @@ async fn handler_panic_stops_renewal_and_job_can_be_reclaimed() {
     .expect("worker renewed at least once before the panic");
     handler.release.notify_one();
     assert!(worker.await.unwrap_err().is_panic());
-    tokio::time::sleep(
-        Duration::from_secs(JOB_TEST_LEASE_SECS as u64) + Duration::from_millis(200),
-    )
-    .await;
-    let now = time::OffsetDateTime::now_utc();
-    jobs::reclaim_expired(&pool, Some(&queue), now)
-        .await
-        .unwrap();
-    let reclaimed = jobs::get_job_by_id(&pool, &queue, id)
-        .await
-        .unwrap()
-        .unwrap();
+    // PostgreSQL may still commit a renewal that was in flight at the panic, and
+    // its clock stamps the heartbeat. Without further renewals the job expires.
+    let lease = Duration::from_secs(JOB_TEST_LEASE_SECS as u64);
+    let reclaimed = tokio::time::timeout(lease * 3, async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = time::OffsetDateTime::now_utc();
+            jobs::reclaim_expired(&pool, Some(&queue), now)
+                .await
+                .unwrap();
+            let job = jobs::get_job_by_id(&pool, &queue, id)
+                .await
+                .unwrap()
+                .unwrap();
+            if job.state != "active" {
+                break job;
+            }
+        }
+    })
+    .await
+    .expect("the job expired after its handler panicked");
     assert_eq!(reclaimed.state, "created");
     assert_eq!(reclaimed.retry_count, 1);
     assert!(reclaimed.claim_id.is_none());
