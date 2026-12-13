@@ -400,7 +400,11 @@ async fn list_messages(
     Query(query): Query<MessagesQuery>,
 ) -> ApiResult<MessagesResponse> {
     let pool = state.require_pool()?;
-    let before = query.before.as_deref().map(parse_before_cursor).transpose()?;
+    let before = query
+        .before
+        .as_deref()
+        .map(parse_before_cursor)
+        .transpose()?;
     let (thread_id, messages, has_more) = thread::list_messages(pool, &state.owner_id, before)
         .await
         .map_err(|e| ApiError::internal("list_messages", e))?;
@@ -1266,7 +1270,9 @@ async fn submit_message(
                 .iter()
                 .map(artifacts::ArtifactRow::from_pgrow)
                 .find(|row| row.id == *want_id)
-                .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "An attachment is unavailable."))?;
+                .ok_or_else(|| {
+                    ApiError::new(StatusCode::CONFLICT, "An attachment is unavailable.")
+                })?;
             resolved_attachments.push(
                 serde_json::to_value(artifacts::artifact_view(&row))
                     .map_err(|e| ApiError::internal("submit_attachment_json", e))?,

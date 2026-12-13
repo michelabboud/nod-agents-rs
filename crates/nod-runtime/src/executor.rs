@@ -4111,11 +4111,7 @@ mod tests {
         struct BlockingRegistry;
         #[async_trait::async_trait]
         impl ToolRegistry for BlockingRegistry {
-            async fn dispatch(
-                &self,
-                _call: &ToolCall,
-                _ctx: &ToolDispatchContext,
-            ) -> ToolDispatch {
+            async fn dispatch(&self, _call: &ToolCall, _ctx: &ToolDispatchContext) -> ToolDispatch {
                 std::future::pending::<ToolDispatch>().await
             }
         }

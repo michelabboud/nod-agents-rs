@@ -601,8 +601,10 @@ async fn run() -> anyhow::Result<()> {
                 analytics: analytics_service.clone(),
                 owner: config.owner_id.clone(),
             });
-        let traces_service =
-            std::sync::Arc::new(nod_server::traces::ModelTraces::new(None, app_version.clone()));
+        let traces_service = std::sync::Arc::new(nod_server::traces::ModelTraces::new(
+            None,
+            app_version.clone(),
+        ));
         match nod_server::traces::trace_key(&config.data_root) {
             Ok(key) => {
                 let _ = traces_service.configure(Some(false), None, None, None, Some(key), None);

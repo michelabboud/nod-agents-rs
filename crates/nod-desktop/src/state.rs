@@ -2634,10 +2634,9 @@ mod tests {
         let parsed: Session = serde_json::from_str(raw).expect("backwards-compatible session JSON");
         assert!(!parsed.capabilities.feedback);
 
-        let enabled: Session = serde_json::from_str(
-            r#"{"settings":{},"capabilities":{"feedback":true}}"#,
-        )
-        .expect("session with capabilities");
+        let enabled: Session =
+            serde_json::from_str(r#"{"settings":{},"capabilities":{"feedback":true}}"#)
+                .expect("session with capabilities");
         assert!(enabled.capabilities.feedback);
     }
 }

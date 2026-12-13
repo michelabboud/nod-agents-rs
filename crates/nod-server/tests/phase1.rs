@@ -5249,9 +5249,13 @@ async fn jobs_claim_token_rejects_stale_claim_and_process_one_heartbeats() {
     let reclaim_q = slow_queue.clone();
     let reclaimer = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        jobs::reclaim_expired(&reclaim_pool, Some(&reclaim_q), time::OffsetDateTime::now_utc())
-            .await
-            .expect("reclaim during slow job")
+        jobs::reclaim_expired(
+            &reclaim_pool,
+            Some(&reclaim_q),
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+        .expect("reclaim during slow job")
     });
     let ran = jobs::process_one(&pool, &slow_queue, None, handler.as_ref())
         .await

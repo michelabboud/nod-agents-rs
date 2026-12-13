@@ -7256,7 +7256,11 @@ async fn share_file_with_final_send_message_persists_attachments_in_history() {
     };
     let (agent, _steps) = scripted_agent(vec![
         AgentOutcome::tool_calls(
-            vec![tool_call("c1", "share_file", json!({ "path": "summary.pdf" }))],
+            vec![tool_call(
+                "c1",
+                "share_file",
+                json!({ "path": "summary.pdf" }),
+            )],
             None,
         ),
         AgentOutcome::tool_calls(
@@ -7313,11 +7317,7 @@ async fn write_tool_followed_by_context_overflow_does_not_repeat() {
     };
     let (agent, steps) = scripted_agent(vec![
         AgentOutcome::tool_calls(
-            vec![tool_call(
-                "w1",
-                "share_file",
-                json!({ "path": "out.txt" }),
-            )],
+            vec![tool_call("w1", "share_file", json!({ "path": "out.txt" }))],
             None,
         ),
         AgentOutcome::failed(nod_ports::ModelFailure::simple(
@@ -7482,10 +7482,13 @@ async fn crash_after_settle_reconciles_missing_messages_without_resurrecting_com
     let (_t5_thread, claimed5) = submit_and_claim(&pool, &owner, "turn 5 after compaction").await;
     let seen5 = Arc::new(Mutex::new(Vec::new()));
     let (r5, e5, w5, s5) = harness();
-    let agent5: Arc<dyn Agent> = Arc::new(CapturingAgent { seen: seen5.clone() });
-    let outcome5 = thread::execute_claimed(&pool, &owner, &claimed5, Some(agent5), &r5, &e5, &w5, &s5)
-        .await
-        .expect("execute turn 5");
+    let agent5: Arc<dyn Agent> = Arc::new(CapturingAgent {
+        seen: seen5.clone(),
+    });
+    let outcome5 =
+        thread::execute_claimed(&pool, &owner, &claimed5, Some(agent5), &r5, &e5, &w5, &s5)
+            .await
+            .expect("execute turn 5");
     assert!(outcome5.settled);
     let captured5 = seen5.lock().expect("seen5 lock");
     let texts5: Vec<&str> = captured5[0].0.iter().map(|m| m.text.as_str()).collect();

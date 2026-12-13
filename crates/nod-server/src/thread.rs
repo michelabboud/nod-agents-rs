@@ -110,7 +110,10 @@ struct RefreshingCandidateAgent {
 #[async_trait::async_trait]
 impl Agent for RefreshingCandidateAgent {
     async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
-        let access = if self.models.credential_needs_refresh(self.selection.connection_id) {
+        let access = if self
+            .models
+            .credential_needs_refresh(self.selection.connection_id)
+        {
             match self.models.read(self.selection.connection_id).await {
                 Ok(_) => {
                     let cache = self.models.snapshot();
@@ -3562,26 +3565,22 @@ impl Agent for CandidateFallbackAgent {
                     let kind = outcome
                         .failure
                         .map_or(ModelFailureKind::Unknown, |failure| failure.kind);
-                    let has_fitting_later = self
-                        .candidates
-                        .iter()
-                        .enumerate()
-                        .skip(index + 1)
-                        .any(|(next_index, _)| {
+                    let has_fitting_later = self.candidates.iter().enumerate().skip(index + 1).any(
+                        |(next_index, _)| {
                             fallback_moves_on(
                                 index,
                                 kind,
                                 estimated,
                                 self.windows.get(next_index).copied().flatten(),
                             )
-                        });
+                        },
+                    );
                     if !has_fitting_later {
                         return Ok(outcome);
                     }
                 }
                 Err(error) => {
-                    if matches!(error, AgentError::Cancelled)
-                        || index + 1 >= self.candidates.len()
+                    if matches!(error, AgentError::Cancelled) || index + 1 >= self.candidates.len()
                     {
                         return Err(error);
                     }
@@ -3790,11 +3789,7 @@ async fn write_session_blob(
     .await
 }
 
-async fn read_session_blob(
-    pool: &PgPool,
-    owner_id: &str,
-    session_id: Uuid,
-) -> SessionBlobRead {
+async fn read_session_blob(pool: &PgPool, owner_id: &str, session_id: Uuid) -> SessionBlobRead {
     let key = session_object_key(session_id);
     match crate::objects::read_object(pool, owner_id, &key, MAX_SESSION_BYTES).await {
         Ok(Some((bytes, version))) => {
@@ -4246,7 +4241,8 @@ async fn compact_session(
     cancel: &CancellationToken,
     force_overflow: bool,
 ) -> bool {
-    let (Some(summarizer), Some(window)) = (&sessions.summarizer, sessions.resolved_context_window())
+    let (Some(summarizer), Some(window)) =
+        (&sessions.summarizer, sessions.resolved_context_window())
     else {
         return false;
     };

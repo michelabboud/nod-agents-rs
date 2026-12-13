@@ -3733,7 +3733,9 @@ mod tests {
         let delivery = create_feedback_delivery(&|key| match key {
             "NOD_FEEDBACK_URL" => Some("https://example.invalid/webhook".to_string()),
             "NOD_FEEDBACK_TOKEN" => Some("secret".to_string()),
-            "NOD_FEEDBACK_RECEIPT_URL_PREFIX" => Some("https://example.invalid/status/".to_string()),
+            "NOD_FEEDBACK_RECEIPT_URL_PREFIX" => {
+                Some("https://example.invalid/status/".to_string())
+            }
             _ => None,
         })
         .expect("factory succeeds");

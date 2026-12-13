@@ -2359,14 +2359,14 @@ impl Models {
     pub fn configuration_for(&self, base: &nod_shared::Configuration) -> nod_shared::Configuration {
         let cache = self.snapshot();
         let mut out = base.clone();
-        out.model_reconnect = cache.rows.iter().any(|row| row.record.status == "reconnect");
+        out.model_reconnect = cache
+            .rows
+            .iter()
+            .any(|row| row.record.status == "reconnect");
         if cache.rows.iter().any(|row| row.record.status == "loading") {
             out.model_checking = Some(true);
         }
-        let candidate = cache
-            .selection
-            .clone()
-            .or_else(|| self.light_model(&cache));
+        let candidate = cache.selection.clone().or_else(|| self.light_model(&cache));
         if let Some(selection) = candidate
             && let Some(row) = cache
                 .rows
@@ -2453,14 +2453,14 @@ impl Models {
         let Some(credential) = row.record.credential.as_ref() else {
             return false;
         };
-        let kind = credential
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let kind = credential.get("type").and_then(Value::as_str).unwrap_or("");
         let now = now_ms();
         match kind {
             "oauth" => {
-                let expires = credential.get("expires").and_then(Value::as_i64).unwrap_or(0);
+                let expires = credential
+                    .get("expires")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
                 oauth_refresh_due(expires, now)
             }
             "claude_cli" => {
