@@ -9,11 +9,15 @@
 use base64::Engine;
 use regex::Regex;
 use serde_json::{Map, Value, value::RawValue};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 const HIDDEN: &str = "[redacted]";
 const PAYLOAD_DEFAULT: usize = 16_384;
+const HTTP_PREVIEW_SCAN_LIMIT: usize = 4 * 1024 * 1024;
+const HTTP_PREVIEW_VALUE_DEPTH: usize = 128;
+const HTTP_PREVIEW_NESTING_LIMIT: usize = 8;
 const SECRET_NAMES: &str = "password|passwd|pwd|passphrase|secret|clientsecret|authorization|proxyauthorization|cookie|setcookie|apikey|xapikey|xauthtoken|xcsrftoken|csrftoken|sessiontoken|accesskey|privatekey|signingkey|masterkey|vaultkey|token|accesstoken|refreshtoken|idtoken|bottoken|credential|credentials|otp|otpcode|verificationcode|totp|totpsecret|cvv|cvc|pan|cardnumber";
 
 #[derive(Debug, Clone)]
@@ -447,13 +451,34 @@ impl TextRedactor {
 
 /// An approval must display every part of the request except its secrets.
 pub(crate) fn redact_http_preview(value: &Value, secrets: &[String]) -> Result<Value, String> {
-    HttpPreviewRedactor(TextRedactor::with_minimum(secrets, 1)).value(value)
+    HttpPreviewRedactor {
+        text: TextRedactor::new(secrets),
+        remaining_scan: Cell::new(HTTP_PREVIEW_SCAN_LIMIT),
+    }
+    .value(value, 0)
 }
 
-struct HttpPreviewRedactor(TextRedactor);
+struct HttpPreviewRedactor {
+    text: TextRedactor,
+    remaining_scan: Cell<usize>,
+}
 
 impl HttpPreviewRedactor {
-    fn value(&self, value: &Value) -> Result<Value, String> {
+    fn charge_scan(&self, bytes: usize) -> Result<(), String> {
+        let remaining = self
+            .remaining_scan
+            .get()
+            .checked_sub(bytes)
+            .ok_or_else(|| "HTTP request preview scan limit exceeded.".to_string())?;
+        self.remaining_scan.set(remaining);
+        Ok(())
+    }
+
+    fn value(&self, value: &Value, depth: usize) -> Result<Value, String> {
+        if depth > HTTP_PREVIEW_VALUE_DEPTH {
+            return Err("HTTP request preview nesting limit exceeded.".to_string());
+        }
+        self.charge_scan(1)?;
         match value {
             Value::Object(fields) => {
                 let named_secret = fields
@@ -467,7 +492,7 @@ impl HttpPreviewRedactor {
                     let value = if masked {
                         Value::String(HIDDEN.into())
                     } else {
-                        self.value(value)?
+                        self.value(value, depth + 1)?
                     };
                     if shown.insert(key, value).is_some() {
                         return Err("Redacted request field names would overlap.".to_string());
@@ -487,7 +512,7 @@ impl HttpPreviewRedactor {
                         if index == 1 && named_secret {
                             Ok(Value::String(HIDDEN.into()))
                         } else {
-                            self.value(value)
+                            self.value(value, depth + 1)
                         }
                     })
                     .collect()
@@ -498,10 +523,14 @@ impl HttpPreviewRedactor {
     }
 
     fn text(&self, input: &str) -> Result<String, String> {
-        Ok(render_spans(input, &self.text_spans(input)?))
+        Ok(render_spans(input, &self.text_spans(input, 0)?))
     }
 
-    fn text_spans(&self, input: &str) -> Result<Vec<Span>, String> {
+    fn text_spans(&self, input: &str, depth: usize) -> Result<Vec<Span>, String> {
+        if depth > HTTP_PREVIEW_NESTING_LIMIT {
+            return Err("HTTP request preview nesting limit exceeded.".to_string());
+        }
+        self.charge_scan(input.len())?;
         let trimmed = input.trim();
         let mut fragments = Vec::new();
         let mut ends = HashMap::new();
@@ -516,16 +545,22 @@ impl HttpPreviewRedactor {
                 if start < offset {
                     continue;
                 }
-                let end = ends.get(&start).copied().unwrap_or_else(|| {
-                    record_matching_ends(input, start, |opening, end| {
+                let end = if let Some(end) = ends.get(&start) {
+                    *end
+                } else {
+                    let end = record_matching_ends(input, start, |opening, end| {
                         ends.insert(opening, end);
-                    })
-                });
-                if let Some(end) = end
-                    && let Ok(raw) = serde_json::from_str::<&RawValue>(&input[start..end])
-                {
-                    fragments.push((start, raw));
-                    offset = end;
+                    });
+                    self.charge_scan(end.unwrap_or(input.len()) - start)?;
+                    end
+                };
+                if let Some(end) = end {
+                    // Malformed candidates can overlap even with cached bracket boundaries.
+                    self.charge_scan(end - start)?;
+                    if let Ok(raw) = serde_json::from_str::<&RawValue>(&input[start..end]) {
+                        fragments.push((start, raw));
+                        offset = end;
+                    }
                 }
             }
         }
@@ -551,9 +586,8 @@ impl HttpPreviewRedactor {
         for_each_secret_assignment(input, |key, start, end| {
             if plain(key) && outside_urls(key) {
                 let end = fragments
-                    .iter()
-                    .find(|(offset, _)| *offset == start)
-                    .map_or(end, |(_, raw)| end.max(start + raw.get().len()));
+                    .binary_search_by_key(&start, |(offset, _)| *offset)
+                    .map_or(end, |i| end.max(start + fragments[i].1.get().len()));
                 push_span(&mut spans, start, end, HIDDEN);
             }
         });
@@ -564,58 +598,90 @@ impl HttpPreviewRedactor {
         });
 
         for url in &urls {
-            let scheme_end = url.as_str().find("://").expect("URL scheme matched") + 3;
-            let rest = &url.as_str()[scheme_end..];
-            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            if let Some(at) = rest[..authority_end].rfind('@') {
-                push_span(
-                    &mut spans,
-                    url.start() + scheme_end,
-                    url.start() + scheme_end + at,
-                    HIDDEN,
-                );
-            }
-            let target = &rest[authority_end..];
-            let base = url.start() + scheme_end + authority_end;
-            let path_end = target.find(['?', '#']).unwrap_or(target.len());
-            self.encoded_url_spans(&target[..path_end], base, false, &mut spans);
-            for pair in preview_query_re().captures_iter(&target[path_end..]) {
-                self.query_span(&pair, base + path_end, &mut spans);
-            }
+            self.url_spans(url.as_str(), url.start(), depth, &mut spans)?;
         }
         for pair in preview_query_re().captures_iter(input) {
             let start = pair.get(0).expect("query pair").start();
             if plain(start) && outside_urls(start) {
-                self.query_span(&pair, 0, &mut spans);
+                self.query_span(&pair, 0, depth, &mut spans)?;
             }
         }
 
         for (start, raw) in fragments {
-            self.json_spans(raw, start, &ends, &mut spans)?;
+            self.json_spans(raw, start, &ends, depth, &mut spans)?;
         }
         Ok(spans)
     }
 
-    fn query_span(&self, pair: &regex::Captures<'_>, base: usize, spans: &mut Vec<Span>) {
+    fn url_spans(
+        &self,
+        url: &str,
+        base: usize,
+        depth: usize,
+        spans: &mut Vec<Span>,
+    ) -> Result<(), String> {
+        if depth > HTTP_PREVIEW_NESTING_LIMIT {
+            return Err("HTTP request preview nesting limit exceeded.".to_string());
+        }
+        self.charge_scan(url.len())?;
+        let scheme_end = url.find("://").expect("URL scheme matched") + 3;
+        let rest = &url[scheme_end..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if let Some(at) = rest[..authority_end].rfind('@') {
+            push_span(spans, base + scheme_end, base + scheme_end + at, HIDDEN);
+        }
+        let target = &rest[authority_end..];
+        let base = base + scheme_end + authority_end;
+        let path_end = target.find(['?', '#']).unwrap_or(target.len());
+        self.encoded_url_spans(&target[..path_end], base, false, depth, spans)?;
+        for pair in preview_query_re().captures_iter(&target[path_end..]) {
+            self.query_span(&pair, base + path_end, depth, spans)?;
+        }
+        Ok(())
+    }
+
+    fn query_span(
+        &self,
+        pair: &regex::Captures<'_>,
+        base: usize,
+        depth: usize,
+        spans: &mut Vec<Span>,
+    ) -> Result<(), String> {
         let name = percent_decode(&pair[1]).to_ascii_lowercase();
         let value = pair.get(2).expect("query value");
         if secret_field(&name)
             || matches!(
                 name.as_str(),
-                "key" | "signature" | "sig" | "x-amz-signature" | "x-goog-signature"
+                "signature" | "sig" | "x-amz-signature" | "x-goog-signature"
             )
         {
             push_span(spans, base + value.start(), base + value.end(), HIDDEN);
         } else {
-            self.encoded_url_spans(value.as_str(), base + value.start(), true, spans);
+            let base = base + value.start();
+            self.nested_url_spans(value.as_str(), base, depth + 1, spans)?;
+            self.encoded_url_spans(value.as_str(), base, true, depth, spans)?;
         }
+        Ok(())
+    }
+
+    fn nested_url_spans(
+        &self,
+        input: &str,
+        base: usize,
+        depth: usize,
+        spans: &mut Vec<Span>,
+    ) -> Result<(), String> {
+        for url in preview_url_re().find_iter(input) {
+            self.url_spans(url.as_str(), base + url.start(), depth, spans)?;
+        }
+        Ok(())
     }
 
     fn credential_literals(&self, text: &str, mut add: impl FnMut(usize, usize)) {
         for token in token_shapes_re().find_iter(text) {
             add(token.start(), token.end());
         }
-        self.0.for_each_literal_span(text, add);
+        self.text.for_each_literal_span(text, add);
     }
 
     fn encoded_url_spans(
@@ -623,11 +689,13 @@ impl HttpPreviewRedactor {
         component: &str,
         base: usize,
         form_encoded: bool,
+        depth: usize,
         spans: &mut Vec<Span>,
-    ) {
+    ) -> Result<(), String> {
         if !(component.contains('%') || (form_encoded && component.contains('+'))) {
-            return;
+            return Ok(());
         }
+        self.charge_scan(component.len())?;
         let mut offsets = Vec::new();
         let mut bytes = Vec::new();
         let mut index = 0;
@@ -650,9 +718,21 @@ impl HttpPreviewRedactor {
             }
         }
         offsets.push(component.len());
+        if form_encoded {
+            // Invalid escaped bytes can still be part of a nested URL's userinfo or query.
+            // Preserve their width and keep them from becoming URL delimiters.
+            let mut rest = bytes.as_mut_slice();
+            while let Err(error) = std::str::from_utf8(rest) {
+                let start = error.valid_up_to();
+                let end = start + error.error_len().unwrap_or(rest.len() - start);
+                rest[start..end].fill(b'~');
+                rest = &mut rest[end..];
+            }
+        }
         let mut offset = 0;
         for chunk in bytes.utf8_chunks() {
-            self.credential_literals(chunk.valid(), |start, end| {
+            let decoded = chunk.valid();
+            self.credential_literals(decoded, |start, end| {
                 push_span(
                     spans,
                     base + offsets[offset + start],
@@ -660,8 +740,21 @@ impl HttpPreviewRedactor {
                     HIDDEN,
                 );
             });
-            offset += chunk.valid().len() + chunk.invalid().len();
+            if form_encoded {
+                let mut nested = Vec::new();
+                self.nested_url_spans(decoded, 0, depth + 1, &mut nested)?;
+                for span in nested {
+                    push_span(
+                        spans,
+                        base + offsets[offset + span.start],
+                        base + offsets[offset + span.end],
+                        &span.replacement,
+                    );
+                }
+            }
+            offset += decoded.len() + chunk.invalid().len();
         }
+        Ok(())
     }
 
     fn json_spans<'a>(
@@ -669,6 +762,7 @@ impl HttpPreviewRedactor {
         raw: &'a RawValue,
         start: usize,
         ends: &HashMap<usize, Option<usize>>,
+        depth: usize,
         spans: &mut Vec<Span>,
     ) -> Result<(), String> {
         let fragment = raw.get();
@@ -691,7 +785,7 @@ impl HttpPreviewRedactor {
             if raw.starts_with('"') {
                 let decoded =
                     serde_json::from_str::<String>(raw).map_err(|error| error.to_string())?;
-                let inside = self.text_spans(&decoded)?;
+                let inside = self.text_spans(&decoded, depth + 1)?;
                 if inside.is_empty() {
                     continue;
                 }
@@ -1184,7 +1278,11 @@ fn percent_decode(value: &str) -> String {
 pub fn environment_secrets(environment: &[(String, String)]) -> Vec<String> {
     let mut secrets: Vec<String> = environment
         .iter()
-        .filter(|(key, value)| !value.is_empty() && env_secret_key_re().is_match(key))
+        .filter(|(key, value)| {
+            !value.is_empty()
+                && !matches!(key.as_str(), "PWD" | "OLDPWD")
+                && env_secret_key_re().is_match(key)
+        })
         .map(|(_, value)| value.clone())
         .collect();
     if let Some((_, database_url)) = environment.iter().find(|(key, _)| key == "DATABASE_URL")
@@ -1279,6 +1377,84 @@ mod tests {
                 "tokenQuery": "https://example.test/?state=review%20[redacted]%20after&code=ok",
                 "formUrl": "https://example.test/?state=open+[redacted]+review"
             })
+        );
+    }
+
+    #[test]
+    fn http_preview_shows_plain_query_keys_and_masks_google_key_shapes() {
+        let body = json!({
+            "issue": "https://example.test/issues?key=PROJ-12",
+            "google": "https://example.test/search?key=AIza01234567890123456789012345678901234",
+        });
+        assert_eq!(
+            redact_http_preview(&body, &[]).unwrap(),
+            json!({
+                "issue": body["issue"],
+                "google": "https://example.test/search?key=[redacted]",
+            })
+        );
+    }
+
+    #[test]
+    fn http_preview_masks_credentials_in_plain_and_encoded_nested_urls() {
+        let body = json!({
+            "query": "https://example.test/?callback=https://hooks.test/in?token=private%26value&key=PROJ-12",
+            "userinfo": "https://example.test/?target=https://user:password@host.test/path&keep=yes",
+            "encodedQuery": "https://example.test/?callback=https%3A%2F%2Fhooks.test%2Fin%3Ftoken%3Dprivate%26key%3DPROJ-12&keep=yes",
+            "encodedUserinfo": "https://example.test/?target=https%3A%2F%2Fuser%3Apassword%40host.test%2Fpath&keep=yes",
+            "encodedInvalidUtf8": "https://example.test/?target=https%3A%2F%2Fuser%3Apa%FFssword%40host.test%2Fpath",
+        });
+        assert_eq!(
+            redact_http_preview(&body, &[]).unwrap(),
+            json!({
+                "query": "https://example.test/?callback=https://hooks.test/in?token=[redacted]&key=PROJ-12",
+                "userinfo": "https://example.test/?target=https://[redacted]@host.test/path&keep=yes",
+                "encodedQuery": "https://example.test/?callback=https%3A%2F%2Fhooks.test%2Fin%3Ftoken%3D[redacted]%26key%3DPROJ-12&keep=yes",
+                "encodedUserinfo": "https://example.test/?target=https%3A%2F%2F[redacted]%40host.test%2Fpath&keep=yes",
+                "encodedInvalidUtf8": "https://example.test/?target=https%3A%2F%2F[redacted]%40host.test%2Fpath",
+            })
+        );
+    }
+
+    #[test]
+    fn http_preview_keeps_short_literals_and_working_directories_visible() {
+        let env = [
+            ("DATABASE_URL", "postgres://u:cat@h/db"),
+            ("PWD", "/"),
+            ("OLDPWD", "/old/workdir"),
+            ("DB_PWD", "fixture-db-password"),
+        ]
+        .map(|(name, value)| (name.into(), value.into()));
+        let secrets = environment_secrets(&env);
+        assert_eq!(
+            secrets,
+            ["fixture-db-password", "postgres://u:cat@h/db", "cat"]
+        );
+        let body = json!("https://example.test/category/old/workdir fixture-db-password");
+        assert_eq!(
+            redact_http_preview(&body, &secrets).unwrap(),
+            json!("https://example.test/category/old/workdir [redacted]")
+        );
+    }
+
+    #[test]
+    fn http_preview_refuses_overlapping_json_candidates_after_the_scan_limit() {
+        let input = format!("{}x{}", "[".repeat(100_000), "]".repeat(100_000));
+        assert_eq!(
+            redact_http_preview(&json!(input), &[]).unwrap_err(),
+            "HTTP request preview scan limit exceeded."
+        );
+    }
+
+    #[test]
+    fn http_preview_refuses_excessive_json_inside_strings() {
+        let mut input = r#"{"token":"private"}"#.to_string();
+        for _ in 0..=HTTP_PREVIEW_NESTING_LIMIT {
+            input = serde_json::to_string(&input).unwrap();
+        }
+        assert_eq!(
+            redact_http_preview(&json!(input), &[]).unwrap_err(),
+            "HTTP request preview nesting limit exceeded."
         );
     }
 
