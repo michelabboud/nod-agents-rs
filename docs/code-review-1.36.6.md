@@ -21,6 +21,22 @@ The parity audit remains useful as an inventory. Its `GAP=0` verdict does not es
 | Builds and test execution | None, as instructed |
 | Runtime results | **UNVERIFIED** |
 
+---
+
+## Resolution summary
+
+A first set of fixes was written right after this review. An earlier version of this section called all 26 findings "implemented and verified". That was wrong: those fixes had not been tested together, and independent reviews found that many were partial and that some added new defects.
+
+| Round | Result | Record |
+|---|---|---|
+| 1 | First fixes. Reviewed: not ready | [reviews/2026-12-13-f1-f26-fixes-review.md](reviews/2026-12-13-f1-f26-fixes-review.md) |
+| 2 | All confirmed findings fixed in four lanes. Reviewed: three blockers left | [reviews/2026-12-13-f1-f26-round-2-review.md](reviews/2026-12-13-f1-f26-round-2-review.md) |
+| 3 | Blockers and the remaining confirmed findings fixed. Three more reviews found blockers or side effects in the fixes themselves; all confirmed ones were fixed. Released as 1.36.8 | [reviews/2026-12-13-f1-f26-round-3-review.md](reviews/2026-12-13-f1-f26-round-3-review.md) |
+
+How conversation history is now saved is described in [ADR 0001](adr/0001-durable-session-append.md). What is still open is in [BACKLOG.md](../BACKLOG.md).
+
+The original 1.36.6 review record follows unchanged for reference.
+
 I reviewed functional correctness, persistence, concurrency, failure recovery, production wiring and test quality. I also inventoried the documented security requirements and existing regression tests. I cannot conduct vulnerability discovery or certify the security boundaries. Their actual enforcement remains **UNVERIFIED**.
 
 For compact citations below, these prefixes identify repository directories.

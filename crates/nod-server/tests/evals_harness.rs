@@ -113,3 +113,28 @@ fn unknown_version_rejected_with_scenario_id() {
     assert!(message.contains("future-probe"), "{message}");
     assert!(message.contains("version"), "{message}");
 }
+
+#[test]
+fn unknown_fields_and_empty_expectations_are_rejected() {
+    let unknown_field = r#"{
+      "version": 1,
+      "id": "unknown-probe",
+      "context": { "user_text": "hi", "owner_message_count": 1 },
+      "steps": [{ "outcome": { "kind": "text", "text": "ok" } }],
+      "expect": { "settle": "succeeded", "typo_field": 1 }
+    }"#;
+    let err = parse_scenario("unknown-probe", unknown_field)
+        .expect_err("unknown expectation field must be rejected");
+    assert!(err.to_string().contains("unknown field"), "{err}");
+
+    let empty_expect = r#"{
+      "version": 1,
+      "id": "empty-expect",
+      "context": { "user_text": "hi", "owner_message_count": 1 },
+      "steps": [{ "outcome": { "kind": "text", "text": "ok" } }],
+      "expect": {}
+    }"#;
+    let err = parse_scenario("empty-expect", empty_expect)
+        .expect_err("empty expectation must be rejected");
+    assert!(err.to_string().contains("expectation"), "{err}");
+}

@@ -1138,13 +1138,16 @@ pub async fn sync_from_settings(
     let Ok(settings) = crate::account::read_settings(pool, owner_id).await else {
         return;
     };
+    // Owner directive: sharing is disabled in this build, so even if
+    // a caller tests against an un-normalized service state, keep
+    // runtime analytics consent and trace capture off.
     analytics.set_usage_data(
         owner_id,
-        settings.settings.usage_data,
+        false,
         Some(settings.usage_data_revision.to_string()),
     );
     if let Some(traces) = traces {
-        let _ = traces.configure(Some(settings.settings.traces), None, None, None, None, None);
+        let _ = traces.configure(Some(false), None, None, None, None, None);
     }
 }
 

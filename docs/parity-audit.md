@@ -1009,15 +1009,12 @@ engine), covered by
 | openai-codex-responses + pi-messages wire APIs (batch 4 sub-row: SSE/event protocols live only in the absent Pi dist; fail-closed) | SEAM-UNPINNED |
 | Codemode execution (batch 4: boa_engine 0.22.0 recorded as the engine; Pi-dist schema/bridge unpinned, fail-closed; same surface as codemode tool row) | SEAM-UNPINNED |
 
-Note on Baileys: the providers audit scored this GAP because upstream
-imports Baileys in-process (`makeWASocket` in the server process) while
-Rust ships a fail-closed placeholder. This document follows the brief's
-classification scheme, which names the Baileys linked sidecar under
-SEAM-EXTERNAL; the underlying Rust state (no working linked transport)
-is unchanged either way and still needs a real implementation. Batch 2
-pinned the implementation path (see the batch-2 notes): in-process via
-`whatsapp-rust` 0.8.0 in staged W1–W3 behind the vault-slot storage
-spike, Node sidecar as fallback; no W1 code landed.
+Note on Baileys / WhatsApp Linked: earlier audit notes scored
+WhatsApp Linked as a placeholder seam when Baileys remained unimplemented
+in Rust. Subsequent WhatsApp Linked batches (`whatsapp-rust` in
+`nod-providers` plus session/vault wiring in `nod-server`) landed the
+in-process linked client; live QR/phone-pairing against real WhatsApp
+servers remains an owner-run manual gate outside offline CI.
 
 ### Desktop, web, packaging, evals
 

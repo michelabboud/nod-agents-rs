@@ -8,7 +8,9 @@
 //! (wx flag) so a row never points at a missing file. Uploads expire
 //! after 24 hours until retained by a submitted message.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -487,6 +489,62 @@ pub async fn read_versions(
         .collect())
 }
 
+// The label survives in the text, but only content outside a removed
+// reference can keep an otherwise empty message visible.
+fn scrub_artifact_links<'a>(text: &'a str, deleted: &[Uuid]) -> (Cow<'a, str>, bool) {
+    static TOKENS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"\\[[:punct:]]|!?\[|\](?:\([ \t]*(?:/api/artifacts/([0-9a-fA-F-]+)|</api/artifacts/([0-9a-fA-F-]+)>)(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^\r\n)]*\)))?[ \t]*\))?"#,
+        )
+        .expect("artifact link token pattern")
+    });
+    let mut brackets = Vec::new();
+    let mut links = Vec::new();
+    for captures in TOKENS.captures_iter(text) {
+        let token = captures.get(0).expect("whole token");
+        match token.as_str().as_bytes()[0] {
+            b'[' | b'!' => brackets.push((token.start(), token.end())),
+            b']' => {
+                if let Some((start, label_start)) = brackets.pop()
+                    && let Some(id) = captures.get(1).or_else(|| captures.get(2))
+                    && let Ok(id) = Uuid::parse_str(id.as_str())
+                    && deleted.contains(&id)
+                {
+                    links.push((start, label_start, token.start(), token.end()));
+                }
+            }
+            _ => {}
+        }
+    }
+    if links.is_empty() {
+        return (Cow::Borrowed(text), !text.trim().is_empty());
+    }
+
+    links.sort_unstable();
+    let mut delimiters = Vec::with_capacity(2 * links.len());
+    let mut covered = 0;
+    let mut has_body = false;
+    for (start, label_start, label_end, end) in links {
+        if start >= covered {
+            has_body |= !text[covered..start].trim().is_empty();
+        }
+        covered = covered.max(end);
+        delimiters.extend([(start, label_start), (label_end, end)]);
+    }
+    has_body |= !text[covered..].trim().is_empty();
+
+    // Removing just the delimiters also preserves labels in nested images.
+    delimiters.sort_unstable();
+    let mut scrubbed = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in delimiters {
+        scrubbed.push_str(&text[cursor..start]);
+        cursor = end;
+    }
+    scrubbed.push_str(&text[cursor..]);
+    (Cow::Owned(scrubbed), has_body)
+}
+
 /// Mark a whole version group deleting, scrub message references, and
 /// hide messages emptied by the scrub (upstream `deleteArtifact` DB
 /// half; file unlinking happens in the sweep).
@@ -504,10 +562,11 @@ pub async fn delete_artifact(
         .bind(format!("artifact-group:{owner_id}:{group_key}"))
         .execute(tx.as_mut())
         .await?;
-    let deleted: Vec<(Uuid,)> = sqlx::query_as(
-        "UPDATE artifacts SET deleting_at=now(), thread_id=NULL \
-         WHERE owner_id=$1 AND (artifact_group_id=$2 OR id=$3) AND deleting_at IS NULL \
-         RETURNING id",
+    let deleted: Vec<Uuid> = sqlx::query_scalar(
+        "WITH targets AS (SELECT id FROM artifacts WHERE owner_id=$1 \
+             AND (artifact_group_id=$2 OR id=$3) AND deleting_at IS NULL ORDER BY id FOR UPDATE) \
+         UPDATE artifacts a SET deleting_at=now(), thread_id=NULL \
+         FROM targets WHERE a.id=targets.id RETURNING a.id",
     )
     .bind(owner_id)
     .bind(first.artifact_group_id)
@@ -518,47 +577,59 @@ pub async fn delete_artifact(
         tx.commit().await?;
         return Ok(false);
     }
-    let deleted_ids: Vec<Uuid> = deleted.into_iter().map(|(id,)| id).collect();
-    for deleted_id in &deleted_ids {
-        let needle = serde_json::json!([{ "id": deleted_id.to_string() }]);
-        let candidates: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
-            "SELECT id, text, attachments FROM messages \
-             WHERE owner_id=$1 AND attachments @> $2::jsonb",
+    let deleted_ids: Vec<_> = deleted.iter().map(Uuid::to_string).collect();
+    let candidates: Vec<(Uuid, String, Option<String>, serde_json::Value)> = sqlx::query_as(
+        "SELECT id, text, display_text, attachments FROM messages m WHERE owner_id=$1 \
+         AND EXISTS(SELECT 1 FROM unnest($2::text[]) AS gone(id) \
+                    WHERE m.attachments @> jsonb_build_array(jsonb_build_object('id', gone.id))) \
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(owner_id)
+    .bind(&deleted_ids)
+    .fetch_all(tx.as_mut())
+    .await?;
+    for (message_id, text, display_text, attachments) in candidates {
+        let Some(items) = attachments.as_array() else {
+            continue;
+        };
+        let kept: Vec<_> = items
+            .iter()
+            .filter(|item| {
+                item.get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|id| !deleted_ids.iter().any(|gone| gone == id))
+            })
+            .cloned()
+            .collect();
+        let (text, has_text) = scrub_artifact_links(&text, &deleted);
+        let display = display_text
+            .as_deref()
+            .map(|text| scrub_artifact_links(text, &deleted));
+        let has_visible_text = has_text || display.as_ref().is_some_and(|(_, has_body)| *has_body);
+        sqlx::query(
+            "UPDATE messages SET attachments=$3, text=$4, display_text=$5, \
+               hidden_at=CASE WHEN hidden_at IS NULL AND jsonb_array_length($3::jsonb)=0 \
+                 AND NOT $6 \
+                 AND COALESCE(audio_caption,'') !~ '[^[:space:]]' AND COALESCE(reply_quote,'') !~ '[^[:space:]]' \
+                 AND COALESCE(presentation,'null'::jsonb) = 'null'::jsonb \
+                 AND COALESCE(answer_choices,'null'::jsonb) IN ('null'::jsonb,'[]'::jsonb) \
+                 AND COALESCE(suggestions,'null'::jsonb) IN ('null'::jsonb,'[]'::jsonb) \
+                 AND COALESCE(question_answer,'null'::jsonb) = 'null'::jsonb \
+                 AND approval_answer IS NULL AND NOT card_choice \
+                 AND reaction IS NULL AND assistant_reaction IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM card_interactions c WHERE c.message_id=$1 AND c.owner_id=$2) \
+                 AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.confirmation_message_id=$1 AND a.owner_id=$2) \
+                 THEN now() ELSE hidden_at END \
+             WHERE id=$1 AND owner_id=$2",
         )
+        .bind(message_id)
         .bind(owner_id)
-        .bind(&needle)
-        .fetch_all(tx.as_mut())
+        .bind(serde_json::Value::Array(kept))
+        .bind(text.as_ref())
+        .bind(display.as_ref().map(|(text, _)| text.as_ref()))
+        .bind(has_visible_text)
+        .execute(tx.as_mut())
         .await?;
-        for (message_id, text, attachments) in candidates {
-            let Some(items) = attachments.as_array() else {
-                continue;
-            };
-            let kept: Vec<&serde_json::Value> = items
-                .iter()
-                .filter(|item| {
-                    item.get("id").and_then(|v| v.as_str()) != Some(&deleted_id.to_string())
-                })
-                .collect();
-            if kept.len() == items.len() {
-                continue;
-            }
-            let kept_value = serde_json::Value::Array(kept.into_iter().cloned().collect());
-            let mut new_text = text;
-            for gone in &deleted_ids {
-                new_text = new_text.replace(&format!("](/api/artifacts/{gone})"), ")");
-            }
-            sqlx::query(
-                "UPDATE messages SET attachments=$3, text=$4, \
-                   hidden_at=CASE WHEN jsonb_array_length($3::jsonb)=0 THEN now() ELSE hidden_at END \
-                 WHERE id=$1 AND owner_id=$2",
-            )
-            .bind(message_id)
-            .bind(owner_id)
-            .bind(&kept_value)
-            .bind(&new_text)
-            .execute(tx.as_mut())
-            .await?;
-        }
     }
     tx.commit().await?;
     Ok(true)
@@ -567,37 +638,92 @@ pub async fn delete_artifact(
 /// Delete files+rows for expired/deleting unreferenced artifacts
 /// (upstream sweep eligibility, simplified to one bounded pass).
 pub async fn sweep_eligible(pool: &PgPool, owner_id: &str) -> Result<u64, ArtifactError> {
-    let rows = sqlx::query(
-        "SELECT * FROM artifacts a WHERE a.owner_id=$1 AND a.thread_id IS NULL \
-           AND (a.deleting_at IS NOT NULL OR (a.expires_at IS NOT NULL AND a.expires_at<=now())) \
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT a.id FROM artifacts a WHERE a.owner_id=$1 AND a.thread_id IS NULL \
+           AND (a.deleting_at IS NOT NULL OR a.expires_at<=now()) \
            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.owner_id=a.owner_id \
              AND m.attachments @> jsonb_build_array(jsonb_build_object('id',a.id::text))) \
-         ORDER BY a.created_at LIMIT 100",
+         ORDER BY a.created_at, a.id LIMIT 100",
     )
     .bind(owner_id)
     .fetch_all(pool)
     .await?;
     let mut removed = 0;
-    for row in &rows {
-        let parsed = ArtifactRow::from_pgrow(row);
-        sqlx::query(
-            "UPDATE artifacts SET deleting_at=COALESCE(deleting_at,now()) WHERE id=$1 AND owner_id=$2",
+    let mut unlink_error = None;
+    for id in ids {
+        let mut tx = pool.begin().await?;
+        let path: Option<String> = sqlx::query_scalar(
+            "UPDATE artifacts a SET deleting_at=COALESCE(a.deleting_at,now()) \
+             WHERE a.id=$1 AND a.owner_id=$2 AND a.thread_id IS NULL \
+               AND (a.deleting_at IS NOT NULL OR a.expires_at<=now()) \
+               AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.owner_id=a.owner_id \
+                 AND m.attachments @> jsonb_build_array(jsonb_build_object('id',a.id::text))) \
+             RETURNING a.storage_path",
         )
-        .bind(parsed.id)
+        .bind(id)
         .bind(owner_id)
-        .execute(pool)
+        .fetch_optional(tx.as_mut())
         .await?;
-        let _ = std::fs::remove_file(&parsed.storage_path);
-        let done = sqlx::query(
-            "DELETE FROM artifacts WHERE id=$1 AND owner_id=$2 AND deleting_at IS NOT NULL",
-        )
-        .bind(parsed.id)
-        .bind(owner_id)
-        .execute(pool)
-        .await?;
-        removed += done.rows_affected();
+        if let Some(path) = path {
+            // Hold the row lock through removal so competing sweeps can't unlink it.
+            if let Err(error) = tokio::fs::remove_file(path).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(event = "artifact_unlink_failed", artifact_id = %id, %error);
+                unlink_error.get_or_insert(error);
+                tx.rollback().await?;
+                continue;
+            }
+            let done = sqlx::query("DELETE FROM artifacts WHERE id=$1 AND owner_id=$2")
+                .bind(id)
+                .bind(owner_id)
+                .execute(tx.as_mut())
+                .await?;
+            removed += done.rows_affected();
+        }
+        tx.commit().await?;
     }
-    Ok(removed)
+    unlink_error.map_or(Ok(removed), |error| Err(error.into()))
+}
+
+/// Keep only attachments whose live rows and stored files are present.
+/// The caller holds these locks until the message transaction commits.
+pub(crate) async fn lock_publishable_attachments(
+    conn: &mut sqlx::PgConnection,
+    owner_id: &str,
+    staged: &[serde_json::Value],
+) -> Result<Vec<serde_json::Value>, sqlx::Error> {
+    if staged.is_empty() {
+        return Ok(Vec::new());
+    }
+    let attachment_id = |item: &serde_json::Value| Uuid::parse_str(item.get("id")?.as_str()?).ok();
+    let ids: Vec<_> = staged.iter().filter_map(attachment_id).collect();
+    let rows: Vec<(Uuid, String, i32)> = sqlx::query_as(
+        "SELECT id, storage_path, size FROM artifacts WHERE id=ANY($1) AND owner_id=$2 \
+         AND deleting_at IS NULL ORDER BY id FOR UPDATE",
+    )
+    .bind(ids)
+    .bind(owner_id)
+    .fetch_all(conn)
+    .await?;
+    let mut available = std::collections::HashSet::new();
+    for (id, path, size) in rows {
+        match tokio::fs::metadata(path).await {
+            Ok(metadata) if metadata.is_file() && metadata.len() == size as u64 => {
+                available.insert(id);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(event = "staged_artifact_metadata_failed", artifact_id = %id, %error);
+            }
+        }
+    }
+    Ok(staged
+        .iter()
+        .filter(|item| attachment_id(item).is_some_and(|id| available.contains(&id)))
+        .cloned()
+        .collect())
 }
 
 use axum::{
@@ -1064,6 +1190,39 @@ fn parse_single_range(range: &str, size: i64) -> Option<(i64, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_scrub_keeps_labels_and_detects_independent_text() {
+        let removed = Uuid::new_v4();
+        let remaining = Uuid::new_v4();
+        let bare = format!("/api/artifacts/{removed}");
+        let kept = format!("[keep](/api/artifacts/{remaining})");
+        let text =
+            format!(r#"See ![report [draft]]({bare}) and [notes](<{bare}> "title") with {kept}."#);
+        assert_eq!(
+            scrub_artifact_links(&text, &[removed]),
+            (
+                Cow::Owned(format!("See report [draft] and notes with {kept}.")),
+                true
+            ),
+        );
+
+        let labels_only = format!(" ![image]({bare})\n[download]({bare}) ");
+        assert_eq!(
+            scrub_artifact_links(&labels_only, &[removed]),
+            (Cow::Borrowed(" image\ndownload "), false),
+        );
+        let nested = format!("[![image]({bare})]({bare})");
+        assert_eq!(
+            scrub_artifact_links(&nested, &[removed]),
+            (Cow::Borrowed("image"), false),
+        );
+        let escaped = format!(r"\[literal]({bare})");
+        assert_eq!(
+            scrub_artifact_links(&escaped, &[removed]),
+            (Cow::Borrowed(escaped.as_str()), true)
+        );
+    }
 
     #[test]
     fn file_name_truncates_by_utf8_bytes_keeping_short_extension() {

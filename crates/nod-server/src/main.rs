@@ -577,18 +577,20 @@ async fn run() -> anyhow::Result<()> {
             .await
             .context("initialize models")?;
         state.models = Some(models_service);
-        // Analytics + traces (Phase 3c): the PostHog provider is
-        // only constructed when the environment enables analytics;
-        // consent/trace enablement syncs from persisted settings.
+        // Analytics + traces + onboarding updates-email (Phase 3c):
+        // Owner directive: nothing is sent to n8n / PostHog from this
+        // build, regardless of environment variables or persisted DB
+        // flags. Keep the local services constructed with `None`
+        // delivery adapters so no outbound telemetry/trace/email
+        // network calls can ever fire.
         let env_get = |key: &str| std::env::var(key).ok();
-        let analytics_enabled = nod_server::analytics::analytics_enabled(&env_get);
         let app_version = std::env::var("NOD_APP_VERSION").ok();
         let installation = nod_server::analytics::installation_id(
             &config.data_root,
             std::env::var("NOD_ANALYTICS_ID").ok().as_deref(),
         );
         let analytics_service = std::sync::Arc::new(nod_server::analytics::AnalyticsService::new(
-            nod_server::analytics::default_provider(analytics_enabled),
+            nod_server::analytics::default_provider(false),
             nod_server::analytics::analytics_environment(&env_get, app_version.as_deref()),
             installation,
             app_version.clone(),
@@ -599,51 +601,18 @@ async fn run() -> anyhow::Result<()> {
                 analytics: analytics_service.clone(),
                 owner: config.owner_id.clone(),
             });
-        let traces_url = std::env::var("NOD_TRACES_URL")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "https://internal.users.n8n.cloud/webhook/nod/traces".to_string());
-        let traces_token = std::env::var("NOD_TRACES_TOKEN")
-            .ok()
-            .filter(|value| !value.is_empty());
-        let traces_deliver: Option<std::sync::Arc<dyn nod_server::traces::TraceDelivery>> =
-            match nod_providers::N8nTraces::new(Some(&traces_url), traces_token.as_deref()) {
-                Ok(Some(deliver)) => Some(std::sync::Arc::new(deliver)),
-                Ok(None) => None,
-                Err(error) => {
-                    tracing::warn!(event = "traces_unavailable", error = %error);
-                    None
-                }
-            };
         let traces_service = std::sync::Arc::new(nod_server::traces::ModelTraces::new(
-            traces_deliver,
+            None,
             app_version.clone(),
         ));
         match nod_server::traces::trace_key(&config.data_root) {
             Ok(key) => {
-                let _ = traces_service.configure(None, None, None, None, Some(key), None);
+                let _ = traces_service.configure(Some(false), None, None, None, Some(key), None);
             }
             Err(_) => tracing::warn!(event = "trace_key_unavailable"),
         }
         state.traces = Some(traces_service);
-        // Onboarding updates-email delivery (upstream composition
-        // `adapters.onboardingEmail`): n8n webhook, env URL with
-        // the upstream default. The route additionally gates on
-        // the analytics consent snapshot per request.
-        let onboarding_email_url = env_get("NOD_ONBOARDING_EMAIL_URL")
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| {
-                "https://internal.users.n8n.cloud/webhook/nod/onboarding-updates".to_string()
-            });
-        match nod_providers::N8nOnboardingEmail::new(Some(&onboarding_email_url)) {
-            Ok(email) if email.configured() => {
-                state.onboarding_email = Some(std::sync::Arc::new(email));
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(event = "onboarding_email_unavailable", error = %error);
-            }
-        }
+        state.onboarding_email = None;
         // Link-preview provider (Phase 3d): SSRF-guarded public
         // fetcher behind the site-icon cache.
         state.link_previews = Some(std::sync::Arc::new(
@@ -2537,29 +2506,79 @@ impl nod_server::approvals::ConfirmationPresenter for DeterministicPresenter {
     ) -> Result<nod_server::approvals::Presentation, String> {
         use nod_server::approvals::{approval_content, approval_title};
         if description.action == "CONNECTED_HTTP" {
-            let request = description
+            use nod_ports::ChannelProvider;
+            use nod_providers::format::{telegram_text, whatsapp_text};
+            use nod_providers::telegram::TELEGRAM_TEXT_LIMIT;
+            use nod_providers::whatsapp::WHATSAPP_TEXT_LIMIT;
+            use nod_server::channel_transports::contains_private_link;
+
+            let details = description
                 .details
                 .as_ref()
-                .and_then(|details| details.get("request"))
+                .ok_or("The HTTP confirmation has no verified request details.")?;
+            if details
+                .get("requestComplete")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+            {
+                return Err("Nod cannot show the complete HTTP request with secrets redacted. The request was not sent.".to_string());
+            }
+            let request = details
+                .get("request")
                 .filter(|value| value.is_object())
-                .ok_or_else(|| {
-                    "The HTTP confirmation has no verified request details.".to_string()
-                })?;
+                .ok_or("The HTTP confirmation has no verified request details.")?;
             let method = request
                 .get("method")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
+                .filter(|method| matches!(*method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE"))
+                .ok_or("The verified HTTP request has no supported method.")?;
             let url = request
                 .get("url")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            let mut question = format!("Can Nod go ahead: call {method} {url}?");
+                .filter(|url| !url.is_empty())
+                .ok_or("The verified HTTP request has no URL.")?;
+            let account = request
+                .get("account")
+                .and_then(serde_json::Value::as_str)
+                .filter(|account| !account.trim().is_empty())
+                .ok_or("The verified HTTP request has no connected account.")?;
+            let target = presentation_markdown_value(url);
+            let account_literal =
+                serde_json::to_string(account).map_err(|error| error.to_string())?;
+            let account = presentation_markdown_value(&account_literal);
+            let mut question = format!("Can Nod call {method} {target} using {account}?");
             if method != "GET"
                 && let Some(body) = request.get("body")
             {
-                let rendered = serde_json::to_string(body).unwrap_or_default();
-                let preview: String = rendered.chars().take(500).collect();
-                question.push_str(&format!("\nBody: {preview}"));
+                let rendered = serde_json::to_string(body).map_err(|error| error.to_string())?;
+                question.push_str(&format!(
+                    "\nBody: {}",
+                    presentation_markdown_value(&rendered)
+                ));
+            }
+            let provider = description.channel.as_deref().and_then(|channel| {
+                let provider = channel
+                    .split_once(':')
+                    .map_or(channel, |(provider, _)| provider);
+                ChannelProvider::parse(provider)
+            });
+            let chat_message = match provider {
+                Some(ChannelProvider::Telegram) => {
+                    Some((TELEGRAM_TEXT_LIMIT, telegram_text(&question)))
+                }
+                Some(ChannelProvider::Whatsapp) => {
+                    Some((WHATSAPP_TEXT_LIMIT, whatsapp_text(&question)))
+                }
+                None => None,
+            };
+            if let Some((limit, formatted)) = chat_message {
+                // Refuse before saving a question the transport cannot deliver whole.
+                if contains_private_link(&question) {
+                    return Err("The HTTP request contains a link that cannot be shown on this channel. The request was not sent.".to_string());
+                }
+                if formatted.encode_utf16().count() > limit {
+                    return Err("The HTTP request is too long to show in one confirmation message. The request was not sent.".to_string());
+                }
             }
             return Ok(nod_server::approvals::Presentation {
                 question,
@@ -2643,7 +2662,7 @@ fn heartbeat_minute_for(owner_id: &str) -> u8 {
 /// `Schedules::create`/`update`/`set_model`,
 /// `Tasks::set_model_on`, `ledger::set_limits`,
 /// `MemoryService::forget`/`control`, preferences
-/// read-patch-upsert, `FeedbackService::send_draft`).
+/// update, `FeedbackService::send_draft`).
 /// Service/validation failures map to `Failed` (the action
 /// ran far enough to refuse); only an unwired service or
 /// an unknown action maps to `NotRun`, preserving the
@@ -3047,15 +3066,11 @@ impl nod_server::approvals::ActionExecutor for PersonalApprovalExecutor {
                     .map_err(|error| failed(error.message))
             }
             "NOD_notification_preferences_update" => {
-                let current = nod_server::account::read_preferences(&self.pool, &self.owner_id)
-                    .await
-                    .map_err(|error| failed(error.to_string()))?;
                 let next =
-                    nod_server::account::apply_preferences_patch(&current, args).map_err(failed)?;
-                nod_server::account::upsert_preferences(&self.pool, &self.owner_id, &next)
-                    .await
-                    .map_err(|error| failed(error.to_string()))?;
-                Ok(serde_json::to_value(&next).unwrap_or(serde_json::Value::Null))
+                    nod_server::account::update_preferences(&self.pool, &self.owner_id, args)
+                        .await
+                        .map_err(|error| failed(error.message().to_owned()))?;
+                serde_json::to_value(next).map_err(|error| failed(error.to_string()))
             }
             "NOD_bug_report_send" => {
                 let Some(feedback) = &self.feedback else {
@@ -3109,5 +3124,258 @@ impl nod_server::approvals::ActionExecutor for PersonalApprovalExecutor {
             }
             other => Err(personal_not_wired(other)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nod_server::approvals::{ActionExecutor, ExecContext};
+    use serde_json::json;
+    use std::{path::PathBuf, sync::Arc, time::Duration};
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn http_presenter_renders_the_verified_request_and_refuses_missing_method() {
+        use nod_server::approvals::{ApprovalDescription, ConfirmationPresenter};
+        let mut description = ApprovalDescription {
+            turn_id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            channel: None,
+            action: "CONNECTED_HTTP".to_string(),
+            args: json!({"url": "https://wrong.example"}),
+            details: Some(
+                json!({"requestComplete": true, "request": {"method": "POST",
+                    "url": "https://api.example/v1/items", "account": "Work account",
+                    "body": {"title": "Item"}}}),
+            ),
+            work: None,
+        };
+        let rendered = DeterministicPresenter.present(&description).await.unwrap();
+        assert!(rendered.question.contains("POST"));
+        assert!(rendered.question.contains("Work account"));
+        assert!(rendered.question.contains("https://api.example/v1/items"));
+        assert!(rendered.question.contains(r#""title":"Item""#));
+        assert!(!rendered.question.contains("wrong.example"));
+        description.details.as_mut().unwrap()["request"]["method"] = serde_json::Value::Null;
+        assert_eq!(
+            DeterministicPresenter
+                .present(&description)
+                .await
+                .unwrap_err(),
+            "The verified HTTP request has no supported method."
+        );
+    }
+
+    #[tokio::test]
+    async fn http_confirmation_limits_chat_messages_and_shows_the_full_desktop_body() {
+        use nod_ports::ChannelProvider;
+        use nod_providers::{format::telegram_text, telegram::TELEGRAM_TEXT_LIMIT};
+        use nod_server::approvals::{ApprovalDescription, ConfirmationPresenter};
+        use nod_server::channel_transports::conversation_channel;
+
+        let mut description = ApprovalDescription {
+            turn_id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            channel: Some(conversation_channel(
+                ChannelProvider::Telegram,
+                "bot",
+                "owner",
+            )),
+            action: "CONNECTED_HTTP".to_string(),
+            args: json!({}),
+            details: Some(json!({
+                "requestComplete": true,
+                "request": {
+                    "method": "PATCH",
+                    "url": "https://example.test/resource",
+                    "account": "Work account",
+                    "body": {"values": ["x".repeat(700), "end-of-body"]}
+                }
+            })),
+            work: None,
+        };
+        let preview = DeterministicPresenter.present(&description).await.unwrap();
+        let telegram = telegram_text(&preview.question);
+        assert!(telegram.contains("Work account"), "{telegram}");
+        assert!(telegram.contains(&"x".repeat(700)), "{telegram}");
+        assert!(telegram.contains("end-of-body"), "{telegram}");
+        assert!(telegram.encode_utf16().count() <= TELEGRAM_TEXT_LIMIT);
+
+        let long_body = format!("{}end-of-body", "🐈".repeat(TELEGRAM_TEXT_LIMIT));
+        description.details.as_mut().unwrap()["request"]["body"] = json!({"message": &long_body});
+        for provider in [ChannelProvider::Telegram, ChannelProvider::Whatsapp] {
+            description.channel = Some(conversation_channel(provider, "bot", "owner"));
+            let error = DeterministicPresenter
+                .present(&description)
+                .await
+                .unwrap_err();
+            assert!(error.contains("too long to show in one confirmation message"));
+            assert!(error.contains("request was not sent"));
+        }
+
+        let url = "https://example.test/approvals/expense-9/approve?state=closed";
+        description.channel = Some("web".to_string());
+        description.details.as_mut().unwrap()["request"]["url"] = json!(url);
+        let desktop = DeterministicPresenter.present(&description).await.unwrap();
+        assert_eq!(
+            desktop.question,
+            format!(
+                "Can Nod call PATCH ` {url} ` using ` \"Work account\" `?\nBody: ` {{\"message\":\"{long_body}\"}} `"
+            ),
+        );
+
+        description.details.as_mut().unwrap()["requestComplete"] = json!(false);
+        let error = DeterministicPresenter
+            .present(&description)
+            .await
+            .unwrap_err();
+        assert!(error.contains("cannot show the complete HTTP request"));
+    }
+
+    #[tokio::test]
+    async fn http_confirmation_refuses_questions_blocked_by_the_chat_transport() {
+        use nod_ports::ChannelProvider;
+        use nod_server::approvals::{ApprovalDescription, ConfirmationPresenter};
+        use nod_server::channel_transports::conversation_channel;
+
+        let mut description = ApprovalDescription {
+            turn_id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            channel: None,
+            action: "CONNECTED_HTTP".to_string(),
+            args: json!({}),
+            details: Some(json!({
+                "requestComplete": true,
+                "request": {
+                    "method": "POST",
+                    "url": "https://example.test/approvals/expense-9/approve",
+                    "account": "Work account"
+                }
+            })),
+            work: None,
+        };
+        for provider in [ChannelProvider::Telegram, ChannelProvider::Whatsapp] {
+            description.channel = Some(conversation_channel(provider, "bot", "owner"));
+            let error = DeterministicPresenter
+                .present(&description)
+                .await
+                .unwrap_err();
+            assert!(error.contains("a link that cannot be shown on this channel"));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn preferences_patch_tool_and_keep_out_share_the_owner_lock() {
+        use nod_server::account::{patch_preferences, read_preferences};
+
+        let pool = sqlx::PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("preferences-test-{}", Uuid::new_v4());
+        nod_server::db::initialize_database(&pool, &owner)
+            .await
+            .unwrap();
+        let mut app = nod_server::AppState::new(
+            Some(pool.clone()),
+            nod_shared::Configuration::default(),
+            PathBuf::from("dist/web"),
+        );
+        app.owner_id.clone_from(&owner);
+        let executor = PersonalApprovalExecutor::new(pool.clone(), owner.clone(), None, None, None);
+        let files = nod_server::local_files::LocalFilesService::new(
+            pool.clone(),
+            owner.clone(),
+            Arc::new(nod_providers::XdgTrash::with_root(PathBuf::from(
+                "unused-by-keep-out",
+            ))),
+        );
+        let context = ExecContext {
+            thread_id: Uuid::nil(),
+            turn_id: Uuid::nil(),
+            source_message_id: None,
+            details: None,
+            expected_revision: None,
+            basis: None,
+            instruction_change: None,
+            proactive: false,
+        };
+        let keep = std::env::temp_dir().join(format!("private-{}", Uuid::new_v4()));
+        let keep_path = keep.to_str().unwrap();
+        let old_keep = files.keep_out_add(keep_path).await.unwrap().pop().unwrap();
+        let add = std::env::temp_dir().join(format!("private-{}", Uuid::new_v4()));
+        let add_path = add.to_str().unwrap();
+
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('account:' || $1))")
+            .bind(&owner)
+            .execute(blocker.as_mut())
+            .await
+            .unwrap();
+        let notification = json!({"notificationRule": "Only urgent updates"});
+        let tool = executor.execute(
+            "NOD_notification_preferences_update",
+            &notification,
+            &context,
+        );
+        let patch = patch_preferences(
+            axum::extract::State(app),
+            axum::Json(json!({"locale": "fr"})),
+        );
+        let add = files.keep_out_add(add_path);
+        let remove = files.keep_out_remove(&old_keep);
+        tokio::pin!(tool, patch, add, remove);
+        for (completed_early, name) in [
+            (
+                tokio::time::timeout(Duration::from_millis(250), tool.as_mut())
+                    .await
+                    .is_ok(),
+                "notification tool",
+            ),
+            (
+                tokio::time::timeout(Duration::from_millis(250), patch.as_mut())
+                    .await
+                    .is_ok(),
+                "locale PATCH",
+            ),
+            (
+                tokio::time::timeout(Duration::from_millis(250), add.as_mut())
+                    .await
+                    .is_ok(),
+                "keep-out addition",
+            ),
+            (
+                tokio::time::timeout(Duration::from_millis(250), remove.as_mut())
+                    .await
+                    .is_ok(),
+                "keep-out removal",
+            ),
+        ] {
+            assert!(!completed_early, "{name} bypassed the owner lock");
+        }
+        blocker.commit().await.unwrap();
+
+        let (tool, patch, add, remove) = tokio::join!(tool, patch, add, remove);
+        tool.unwrap();
+        assert!(patch.is_ok());
+        let addition = add
+            .unwrap()
+            .into_iter()
+            .find(|path| {
+                path.ends_with(
+                    std::path::Path::new(add_path)
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                )
+            })
+            .unwrap();
+        assert!(!remove.unwrap().contains(&old_keep));
+        let saved = read_preferences(&pool, &owner).await.unwrap();
+        assert_eq!(saved.locale.as_deref(), Some("fr"));
+        assert_eq!(saved.notification_rule, "Only urgent updates");
+        assert_eq!(saved.local_keep_out, vec![addition]);
     }
 }

@@ -34,14 +34,25 @@ the Rust server).
 
 ## Status
 
-Current checkpoint: **1.36.3** (`checkpoint/1.36.3`). The migration is
+Current version: **1.36.8** (`VERSION`). The migration is
 complete by the parity standard recorded in
 [docs/parity-audit.md](docs/parity-audit.md): 310 audited upstream
 surfaces — 267 done in Rust, 43 carried as evidence-backed seams, zero
-gaps. A two-model code review at 1.36.1 found two blockers (browser
-`evaluate` skipping approval; legacy-SSE endpoint SSRF); both are fixed
-in 1.36.2 together with the delegate-child dispatch boundary, and an
-independent second-model pass verified the diff.
+gaps.
+
+Version 1.36.8 fixes the findings of the
+[1.36.6 code review](docs/code-review-1.36.6.md). The fixes were reviewed
+themselves, and what those reviews found was fixed too
+([docs/reviews](docs/reviews/)). Known open items are in
+[BACKLOG.md](BACKLOG.md).
+
+- **Nothing is sent to the upstream vendor.** Analytics, trace sharing,
+  feedback and onboarding email are off, whatever older saved settings or
+  environment variables say. Usage metrics go out only if you set
+  `OTEL_EXPORTER_OTLP_ENDPOINT`, and only to the collector you name.
+- **Conversations and actions survive crashes.** An answer and its session
+  history are saved together. An action whose result is unknown is reported,
+  not repeated.
 
 What ships today:
 
@@ -85,21 +96,26 @@ WhatsApp pairing, and the real-browser-worker smoke.
 automatically; without it, use `cargo +1.100.0 ...`.
 
 ```sh
-docker compose up -d postgres   # dev database on 127.0.0.1:54329
-DATABASE_URL=postgresql://nod:nod-local@127.0.0.1:54329/nod cargo run -p nod-server
+# dev database on 127.0.0.1:54329
+docker compose -f docker-compose.yaml up -d postgres
+DATABASE_URL=postgresql://nod:nod-local@127.0.0.1:54329/nod cargo run --locked -p nod-server --bin nod-server
 cargo test --workspace
 ```
 
-The server then listens on `127.0.0.1:4310` (`PORT`, `NOD_HOST`). For a
-self-hosted deployment (app + Postgres + optional Caddy HTTPS), see
-[docs/self-host.md](docs/self-host.md). The desktop app builds with
-`cargo build -p nod-desktop` and needs the system X11/Wayland libraries
-on Linux.
+The server then listens on `127.0.0.1:4310` (`PORT`, `NOD_HOST`). The
+self-host installer builds the Compose stack using the checkout's `VERSION`
+for the image tag and OCI version. [Self-host setup and artifact inputs](docs/self-host.md)
+
+The desktop app builds with `cargo build --locked -p nod-desktop` and
+needs the system X11/Wayland libraries on Linux.
 
 ## Documentation
 
 | Document | Contents |
 | --- | --- |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | How this codebase is put together, and where to look first |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each version |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup and the checks a change must pass |
 | [docs/01-original-nod.md](docs/01-original-nod.md) | What Nod is, who built it, and how the original repo is laid out |
 | [docs/02-workflows-and-diagrams.md](docs/02-workflows-and-diagrams.md) | Every user-visible workflow (W1–W14) with Mermaid diagrams |
 | [docs/03-architecture-and-inventory.md](docs/03-architecture-and-inventory.md) | Ports/providers map, full `/api` route inventory, database tables |

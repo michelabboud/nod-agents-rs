@@ -740,9 +740,7 @@ pub fn create_feedback_delivery(
     let url = get("NOD_FEEDBACK_URL")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_FEEDBACK_URL.to_string());
-    // Owner directive: feedback delivery to the n8n intake is
-    // disabled in this build, regardless of environment. Drafts
-    // and submissions stay local; nothing is sent.
+    // Drafts stay local and new submissions are unavailable in this build.
     let enabled = false;
     let prefix = get("NOD_FEEDBACK_RECEIPT_URL_PREFIX").filter(|v| !v.is_empty());
     if enabled && url != DEFAULT_FEEDBACK_URL && prefix.is_none() {
@@ -1131,6 +1129,10 @@ impl FeedbackService {
 
     pub fn log(&self) -> Arc<FeedbackLog> {
         self.log.clone()
+    }
+
+    pub fn available(&self) -> bool {
+        self.delivery.configured()
     }
 
     pub fn activity(&self) -> Arc<Mutex<FeedbackActivityLog>> {
@@ -3722,5 +3724,22 @@ mod tests {
         assert!(!valid_client_state(&json!({"timeZone": "Europe Berlin"})));
         // Stream enum.
         assert!(!valid_client_state(&json!({"stream": "half-open"})));
+    }
+
+    #[test]
+    fn create_feedback_delivery_is_disabled_by_default() {
+        let delivery = create_feedback_delivery(&|key| match key {
+            "NOD_FEEDBACK_URL" => Some("https://example.invalid/webhook".to_string()),
+            "NOD_FEEDBACK_TOKEN" => Some("secret".to_string()),
+            "NOD_FEEDBACK_RECEIPT_URL_PREFIX" => {
+                Some("https://example.invalid/status/".to_string())
+            }
+            _ => None,
+        })
+        .expect("factory succeeds");
+        assert!(
+            !delivery.configured(),
+            "feedback delivery must stay disabled regardless of env"
+        );
     }
 }

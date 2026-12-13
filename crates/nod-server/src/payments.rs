@@ -728,6 +728,23 @@ impl PaymentRow {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum PaymentRequestError {
+    #[error(transparent)]
+    NotRun(#[from] PaymentError),
+    #[error(transparent)]
+    OutcomeUnknown(PaymentError),
+}
+
+fn payment_request_commit_error(error: sqlx::Error) -> PaymentRequestError {
+    let message = PaymentError(error.to_string());
+    if crate::db::commit_definitely_rolled_back(&error) {
+        PaymentRequestError::NotRun(message)
+    } else {
+        PaymentRequestError::OutcomeUnknown(message)
+    }
+}
+
 pub struct PaymentRequestOutcome {
     pub image: Vec<u8>,
     pub question: String,
@@ -870,7 +887,7 @@ impl Payments {
         &self,
         turn: &TurnRef,
         raw: &Value,
-    ) -> Result<PaymentRequestOutcome, PaymentError> {
+    ) -> Result<PaymentRequestOutcome, PaymentRequestError> {
         let parsed = parse_payment_input(raw)?;
         let browser_thread = turn.browser_of();
         let origin_text = self
@@ -886,7 +903,7 @@ impl Payments {
         };
         let places = currency_digits(&currency)?;
         if fraction.len() > places as usize {
-            return Err(payment_error("Check the amount for this currency."));
+            return Err(payment_error("Check the amount for this currency.").into());
         }
         let padded = format!("{fraction:0<width$}", width = places as usize);
         let minor: i64 = whole.parse::<i64>().unwrap_or(0) * 10i64.pow(places as u32)
@@ -896,7 +913,7 @@ impl Payments {
                 padded.parse::<i64>().unwrap_or(0)
             };
         if minor == 0 {
-            return Err(payment_error("Check the amount."));
+            return Err(payment_error("Check the amount.").into());
         }
         let card = self.choose(parsed.card_hint.as_deref()).await?;
         let (document, destinations) = self
@@ -946,9 +963,9 @@ impl Payments {
             .await
             .map_err(PaymentError)?;
         if question.trim().is_empty() || question.chars().count() > 12_000 {
-            return Err(payment_error(
-                "The payment model did not produce a valid question.",
-            ));
+            return Err(
+                payment_error("The payment model did not produce a valid question.").into(),
+            );
         }
         if action.trim().is_empty()
             || action.chars().count() > 64
@@ -956,9 +973,7 @@ impl Payments {
             || action.contains('\n')
             || !action.chars().any(|c| c.is_alphanumeric())
         {
-            return Err(payment_error(
-                "The payment model did not produce a valid action.",
-            ));
+            return Err(payment_error("The payment model did not produce a valid action.").into());
         }
         let id = Uuid::new_v4();
         let row_minor = minor;
@@ -1049,12 +1064,17 @@ impl Payments {
         .await;
         let superseded = match superseded_result {
             Ok(previous) => {
-                tx.commit().await.map_err(|e| PaymentError(e.to_string()))?;
+                tx.commit().await.map_err(payment_request_commit_error)?;
                 previous
             }
             Err(error) => {
-                tx.rollback().await.ok();
-                return Err(PaymentError(error.to_string()));
+                if let Err(rollback) = tx.rollback().await {
+                    tracing::error!(event = "payment_request_rollback_failed", turn_id = %turn.turn_id, %rollback);
+                    return Err(PaymentRequestError::OutcomeUnknown(PaymentError(
+                        error.to_string(),
+                    )));
+                }
+                return Err(PaymentError(error.to_string()).into());
             }
         };
         for _previous in &superseded {
@@ -2049,5 +2069,17 @@ mod tests {
             site_of("https://shop.example.com:8443/x?y=1"),
             "shop.example.com:8443"
         );
+    }
+
+    #[test]
+    fn losing_the_connection_at_payment_request_commit_is_uncertain() {
+        let error = sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection lost before commit acknowledgement",
+        ));
+        assert!(matches!(
+            payment_request_commit_error(error),
+            PaymentRequestError::OutcomeUnknown(reason) if reason.0.contains("commit acknowledgement")
+        ));
     }
 }

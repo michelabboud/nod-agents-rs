@@ -123,9 +123,14 @@ pub struct ModelDefinition {
 
 impl ModelDefinition {
     pub fn from_value(value: &Value) -> Self {
+        // Older rows stored the transport and display fields in one definition.
+        let (choice, spec) = match (value.get("choice"), value.get("spec")) {
+            (None, None) => (Some(value), Some(value)),
+            (choice, spec) => (choice.or(spec), spec),
+        };
         Self {
-            choice: value.get("choice").cloned().unwrap_or(Value::Null),
-            spec: value.get("spec").cloned().unwrap_or(Value::Null),
+            choice: choice.cloned().unwrap_or(Value::Null),
+            spec: spec.cloned().unwrap_or(Value::Null),
         }
     }
     pub fn to_value(&self) -> Value {
@@ -163,6 +168,17 @@ impl ModelDefinition {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn normalize_endpoint_efforts(&mut self) {
+        // Older endpoint catalogs used "none" for the API's "off" choice.
+        if let Some(efforts) = self.choice.get_mut("efforts").and_then(Value::as_array_mut) {
+            for effort in efforts {
+                if effort.as_str() == Some("none") {
+                    *effort = json!("off");
+                }
+            }
+        }
     }
 }
 
@@ -499,20 +515,29 @@ pub struct Cached {
     pub routes: Value,
     pub backups: Vec<Selection>,
     pub host_id: Uuid,
+    pub generation: u64,
 }
 
+struct PendingOAuthRefresh {
+    original: Value,
+    replacement: Value,
+}
+
+#[derive(Clone)]
 pub struct Models {
     pool: PgPool,
     owner_id: String,
     keys: Option<Arc<CheckedKeyStore>>,
     events: EventBus,
-    cache: RwLock<Cached>,
+    cache: Arc<RwLock<Cached>>,
+    next_generation: Arc<std::sync::atomic::AtomicU64>,
+    pending_oauth_refreshes: Arc<Mutex<HashMap<Uuid, Arc<PendingOAuthRefresh>>>>,
     oauth_attempts: Arc<OAuthAttempts>,
     oauth_start_lock: Arc<tokio::sync::Mutex<()>>,
     oauth: nod_providers::ModelOAuth,
     desktop: bool,
     origin: String,
-    closed: std::sync::atomic::AtomicBool,
+    closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Models {
@@ -551,17 +576,22 @@ impl Models {
             owner_id,
             keys,
             events,
-            cache: RwLock::new(Cached::default()),
+            cache: Arc::new(RwLock::new(Cached::default())),
+            next_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            pending_oauth_refreshes: Arc::new(Mutex::new(HashMap::new())),
             oauth_attempts: Arc::new(OAuthAttempts::new()),
             oauth_start_lock: Arc::new(tokio::sync::Mutex::new(())),
             oauth,
             desktop,
             origin,
-            closed: std::sync::atomic::AtomicBool::new(false),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
-    async fn read_state(&self, conn: &mut PgConnection) -> ServiceResult<ModelStateRaw> {
+    async fn read_state(
+        &self,
+        conn: &mut PgConnection,
+    ) -> ServiceResult<(ModelStateRaw, HashMap<Uuid, i32>)> {
         type ConnectionRow = (Uuid, String, String, String, String, Value, bool, Value);
         let rows: Vec<ConnectionRow> = sqlx::query_as(
             "SELECT id,provider,method,label,status,models,managed,request_failures \
@@ -571,6 +601,7 @@ impl Models {
         .fetch_all(&mut *conn)
         .await?;
         let mut connections: Vec<ModelRecord> = Vec::new();
+        let mut credential_versions = HashMap::new();
         for (id, provider, method, label, status, models, managed, failures) in rows {
             let mut credential: Option<Value> = None;
             if !managed {
@@ -585,9 +616,14 @@ impl Models {
                         "The credential store is not configured.",
                     ));
                 };
-                match vault::grant_read_on(conn, keys, &self.owner_id, &id.to_string()).await {
-                    Ok(Some(text)) => match serde_json::from_str::<Value>(&text) {
-                        Ok(parsed) => credential = Some(parsed),
+                match vault::grant_read_versioned_on(conn, keys, &self.owner_id, &id.to_string())
+                    .await
+                {
+                    Ok(Some((text, version))) => match serde_json::from_str::<Value>(&text) {
+                        Ok(parsed) => {
+                            credential = Some(parsed);
+                            credential_versions.insert(id, version);
+                        }
                         Err(error) => {
                             tracing::error!(
                                 connection_id = %id,
@@ -612,16 +648,22 @@ impl Models {
                     }
                 }
             }
+            let mut models: Vec<ModelDefinition> = models
+                .as_array()
+                .map(|items| items.iter().map(ModelDefinition::from_value).collect())
+                .unwrap_or_default();
+            if matches!(provider.as_str(), "compatible" | "bifrost") {
+                for model in &mut models {
+                    model.normalize_endpoint_efforts();
+                }
+            }
             connections.push(ModelRecord {
                 id,
                 provider,
                 method,
                 label,
                 status,
-                models: models
-                    .as_array()
-                    .map(|items| items.iter().map(ModelDefinition::from_value).collect())
-                    .unwrap_or_default(),
+                models,
                 managed,
                 credential,
                 request_failures: failures,
@@ -635,30 +677,48 @@ impl Models {
         .await?;
         let (selection_json, selection_set, routes, backups_json, host_id) =
             settings.unwrap_or((None, false, json!({}), json!([]), Uuid::nil()));
-        Ok(ModelStateRaw {
-            connections,
-            selection: selection_json.as_ref().and_then(Selection::from_value),
-            selection_set,
-            routes,
-            backups: backups_json
-                .as_array()
-                .map(|items| items.iter().filter_map(Selection::from_value).collect())
-                .unwrap_or_default(),
-            host_id,
-        })
+        Ok((
+            ModelStateRaw {
+                connections,
+                selection: selection_json.as_ref().and_then(Selection::from_value),
+                selection_set,
+                routes,
+                backups: backups_json
+                    .as_array()
+                    .map(|items| items.iter().filter_map(Selection::from_value).collect())
+                    .unwrap_or_default(),
+                host_id,
+            },
+            credential_versions,
+        ))
+    }
+
+    async fn begin_model_transaction(
+        &self,
+    ) -> ServiceResult<sqlx::Transaction<'static, sqlx::Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        crate::vault_use::lock_key(&mut tx, &format!("models:{}", self.owner_id))
+            .await
+            .map_err(|message| ServiceError::internal(&message))?;
+        Ok(tx)
     }
 
     pub async fn change<F, T>(&self, operation: F) -> ServiceResult<T>
     where
         F: std::ops::AsyncFnOnce(&mut ModelStateRaw) -> ServiceResult<T>,
     {
-        let mut tx = self.pool.begin().await?;
-        crate::vault_use::lock_key(&mut tx, &format!("models:{}", self.owner_id))
+        self.change_versioned(async move |state, _| operation(state).await)
             .await
-            .map_err(|message| ServiceError::internal(&message))?;
-        let mut state = self.read_state(tx.as_mut()).await?;
+    }
+
+    async fn change_versioned<F, T>(&self, operation: F) -> ServiceResult<T>
+    where
+        F: std::ops::AsyncFnOnce(&mut ModelStateRaw, &HashMap<Uuid, i32>) -> ServiceResult<T>,
+    {
+        let mut tx = self.begin_model_transaction().await?;
+        let (mut state, credential_versions) = self.read_state(tx.as_mut()).await?;
         let previous = state.clone();
-        let result = operation(&mut state).await?;
+        let result = operation(&mut state, &credential_versions).await?;
         let previous_values: HashMap<Uuid, Value> = previous
             .connections
             .iter()
@@ -759,15 +819,57 @@ impl Models {
                 .execute(tx.as_mut())
                 .await?;
         }
+        let generation = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let persisted_or_superseded: Vec<_> = self
+            .pending_oauth_refreshes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, pending)| {
+                state
+                    .connections
+                    .iter()
+                    .find(|row| row.id == **id)
+                    .and_then(|row| row.credential.as_ref())
+                    != Some(&pending.original)
+            })
+            .map(|(id, pending)| (*id, Arc::clone(pending)))
+            .collect();
+        let next_cached = Self::build_cached(state, generation);
         tx.commit().await?;
-        self.reload().await?;
+        if !persisted_or_superseded.is_empty() {
+            let mut pending = self.pending_oauth_refreshes.lock().unwrap();
+            for (id, committed) in persisted_or_superseded {
+                // Another refresh may have started after commit released the owner lock.
+                if pending
+                    .get(&id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &committed))
+                {
+                    pending.remove(&id);
+                }
+            }
+        }
+        self.publish_cached(next_cached);
+        self.events.refresh();
         Ok(result)
     }
 
-    pub async fn reload(&self) -> ServiceResult<()> {
-        let mut conn = self.pool.acquire().await?;
-        let state = self.read_state(&mut conn).await?;
-        drop(conn);
+    fn pending_oauth_refresh(
+        &self,
+        id: Uuid,
+        credential: Option<&Value>,
+    ) -> Option<Arc<PendingOAuthRefresh>> {
+        self.pending_oauth_refreshes
+            .lock()
+            .unwrap()
+            .get(&id)
+            .filter(|pending| credential == Some(&pending.original))
+            .cloned()
+    }
+
+    fn build_cached(state: ModelStateRaw, generation: u64) -> Cached {
         let mut rows: Vec<ModelRow> = Vec::new();
         for record in state.connections {
             let tag = credential_tag(record.credential.as_ref());
@@ -803,17 +905,38 @@ impl Models {
                 retry,
             });
         }
-        {
-            let mut cache = self.cache.write().unwrap();
-            *cache = Cached {
-                rows,
-                selection: state.selection,
-                routes: state.routes,
-                backups: state.backups,
-                host_id: state.host_id,
-            };
+        Cached {
+            rows,
+            selection: state.selection,
+            routes: state.routes,
+            backups: state.backups,
+            host_id: state.host_id,
+            generation,
         }
-        self.events.refresh();
+    }
+
+    pub(crate) fn publish_cached(&self, next: Cached) -> bool {
+        let mut cache = self.cache.write().unwrap();
+        if next.generation > cache.generation {
+            *cache = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn reload(&self) -> ServiceResult<()> {
+        // Snapshot contents and generation must follow the writer's commit order.
+        let mut tx = self.begin_model_transaction().await?;
+        let (state, _) = self.read_state(tx.as_mut()).await?;
+        let generation = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let next = Self::build_cached(state, generation);
+        tx.commit().await?;
+        if self.publish_cached(next) {
+            self.events.refresh();
+        }
         Ok(())
     }
 
@@ -1725,6 +1848,18 @@ fn same_account(row: &ModelRecord, provider: &str, method: &str, value: &Value) 
     }
 }
 
+enum CatalogWrite {
+    SameCredential,
+    SubmittedEndpoint { previous: Option<(Uuid, i32)> },
+}
+
+fn connection_version(
+    row: Option<&ModelRecord>,
+    versions: &HashMap<Uuid, i32>,
+) -> Option<(Uuid, i32)> {
+    row.and_then(|row| versions.get(&row.id).map(|&version| (row.id, version)))
+}
+
 const KEY_FORMATS: &[(&str, &[&str], Option<&str>)] = &[
     ("sk-ant-", &["anthropic"], None),
     ("sk-or-", &["openrouter"], None),
@@ -2180,15 +2315,13 @@ fn build_definitions(
     definitions
 }
 
-fn snapshot_only_models(snapshot: &Value, dev_provider: &str) -> Vec<DiscoveredModel> {
-    let Some(models) = snapshot
-        .get(dev_provider)
-        .and_then(|entry| entry.get("models"))
-        .and_then(Value::as_object)
-    else {
-        return Vec::new();
-    };
-    models
+fn snapshot_only_models(
+    snapshot: Option<&Value>,
+    dev_provider: &str,
+) -> ServiceResult<Vec<DiscoveredModel>> {
+    let models = nod_providers::llm::models_dev_provider_models(snapshot, dev_provider)
+        .map_err(catalog_error)?;
+    Ok(models
         .iter()
         .map(|(id, entry)| DiscoveredModel {
             id: id.clone(),
@@ -2199,7 +2332,7 @@ fn snapshot_only_models(snapshot: &Value, dev_provider: &str) -> Vec<DiscoveredM
             input_modalities: Vec::new(),
             reasoning: false,
         })
-        .collect()
+        .collect())
 }
 
 fn provider_error_detail(error: &ProviderError) -> String {
@@ -2225,13 +2358,33 @@ fn redact_catalog_error(error: ServiceError, secrets: &[String]) -> ServiceError
     ServiceError::bad_request(&message)
 }
 
-fn credential_key(credential: &Value) -> &str {
+pub(crate) fn credential_key(credential: &Value) -> &str {
     credential
         .get("key")
         .and_then(Value::as_str)
         .filter(|key| !key.is_empty())
         .or_else(|| credential.get("access").and_then(Value::as_str))
         .unwrap_or("")
+}
+
+fn parse_cloudflare_workers_models(parsed: &Value) -> Result<Vec<DiscoveredModel>, ProviderError> {
+    use nod_providers::llm::{model_catalog_entries, model_catalog_identifier};
+
+    model_catalog_entries(parsed, "result")?
+        .iter()
+        .map(|item| {
+            let name = model_catalog_identifier(item, "name")?;
+            Ok(DiscoveredModel {
+                id: name.to_string(),
+                name: Some(name.to_string()),
+                context_window: None,
+                max_tokens: None,
+                cost: None,
+                input_modalities: Vec::new(),
+                reasoning: false,
+            })
+        })
+        .collect()
 }
 
 /// Loopback root overrides for the Bedrock/Vertex/Radius catalog
@@ -2245,6 +2398,64 @@ struct CatalogRoots {
     radius: Option<String>,
 }
 
+pub(crate) fn configuration_without_model(
+    base: &nod_shared::Configuration,
+) -> nod_shared::Configuration {
+    nod_shared::Configuration {
+        integrations_ready: base.integrations_ready,
+        conversation_reset_enabled: base.conversation_reset_enabled,
+        ..Default::default()
+    }
+}
+
+/// Whether the stored model and credential can construct a chat transport.
+pub(crate) fn chat_candidate<'a>(
+    cache: &'a Cached,
+    selection: &Selection,
+) -> Option<(&'a ModelRecord, &'a ModelDefinition)> {
+    let row = &cache
+        .rows
+        .iter()
+        .find(|row| row.record.id == selection.connection_id)?
+        .record;
+    if row.status != "connected" || selection.model_id.trim().is_empty() {
+        return None;
+    }
+    let model = row
+        .models
+        .iter()
+        .find(|model| model.id() == selection.model_id)?;
+    let credential = row.credential.as_ref()?;
+    match credential.get("type").and_then(Value::as_str) {
+        Some("claude_cli") => {
+            if row.provider != "anthropic" {
+                return None;
+            }
+            nod_providers::parse_claude_cli_credential(credential).ok()?;
+            return Some((row, model));
+        }
+        Some("oauth") => {
+            nod_providers::oauth::parse_chatgpt_credential(credential).ok()?;
+        }
+        _ => {}
+    }
+    if credential_key(credential).trim().is_empty() {
+        return None;
+    }
+    let api = match model.spec.get("api") {
+        Some(api) => api.as_str()?,
+        None => "openai-completions",
+    };
+    if !nod_providers::llm::supports_chat_wire_api(api) {
+        return None;
+    }
+    let base_url = url::Url::parse(model.spec.get("baseUrl")?.as_str()?).ok()?;
+    if !matches!(base_url.scheme(), "http" | "https") || base_url.host().is_none() {
+        return None;
+    }
+    Some((row, model))
+}
+
 impl Models {
     /// Current cached state (rows carry plaintext credentials for
     /// in-process use; the vault seal is only the at-rest form).
@@ -2255,6 +2466,77 @@ impl Models {
     pub fn light_selection_now(&self) -> Option<Selection> {
         let cache = self.snapshot();
         self.light_model(&cache)
+    }
+
+    pub(crate) fn chat_candidate_selections(&self, cache: &Cached) -> Vec<Selection> {
+        let mut selections: Vec<_> = cache
+            .selection
+            .clone()
+            .or_else(|| self.light_model(cache))
+            .into_iter()
+            .collect();
+        for backup in &cache.backups {
+            if !selections
+                .iter()
+                .any(|s| s.connection_id == backup.connection_id && s.model_id == backup.model_id)
+            {
+                selections.push(backup.clone());
+            }
+        }
+        selections
+    }
+
+    fn first_chat_candidate<'a>(
+        &self,
+        cache: &'a Cached,
+    ) -> Option<(&'a ModelRecord, &'a ModelDefinition)> {
+        self.chat_candidate_selections(cache)
+            .iter()
+            .find_map(|selection| chat_candidate(cache, selection))
+    }
+
+    pub fn onboarding_usable(&self) -> Result<(), &'static str> {
+        let cache = self.cache.read().unwrap();
+        if self.first_chat_candidate(&cache).is_some() {
+            return Ok(());
+        }
+        if let Some(selection) = &cache.selection
+            && let Some(row) = cache
+                .rows
+                .iter()
+                .find(|row| row.record.id == selection.connection_id)
+            && row.record.status == "connected"
+            && row.record.credential.is_some()
+            && !row
+                .record
+                .models
+                .iter()
+                .any(|model| model.id() == selection.model_id)
+        {
+            return Err("Choose an AI model before continuing.");
+        }
+        Err("Connect an AI provider before continuing.")
+    }
+
+    /// Derive readiness and the presented model from the first usable chat candidate.
+    pub fn configuration_for(&self, base: &nod_shared::Configuration) -> nod_shared::Configuration {
+        let cache = self.cache.read().unwrap();
+        let mut out = configuration_without_model(base);
+        out.model_reconnect = cache
+            .rows
+            .iter()
+            .any(|row| row.record.status == "reconnect");
+        out.model_checking = cache
+            .rows
+            .iter()
+            .any(|row| row.record.status == "loading")
+            .then_some(true);
+        if let Some((row, definition)) = self.first_chat_candidate(&cache) {
+            out.provider = row.provider.clone();
+            out.model = definition.id().to_string();
+            out.llm_ready = true;
+        }
+        out
     }
 
     /// Speech credential resolution (upstream `apiKeyConnection`,
@@ -2292,6 +2574,37 @@ impl Models {
     /// `hasApiKey`). Presence only; never logs credential material.
     pub fn speech_has_api_key(&self, provider: &str) -> bool {
         self.speech_connection(provider).is_some()
+    }
+
+    /// Whether `id`'s cached OAuth or Claude CLI credential is due
+    /// for lazy refresh (or marked `reconnect`) so chat turns can
+    /// invoke [`Self::read`] before hitting the model transport.
+    pub fn credential_needs_refresh(&self, id: Uuid) -> bool {
+        let cache = self.cache.read().unwrap();
+        let Some(row) = cache.rows.iter().find(|row| row.record.id == id) else {
+            return false;
+        };
+        if row.record.status == "reconnect"
+            || self
+                .pending_oauth_refresh(id, row.record.credential.as_ref())
+                .is_some()
+        {
+            return true;
+        }
+        let Some(credential) = row.record.credential.as_ref() else {
+            return false;
+        };
+        let kind = credential.get("type").and_then(Value::as_str).unwrap_or("");
+        let now = now_ms();
+        match kind {
+            "oauth" => nod_providers::oauth::parse_chatgpt_expiry(credential)
+                .map_or(true, |expires| oauth_refresh_due(expires, now)),
+            "claude_cli" => {
+                let checked = credential.get("checkedAt").and_then(Value::as_i64);
+                claude_refresh_due(checked, now)
+            }
+            _ => false,
+        }
     }
 
     /// Speech API key for `openai`/`openrouter`/`elevenlabs`
@@ -2335,29 +2648,20 @@ impl Models {
         Some((key, region))
     }
 
-    async fn models_dev_snapshot(&self) -> Option<Value> {
-        fetch_models_dev().await.ok()
-    }
-
-    fn models_dev_only(&self, provider: &str, snapshot: Option<&Value>) -> Vec<ModelDefinition> {
+    fn models_dev_only(
+        &self,
+        provider: &str,
+        snapshot: Option<&Value>,
+    ) -> ServiceResult<Vec<ModelDefinition>> {
         let (api, base, dev) = provider_wire(provider);
-        // Long-tail bundled semantics (plan G1): definitions only,
-        // no live validation call, upstream-parity. Radius is
-        // excluded here (live `radius_catalog` arm below); ant-ling
-        // resolves from its hardcoded bundled model even with no
-        // snapshot, since it is absent from models.dev.
         let discovered = if provider != "radius" && long_tail_wire(provider).is_some() {
-            bundled_long_tail_models(provider, snapshot)
+            bundled_long_tail_models(provider, snapshot).map_err(catalog_error)?
         } else {
-            match snapshot {
-                Some(snapshot) => snapshot_only_models(snapshot, dev),
-                None => Vec::new(),
-            }
+            snapshot_only_models(snapshot, dev)?
         };
-        if discovered.is_empty() && dev.is_empty() {
-            return Vec::new();
-        }
-        build_definitions(provider, api, &base, discovered, snapshot, dev, None, None)
+        Ok(build_definitions(
+            provider, api, &base, discovered, snapshot, dev, None, None,
+        ))
     }
 
     /// Acquires the model catalog for a credential, returning the
@@ -2367,7 +2671,20 @@ impl Models {
         provider: &str,
         credential: Option<&Value>,
     ) -> ServiceResult<(Value, Vec<ModelDefinition>)> {
-        let snapshot = self.models_dev_snapshot().await;
+        let snapshot = if matches!(
+            provider,
+            "compatible" | "bifrost" | "ant-ling" | "radius" | "elevenlabs"
+        ) {
+            None
+        } else {
+            match fetch_models_dev().await {
+                Ok(snapshot) => Some(snapshot),
+                Err(error) => {
+                    tracing::debug!(%provider, %error, "could not load model catalog metadata");
+                    None
+                }
+            }
+        };
         self.acquire_catalog_inner(provider, credential, snapshot, &CatalogRoots::default())
             .await
     }
@@ -2388,7 +2705,7 @@ impl Models {
             // models.dev data only, as upstream's local catalog.
             return Ok((
                 Value::Null,
-                self.models_dev_only(provider, snapshot.as_ref()),
+                self.models_dev_only(provider, snapshot.as_ref())?,
             ));
         };
         let credential = credential.clone();
@@ -2415,10 +2732,7 @@ impl Models {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let locals = match snapshot.as_ref() {
-                    Some(snapshot) => snapshot_only_models(snapshot, "amazon-bedrock"),
-                    None => Vec::new(),
-                };
+                let locals = snapshot_only_models(snapshot.as_ref(), "amazon-bedrock")?;
                 let local_ids: Vec<String> = locals.iter().map(|model| model.id.clone()).collect();
                 let discovered =
                     bedrock_catalog(&key, &region, &local_ids, roots.bedrock.as_deref())
@@ -2439,10 +2753,7 @@ impl Models {
                 ))
             }
             "google-vertex" => {
-                let locals = match snapshot.as_ref() {
-                    Some(snapshot) => snapshot_only_models(snapshot, "google-vertex"),
-                    None => Vec::new(),
-                };
+                let locals = snapshot_only_models(snapshot.as_ref(), "google-vertex")?;
                 let first = locals
                     .first()
                     .map(|model| model.id.clone())
@@ -2629,7 +2940,7 @@ impl Models {
                 }
                 None => Ok((
                     credential,
-                    self.models_dev_only(provider, snapshot.as_ref()),
+                    self.models_dev_only(provider, snapshot.as_ref())?,
                 )),
             },
         }
@@ -2778,21 +3089,7 @@ impl Models {
                     "Cloudflare rejected this connection. Check the account ID and API key.",
                 ));
             }
-            if let Some(items) = parsed.get("result").and_then(Value::as_array) {
-                for item in items {
-                    if let Some(name) = item.get("name").and_then(Value::as_str) {
-                        discovered.push(DiscoveredModel {
-                            id: name.to_string(),
-                            name: Some(name.to_string()),
-                            context_window: None,
-                            max_tokens: None,
-                            cost: None,
-                            input_modalities: Vec::new(),
-                            reasoning: false,
-                        });
-                    }
-                }
-            }
+            discovered.extend(parse_cloudflare_workers_models(&parsed).map_err(catalog_error)?);
             let total = parsed
                 .pointer("/result_info/total_pages")
                 .and_then(Value::as_u64)
@@ -2849,10 +3146,7 @@ impl Models {
             ));
         }
         let base = format!("https://gateway.ai.cloudflare.com/v1/{account}/{gateway}/compat");
-        let Some(snapshot) = snapshot else {
-            return Ok((credential.clone(), Vec::new()));
-        };
-        let discovered = snapshot_only_models(snapshot, "cloudflare-workers-ai");
+        let discovered = snapshot_only_models(snapshot, "cloudflare-workers-ai")?;
         Ok((
             credential.clone(),
             build_definitions(
@@ -2860,7 +3154,7 @@ impl Models {
                 "openai-completions",
                 &base,
                 discovered,
-                Some(snapshot),
+                snapshot,
                 "cloudflare-workers-ai",
                 None,
                 None,
@@ -2889,7 +3183,7 @@ impl Models {
         } else {
             vec![url.clone(), format!("{url}/v1")]
         };
-        let mut failure = "The server returned an invalid model list.".to_string();
+        let mut failure = None;
         for candidate in &candidates {
             let client = ChatClient::new("openai-completions", candidate, &key, None);
             match client.list_models(1.0).await {
@@ -2920,6 +3214,9 @@ impl Models {
                         Some(compat),
                         Some(128_000),
                     );
+                    for definition in &mut definitions {
+                        definition.normalize_endpoint_efforts();
+                    }
                     // Cost strip (plan G4, Gap-4 row 6 remainder):
                     // compatible-endpoint rows keep no persisted
                     // cost, but Bifrost definitions keep the
@@ -2940,10 +3237,13 @@ impl Models {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    failure = provider_error_detail(&error);
+                    failure = Some(provider_error_detail(&error));
                 }
             }
         }
+        let Some(failure) = failure else {
+            return Err(ServiceError::bad_request(NO_MODELS));
+        };
         let mut message = format!("Model discovery failed: {failure}");
         for secret in [&url, &key] {
             if !secret.is_empty() && secret.len() >= 4 {
@@ -2960,15 +3260,48 @@ impl Models {
         credential: Value,
         definitions: Vec<ModelDefinition>,
     ) -> ServiceResult<Uuid> {
+        self.save_connection_catalog(
+            provider,
+            method,
+            credential,
+            definitions,
+            CatalogWrite::SameCredential,
+        )
+        .await
+    }
+
+    async fn save_connection_catalog(
+        &self,
+        provider: &str,
+        method: &str,
+        credential: Value,
+        definitions: Vec<ModelDefinition>,
+        write: CatalogWrite,
+    ) -> ServiceResult<Uuid> {
         let label = connection_label(provider, method, &credential);
         let provider = provider.to_string();
         let method = method.to_string();
-        self.change(async move |state| {
-            if let Some(row) = state
+        self.change_versioned(async move |state, versions| {
+            let existing = state
                 .connections
                 .iter_mut()
-                .find(|row| same_account(row, &provider, &method, &credential))
-            {
+                .find(|row| same_account(row, &provider, &method, &credential));
+            let changed = match write {
+                CatalogWrite::SameCredential => existing.as_deref().is_some_and(|row| {
+                    row.credential.as_ref() != Some(&credential)
+                        || self
+                            .pending_oauth_refresh(row.id, Some(&credential))
+                            .is_some()
+                }),
+                CatalogWrite::SubmittedEndpoint { previous } => {
+                    connection_version(existing.as_deref(), versions) != previous
+                }
+            };
+            if changed {
+                return Err(catalog_credential_changed());
+            }
+            if let Some(row) = existing {
+                row.credential = Some(credential);
                 row.models = definitions;
                 row.status = "connected".to_string();
                 row.request_failures = json!({});
@@ -3065,16 +3398,31 @@ impl Models {
             ));
         };
         let mut credential = json!({ "type": "endpoint", "url": url });
-        let mut secrets = vec![url.clone()];
-        if let Some(key) = map
+        let submitted_key = map
             .get("key")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|key| !key.is_empty())
-        {
+            .filter(|key| !key.is_empty());
+        // Capture the vault version before discovery so even a change back to
+        // the original key invalidates an older result.
+        let mut tx = self.begin_model_transaction().await?;
+        let (state, versions) = self.read_state(tx.as_mut()).await?;
+        let existing = state
+            .connections
+            .iter()
+            .find(|row| same_account(row, provider, "api_key", &credential));
+        let previous = connection_version(existing, &versions);
+        let mut secrets = vec![url];
+        if let Some(key) = submitted_key.or_else(|| {
+            existing
+                .and_then(|row| row.credential.as_ref())
+                .map(credential_key)
+                .filter(|key| !key.is_empty())
+        }) {
             credential["key"] = json!(key);
             secrets.push(key.to_string());
         }
+        tx.commit().await?;
         let (_, definitions) = self
             .acquire_catalog(provider, Some(&credential))
             .await
@@ -3084,61 +3432,58 @@ impl Models {
                 "This server has no models Nod can use. Nod needs models with tool support.",
             ));
         }
-        self.save_connection(provider, "api_key", credential, definitions)
-            .await
+        self.save_connection_catalog(
+            provider,
+            "api_key",
+            credential,
+            definitions,
+            CatalogWrite::SubmittedEndpoint { previous },
+        )
+        .await
     }
 
     pub async fn refresh_catalog(&self, id: Uuid) -> ServiceResult<()> {
-        let (provider, credential) = {
-            let cache = self.snapshot();
+        let (provider, managed) = {
+            let cache = self.cache.read().unwrap();
             let row = cache
                 .rows
                 .iter()
                 .find(|row| row.record.id == id)
-                .ok_or_else(|| {
-                    ServiceError::bad_request("This model connection is unavailable.")
-                })?;
-            (row.record.provider.clone(), row.record.credential.clone())
+                .ok_or_else(|| ServiceError::bad_request(CONNECTION_UNAVAILABLE))?;
+            (row.record.provider.clone(), row.record.managed)
         };
-        // First lazy-refresh caller (§4.4): a reconnect-flagged or
-        // unrefreshable connection surfaces its attention/unavailable
-        // error here and cannot catalog-refresh until re-sign-in.
-        // `read()` reloads the cache, so the credential re-read below
-        // is the rotated one.
-        let managed = {
-            let cache = self.snapshot();
-            cache
-                .rows
-                .iter()
-                .find(|row| row.record.id == id)
-                .is_some_and(|row| row.record.managed)
+        let credential = if managed {
+            None
+        } else {
+            Some(
+                self.read(id)
+                    .await?
+                    .ok_or_else(|| ServiceError::bad_request(CONNECTION_UNAVAILABLE))?,
+            )
         };
-        if !managed {
-            self.read(id).await?;
-            let cache = self.snapshot();
-            if let Some(row) = cache.rows.iter().find(|row| row.record.id == id) {
-                return self
-                    .refresh_catalog_with(id, &provider, row.record.credential.clone())
-                    .await;
-            }
-        }
-        self.refresh_catalog_with(id, &provider, credential).await
+        let (resolved, definitions) = self.acquire_catalog(&provider, credential.as_ref()).await?;
+        self.store_discovered_catalog(id, credential.as_ref(), resolved, definitions)
+            .await
     }
 
-    async fn refresh_catalog_with(
+    async fn store_discovered_catalog(
         &self,
         id: Uuid,
-        provider: &str,
-        credential: Option<Value>,
+        credential_used: Option<&Value>,
+        resolved: Value,
+        definitions: Vec<ModelDefinition>,
     ) -> ServiceResult<()> {
-        let provider = provider.to_string();
-        let (resolved, definitions) = self.acquire_catalog(&provider, credential.as_ref()).await?;
         self.change(async move |state| {
             let Some(row) = state.connections.iter_mut().find(|row| row.id == id) else {
-                return Err(ServiceError::bad_request(
-                    "This model connection is unavailable.",
-                ));
+                return Err(ServiceError::bad_request(CONNECTION_UNAVAILABLE));
             };
+            // Account identity is stable across token rotation. Compare the full credential.
+            if row.credential.as_ref() != credential_used
+                || row.status == "reconnect"
+                || self.pending_oauth_refresh(id, credential_used).is_some()
+            {
+                return Err(catalog_credential_changed());
+            }
             row.models = definitions;
             row.status = "connected".to_string();
             row.request_failures = json!({});
@@ -3152,11 +3497,11 @@ impl Models {
 
     /// Azure deployment picker list (upstream GET /api/models/azure).
     pub async fn azure_models(&self) -> ServiceResult<Value> {
-        let snapshot = self
-            .models_dev_snapshot()
-            .await
-            .ok_or_else(|| ServiceError::internal("model catalog snapshot unavailable"))?;
-        let models: Vec<Value> = snapshot_only_models(&snapshot, "azure")
+        let snapshot = fetch_models_dev().await.map_err(|error| {
+            tracing::warn!(%error, "could not load Azure model catalog metadata");
+            ServiceError::internal("model catalog snapshot unavailable")
+        })?;
+        let models: Vec<Value> = snapshot_only_models(Some(&snapshot), "azure")?
             .into_iter()
             .map(|model| {
                 json!({
@@ -3220,6 +3565,15 @@ const CLAUDE_CANCELED: &str = "Claude sign-in was canceled.";
 const CLAUDE_INSTALL_HINT: &str = "Claude Code is not installed. Install it with `npm install -g @anthropic-ai/claude-code`, run `claude auth login`, then connect again.";
 const NO_MODELS: &str = "This connection has no supported models.";
 
+const CATALOG_CREDENTIAL_CHANGED: &str = "catalog_credential_changed";
+
+fn catalog_credential_changed() -> ServiceError {
+    let mut error =
+        ServiceError::conflict("This model connection changed during discovery. Try again.");
+    error.code = Some(CATALOG_CREDENTIAL_CHANGED.into());
+    error
+}
+
 fn supplied_values() -> ServiceError {
     ServiceError::bad_request(SUPPLIED_VALUES)
 }
@@ -3229,8 +3583,8 @@ fn now_ms() -> i64 {
 }
 
 /// Strict-`>` reuse margins (§4.2): equality means refresh is due.
-fn oauth_refresh_due(expires_ms: i64, now_ms: i64) -> bool {
-    expires_ms <= now_ms + REFRESH_OAUTH_MARGIN_MS
+fn oauth_refresh_due(expires_ms: f64, now_ms: i64) -> bool {
+    expires_ms <= (now_ms + REFRESH_OAUTH_MARGIN_MS) as f64
 }
 
 fn claude_refresh_due(checked_at_ms: Option<i64>, now_ms: i64) -> bool {
@@ -4221,64 +4575,90 @@ impl Models {
             .map(|()| existing.map(|attempt| attempt.provider.clone()))
     }
 
-    /// Lazy credential refresh (§4, upstream `ModelAccess.read()`).
-    /// The whole decision runs inside one `change()` closure; the
-    /// reconnect flip commits (row write, no vault write when the
-    /// credential JSON is unchanged) before the attention error is
-    /// thrown to the caller.
+    /// The exchange and its write run in an owned task so stopping a turn
+    /// cannot strand a refresh token that the provider already consumed.
     pub async fn read(&self, id: Uuid) -> ServiceResult<Option<Value>> {
+        let models = self.clone();
+        tokio::spawn(async move {
+            let result = models.read_and_refresh(id).await;
+            if let Err(error) = &result
+                && error.status >= 500
+            {
+                tracing::warn!(connection_id = %id, status = error.status, "model credential read failed");
+            }
+            result
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(connection_id = %id, panicked = error.is_panic(), "model credential read task failed");
+            ServiceError::internal("The model credential could not be read.")
+        })?
+    }
+
+    async fn read_and_refresh(&self, id: Uuid) -> ServiceResult<Option<Value>> {
         enum ReadOutcome {
             Value(Option<Value>),
             Reconnect(Box<ModelRecord>),
         }
-        let oauth = self.oauth.clone();
+        // The model transaction serializes exchanges and commits reconnect
+        // status before returning an attention error to the caller.
         let outcome = self
             .change(async move |state| {
                 let now = now_ms();
                 let Some(row) = state.connections.iter_mut().find(|row| row.id == id) else {
                     return Ok(ReadOutcome::Value(None));
                 };
+                if let Some(pending) = self.pending_oauth_refresh(id, row.credential.as_ref()) {
+                    row.credential = Some(pending.replacement.clone());
+                    return Ok(if row.status == "reconnect" {
+                        ReadOutcome::Reconnect(Box::new(row.clone()))
+                    } else {
+                        ReadOutcome::Value(row.credential.clone())
+                    });
+                }
                 if row.status == "reconnect" {
                     return Ok(ReadOutcome::Reconnect(Box::new(row.clone())));
                 }
                 let Some(current) = row.credential.clone() else {
                     return Ok(ReadOutcome::Value(None));
                 };
-                let kind = current.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+                let kind = current.get("type").and_then(Value::as_str).unwrap_or("");
                 if kind != "oauth" && kind != "claude_cli" {
                     return Ok(ReadOutcome::Value(Some(current)));
                 }
-                // Caps validation first; failure flips to reconnect
-                // without any provider call.
-                let valid = if kind == "oauth" {
-                    nod_providers::oauth::parse_chatgpt_credential(&current).is_ok()
-                } else {
-                    nod_providers::claude_cli::parse_claude_cli_credential(&current).is_ok()
+                let due = match kind {
+                    "oauth" => nod_providers::oauth::parse_chatgpt_credential(&current)
+                        .map(|parsed| oauth_refresh_due(parsed.expires, now))
+                        .map_err(|_| ()),
+                    _ => nod_providers::claude_cli::parse_claude_cli_credential(&current)
+                        .map(|parsed| claude_refresh_due(parsed.checked_at_ms, now))
+                        .map_err(|_| ()),
                 };
-                if !valid {
+                let Ok(due) = due else {
                     row.status = "reconnect".to_string();
                     return Ok(ReadOutcome::Reconnect(Box::new(row.clone())));
-                }
-                let due = if kind == "oauth" {
-                    let expires = current
-                        .get("expires")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0);
-                    oauth_refresh_due(expires, now)
-                } else {
-                    let checked = current.get("checkedAt").and_then(Value::as_i64);
-                    claude_refresh_due(checked, now)
                 };
                 if !due {
                     return Ok(ReadOutcome::Value(Some(current)));
                 }
                 let refreshed = if kind == "oauth" {
-                    oauth.openai_refresh(&current).await
+                    self.oauth.openai_refresh(&current).await
                 } else {
                     nod_providers::claude_cli::claude_refresh(&current).await
                 };
                 match refreshed {
                     Ok(next) => {
+                        if kind == "oauth" && next.get("refresh") != current.get("refresh") {
+                            // Keep a rotated token available for the next read if this write
+                            // fails. A process crash before commit can still require reconnect.
+                            self.pending_oauth_refreshes.lock().unwrap().insert(
+                                id,
+                                Arc::new(PendingOAuthRefresh {
+                                    original: current,
+                                    replacement: next.clone(),
+                                }),
+                            );
+                        }
                         row.credential = Some(next.clone());
                         Ok(ReadOutcome::Value(Some(next)))
                     }
@@ -4394,8 +4774,8 @@ impl Models {
         let (saved_credential, definitions) = if credential.get("type").and_then(Value::as_str)
             == Some("claude_cli")
         {
-            let snapshot = self.models_dev_snapshot().await;
-            let locals = self.models_dev_only(provider, snapshot.as_ref());
+            let snapshot = fetch_models_dev().await.map_err(catalog_error)?;
+            let locals = self.models_dev_only(provider, Some(&snapshot))?;
             let config_dir = nod_providers::claude_cli::claude_config_dir_from(credential);
             let picked = match nod_providers::claude_cli::resolve_claude_cli() {
                 Some(command) => {
@@ -4419,22 +4799,12 @@ impl Models {
         if definitions.is_empty() {
             return Err(ServiceError::bad_request(NO_MODELS));
         }
-        self.change(async move |state| {
-            let Some(row) = state.connections.iter_mut().find(|row| row.id == id) else {
-                return Err(ServiceError::bad_request(CONNECTION_UNAVAILABLE));
-            };
-            row.models = definitions;
-            row.status = "connected".to_string();
-            row.request_failures = json!({});
-            row.credential = Some(saved_credential);
-            Ok(())
-        })
-        .await
+        self.store_discovered_catalog(id, Some(credential), saved_credential, definitions)
+            .await
     }
 
-    /// `finish()` (§2.3): persist credential first, then catalog
-    /// with soft-fail (attempt still ends `connected`), settle the
-    /// completion exactly once, always wipe the attempt secret.
+    /// Persist the credential before discovery. Discovery errors are soft
+    /// unless another operation superseded the credential in the meantime.
     async fn oauth_finish(
         self: &Arc<Self>,
         attempt: &Arc<OAuthAttempt>,
@@ -4475,6 +4845,9 @@ impl Models {
                 .await
             {
                 Ok(()) => {}
+                Err(error) if error.code.as_deref() == Some(CATALOG_CREDENTIAL_CHANGED) => {
+                    return Err(error);
+                }
                 Err(error) => {
                     if !self.attempt_active(attempt) {
                         return Err(Self::expired_request());
@@ -5119,13 +5492,113 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn readiness_and_factory_skip_ineligible_models_and_use_a_backup_without_a_primary() {
+        let models = test_models();
+        let factory = crate::thread::production_agent_factory(Some(models.clone()));
+        let key = json!({"type": "api_key", "key": "test-key"});
+        let cases = [
+            (Some(key.clone()), json!({"id": "m"})),
+            (
+                Some(key.clone()),
+                json!({"id": "m", "api": "pi-messages", "baseUrl": "https://example.invalid"}),
+            ),
+            (
+                Some(key.clone()),
+                json!({"id": "m", "api": "openai-completions", "baseUrl": "file:///etc"}),
+            ),
+            (
+                None,
+                json!({"id": "m", "api": "openai-completions", "baseUrl": "https://example.invalid"}),
+            ),
+            (
+                Some(json!({"type": "oauth", "access": "incomplete"})),
+                json!({
+                    "id": "m", "api": "openai-completions", "baseUrl": "https://example.invalid"
+                }),
+            ),
+        ];
+        let selection_for = |row: &ModelRow| Selection {
+            connection_id: row.record.id,
+            model_id: "m".into(),
+            effort: "medium".into(),
+        };
+        for (credential, definition) in cases {
+            let mut row = speech_record("openai", "api_key", "connected", credential);
+            row.record
+                .models
+                .push(ModelDefinition::from_value(&definition));
+            {
+                let mut cache = models.cache.write().unwrap();
+                cache.selection = Some(selection_for(&row));
+                cache.rows = vec![row];
+            }
+            assert!(models.onboarding_usable().is_err(), "{definition}");
+            assert!(factory().is_none(), "{definition}");
+            assert!(
+                !models
+                    .configuration_for(&nod_shared::Configuration::default())
+                    .llm_ready
+            );
+        }
+
+        let mut row = speech_record("openai", "api_key", "connected", Some(key));
+        row.record.models.push(ModelDefinition::from_value(&json!({
+            "id": "m", "api": "openai-completions", "baseUrl": "https://example.invalid", "contextWindow": 4096
+        })));
+        {
+            let mut cache = models.cache.write().unwrap();
+            cache.selection = None;
+            cache.backups = vec![selection_for(&row)];
+            cache.rows = vec![row];
+        }
+        assert!(models.onboarding_usable().is_ok());
+        let configuration = models.configuration_for(&nod_shared::Configuration::default());
+        assert!(configuration.llm_ready);
+        assert_eq!(configuration.model, "m");
+        assert_eq!(factory().expect("backup agent").context_window, Some(4096));
+    }
+
+    fn chatgpt_credential(expires: f64) -> Value {
+        nod_providers::oauth::ChatGptCredential {
+            access: "test-access".into(),
+            refresh: "test-refresh".into(),
+            expires,
+            account_id: "test-account".into(),
+            client_id: "test-client".into(),
+            id_token: "test-id-token".into(),
+            email: None,
+        }
+        .to_value()
+    }
+
+    #[tokio::test]
+    async fn cached_fractional_oauth_expiry_is_fresh() {
+        let models = test_models();
+        let row = speech_record(
+            "openai",
+            "subscription",
+            "connected",
+            Some(chatgpt_credential(
+                (now_ms() + REFRESH_OAUTH_MARGIN_MS + 60_000) as f64 + 0.5,
+            )),
+        );
+        let id = row.record.id;
+        models.cache.write().unwrap().rows.push(row);
+        assert!(!models.credential_needs_refresh(id));
+    }
+
     // T17: strict margins, boundary-exact.
     #[test]
     fn refresh_margin_boundaries() {
         let now = 1_700_000_000_000i64;
-        assert!(oauth_refresh_due(now + 300_000, now), "equality refreshes");
-        assert!(!oauth_refresh_due(now + 300_001, now), "+1ms reuses");
-        assert!(oauth_refresh_due(now, now));
+        let boundary = (now + REFRESH_OAUTH_MARGIN_MS) as f64;
+        assert!(oauth_refresh_due(boundary, now), "equality refreshes");
+        assert!(
+            !oauth_refresh_due(boundary + 0.5, now),
+            "fractional ms reuses"
+        );
+        assert!(oauth_refresh_due(now as f64, now));
         assert!(
             claude_refresh_due(Some(now - 600_000), now),
             "equality refreshes"
@@ -5611,7 +6084,7 @@ mod tests {
         // Ant-ling bundled feed: hardcoded model, stamped base, and
         // no snapshot/live call needed (bundled semantics).
         let models = test_models();
-        let definitions = models.models_dev_only("ant-ling", None);
+        let definitions = models.models_dev_only("ant-ling", None).unwrap();
         assert_eq!(definitions.len(), 1);
         assert_eq!(definitions[0].id(), "Ling-3.1-flash");
         assert_eq!(
@@ -5838,6 +6311,7 @@ mod tests {
         assert_eq!(definitions.len(), 1);
         assert_eq!(definitions[0].spec["contextWindow"], json!(8192));
         assert_eq!(definitions[0].spec["api"], "openai-completions");
+        assert_eq!(definitions[0].choice["efforts"], json!(["off"]));
         assert_eq!(
             definitions[0].spec["compat"]["maxTokensField"],
             "max_tokens"
@@ -5915,5 +6389,395 @@ mod tests {
         let empty =
             Models::picker_filtered_definitions(vec![definition("a"), definition("b")], Some(&[]));
         assert_eq!(empty.len(), 2);
+    }
+
+    #[test]
+    fn cloudflare_catalog_distinguishes_empty_and_malformed_entries() {
+        assert!(
+            parse_cloudflare_workers_models(&json!({"result": []}))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_cloudflare_workers_models(&json!({"success": true})).is_err());
+        assert!(
+            parse_cloudflare_workers_models(&json!({
+                "result": [{"name": "model"}, {"name": 42}]
+            }))
+            .is_err()
+        );
+    }
+
+    async fn postgres_models(pool: PgPool, oauth: nod_providers::ModelOAuth) -> Models {
+        let owner = format!("models-test-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let keys = Arc::new(CheckedKeyStore::new(
+            Arc::new(vault::EnvKeyStore {
+                value: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".into()),
+            }),
+            pool.clone(),
+            owner.clone(),
+        ));
+        let models = Models::new_with_oauth_client(
+            pool,
+            owner,
+            Some(keys),
+            EventBus::new(),
+            false,
+            "http://localhost".into(),
+            oauth,
+        );
+        models.initialize().await.unwrap();
+        models
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn blank_key_at_a_new_endpoint_never_sends_or_saves_the_other_endpoints_key() {
+        type Requests = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+        fn catalog_stub(requests: Requests) -> axum::Router {
+            axum::Router::new().fallback(
+                move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                    let requests = requests.clone();
+                    async move {
+                        let authorization = headers
+                            .get("authorization")
+                            .map(|header| header.to_str().unwrap().to_string());
+                        requests
+                            .lock()
+                            .unwrap()
+                            .push((uri.path().to_string(), authorization));
+                        axum::Json(if uri.path() == "/v1/models" {
+                            json!({"data": [{"id": "fixture-model"}]})
+                        } else {
+                            Value::Null
+                        })
+                    }
+                },
+            )
+        }
+
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_url = format!("http://{}/v1", first.local_addr().unwrap());
+        let second_url = format!("http://{}/v1", second.local_addr().unwrap());
+        let first_requests = Requests::default();
+        let second_requests = Requests::default();
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let models = postgres_models(pool, nod_providers::ModelOAuth::new()).await;
+
+        let test = async {
+            let key = "first-endpoint-fixture-key";
+            let first_id = models
+                .add_endpoint(&json!({"url": &first_url, "key": key}))
+                .await
+                .unwrap();
+            let second_id = models
+                .add_endpoint(&json!({"url": &second_url, "key": "  "}))
+                .await
+                .unwrap();
+            assert_ne!(first_id, second_id);
+            let original = models.read(first_id).await.unwrap().unwrap();
+            let added = models.read(second_id).await.unwrap().unwrap();
+            assert_eq!(original["url"], first_url);
+            assert_eq!(original["key"], key);
+            assert_eq!(added["url"], second_url);
+            assert!(added.get("key").is_none());
+
+            let expected = format!("Bearer {key}");
+            assert!(
+                first_requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(path, authorization)| {
+                        path == "/v1/models" && authorization.as_deref() == Some(expected.as_str())
+                    })
+            );
+            let requests = second_requests.lock().unwrap();
+            assert!(requests.iter().any(|(path, _)| path == "/v1/models"));
+            assert!(requests.iter().all(|(_, authorization)| {
+                authorization
+                    .as_deref()
+                    .is_none_or(|value| matches!(value.trim(), "" | "Bearer"))
+            }));
+        };
+        tokio::select! {
+            _ = test => {}
+            result = axum::serve(first, catalog_stub(first_requests.clone())) => panic!("first mock endpoint stopped: {result:?}"),
+            result = axum::serve(second, catalog_stub(second_requests.clone())) => panic!("second mock endpoint stopped: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn malformed_catalog_refresh_preserves_saved_models() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}/v1", listener.local_addr().unwrap());
+        let router = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(json!({"data": [{"id": "would-replace"}, {"id": 42}]}))
+            }),
+        );
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let models = postgres_models(pool, nod_providers::ModelOAuth::new()).await;
+        let test = async {
+            let saved = ModelDefinition {
+                choice: json!({"id": "saved"}),
+                spec: json!({"api": "openai-completions", "baseUrl": &root}),
+            };
+            let id = models
+                .save_connection(
+                    "compatible",
+                    "api_key",
+                    json!({"type": "endpoint", "url": &root}),
+                    vec![saved],
+                )
+                .await
+                .unwrap();
+            let error = models.refresh_catalog(id).await.unwrap_err();
+            assert!(error.message.contains("invalid 'id'"), "{}", error.message);
+            models.reload().await.unwrap();
+            let cache = models.snapshot();
+            let row = &cache
+                .rows
+                .iter()
+                .find(|row| row.record.id == id)
+                .unwrap()
+                .record;
+            assert_eq!(row.status, "connected");
+            assert_eq!(row.models.len(), 1);
+            assert_eq!(row.models[0].id(), "saved");
+        };
+        tokio::select! {
+            _ = test => {}
+            result = axum::serve(listener, router) => panic!("mock endpoint stopped: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn stale_discovery_cannot_replace_rotated_credential_or_publish_catalog() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let models = postgres_models(pool, nod_providers::ModelOAuth::new()).await;
+        let original = chatgpt_credential(1.0);
+        let saved_model = ModelDefinition {
+            choice: json!({"id": "saved"}),
+            spec: json!({}),
+        };
+        let id = models
+            .save_connection(
+                "openai",
+                "subscription",
+                original.clone(),
+                vec![saved_model],
+            )
+            .await
+            .unwrap();
+        // Discovery captured the old credential while a different operation completed rotation.
+        let mut rotated = original.clone();
+        rotated["refresh"] = json!("test-refresh-rotated");
+        models
+            .change(async |state| {
+                let row = state
+                    .connections
+                    .iter_mut()
+                    .find(|row| row.id == id)
+                    .unwrap();
+                row.credential = Some(rotated.clone());
+                row.status = "loading".into();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let stale_model = ModelDefinition {
+            choice: json!({"id": "stale"}),
+            spec: json!({}),
+        };
+        let error = models
+            .store_discovered_catalog(id, Some(&original), original.clone(), vec![stale_model])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code.as_deref(), Some(CATALOG_CREDENTIAL_CHANGED));
+        models.reload().await.unwrap();
+        let cache = models.snapshot();
+        let row = &cache
+            .rows
+            .iter()
+            .find(|row| row.record.id == id)
+            .unwrap()
+            .record;
+        assert_eq!(row.credential.as_ref(), Some(&rotated));
+        assert_eq!(row.status, "loading");
+        assert_eq!(row.models[0].id(), "saved");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn rotated_token_survives_failed_vault_write_and_is_reused_without_an_exchange() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let exchanges = Arc::new(AtomicUsize::new(0));
+        let router = axum::Router::new().route(
+            "/token",
+            axum::routing::post({
+                let counter = exchanges.clone();
+                move || {
+                    let first_exchange = counter.fetch_add(1, Ordering::SeqCst) == 0;
+                    async move {
+                        if first_exchange {
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(json!({
+                                    "access_token": "test-access-rotated",
+                                    "refresh_token": "test-refresh-rotated",
+                                    "expires_in": 3600.0005,
+                                    "scope": nod_providers::oauth::OPENAI_PLAN_SCOPE,
+                                })),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                axum::Json(json!({"error": "invalid_grant"})),
+                            )
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let models = postgres_models(
+            pool.clone(),
+            nod_providers::ModelOAuth::new().with_openai_token_url(token_url),
+        )
+        .await;
+        let test = async {
+            let original = chatgpt_credential(1.0);
+            let id = models
+                .save_connection("openai", "subscription", original.clone(), vec![])
+                .await
+                .unwrap();
+            let mut blocker = pool.begin().await.unwrap();
+            // Plain reads still see the original credential. Only its replacement write times out.
+            sqlx::query("SELECT id FROM vault_app_grants WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_one(blocker.as_mut())
+                .await
+                .unwrap();
+            let worker_pool = sqlx::postgres::PgPoolOptions::new()
+                .after_connect(|connection, _| {
+                    Box::pin(async move {
+                        sqlx::query("SET lock_timeout = '250ms'")
+                            .execute(connection)
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+                .await
+                .unwrap();
+            let models = Models::new_with_oauth_client(
+                worker_pool,
+                models.owner_id.clone(),
+                models.keys.clone(),
+                EventBus::new(),
+                false,
+                "http://localhost".into(),
+                models.oauth.clone(),
+            );
+            let error = models.read(id).await.unwrap_err();
+            assert_eq!(error.status, 500);
+            assert!(error.message.contains("lock timeout"), "{}", error.message);
+            blocker.rollback().await.unwrap();
+
+            let saved = models.read(id).await.unwrap().unwrap();
+            assert_eq!(saved["refresh"], "test-refresh-rotated");
+            assert_eq!(saved["access"], "test-access-rotated");
+            let persisted = vault::grant_read_versioned(
+                &pool,
+                models.keys.as_ref().unwrap(),
+                &models.owner_id,
+                &id.to_string(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+            assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap(), saved);
+            assert!(
+                saved["expires"].as_i64().is_none(),
+                "fixture must have a fractional expiry"
+            );
+            assert!(!models.credential_needs_refresh(id));
+            assert_eq!(models.read(id).await.unwrap().as_ref(), Some(&saved));
+            assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+        };
+        tokio::select! {
+            _ = test => {}
+            result = axum::serve(listener, router) => panic!("mock token server stopped: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn reload_waits_for_uncommitted_model_change_and_publishes_its_state() {
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        let pool = sqlx::PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("models-reload-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let models = Models::new(
+            pool,
+            owner,
+            None,
+            EventBus::new(),
+            false,
+            "http://localhost".into(),
+        );
+        models.initialize().await.unwrap();
+
+        let writer_has_snapshot = Notify::new();
+        let allow_commit = Notify::new();
+        let wanted = json!({"memory": "edited"});
+        let writer = models.change(async |state| {
+            state.routes = wanted.clone();
+            writer_has_snapshot.notify_one();
+            allow_commit.notified().await;
+            Ok(())
+        });
+        let reader = async {
+            writer_has_snapshot.notified().await;
+            let reload = models.reload();
+            tokio::pin!(reload);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), &mut reload)
+                    .await
+                    .is_err(),
+                "reload read the old rows while a writer held the owner lock"
+            );
+            allow_commit.notify_one();
+            reload.await.unwrap();
+        };
+        let (changed, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(writer, reader)
+        })
+        .await
+        .expect("writer and reader finished");
+        changed.unwrap();
+        assert_eq!(models.snapshot().routes, wanted);
     }
 }

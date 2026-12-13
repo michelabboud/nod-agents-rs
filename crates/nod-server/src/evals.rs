@@ -90,6 +90,7 @@ impl ScenarioError {
 /// model steps, and expectations. Serialized as versioned JSON
 /// (`version` must equal [`SCENARIO_VERSION`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Scenario {
     pub version: u32,
     pub id: String,
@@ -123,6 +124,7 @@ pub struct Scenario {
 /// becomes 1; turn/thread/session ids are fixed constants), so
 /// recordings never carry run-specific values.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScenarioContext {
     #[serde(default)]
     pub history: Vec<HistoryMessage>,
@@ -223,6 +225,7 @@ impl ScriptedDispatch {
 
 /// One recorded model step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScriptedStep {
     pub outcome: StepOutcome,
 }
@@ -263,6 +266,7 @@ pub enum StepOutcome {
 /// the model is on step `on_step` (1-based), mirroring an owner
 /// message arriving mid-turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SteerPush {
     pub on_step: usize,
     pub text: String,
@@ -280,7 +284,7 @@ pub enum ScriptedSummarizer {
 /// How the settled assistant text must match. `regex` uses the
 /// `regex` crate syntax and must compile (validation checks).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TextExpectation {
     Exact { text: String },
     Contains { text: String },
@@ -291,6 +295,7 @@ pub enum TextExpectation {
 /// are checked; a checked field must equal the settled total
 /// (absent settled usage fails).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UsageExpectation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<u64>,
@@ -300,6 +305,7 @@ pub struct UsageExpectation {
 
 /// Expected compaction trace on the settle plan.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompactionExpectation {
     /// Exact number of session entries appended by the run.
     #[serde(default)]
@@ -313,6 +319,7 @@ pub struct CompactionExpectation {
 /// Everything a scenario asserts about its run. Absent fields
 /// are not checked.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Expectation {
     /// One of `succeeded`, `failed`, `cancelled`, `interrupted`,
     /// `retry`, `waiting`.
@@ -358,6 +365,96 @@ pub struct Expectation {
     pub tool_results_seen: Option<Vec<String>>,
     #[serde(default)]
     pub summarizer_calls: Option<usize>,
+}
+
+impl Expectation {
+    pub fn is_empty(&self) -> bool {
+        self.settle.is_none()
+            && self.assistant_text.is_none()
+            && self.failure_kind.is_none()
+            && self.waiting_reason.is_none()
+            && self.tool_calls.is_none()
+            && self.model_steps.is_none()
+            && self.steered_seen.is_none()
+            && !self
+                .usage
+                .as_ref()
+                .is_some_and(|usage| usage.input_tokens.is_some() || usage.output_tokens.is_some())
+            && self.ran_non_read_tool.is_none()
+            && !self.compaction.as_ref().is_some_and(|compaction| {
+                compaction.entries_appended.is_some() || compaction.summary_contains.is_some()
+            })
+            && self.history_contains.is_none()
+            && self.history_not_contains.is_none()
+            && self.tool_results_seen.is_none()
+            && self.summarizer_calls.is_none()
+    }
+
+    fn validate_text_checks(&self, scenario: &str) -> Result<(), ScenarioError> {
+        for (field, needles) in [
+            ("history_contains", &self.history_contains),
+            ("history_not_contains", &self.history_not_contains),
+            ("tool_results_seen", &self.tool_results_seen),
+        ] {
+            if needles
+                .as_ref()
+                .is_some_and(|items| items.is_empty() || items.iter().any(String::is_empty))
+            {
+                return Err(ScenarioError::invalid(
+                    scenario,
+                    format!("{field} must contain one or more non-empty strings"),
+                ));
+            }
+        }
+        // An empty exact list asserts that no tools ran or no steered text arrived.
+        for (field, expected) in [
+            ("tool_calls", &self.tool_calls),
+            ("steered_seen", &self.steered_seen),
+        ] {
+            if expected
+                .as_ref()
+                .is_some_and(|items| items.iter().any(String::is_empty))
+            {
+                return Err(ScenarioError::invalid(
+                    scenario,
+                    format!("{field} must not contain empty strings"),
+                ));
+            }
+        }
+        if matches!(&self.assistant_text, Some(TextExpectation::Contains { text }) if text.is_empty())
+        {
+            return Err(ScenarioError::invalid(
+                scenario,
+                "assistant_text.text must be a non-empty substring",
+            ));
+        }
+        if let Some(TextExpectation::Regex { pattern }) = &self.assistant_text {
+            if pattern.is_empty() {
+                return Err(ScenarioError::invalid(
+                    scenario,
+                    "assistant_text.pattern must be non-empty",
+                ));
+            }
+            if let Err(error) = regex::Regex::new(pattern) {
+                return Err(ScenarioError::invalid(
+                    scenario,
+                    format!("assistant_text regex does not compile: {error}"),
+                ));
+            }
+        }
+        if self
+            .compaction
+            .as_ref()
+            .and_then(|compaction| compaction.summary_contains.as_ref())
+            .is_some_and(String::is_empty)
+        {
+            return Err(ScenarioError::invalid(
+                scenario,
+                "compaction.summary_contains must be a non-empty substring",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Scenario {
@@ -417,12 +514,11 @@ impl Scenario {
                 ));
             }
         }
-        if let Some(TextExpectation::Regex { pattern }) = &self.expect.assistant_text
-            && let Err(error) = regex::Regex::new(pattern)
-        {
+        self.expect.validate_text_checks(&self.id)?;
+        if self.expect.is_empty() {
             return Err(ScenarioError::invalid(
                 &self.id,
-                format!("assistant_text regex does not compile: {error}"),
+                "scenario must declare at least one expectation",
             ));
         }
         Ok(())
@@ -468,9 +564,23 @@ pub fn load_scenarios(dir: &Path) -> Result<Vec<Scenario>, ScenarioError> {
         }
     }
     paths.sort();
+    if paths.is_empty() {
+        return Err(ScenarioError::invalid(
+            &dir.display().to_string(),
+            "scenario directory contains no .json fixtures",
+        ));
+    }
     let mut scenarios = Vec::with_capacity(paths.len());
+    let mut seen_ids = BTreeSet::new();
     for path in &paths {
-        scenarios.push(load_scenario(path)?);
+        let scenario = load_scenario(path)?;
+        if !seen_ids.insert(scenario.id.clone()) {
+            return Err(ScenarioError::invalid(
+                &scenario.id,
+                format!("duplicate scenario id in {}", path.display()),
+            ));
+        }
+        scenarios.push(scenario);
     }
     Ok(scenarios)
 }
@@ -1560,7 +1670,7 @@ mod tests {
     fn schema_validation_names_the_scenario() {
         let ok = parse_scenario(
             "fixture",
-            r#"{"version":1,"id":"ok","steps":[{"outcome":{"kind":"text","text":"hi"}}]}"#,
+            r#"{"version":1,"id":"ok","steps":[{"outcome":{"kind":"text","text":"hi"}}],"expect":{"settle":"succeeded"}}"#,
         )
         .expect("valid scenario parses");
         assert_eq!(ok.id, "ok");
@@ -1619,12 +1729,11 @@ mod tests {
     async fn scorer_text_modes_and_mismatch_detail() {
         let mut scenario = base_scenario("text-answer");
         scenario.steps = vec![text_step("Answer is 42.")];
-        let observation = run_scenario(&scenario).await.expect("replay runs");
-
         scenario.expect.assistant_text = Some(TextExpectation::Contains {
             text: "42".to_string(),
         });
-        assert!(score_scenario(&scenario, &observation).passed);
+        let observation = run_scenario(&scenario).await.expect("replay runs");
+        assert!(check_named(&score_scenario(&scenario, &observation), "assistant_text").passed);
 
         scenario.expect.assistant_text = Some(TextExpectation::Regex {
             pattern: r"^Answer is [0-9]+\.$".to_string(),

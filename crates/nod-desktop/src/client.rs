@@ -143,6 +143,12 @@ pub struct MessageView {
     pub id: Uuid,
     pub role: MessageRole,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<serde_json::Value>,
     pub turn_id: Option<Uuid>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,6 +179,15 @@ pub struct Health {
 pub struct Session {
     #[serde(default)]
     pub settings: SessionSettings,
+    #[serde(default)]
+    pub capabilities: SessionCapabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCapabilities {
+    #[serde(default)]
+    pub feedback: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -189,12 +204,14 @@ fn default_theme() -> String {
 }
 
 /// `GET /api/state` body: the active thread plus its latest messages,
-/// chronological (oldest first).
+/// chronological (oldest first), and whether older messages exist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateResponse {
     pub thread_id: Uuid,
     pub messages: Vec<MessageView>,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 /// `GET /api/messages?before=…` body: one older page plus `has_more`.
@@ -393,7 +410,14 @@ impl NodClient {
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
-        let response = self.send_checked(self.http.get(self.url(path))).await?;
+        self.get_json_url(self.url(path)).await
+    }
+
+    async fn get_json_url<T: serde::de::DeserializeOwned>(
+        &self,
+        url: impl reqwest::IntoUrl,
+    ) -> Result<T, ClientError> {
+        let response = self.send_checked(self.http.get(url)).await?;
         response
             .json::<T>()
             .await
@@ -435,15 +459,12 @@ impl NodClient {
         self.get_json("/api/state").await
     }
 
-    /// Pages older history. `before` is the `createdAt` (RFC3339) of
-    /// the oldest message currently shown; the server answers 400 on
-    /// an invalid cursor. Page size is fixed server-side (60).
-    pub async fn fetch_older_messages(
-        &self,
-        before_rfc3339: &str,
-    ) -> Result<MessagesPage, ClientError> {
-        let path = format!("/api/messages?before={before_rfc3339}");
-        self.get_json(&path).await
+    /// Pages older history using the oldest visible message's `<createdAt>|<id>`.
+    pub async fn fetch_older_messages(&self, before: &str) -> Result<MessagesPage, ClientError> {
+        let mut url = reqwest::Url::parse(&self.url("/api/messages"))
+            .map_err(|e| ClientError::InvalidConfig(e.to_string()))?;
+        url.query_pairs_mut().append_pair("before", before);
+        self.get_json_url(url).await
     }
 
     /// Sends one ordinary chat message. `client_message_id` makes the
@@ -518,6 +539,43 @@ impl NodClient {
             .await
             .map(|bytes| bytes.to_vec())
             .map_err(|e| ClientError::Transport(e.to_string()))
+    }
+
+    pub async fn download_artifact_preview(
+        &self,
+        id: Uuid,
+    ) -> Result<(String, Vec<u8>), ClientError> {
+        // Bound the download before decoding any image in the chat window.
+        const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
+        let path = format!("/api/artifacts/{id}");
+        let mut response = self.send_checked(self.http.get(self.url(&path))).await?;
+        let mime = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .filter(|value| value.starts_with("image/"))
+            .ok_or_else(|| ClientError::Decode("The artifact is not an image.".into()))?
+            .to_string();
+        let too_large = || ClientError::Decode("This image is too large to preview.".into());
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_PREVIEW_BYTES as u64)
+        {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))?
+        {
+            if chunk.len() > MAX_PREVIEW_BYTES - bytes.len() {
+                return Err(too_large());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((mime, bytes))
     }
 
     /// Feedback technical context (`GET /api/feedback/context`,
@@ -816,16 +874,20 @@ mod tests {
         })
         .to_string();
         let (base, captured, handle) = serve_once("200 OK", payload).await;
+        let cursor = format!("2026-12-09T12:00:00+01:00|{}", Uuid::new_v4());
         let page = desktop_client(&base)
-            .fetch_older_messages("2026-12-09T12:00:00Z")
+            .fetch_older_messages(&cursor)
             .await
             .unwrap();
         handle.await.unwrap();
         assert!(page.has_more);
         let sent = captured.lock().unwrap().clone();
-        assert!(
-            sent.contains("GET /api/messages?before=2026-12-09T12:00:00Z"),
-            "cursor must be in the query: {sent}"
+        let target = sent.split_whitespace().nth(1).unwrap();
+        let url = reqwest::Url::parse(&format!("{base}{target}")).unwrap();
+        assert_eq!(url.path(), "/api/messages");
+        assert_eq!(
+            url.query_pairs().next().unwrap(),
+            ("before".into(), cursor.into())
         );
     }
 

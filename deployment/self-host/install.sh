@@ -25,9 +25,9 @@ fi
 sh setup.sh >/dev/null
 
 if [ "${1:-}" = --https ]; then
-  docker compose --file ../../docker-compose.yml --env-file .env --profile https up -d --build --wait --wait-timeout 300
+  sh compose.sh --env-file .env --profile https up -d --build --wait --wait-timeout 300
 else
-  docker compose --file ../../docker-compose.yml --env-file .env up -d --build --wait --wait-timeout 300
+  sh compose.sh --env-file .env up -d --build --wait --wait-timeout 300
 fi
 
 address=$(grep -E '^NOD_PUBLIC_URL=' .env | cut -d= -f2-)

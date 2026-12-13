@@ -138,15 +138,21 @@ pub struct SettlePlan {
     /// Terminal-final reply target, persisted alongside the
     /// presentation. `None` outside a final naming one.
     pub assistant_reply_to: Option<Uuid>,
+    /// Terminal-final attachments (`share_file` staged values),
+    /// carried so `settle_turn` persists them atomically.
+    pub assistant_attachments: Vec<serde_json::Value>,
     pub failure: Option<ModelFailure>,
     pub usage: Option<Usage>,
     pub retryable: bool,
     pub waiting: Option<WaitingOutcome>,
     pub ran_non_read_tool: bool,
+    pub write_outcome_unknown: bool,
+    /// Calls and results observed through settlement, including a partial last batch.
+    pub tool_exchange: Vec<ToolExchange>,
     /// Session entries appended during execution (compaction
     /// entries, incl. saved-context fallbacks). The DB half
-    /// persists them to the session blob after the fenced settle
-    /// commits; empty when no compaction ran.
+    /// records them with the fenced settlement; empty when no
+    /// compaction ran.
     pub session_entries_appended: Vec<SessionEntry>,
 }
 
@@ -157,11 +163,14 @@ impl SettlePlan {
             assistant_text: Some(text),
             assistant_presentation: None,
             assistant_reply_to: None,
+            assistant_attachments: Vec::new(),
             failure: None,
             usage,
             retryable: false,
             waiting: None,
             ran_non_read_tool,
+            write_outcome_unknown: false,
+            tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
         }
     }
@@ -172,11 +181,14 @@ impl SettlePlan {
             assistant_text: None,
             assistant_presentation: None,
             assistant_reply_to: None,
+            assistant_attachments: Vec::new(),
             failure: Some(failure),
             usage,
             retryable: false,
             waiting: None,
             ran_non_read_tool,
+            write_outcome_unknown: false,
+            tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
         }
     }
@@ -187,11 +199,14 @@ impl SettlePlan {
             assistant_text: None,
             assistant_presentation: None,
             assistant_reply_to: None,
+            assistant_attachments: Vec::new(),
             failure: None,
             usage: None,
             retryable: false,
             waiting: None,
             ran_non_read_tool,
+            write_outcome_unknown: false,
+            tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
         }
     }
@@ -202,11 +217,14 @@ impl SettlePlan {
             assistant_text: None,
             assistant_presentation: None,
             assistant_reply_to: None,
+            assistant_attachments: Vec::new(),
             failure: Some(ModelFailure::simple(ModelFailureKind::Unknown)),
             usage: None,
             retryable: false,
             waiting: None,
             ran_non_read_tool,
+            write_outcome_unknown: false,
+            tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
         }
     }
@@ -217,11 +235,14 @@ impl SettlePlan {
             assistant_text: None,
             assistant_presentation: None,
             assistant_reply_to: None,
+            assistant_attachments: Vec::new(),
             failure: Some(failure),
             usage,
             retryable: true,
             waiting: None,
             ran_non_read_tool: false,
+            write_outcome_unknown: false,
+            tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
         }
     }
@@ -232,11 +253,14 @@ impl SettlePlan {
             assistant_text: None,
             assistant_presentation: None,
             assistant_reply_to: None,
+            assistant_attachments: Vec::new(),
             failure: None,
             usage,
             retryable: false,
             waiting: Some(waiting),
             ran_non_read_tool,
+            write_outcome_unknown: false,
+            tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
         }
     }
@@ -468,6 +492,13 @@ async fn try_overflow_compaction(
     }
 }
 
+enum DispatchStop {
+    Cancelled,
+    LeaseLost,
+    Deadline,
+    Journal(String),
+}
+
 /// Pure turn executor. Construct with `TurnExecutor::new(wall_clock)`
 /// (production: `TURN_MAX_WALL_CLOCK`) or use `execute_turn`.
 #[derive(Debug, Clone, Copy)]
@@ -609,22 +640,30 @@ impl TurnExecutor {
         steer_queue: SteerQueue,
     ) -> SettlePlan {
         let mut appended: Vec<SessionEntry> = Vec::new();
-        self.execute_loop(
-            agent,
-            tools,
-            ctx,
-            cancel,
-            lease_lost,
-            tool_defs,
-            delegate_child,
-            on_event,
-            time_annotator,
-            steer_queue,
-            None,
-            None,
-            &mut appended,
-        )
-        .await
+        let mut write_outcome_unknown = false;
+        let mut exchange = Vec::new();
+        let mut plan = self
+            .execute_loop(
+                agent,
+                tools,
+                ctx,
+                cancel,
+                lease_lost,
+                tool_defs,
+                delegate_child,
+                on_event,
+                time_annotator,
+                steer_queue,
+                None,
+                None,
+                &mut appended,
+                &mut write_outcome_unknown,
+                &mut exchange,
+            )
+            .await;
+        plan.write_outcome_unknown = write_outcome_unknown;
+        plan.tool_exchange = exchange;
+        plan
     }
 
     /// Slice 5 entry: the steering loop plus compaction.
@@ -634,7 +673,7 @@ impl TurnExecutor {
     /// reactive compaction and a step retry. A rate-limited
     /// summarizer disables compaction for the rest of the turn.
     /// Appended compaction entries ride `SettlePlan` for the DB
-    /// half to persist after the fenced settle.
+    /// half to record with the fenced settlement.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_with_tools_steering_and_compaction(
         &self,
@@ -652,6 +691,8 @@ impl TurnExecutor {
         summary_instructions: Option<&str>,
     ) -> SettlePlan {
         let mut appended: Vec<SessionEntry> = Vec::new();
+        let mut write_outcome_unknown = false;
+        let mut exchange = Vec::new();
         let mut plan = self
             .execute_loop(
                 agent,
@@ -667,8 +708,12 @@ impl TurnExecutor {
                 Some(summarizer),
                 summary_instructions,
                 &mut appended,
+                &mut write_outcome_unknown,
+                &mut exchange,
             )
             .await;
+        plan.write_outcome_unknown = write_outcome_unknown;
+        plan.tool_exchange = exchange;
         plan.session_entries_appended = appended;
         plan
     }
@@ -689,6 +734,8 @@ impl TurnExecutor {
         summarizer: Option<&dyn Summarizer>,
         summary_instructions: Option<&str>,
         appended: &mut Vec<SessionEntry>,
+        write_outcome_unknown: &mut bool,
+        exchange: &mut Vec<ToolExchange>,
     ) -> SettlePlan {
         // An unstarted turn (zero/negative fence) never calls the model.
         if !TurnFence::new(i64::from(ctx.fence_token)).allows_write(i64::from(ctx.fence_token)) {
@@ -742,9 +789,9 @@ impl TurnExecutor {
         let mut progress = ToolProgress::new();
         let mut gate = AdmissionGate::new();
         let mut delegate_cap = delegate_child.then(DelegateStopCap::default);
-        let mut exchange: Vec<ToolExchange> = Vec::new();
         let mut total_usage: Option<Usage> = None;
         let mut ran_non_read_tool = false;
+        let mut uncertain_calls: Vec<nod_ports::ToolCall> = Vec::new();
         let mut dispatch_rounds = 0usize;
         // Steered messages drained after the previous tool round;
         // taken into the next step's request, then cleared.
@@ -767,7 +814,7 @@ impl TurnExecutor {
                 cancel.clone(),
                 loop_history(ctx, &entries),
                 tool_defs,
-                &exchange,
+                exchange,
                 &step_steered,
                 &steer_queue,
             );
@@ -810,6 +857,7 @@ impl TurnExecutor {
                     }
                     let failure = error.failure();
                     if failure.kind == ModelFailureKind::ContextTooLarge
+                        && !ran_non_read_tool
                         && try_overflow_compaction(
                             &mut entries,
                             appended,
@@ -835,6 +883,7 @@ impl TurnExecutor {
                     .failure
                     .unwrap_or_else(|| ModelFailure::simple(ModelFailureKind::Unknown));
                 if failure.kind == ModelFailureKind::ContextTooLarge
+                    && !ran_non_read_tool
                     && try_overflow_compaction(
                         &mut entries,
                         appended,
@@ -874,6 +923,15 @@ impl TurnExecutor {
                         call_id: waiting.pending_call.as_ref().map(|call| call.id.clone()),
                     });
                 }
+                let held: Vec<_> = waiting
+                    .pending_call
+                    .iter()
+                    .chain(&waiting.blocked_calls)
+                    .cloned()
+                    .collect();
+                if !held.is_empty() {
+                    exchange.push(ToolExchange::AssistantCalls(held));
+                }
                 return SettlePlan::waiting(waiting, total_usage, ran_non_read_tool);
             }
 
@@ -902,7 +960,11 @@ impl TurnExecutor {
             gate.begin_step();
             exchange.push(ToolExchange::AssistantCalls(calls.clone()));
 
-            let mut results: Vec<ToolResult> = Vec::new();
+            // Keep partial results if cancellation or a deadline exits this batch.
+            exchange.push(ToolExchange::Results(Vec::new()));
+            let Some(ToolExchange::Results(results)) = exchange.last_mut() else {
+                unreachable!("just appended a results exchange");
+            };
             let mut outcomes: Vec<(String, Option<String>)> = Vec::new();
             let mut pending_waiting: Option<WaitingOutcome> = None;
 
@@ -914,7 +976,6 @@ impl TurnExecutor {
                     });
                 }
                 let def = tool_defs.iter().find(|tool| tool.name == call.name);
-                let read_only = def.is_some_and(|tool| tool.read_only);
 
                 // Argument validation against the bound schema
                 // runs before admission and dispatch (upstream
@@ -938,25 +999,6 @@ impl TurnExecutor {
                     }
                     outcomes.push((call.name.clone(), Some(message.clone())));
                     results.push(ToolResult::error(call, bound_output(&message)));
-                    continue;
-                }
-
-                let gated =
-                    def.is_some_and(|tool| tool.is_deferred()) || is_ordered_tool(&call.name);
-
-                // Admission gate: behind an earlier owner-ask in this
-                // step, gated non-read calls do not run.
-                if gated && gate.admit(read_only).is_err() {
-                    let message = crate::guard::ADMISSION_BLOCKED_MESSAGE;
-                    if let Some(on_event) = on_event {
-                        on_event(ToolLoopEvent::ToolFailed {
-                            call_id: call.id.clone(),
-                            name: call.name.clone(),
-                            error: message.to_string(),
-                        });
-                    }
-                    outcomes.push((call.name.clone(), Some(message.to_string())));
-                    results.push(ToolResult::error(call, message));
                     continue;
                 }
 
@@ -998,6 +1040,68 @@ impl TurnExecutor {
                     continue;
                 }
 
+                let wait_for_lease_loss = || async {
+                    match &lease_lost {
+                        Some(token) => token.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let classified = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return SettlePlan::cancelled(ran_non_read_tool),
+                    _ = wait_for_lease_loss() => return SettlePlan::interrupted(ran_non_read_tool),
+                    _ = tokio::time::sleep_until(deadline) => return SettlePlan::failed(
+                        ModelFailure::simple(ModelFailureKind::Timeout),
+                        total_usage,
+                        ran_non_read_tool,
+                    ),
+                    verdict = tools.classify_read_only(call) => verdict,
+                };
+                let read_only =
+                    classified.unwrap_or_else(|| def.is_some_and(|tool| tool.read_only));
+                let asks_owner = call.name == "ask_user";
+                let sends_message = call.name == "send_message";
+                let can_write = !asks_owner && (sends_message || !read_only);
+
+                let gated =
+                    def.is_some_and(|tool| tool.is_deferred()) || is_ordered_tool(&call.name);
+
+                // Admission gate: behind an earlier owner-ask in this
+                // step, gated non-read calls do not run.
+                if gated && gate.admit(read_only).is_err() {
+                    let message = crate::guard::ADMISSION_BLOCKED_MESSAGE;
+                    if let Some(on_event) = on_event {
+                        on_event(ToolLoopEvent::ToolFailed {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            error: message.to_string(),
+                        });
+                    }
+                    outcomes.push((call.name.clone(), Some(message.to_string())));
+                    results.push(ToolResult::error(call, message));
+                    continue;
+                }
+
+                let repeats_uncertain_action = uncertain_calls.iter().any(|earlier| {
+                    earlier.name == call.name
+                        && (sends_message || earlier.arguments == call.arguments)
+                });
+                if *write_outcome_unknown
+                    && (repeats_uncertain_action || (can_write && !sends_message))
+                {
+                    let message = crate::tools::WRITE_OUTCOME_BLOCKED_TEXT;
+                    if let Some(on_event) = on_event {
+                        on_event(ToolLoopEvent::ToolFailed {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            error: command_output(message),
+                        });
+                    }
+                    outcomes.push((call.name.clone(), Some(message.to_string())));
+                    results.push(ToolResult::error(call, message));
+                    continue;
+                }
+
                 let dispatch_ctx = ToolDispatchContext {
                     turn_id: ctx.turn_id,
                     thread_id: ctx.thread_id,
@@ -1006,20 +1110,123 @@ impl TurnExecutor {
                     cancel: cancel.clone(),
                     is_delegate_child: delegate_child,
                 };
+                use crate::tools::ToolWriteOutcome;
+                let mut attempt_id = None;
+                let mut entered_dispatch = false;
                 let dispatched = tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => return SettlePlan::cancelled(ran_non_read_tool),
-                    result = tools.dispatch(call, &dispatch_ctx) => result,
+                    _ = cancel.cancelled() => Err(DispatchStop::Cancelled),
+                    _ = wait_for_lease_loss() => Err(DispatchStop::LeaseLost),
+                    _ = tokio::time::sleep_until(deadline) => Err(DispatchStop::Deadline),
+                    result = async {
+                        if can_write {
+                            attempt_id = tools.begin_write(call, &dispatch_ctx).await
+                                .map_err(DispatchStop::Journal)?;
+                        }
+                        // Recording the attempt may have yielded on the final poll.
+                        if cancel.is_cancelled() {
+                            return Err(DispatchStop::Cancelled);
+                        }
+                        if lease_lost.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                            return Err(DispatchStop::LeaseLost);
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(DispatchStop::Deadline);
+                        }
+                        entered_dispatch = true;
+                        Ok(tools.dispatch_classified(call, &dispatch_ctx, classified).await)
+                    } => result,
                 };
-                if cancel.is_cancelled() {
-                    return SettlePlan::cancelled(ran_non_read_tool);
+                let mut write_outcome = match &dispatched {
+                    Ok(ToolDispatch::OutcomeUnknown(_)) => ToolWriteOutcome::Unknown,
+                    Err(_) if entered_dispatch && can_write => ToolWriteOutcome::Unknown,
+                    Ok(ToolDispatch::FailedAfterWrite(_)) => ToolWriteOutcome::FailedAfterWrite,
+                    Ok(ToolDispatch::AppConfirmation) if can_write => {
+                        ToolWriteOutcome::AwaitingConfirmation
+                    }
+                    Ok(ToolDispatch::Waiting { .. }) if can_write => {
+                        ToolWriteOutcome::AwaitingOwner
+                    }
+                    Ok(ToolDispatch::Completed(_)) if can_write => ToolWriteOutcome::Completed,
+                    _ => ToolWriteOutcome::NoEffect,
+                };
+                if let Some(attempt_id) = attempt_id
+                    && let Err(message) = tools.finish_write(attempt_id, write_outcome).await
+                {
+                    write_outcome = ToolWriteOutcome::Unknown;
+                    if let Some(on_event) = on_event {
+                        on_event(ToolLoopEvent::ToolFailed {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            error: command_output(&message),
+                        });
+                    }
                 }
+                if write_outcome == ToolWriteOutcome::Unknown {
+                    *write_outcome_unknown = true;
+                    uncertain_calls.push(call.clone());
+                    ran_non_read_tool = true;
+                    let detail = match &dispatched {
+                        Ok(ToolDispatch::OutcomeUnknown(detail))
+                            if detail != crate::tools::WRITE_OUTCOME_UNKNOWN_TEXT =>
+                        {
+                            detail.as_str()
+                        }
+                        _ => crate::session::UNKNOWN_OUTCOME_TEXT,
+                    };
+                    results.push(ToolResult::error(call, bound_output(detail)));
+                    if let Some(on_event) = on_event {
+                        let error = match &dispatched {
+                            Ok(ToolDispatch::OutcomeUnknown(text)) => text,
+                            _ => crate::tools::WRITE_OUTCOME_UNKNOWN_TEXT,
+                        };
+                        on_event(ToolLoopEvent::ToolFailed {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            error: command_output(error),
+                        });
+                    }
+                }
+                let dispatched = match dispatched {
+                    Ok(value) => value,
+                    Err(DispatchStop::Cancelled) => {
+                        return SettlePlan::cancelled(ran_non_read_tool);
+                    }
+                    Err(DispatchStop::LeaseLost) => {
+                        return SettlePlan::interrupted(ran_non_read_tool);
+                    }
+                    Err(DispatchStop::Deadline) => {
+                        return SettlePlan::failed(
+                            ModelFailure::simple(ModelFailureKind::Timeout),
+                            total_usage,
+                            ran_non_read_tool,
+                        );
+                    }
+                    Err(DispatchStop::Journal(error)) => {
+                        if let Some(on_event) = on_event {
+                            on_event(ToolLoopEvent::ToolFailed {
+                                call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                error: command_output(&error),
+                            });
+                        }
+                        return SettlePlan::failed(
+                            ModelFailure::simple(ModelFailureKind::Unknown),
+                            total_usage,
+                            ran_non_read_tool,
+                        );
+                    }
+                };
+                ran_non_read_tool |= matches!(
+                    write_outcome,
+                    ToolWriteOutcome::Completed
+                        | ToolWriteOutcome::FailedAfterWrite
+                        | ToolWriteOutcome::AwaitingConfirmation
+                        | ToolWriteOutcome::AwaitingOwner
+                );
 
                 match dispatched {
                     ToolDispatch::Completed(text) => {
-                        if !read_only {
-                            ran_non_read_tool = true;
-                        }
                         let note: Option<String> = if is_time_annotated_tool(&call.name) {
                             time_annotator.map(|format| format(&text))
                         } else {
@@ -1033,9 +1240,14 @@ impl TurnExecutor {
                             });
                         }
                         outcomes.push((call.name.clone(), None));
-                        results.push(ToolResult::success(call, content));
+                        if write_outcome != ToolWriteOutcome::Unknown {
+                            results.push(ToolResult::success(call, content));
+                        }
                     }
-                    ToolDispatch::Failed(error) => {
+                    ToolDispatch::OutcomeUnknown(error) => {
+                        outcomes.push((call.name.clone(), Some(error.clone())));
+                    }
+                    ToolDispatch::Failed(error) | ToolDispatch::FailedAfterWrite(error) => {
                         if let Some(on_event) = on_event {
                             on_event(ToolLoopEvent::ToolFailed {
                                 call_id: call.id.clone(),
@@ -1044,7 +1256,9 @@ impl TurnExecutor {
                             });
                         }
                         outcomes.push((call.name.clone(), Some(error.clone())));
-                        results.push(ToolResult::error(call, bound_output(&error)));
+                        if write_outcome != ToolWriteOutcome::Unknown {
+                            results.push(ToolResult::error(call, bound_output(&error)));
+                        }
                     }
                     ToolDispatch::AppConfirmation => {
                         gate.mark_asked();
@@ -1062,7 +1276,6 @@ impl TurnExecutor {
                             blocked_calls: calls[index + 1..].to_vec(),
                         });
                         outcomes.push((call.name.clone(), None));
-                        results.push(ToolResult::success(call, crate::tools::CONFIRMATION_NOTICE));
                         break;
                     }
                     ToolDispatch::Waiting {
@@ -1091,15 +1304,20 @@ impl TurnExecutor {
                         presentation,
                         reply_to,
                         schedule_completed,
+                        attachments,
                     } => {
                         // Terminal final (upstream `finalDelivered`):
                         // settle succeeded with this text and stop
                         // the loop — no next step, no steered drain,
                         // and no later call in this step runs. The
-                        // presentation and reply target ride the
-                        // settle plan (plan B2 half 2) so the server
-                        // settle persists them on the terminal row.
-                        if text.trim().is_empty() && presentation.is_none() && !schedule_completed {
+                        // presentation, reply target, and staged
+                        // attachments ride the settle plan so the
+                        // server settle persists them atomically.
+                        if text.trim().is_empty()
+                            && presentation.is_none()
+                            && attachments.is_empty()
+                            && !schedule_completed
+                        {
                             // Rule 6 + upstream `empty_message`: an
                             // empty final posts nothing. The model
                             // sees the error and the loop continues.
@@ -1115,7 +1333,7 @@ impl TurnExecutor {
                             results.push(ToolResult::error(call, bound_output(message)));
                             continue;
                         }
-                        if !read_only {
+                        if can_write {
                             ran_non_read_tool = true;
                         }
                         if let Some(on_event) = on_event {
@@ -1124,16 +1342,33 @@ impl TurnExecutor {
                                 name: call.name.clone(),
                             });
                         }
+                        if cancel.is_cancelled() {
+                            return SettlePlan::cancelled(ran_non_read_tool);
+                        }
+                        if lease_lost
+                            .as_ref()
+                            .is_some_and(CancellationToken::is_cancelled)
+                        {
+                            return SettlePlan::interrupted(ran_non_read_tool);
+                        }
                         let mut plan = SettlePlan::succeeded(text, total_usage, ran_non_read_tool);
                         plan.assistant_presentation = presentation;
                         plan.assistant_reply_to = reply_to;
+                        plan.assistant_attachments = attachments;
                         return plan;
                     }
                 }
             }
 
-            exchange.push(ToolExchange::Results(results));
-
+            if cancel.is_cancelled() {
+                return SettlePlan::cancelled(ran_non_read_tool);
+            }
+            if lease_lost
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return SettlePlan::interrupted(ran_non_read_tool);
+            }
             if let Some(waiting) = pending_waiting {
                 return SettlePlan::waiting(waiting, total_usage, ran_non_read_tool);
             }
@@ -1377,6 +1612,29 @@ impl ToolRegistry for BrowserToolRegistry {
         call: &nod_ports::ToolCall,
         ctx: &ToolDispatchContext,
     ) -> ToolDispatch {
+        self.dispatch_classified(call, ctx, None).await
+    }
+
+    async fn classify_read_only(&self, call: &nod_ports::ToolCall) -> Option<bool> {
+        if call.name == "browser" {
+            let action = call
+                .arguments
+                .get("action")
+                .and_then(serde_json::Value::as_str);
+            return Some(matches!(
+                action,
+                Some("snapshot" | "tab_list" | "screenshot")
+            ));
+        }
+        self.inner.classify_read_only(call).await
+    }
+
+    async fn dispatch_classified(
+        &self,
+        call: &nod_ports::ToolCall,
+        ctx: &ToolDispatchContext,
+        read_only: Option<bool>,
+    ) -> ToolDispatch {
         match call.name.as_str() {
             "browser" => self.dispatch_browser_action(call, ctx).await,
             // The `Computer` port carries no snippet surface and
@@ -1404,11 +1662,12 @@ impl ToolRegistry for BrowserToolRegistry {
                 },
                 None => browser_engine_unavailable("sign_in"),
             },
-            // Private payment approval lives server-side with the
-            // payments ports; the inner registry owns it.
-            "pay" => self.inner.dispatch(call, ctx).await,
-            _ => self.inner.dispatch(call, ctx).await,
+            _ => self.inner.dispatch_classified(call, ctx, read_only).await,
         }
+    }
+
+    fn release_staged(&self, turn_id: Uuid) {
+        self.inner.release_staged(turn_id);
     }
 }
 
@@ -1544,21 +1803,6 @@ impl WorkspaceToolRegistry {
         }
     }
 
-    async fn open_session(
-        &self,
-        ctx: &ToolDispatchContext,
-    ) -> Result<Arc<dyn nod_ports::WorkspaceSession>, ToolDispatch> {
-        let Some(workspace) = &self.workspace else {
-            return Err(workspace_engine_unavailable("read"));
-        };
-        let thread_id = ctx.thread_id.to_string();
-        let workspace_path = self.workspace_root.join(&thread_id);
-        workspace
-            .open(&thread_id, &workspace_path, ctx.cancel.clone())
-            .await
-            .map_err(|error| workspace_engine_failed(&error))
-    }
-
     async fn dispatch_read(
         &self,
         call: &nod_ports::ToolCall,
@@ -1574,9 +1818,17 @@ impl WorkspaceToolRegistry {
                 "read requires a path string. The action did not run.".to_string(),
             );
         };
-        let session = match self.open_session(ctx).await {
+        let Some(workspace) = &self.workspace else {
+            return workspace_engine_unavailable("read");
+        };
+        let thread_id = ctx.thread_id.to_string();
+        let workspace_path = self.workspace_root.join(&thread_id);
+        let session = match workspace
+            .open(&thread_id, &workspace_path, ctx.cancel.clone())
+            .await
+        {
             Ok(session) => session,
-            Err(dispatch) => return dispatch,
+            Err(error) => return workspace_engine_failed(&error),
         };
         let confined = match confine_workspace_path(session.path(), path) {
             Ok(confined) => confined,
@@ -1633,6 +1885,19 @@ impl ToolRegistry for WorkspaceToolRegistry {
         call: &nod_ports::ToolCall,
         ctx: &ToolDispatchContext,
     ) -> ToolDispatch {
+        self.dispatch_classified(call, ctx, None).await
+    }
+
+    async fn classify_read_only(&self, call: &nod_ports::ToolCall) -> Option<bool> {
+        self.inner.classify_read_only(call).await
+    }
+
+    async fn dispatch_classified(
+        &self,
+        call: &nod_ports::ToolCall,
+        ctx: &ToolDispatchContext,
+        read_only: Option<bool>,
+    ) -> ToolDispatch {
         match call.name.as_str() {
             "read" => self.dispatch_read(call, ctx).await,
             // Committing sandbox tools route through the inner
@@ -1640,11 +1905,17 @@ impl ToolRegistry for WorkspaceToolRegistry {
             // snapshot (trust + owner confirmation) before any
             // workspace mutation; the confirmed replay runs in
             // the server approvals `personal` slot.
-            name if sandbox_is_committing_tool(name) => self.inner.dispatch(call, ctx).await,
+            name if sandbox_is_committing_tool(name) => {
+                self.inner.dispatch_classified(call, ctx, read_only).await
+            }
             // `share_file` publishes through server-side
             // artifact storage, not workspace exec.
-            _ => self.inner.dispatch(call, ctx).await,
+            _ => self.inner.dispatch_classified(call, ctx, read_only).await,
         }
+    }
+
+    fn release_staged(&self, turn_id: Uuid) {
+        self.inner.release_staged(turn_id);
     }
 }
 
@@ -1692,6 +1963,7 @@ fn format_delegate_timeout(timeout: Duration) -> String {
 /// maps these to the upstream model-visible error strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DelegateError {
+    OutcomeUnknown,
     /// The child model request failed; the text is the failure
     /// kind spelling (the runtime port carries no message).
     Failed(String),
@@ -1700,6 +1972,24 @@ pub enum DelegateError {
     NeedsConfirmation,
     /// The parent turn was cancelled while the child ran.
     Cancelled,
+    /// A child action finished before the child hit an error.
+    AfterWrite(String),
+}
+
+impl DelegateError {
+    fn message(&self) -> String {
+        match self {
+            Self::OutcomeUnknown => crate::tools::WRITE_OUTCOME_UNKNOWN_TEXT.to_string(),
+            Self::Failed(kind) => format!("The subagent model request failed: {kind}"),
+            Self::NeedsConfirmation => {
+                "The subagent needed the owner's yes, and a subagent cannot ask. The action did not run.".to_string()
+            }
+            Self::Cancelled => {
+                "The subagent was cancelled because the parent turn was cancelled. The action did not run.".to_string()
+            }
+            Self::AfterWrite(message) => message.clone(),
+        }
+    }
 }
 
 /// Runs one delegate child to completion and returns its final
@@ -1724,8 +2014,8 @@ pub trait DelegateSpawner: Send + Sync {
 /// and registry the caller supplies. The child shares the
 /// parent's cancel token (parent abort propagates) under its
 /// own child token so the 45s timeout can stop it alone; a
-/// timeout returns the upstream timed-out sentence as the
-/// answer, not an error.
+/// timeout returns the timed-out sentence unless the child
+/// already acted.
 pub struct ExecutorDelegateSpawner {
     pub agent: Arc<dyn Agent>,
     pub tools: Arc<dyn ToolRegistry>,
@@ -1782,38 +2072,72 @@ impl DelegateSpawner for ExecutorDelegateSpawner {
             retry_count: 0,
         };
         let child_cancel = ctx.cancel.child_token();
-        let run = self.executor.execute_with_tools(
-            self.agent.as_ref(),
-            self.tools.as_ref(),
-            &child_ctx,
-            child_cancel.clone(),
-            None,
-            &self.tool_defs,
-            true,
-            None,
-            None,
-        );
-        match tokio::time::timeout(self.timeout, run).await {
-            Err(_elapsed) => {
-                child_cancel.cancel();
-                Ok(format!(
-                    "Timed out after {} while working on \"{title}\". Use what other \
-                     subagents found or try one quick lookup.",
-                    format_delegate_timeout(self.timeout)
-                ))
+        let executor = TurnExecutor {
+            wall_clock: self.executor.wall_clock.min(self.timeout),
+            ..self.executor
+        };
+        let plan = executor
+            .execute_with_tools(
+                self.agent.as_ref(),
+                self.tools.as_ref(),
+                &child_ctx,
+                child_cancel.clone(),
+                None,
+                &self.tool_defs,
+                true,
+                None,
+                None,
+            )
+            .await;
+        if plan.write_outcome_unknown {
+            child_cancel.cancel();
+            return Err(DelegateError::OutcomeUnknown);
+        }
+        if self.timeout <= self.executor.wall_clock
+            && plan
+                .failure
+                .is_some_and(|failure| failure.kind == ModelFailureKind::Timeout)
+        {
+            child_cancel.cancel();
+            let timeout = format!(
+                "Timed out after {} while working on \"{title}\".",
+                format_delegate_timeout(self.timeout)
+            );
+            if plan.ran_non_read_tool {
+                return Err(DelegateError::AfterWrite(format!(
+                    "{timeout} A subagent action already ran."
+                )));
             }
-            Ok(plan) => match plan.status {
-                SettleStatus::Succeeded => Ok(plan.assistant_text.unwrap_or_default()),
-                SettleStatus::Waiting => Err(DelegateError::NeedsConfirmation),
-                SettleStatus::Cancelled => Err(DelegateError::Cancelled),
-                SettleStatus::Failed | SettleStatus::Interrupted | SettleStatus::Retry => {
-                    Err(DelegateError::Failed(
-                        plan.failure
-                            .map(|failure| failure.kind.as_str().to_string())
-                            .unwrap_or_else(|| "unknown".to_string()),
-                    ))
+            return Ok(format!(
+                "{timeout} Use what other subagents found or try one quick lookup."
+            ));
+        }
+        let error = match plan.status {
+            SettleStatus::Succeeded => return Ok(plan.assistant_text.unwrap_or_default()),
+            SettleStatus::Waiting => DelegateError::NeedsConfirmation,
+            SettleStatus::Cancelled => DelegateError::Cancelled,
+            SettleStatus::Failed | SettleStatus::Interrupted | SettleStatus::Retry => {
+                DelegateError::Failed(
+                    plan.failure
+                        .map(|failure| failure.kind.as_str().to_string())
+                        .unwrap_or_else(|| "unknown".to_string()),
+                )
+            }
+        };
+        if plan.ran_non_read_tool {
+            let context = match &error {
+                DelegateError::NeedsConfirmation => {
+                    "The subagent stopped because another action needs owner confirmation."
+                        .to_string()
                 }
-            },
+                DelegateError::Cancelled => "The subagent was cancelled.".to_string(),
+                _ => error.message(),
+            };
+            Err(DelegateError::AfterWrite(format!(
+                "{context} A subagent action already ran."
+            )))
+        } else {
+            Err(error)
         }
     }
 }
@@ -1854,8 +2178,21 @@ impl ToolRegistry for DelegateToolRegistry {
         call: &nod_ports::ToolCall,
         ctx: &ToolDispatchContext,
     ) -> ToolDispatch {
+        self.dispatch_classified(call, ctx, None).await
+    }
+
+    async fn classify_read_only(&self, call: &nod_ports::ToolCall) -> Option<bool> {
+        self.inner.classify_read_only(call).await
+    }
+
+    async fn dispatch_classified(
+        &self,
+        call: &nod_ports::ToolCall,
+        ctx: &ToolDispatchContext,
+        read_only: Option<bool>,
+    ) -> ToolDispatch {
         if call.name != "delegate" {
-            return self.inner.dispatch(call, ctx).await;
+            return self.inner.dispatch_classified(call, ctx, read_only).await;
         }
         if ctx.is_delegate_child {
             return ToolDispatch::failed(DELEGATE_REFUSED_MESSAGE);
@@ -1883,18 +2220,16 @@ impl ToolRegistry for DelegateToolRegistry {
         match spawner.spawn(title, instruction, ctx).await {
             Ok(text) if text.trim().is_empty() => ToolDispatch::completed(DELEGATE_EMPTY_ANSWER),
             Ok(text) => ToolDispatch::completed(text),
-            Err(DelegateError::Failed(failure)) => {
-                ToolDispatch::failed(format!("The subagent model request failed: {failure}"))
+            Err(error @ DelegateError::OutcomeUnknown) => {
+                ToolDispatch::OutcomeUnknown(error.message())
             }
-            Err(DelegateError::NeedsConfirmation) => ToolDispatch::failed(
-                "The subagent needed the owner's yes, and a subagent cannot ask. \
-                 The action did not run.",
-            ),
-            Err(DelegateError::Cancelled) => ToolDispatch::failed(
-                "The subagent was cancelled because the parent turn was cancelled. \
-                 The action did not run.",
-            ),
+            Err(DelegateError::AfterWrite(message)) => ToolDispatch::FailedAfterWrite(message),
+            Err(error) => ToolDispatch::Failed(error.message()),
         }
+    }
+
+    fn release_staged(&self, turn_id: Uuid) {
+        self.inner.release_staged(turn_id);
     }
 }
 
@@ -2402,6 +2737,58 @@ mod tests {
         // The second call never dispatched.
         assert_eq!(*registry.calls.lock().unwrap(), vec!["apps".to_string()]);
         assert_eq!(agent.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_payment_pausing_for_the_owner_journals_an_unfinished_write() {
+        use crate::tools::ToolWriteOutcome;
+
+        #[derive(Default)]
+        struct PaymentJournal(Mutex<Option<ToolWriteOutcome>>);
+
+        #[async_trait::async_trait]
+        impl ToolRegistry for PaymentJournal {
+            async fn dispatch(&self, call: &ToolCall, _: &ToolDispatchContext) -> ToolDispatch {
+                assert_eq!(call.name, "pay");
+                ToolDispatch::Waiting {
+                    reason: WaitingReason::Credentials,
+                    message: Some("Review the payment.".to_string()),
+                    browser_handoff: false,
+                }
+            }
+
+            async fn begin_write(
+                &self,
+                _: &ToolCall,
+                _: &ToolDispatchContext,
+            ) -> Result<Option<Uuid>, String> {
+                Ok(Some(Uuid::nil()))
+            }
+
+            async fn finish_write(
+                &self,
+                attempt: Uuid,
+                outcome: ToolWriteOutcome,
+            ) -> Result<(), String> {
+                assert_eq!(attempt, Uuid::nil());
+                *self.0.lock().unwrap() = Some(outcome);
+                Ok(())
+            }
+        }
+
+        let agent = ScriptedAgent::new(vec![AgentOutcome::tool_calls(
+            vec![tool_call("pay-invoice", "pay")],
+            None,
+        )]);
+        let registry = PaymentJournal::default();
+        let plan = execute_with(&agent, &registry, &[test_def("pay", false)], false).await;
+        assert_eq!(plan.status, SettleStatus::Waiting);
+        assert!(plan.ran_non_read_tool);
+        assert!(!plan.retryable);
+        assert_eq!(
+            *registry.0.lock().unwrap(),
+            Some(ToolWriteOutcome::AwaitingOwner)
+        );
     }
 
     #[tokio::test]
@@ -2922,6 +3309,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transient_parent_failure_cannot_retry_a_delegate_that_wrote_then_failed() {
+        let child_tools = Arc::new(registry_with(
+            "edit",
+            ToolDispatch::completed("file changed"),
+        ));
+        let child = Arc::new(ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(vec![tool_call("edit-file", "edit")], None),
+            AgentOutcome::failed(ModelFailure::simple(ModelFailureKind::Unavailable)),
+        ]));
+        let spawner = Arc::new(ExecutorDelegateSpawner::new(
+            child,
+            child_tools.clone(),
+            vec![test_def("edit", false)],
+        ));
+        let registry = DelegateToolRegistry::with_spawner(
+            Arc::new(FakeRegistry::new(HashMap::new())),
+            spawner,
+        );
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(vec![delegate_call("edit", "Change one file")], None),
+            AgentOutcome::failed(ModelFailure::simple(ModelFailureKind::Unavailable)),
+        ]);
+        let plan = execute_with(&agent, &registry, &[test_def("delegate", false)], false).await;
+        assert_eq!(plan.status, SettleStatus::Failed);
+        assert!(plan.ran_non_read_tool);
+        assert!(!plan.write_outcome_unknown);
+        assert_eq!(*child_tools.calls.lock().unwrap(), ["edit"]);
+        assert!(matches!(
+            &agent.seen.lock().unwrap()[1][1],
+            ToolExchange::Results(results)
+                if results[0].is_error && results[0].content.contains("A subagent action already ran")
+        ));
+    }
+
+    #[tokio::test]
     async fn delegate_timeout_returns_the_upstream_sentence() {
         let child_tools: Arc<dyn ToolRegistry> =
             Arc::new(registry_with("memory", ToolDispatch::completed("fact")));
@@ -2946,6 +3368,48 @@ mod tests {
             ToolDispatch::Completed(text)
                 if text.starts_with("Timed out after 20ms while working on \"fare check\"")
         ));
+    }
+
+    #[tokio::test]
+    async fn delegate_timeout_after_a_completed_write_reports_failed_after_write() {
+        struct WriteThenStall;
+        #[async_trait::async_trait]
+        impl Agent for WriteThenStall {
+            async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+                if request.tool_exchange.is_empty() {
+                    return Ok(AgentOutcome::tool_calls(
+                        vec![tool_call("edit-file", "edit")],
+                        None,
+                    ));
+                }
+                std::future::pending().await
+            }
+        }
+
+        let child_tools = Arc::new(registry_with(
+            "edit",
+            ToolDispatch::completed("file changed"),
+        ));
+        let mut spawner = ExecutorDelegateSpawner::new(
+            Arc::new(WriteThenStall),
+            child_tools.clone(),
+            vec![test_def("edit", false)],
+        );
+        spawner.timeout = Duration::from_millis(100);
+        let registry = DelegateToolRegistry::with_spawner(
+            Arc::new(FakeRegistry::new(HashMap::new())),
+            Arc::new(spawner),
+        );
+        let result = registry
+            .dispatch(
+                &delegate_call("edit", "Change one file"),
+                &delegate_ctx(false),
+            )
+            .await;
+
+        assert_eq!(*child_tools.calls.lock().unwrap(), ["edit"]);
+        assert!(matches!(result, ToolDispatch::FailedAfterWrite(text)
+            if text.contains("Timed out") && text.contains("A subagent action already ran.")));
     }
 
     #[test]
@@ -4036,5 +4500,220 @@ mod tests {
         assert!(confine_workspace_path(base, "").is_err());
         assert!(confine_workspace_path(base, "a\0b").is_err());
         assert!(confine_workspace_path(base, "a\\b").is_err());
+    }
+
+    #[tokio::test]
+    async fn dropping_a_polled_write_reports_uncertainty_for_each_stop_signal() {
+        struct BlockingRegistry(tokio::sync::Notify);
+        #[async_trait::async_trait]
+        impl ToolRegistry for BlockingRegistry {
+            async fn dispatch(&self, _call: &ToolCall, _ctx: &ToolDispatchContext) -> ToolDispatch {
+                self.0.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        for expected_status in [
+            SettleStatus::Failed,
+            SettleStatus::Interrupted,
+            SettleStatus::Cancelled,
+        ] {
+            let registry = BlockingRegistry(tokio::sync::Notify::new());
+            let agent = ScriptedAgent::new(vec![AgentOutcome::tool_calls(
+                vec![tool_call("write", "bash")],
+                None,
+            )]);
+            let cancel = CancellationToken::new();
+            let lease_lost = CancellationToken::new();
+            let events = Mutex::new(Vec::new());
+            let on_event = |event| events.lock().unwrap().push(event);
+            let executor = TurnExecutor::new(Duration::from_millis(200));
+            let context = ctx();
+            let defs = [test_def("bash", false)];
+            let execute = executor.execute_with_tools(
+                &agent,
+                &registry,
+                &context,
+                cancel.clone(),
+                Some(lease_lost.clone()),
+                &defs,
+                false,
+                Some(&on_event),
+                None,
+            );
+            let signal = async {
+                registry.0.notified().await;
+                match expected_status {
+                    SettleStatus::Cancelled => cancel.cancel(),
+                    SettleStatus::Interrupted => lease_lost.cancel(),
+                    _ => {}
+                }
+            };
+            let (plan, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(execute, signal)
+            })
+            .await
+            .expect("dispatch receives the stop signal");
+            assert_eq!(plan.status, expected_status);
+            assert!(plan.write_outcome_unknown);
+            assert!(plan.ran_non_read_tool);
+            if expected_status == SettleStatus::Failed {
+                assert_eq!(plan.failure.unwrap().kind, ModelFailureKind::Timeout);
+            }
+            assert!(events.into_inner().unwrap().iter().any(|event| matches!(
+                event, ToolLoopEvent::ToolFailed { call_id, error, .. }
+                    if call_id == "write" && error.contains("may have completed")
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_deadline_never_polls_a_ready_write() {
+        struct SlowToolCall;
+        #[async_trait::async_trait]
+        impl Agent for SlowToolCall {
+            async fn run_turn(&self, _: TurnRequest) -> Result<AgentOutcome, AgentError> {
+                // This first poll completes after timeout_at's deadline.
+                std::thread::sleep(Duration::from_millis(30));
+                Ok(AgentOutcome::tool_calls(
+                    vec![tool_call("late", "bash")],
+                    None,
+                ))
+            }
+        }
+        let tools = registry_with("bash", ToolDispatch::completed("write ran"));
+        let plan = TurnExecutor::new(Duration::from_millis(5))
+            .execute_with_tools(
+                &SlowToolCall,
+                &tools,
+                &ctx(),
+                CancellationToken::new(),
+                None,
+                &[test_def("bash", false)],
+                false,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(plan.failure.unwrap().kind, ModelFailureKind::Timeout);
+        assert!(!plan.ran_non_read_tool);
+        assert!(!plan.write_outcome_unknown);
+        assert!(tools.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn typed_uncertain_dispatch_stops_transient_retry_and_later_writes() {
+        let registry = registry_with(
+            "bash",
+            ToolDispatch::OutcomeUnknown(crate::tools::WRITE_OUTCOME_UNKNOWN_TEXT.to_string()),
+        );
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(
+                vec![tool_call("first", "bash"), tool_call("again", "bash")],
+                None,
+            ),
+            AgentOutcome::failed(ModelFailure::simple(ModelFailureKind::Unavailable)),
+        ]);
+        let plan = TurnExecutor::default()
+            .execute_with_tools(
+                &agent,
+                &registry,
+                &ctx(),
+                CancellationToken::new(),
+                None,
+                &[test_def("bash", false)],
+                false,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Failed);
+        assert!(plan.write_outcome_unknown);
+        assert!(plan.ran_non_read_tool);
+        assert_eq!(*registry.calls.lock().unwrap(), ["bash"]);
+    }
+
+    #[tokio::test]
+    async fn unknown_write_allows_checks_an_update_and_a_question_but_blocks_writes() {
+        let registry = FakeRegistry::new(HashMap::from([
+            (
+                "bash".to_string(),
+                ToolDispatch::OutcomeUnknown("Lost acknowledgement".into()),
+            ),
+            ("read".to_string(), ToolDispatch::completed("current state")),
+            (
+                "send_message".to_string(),
+                ToolDispatch::completed("update delivered"),
+            ),
+            (
+                "ask_user".to_string(),
+                ToolDispatch::Waiting {
+                    reason: WaitingReason::Question,
+                    message: Some("Should I stop here?".to_string()),
+                    browser_handoff: false,
+                },
+            ),
+        ]));
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(
+                vec![
+                    tool_call("write", "bash"),
+                    tool_call("retry", "bash"),
+                    tool_call("unrelated-write", "edit"),
+                    tool_call("check", "read"),
+                    tool_call("update", "send_message"),
+                ],
+                None,
+            ),
+            AgentOutcome::tool_calls(vec![tool_call("question", "ask_user")], None),
+        ]);
+        let defs = [
+            test_def("bash", false),
+            test_def("edit", false),
+            test_def("read", true),
+            test_def("send_message", false),
+            test_def("ask_user", false),
+        ];
+        let plan = execute_with(&agent, &registry, &defs, false).await;
+        assert_eq!(plan.status, SettleStatus::Waiting);
+        assert!(plan.write_outcome_unknown);
+        assert_eq!(
+            *registry.calls.lock().unwrap(),
+            ["bash", "read", "send_message", "ask_user"]
+        );
+        assert!(matches!(
+            &agent.seen.lock().unwrap()[1][1],
+            ToolExchange::Results(results)
+                if results[1].is_error && results[2].is_error
+                    && results[1].content.contains("You can check its result")
+                    && !results[3].is_error && !results[4].is_error
+        ));
+    }
+
+    #[tokio::test]
+    async fn send_message_exemption_cannot_repeat_an_unconfirmed_message() {
+        let registry = registry_with(
+            "send_message",
+            ToolDispatch::OutcomeUnknown("Delivery unconfirmed".into()),
+        );
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(
+                vec![
+                    tool_call("update", "send_message"),
+                    tool_call("repeat-update", "send_message"),
+                ],
+                None,
+            ),
+            AgentOutcome::succeeded("I could not confirm delivery.", None),
+        ]);
+        let plan = execute_with(&agent, &registry, &[test_def("send_message", false)], false).await;
+        assert!(plan.write_outcome_unknown);
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert_eq!(*registry.calls.lock().unwrap(), ["send_message"]);
+        assert!(matches!(
+            &agent.seen.lock().unwrap()[1][1],
+            ToolExchange::Results(results) if results[1].is_error
+                && results[1].content.contains("Do not repeat the action")
+        ));
     }
 }

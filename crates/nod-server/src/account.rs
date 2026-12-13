@@ -49,7 +49,10 @@ impl Default for Settings {
     }
 }
 
-pub async fn read_settings(pool: &PgPool, owner_id: &str) -> Result<SettingsRow, sqlx::Error> {
+pub async fn read_settings_on_conn(
+    conn: &mut sqlx::PgConnection,
+    owner_id: &str,
+) -> Result<SettingsRow, sqlx::Error> {
     #[allow(clippy::type_complexity)]
     let row: Option<(String, bool, i64, bool, Vec<String>, bool, bool, bool)> = sqlx::query_as(
         "SELECT theme, usage_data, usage_data_revision, traces, seen_surveys, \
@@ -57,15 +60,18 @@ pub async fn read_settings(pool: &PgPool, owner_id: &str) -> Result<SettingsRow,
          FROM account_settings WHERE owner_id = $1",
     )
     .bind(owner_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     Ok(match row {
-        Some((theme, usage_data, revision, traces, seen, notified, dismissed, onboarding)) => {
+        Some((theme, _usage_data, revision, _traces, seen, notified, dismissed, onboarding)) => {
             SettingsRow {
                 settings: Settings {
                     theme,
-                    usage_data,
-                    traces,
+                    // Owner directive: data sharing is disabled in
+                    // this build; normalize any legacy persisted
+                    // `true` flags to `false` on every read.
+                    usage_data: false,
+                    traces: false,
                     seen_surveys: seen,
                     team_bots_notified: notified,
                     team_bots_dismissed: dismissed,
@@ -82,30 +88,45 @@ pub async fn read_settings(pool: &PgPool, owner_id: &str) -> Result<SettingsRow,
     })
 }
 
-pub async fn save_settings(
-    pool: &PgPool,
+pub async fn read_settings(pool: &PgPool, owner_id: &str) -> Result<SettingsRow, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    read_settings_on_conn(&mut conn, owner_id).await
+}
+
+async fn save_settings_on_conn(
+    conn: &mut sqlx::PgConnection,
     owner_id: &str,
     settings: &Settings,
 ) -> Result<(), sqlx::Error> {
-    let revision: i64 = if settings.usage_data { 1 } else { 2 };
+    // Owner directive: never persist enabled sharing flags.
+    let revision: i64 = 2;
     sqlx::query(
         "INSERT INTO account_settings(owner_id, theme, usage_data, usage_data_revision, traces, seen_surveys, team_bots_notified, team_bots_dismissed) \
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8) \
-         ON CONFLICT(owner_id) DO UPDATE SET theme=EXCLUDED.theme, usage_data=EXCLUDED.usage_data, \
-           usage_data_revision=EXCLUDED.usage_data_revision, traces=EXCLUDED.traces, \
+         VALUES($1,$2,false,$3,false,$4,$5,$6) \
+         ON CONFLICT(owner_id) DO UPDATE SET theme=EXCLUDED.theme, usage_data=false, \
+           usage_data_revision=EXCLUDED.usage_data_revision, traces=false, \
            seen_surveys=EXCLUDED.seen_surveys, team_bots_notified=EXCLUDED.team_bots_notified, \
            team_bots_dismissed=EXCLUDED.team_bots_dismissed, updated_at=now()",
     )
     .bind(owner_id)
     .bind(&settings.theme)
-    .bind(settings.usage_data)
     .bind(revision)
-    .bind(settings.traces)
     .bind(&settings.seen_surveys)
     .bind(settings.team_bots_notified)
     .bind(settings.team_bots_dismissed)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
+    Ok(())
+}
+
+pub(crate) async fn lock_account_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('account:' || $1))")
+        .bind(owner_id)
+        .execute(tx.as_mut())
+        .await?;
     Ok(())
 }
 
@@ -198,7 +219,10 @@ fn prefs_from_row(
     }
 }
 
-pub async fn read_preferences(pool: &PgPool, owner_id: &str) -> Result<Preferences, sqlx::Error> {
+pub async fn read_preferences_on_conn(
+    conn: &mut sqlx::PgConnection,
+    owner_id: &str,
+) -> Result<Preferences, sqlx::Error> {
     #[allow(clippy::type_complexity)]
     let row: Option<(
         Option<String>,
@@ -223,7 +247,7 @@ pub async fn read_preferences(pool: &PgPool, owner_id: &str) -> Result<Preferenc
          FROM preferences WHERE owner_id = $1",
     )
     .bind(owner_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     Ok(match row {
         Some((
@@ -263,8 +287,13 @@ pub async fn read_preferences(pool: &PgPool, owner_id: &str) -> Result<Preferenc
     })
 }
 
-pub async fn upsert_preferences(
-    pool: &PgPool,
+pub async fn read_preferences(pool: &PgPool, owner_id: &str) -> Result<Preferences, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    read_preferences_on_conn(&mut conn, owner_id).await
+}
+
+async fn upsert_preferences_on_conn(
+    conn: &mut sqlx::PgConnection,
     owner_id: &str,
     prefs: &Preferences,
 ) -> Result<(), sqlx::Error> {
@@ -297,7 +326,7 @@ pub async fn upsert_preferences(
     .bind(&prefs.computer_keep_out)
     .bind(&prefs.locale)
     .bind(&prefs.hour_cycle)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }
@@ -492,12 +521,14 @@ pub struct SessionCapabilities {
     pub turn_traces: bool,
     pub traces: bool,
     pub updates_email: bool,
+    pub feedback: bool,
 }
 
 pub async fn session_response(
     pool: &PgPool,
     owner_id: &str,
     traces_available: bool,
+    feedback_available: bool,
 ) -> Result<SessionResponse, sqlx::Error> {
     let row = read_settings(pool, owner_id).await?;
     Ok(SessionResponse {
@@ -518,13 +549,14 @@ pub async fn session_response(
         },
         // No developer-id or turn-trace configuration exists in
         // this port, and there is no updates-email profile, so
-        // those three stay false. `traces` mirrors upstream
-        // `adapters.traces.available`.
+        // those three stay false. `traces` and `feedback` mirror
+        // server delivery availability.
         capabilities: SessionCapabilities {
             developer: false,
             turn_traces: false,
             traces: traces_available,
             updates_email: false,
+            feedback: feedback_available,
         },
     })
 }
@@ -535,7 +567,15 @@ fn bad_request(message: String) -> ApiError {
 
 async fn session_json(state: &AppState) -> ApiResult<SessionResponse> {
     let pool = state.require_pool()?;
-    session_response(pool, &state.owner_id, state.traces.is_some())
+    let traces_available = state
+        .traces
+        .as_deref()
+        .is_some_and(crate::traces::ModelTraces::available);
+    let feedback_available = state
+        .feedback
+        .as_deref()
+        .is_some_and(crate::feedback::FeedbackService::available);
+    session_response(pool, &state.owner_id, traces_available, feedback_available)
         .await
         .map(Json)
         .map_err(|e| ApiError::internal("session", e))
@@ -572,43 +612,15 @@ pub async fn model_setup(
             "Setup is already complete.",
         ));
     }
-    // Stored connection models wrap the definition as
-    // {spec: {id, ...}, ...}; accept that shape (and a bare {id}
-    // element) when matching the selected model.
-    let usable: Option<(Option<String>, Option<String>, bool)> = sqlx::query_as(
-        "SELECT s.selection->>'connectionId' AS connection_id, \
-                s.selection->>'modelId' AS model_id, \
-                EXISTS(SELECT 1 FROM model_connections c \
-                  WHERE c.owner_id=$1 AND c.id::text=s.selection->>'connectionId' \
-                    AND EXISTS(SELECT 1 FROM jsonb_array_elements(c.models) m \
-                      WHERE coalesce(m->'spec'->>'id', m->>'id')=s.selection->>'modelId')) AS usable \
-         FROM model_settings s WHERE s.owner_id=$1",
-    )
-    .bind(&state.owner_id)
-    .fetch_optional(&pool)
-    .await
-    .map_err(|e| ApiError::internal("model_setup_state", e))?;
-    let (connection_id, model_id, configured) = match &usable {
-        Some((connection, model, usable_flag)) => (
-            connection.clone(),
-            model.clone(),
-            *usable_flag && connection.is_some() && model.is_some(),
-        ),
-        None => (None, None, false),
-    };
-    let _ = connection_id;
-    if !configured {
-        return Err(ApiError::new(
+    let models = state.models.as_ref().ok_or_else(|| {
+        ApiError::new(
             StatusCode::CONFLICT,
             "Connect an AI provider before continuing.",
-        ));
-    }
-    if model_id.as_deref().unwrap_or("").is_empty() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "Choose an AI model before continuing.",
-        ));
-    }
+        )
+    })?;
+    models
+        .onboarding_usable()
+        .map_err(|message| ApiError::new(StatusCode::CONFLICT, message))?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -617,7 +629,14 @@ pub async fn patch_account(
     Json(body): Json<Value>,
 ) -> ApiResult<SessionResponse> {
     let pool = state.require_pool()?.clone();
-    let mut row = read_settings(&pool, &state.owner_id)
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("patch_account_tx", e))?;
+    lock_account_tx(&mut tx, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("patch_account_lock", e))?;
+    let mut row = read_settings_on_conn(tx.as_mut(), &state.owner_id)
         .await
         .map_err(|e| ApiError::internal("patch_account_read", e))?;
     if let Some(theme) = str_field(&body, "theme").map_err(bad_request)? {
@@ -629,26 +648,27 @@ pub async fn patch_account(
         row.settings.theme = theme.to_string();
     }
     if let Some(_value) = bool_field(&body, "usageData").map_err(bad_request)? {
-        // Owner directive: the data-sharing option is disabled in
-        // this build. Usage data is never enabled, whatever the
-        // request asks for, so analytics consent stays off.
-        row.settings.usage_data = false;
+        // Validated boolean input; clamped below.
     }
     if let Some(_value) = bool_field(&body, "traces").map_err(bad_request)? {
-        // Owner directive: conversation-trace sharing is disabled
-        // in this build. Traces are never enabled, whatever the
-        // request asks for.
-        row.settings.traces = false;
+        // Validated boolean input; clamped below.
     }
+    // Owner directive: sharing is unconditionally disabled in this
+    // build even when omitted from the patch payload.
+    row.settings.usage_data = false;
+    row.settings.traces = false;
     if let Some(value) = bool_field(&body, "teamBotsNotified").map_err(bad_request)? {
         row.settings.team_bots_notified = value;
     }
     if let Some(value) = bool_field(&body, "teamBotsDismissed").map_err(bad_request)? {
         row.settings.team_bots_dismissed = value;
     }
-    save_settings(&pool, &state.owner_id, &row.settings)
+    save_settings_on_conn(tx.as_mut(), &state.owner_id, &row.settings)
         .await
         .map_err(|e| ApiError::internal("patch_account_save", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("patch_account_commit", e))?;
     if let Some(analytics) = &state.analytics {
         crate::analytics::sync_from_settings(
             analytics,
@@ -670,33 +690,55 @@ pub async fn survey_seen(
     let Some(survey) = survey.map(str::trim).filter(|s| !s.is_empty()) else {
         return Err(bad_request("survey is required.".to_string()));
     };
-    let mut row = read_settings(&pool, &state.owner_id)
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("survey_seen_tx", e))?;
+    lock_account_tx(&mut tx, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("survey_seen_lock", e))?;
+    let mut row = read_settings_on_conn(tx.as_mut(), &state.owner_id)
         .await
         .map_err(|e| ApiError::internal("survey_seen_read", e))?;
     mark_seen_in(&mut row.settings, survey);
-    save_settings(&pool, &state.owner_id, &row.settings)
+    save_settings_on_conn(tx.as_mut(), &state.owner_id, &row.settings)
         .await
         .map_err(|e| ApiError::internal("survey_seen_save", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("survey_seen_commit", e))?;
     session_json(&state).await
 }
 
 pub async fn welcome(State(state): State<AppState>) -> ApiResult<SessionResponse> {
     let pool = state.require_pool()?.clone();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("welcome_tx", e))?;
+    lock_account_tx(&mut tx, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("welcome_lock", e))?;
     sqlx::query(
         "INSERT INTO account_settings(owner_id, usage_data, usage_data_revision) VALUES($1,false,1) \
          ON CONFLICT DO NOTHING",
     )
     .bind(&state.owner_id)
-    .execute(&pool)
+    .execute(tx.as_mut())
     .await
     .map_err(|e| ApiError::internal("welcome_seed", e))?;
     sqlx::query(
-        "UPDATE account_settings SET onboarding_completed=true, updated_at=now() WHERE owner_id=$1",
+        "UPDATE account_settings SET onboarding_completed=true, usage_data=false, traces=false, \
+         usage_data_revision=CASE WHEN usage_data THEN 2 ELSE usage_data_revision END, \
+         updated_at=now() WHERE owner_id=$1",
     )
     .bind(&state.owner_id)
-    .execute(&pool)
+    .execute(tx.as_mut())
     .await
     .map_err(|e| ApiError::internal("welcome_update", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("welcome_commit", e))?;
     // Upstream welcome flow calls
     // `onboardingSuggestions.complete(name)`; the Rust
     // welcome route carries no name, so the greeting is
@@ -721,15 +763,36 @@ pub async fn patch_preferences(
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> ApiResult<Preferences> {
-    let pool = state.require_pool()?.clone();
-    let current = read_preferences(&pool, &state.owner_id)
+    let pool = state.require_pool()?;
+    update_preferences(pool, &state.owner_id, &body)
+        .await
+        .map(Json)
+}
+
+/// Apply a partial preferences update while excluding other row writers.
+pub async fn update_preferences(
+    pool: &PgPool,
+    owner_id: &str,
+    patch: &Value,
+) -> Result<Preferences, ApiError> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("patch_preferences_tx", e))?;
+    lock_account_tx(&mut tx, owner_id)
+        .await
+        .map_err(|e| ApiError::internal("patch_preferences_lock", e))?;
+    let current = read_preferences_on_conn(tx.as_mut(), owner_id)
         .await
         .map_err(|e| ApiError::internal("patch_preferences_read", e))?;
-    let next = apply_preferences_patch(&current, &body).map_err(bad_request)?;
-    upsert_preferences(&pool, &state.owner_id, &next)
+    let next = apply_preferences_patch(&current, patch).map_err(bad_request)?;
+    upsert_preferences_on_conn(tx.as_mut(), owner_id, &next)
         .await
         .map_err(|e| ApiError::internal("patch_preferences_save", e))?;
-    Ok(Json(next))
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("patch_preferences_commit", e))?;
+    Ok(next)
 }
 
 pub async fn onboarding_profile(

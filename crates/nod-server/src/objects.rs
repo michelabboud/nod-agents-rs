@@ -3,7 +3,7 @@
 //! with compare-and-swap writes, strict key/limit/version validation,
 //! and non-leaking failures.
 
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -105,38 +105,70 @@ pub async fn read_object(
     key: &str,
     max_bytes: usize,
 ) -> Result<Option<(Vec<u8>, String)>, ObjectStoreError> {
+    match read_object_bounded(pool, owner_id, key, max_bytes, 0).await? {
+        Some(BoundedObject::Loaded { bytes, version }) => Ok(Some((bytes, version))),
+        None => Ok(None),
+        Some(BoundedObject::Oversized { .. }) => Err(ObjectStoreError::Failure),
+    }
+}
+
+pub(crate) enum BoundedObject {
+    Loaded { bytes: Vec<u8>, version: String },
+    Oversized { tail: Vec<u8>, version: String },
+}
+
+/// PostgreSQL returns the version and payload (or a bounded tail) from
+/// the same row snapshot. The tail includes one preceding byte so a
+/// line-oriented reader can distinguish a boundary from a partial line.
+pub(crate) async fn read_object_bounded<'e>(
+    db: impl PgExecutor<'e>,
+    owner_id: &str,
+    key: &str,
+    max_bytes: usize,
+    tail_bytes: usize,
+) -> Result<Option<BoundedObject>, ObjectStoreError> {
     check_owner(owner_id)?;
     if !valid_object_key(key) {
         return Err(ObjectStoreError::InvalidKey);
     }
-    if !valid_limit(max_bytes) {
+    if !valid_limit(max_bytes) || tail_bytes > max_bytes {
         return Err(ObjectStoreError::InvalidLimit);
     }
-    let row: Option<(String, Vec<u8>)> = sqlx::query_as(
-        "SELECT version, bytes FROM private_objects WHERE owner_id = $1 AND object_key = $2",
+    let row: Option<(String, bool, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, octet_length(bytes) > $3, \
+          CASE WHEN octet_length(bytes) <= $3 THEN bytes \
+               WHEN $4 > 0 THEN substring(bytes FROM octet_length(bytes) - $4) \
+               ELSE ''::bytea END \
+         FROM private_objects WHERE owner_id = $1 AND object_key = $2",
     )
     .bind(owner_id)
     .bind(key)
-    .fetch_optional(pool)
+    .bind(max_bytes as i32)
+    .bind(tail_bytes as i32)
+    .fetch_optional(db)
     .await?;
-    let Some((version, bytes)) = row else {
+    let Some((version, oversized, bytes)) = row else {
         return Ok(None);
     };
-    if bytes.len() > max_bytes || !valid_stored_version(&version) {
+    if !valid_stored_version(&version) {
         return Err(ObjectStoreError::Failure);
     }
-    Ok(Some((bytes, version)))
+    Ok(Some(if oversized {
+        BoundedObject::Oversized {
+            tail: bytes,
+            version,
+        }
+    } else {
+        BoundedObject::Loaded { bytes, version }
+    }))
 }
 
-/// CAS write. `Absent` inserts only when missing; `Version(v)` updates
-/// only when the stored version still equals `v`. Returns the new version.
-pub async fn write_object(
-    pool: &PgPool,
+fn validate_write(
     owner_id: &str,
     key: &str,
     bytes: &[u8],
     expected: &ExpectedVersion,
-) -> Result<String, ObjectStoreError> {
+) -> Result<(), ObjectStoreError> {
     check_owner(owner_id)?;
     if !valid_object_key(key) {
         return Err(ObjectStoreError::InvalidKey);
@@ -149,9 +181,60 @@ pub async fn write_object(
     {
         return Err(ObjectStoreError::InvalidVersion);
     }
-    let new_version = Uuid::new_v4().to_string();
+    Ok(())
+}
+
+/// CAS write. `Absent` inserts only when missing; `Version(v)` updates
+/// only when the stored version still equals `v`. Returns the new version.
+pub async fn write_object(
+    pool: &PgPool,
+    owner_id: &str,
+    key: &str,
+    bytes: &[u8],
+    expected: &ExpectedVersion,
+) -> Result<String, ObjectStoreError> {
+    validate_write(owner_id, key, bytes, expected)?;
     let mut tx = pool.begin().await?;
-    lock_objects(&mut tx, owner_id).await?;
+    let version = write_object_in_tx(&mut tx, owner_id, key, bytes, expected, None).await?;
+    tx.commit().await?;
+    Ok(version)
+}
+
+/// A rejected object can be archived in the same transaction as the
+/// replacement. Only the rejected version is eligible for archival.
+pub(crate) async fn write_object_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_id: &str,
+    key: &str,
+    bytes: &[u8],
+    expected: &ExpectedVersion,
+    archive_key: Option<&str>,
+) -> Result<String, ObjectStoreError> {
+    validate_write(owner_id, key, bytes, expected)?;
+    let new_version = Uuid::new_v4().to_string();
+    lock_objects(tx, owner_id).await?;
+    if let Some(archive_key) = archive_key {
+        let ExpectedVersion::Version(version) = expected else {
+            return Err(ObjectStoreError::InvalidVersion);
+        };
+        if !valid_object_key(archive_key) || archive_key == key {
+            return Err(ObjectStoreError::InvalidKey);
+        }
+        let archived = sqlx::query(
+            "INSERT INTO private_objects(owner_id, object_key, version, bytes) \
+             SELECT owner_id, $3, version, bytes FROM private_objects \
+             WHERE owner_id = $1 AND object_key = $2 AND version = $4",
+        )
+        .bind(owner_id)
+        .bind(key)
+        .bind(archive_key)
+        .bind(version)
+        .execute(tx.as_mut())
+        .await?;
+        if archived.rows_affected() != 1 {
+            return Err(ObjectStoreError::Conflict);
+        }
+    }
     let affected = match expected {
         ExpectedVersion::Absent => sqlx::query(
             "INSERT INTO private_objects(owner_id, object_key, version, bytes) VALUES($1,$2,$3,$4) \
@@ -180,7 +263,6 @@ pub async fn write_object(
     if affected != 1 {
         return Err(ObjectStoreError::Conflict);
     }
-    tx.commit().await?;
     Ok(new_version)
 }
 
@@ -248,6 +330,18 @@ mod tests {
         assert!(!valid_object_key("sessions/x.jsonl"));
         assert!(!valid_object_key("../etc/passwd"));
         assert!(!valid_object_key(""));
+    }
+
+    #[tokio::test]
+    async fn invalid_write_is_rejected_before_acquiring_a_connection() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/nod")
+            .expect("lazy pool");
+        pool.close().await;
+        assert!(matches!(
+            write_object(&pool, "owner", "invalid-key", b"", &ExpectedVersion::Absent).await,
+            Err(ObjectStoreError::InvalidKey)
+        ));
     }
 
     #[test]

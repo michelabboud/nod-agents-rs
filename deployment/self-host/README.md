@@ -11,11 +11,15 @@ see `NOTICE`) to this repo's layout: compose file at
 
 ```sh
 cd deployment/self-host
-# Pin the P2/P6 artifacts in .env.example FIRST (see below), then:
 sh setup.sh        # generates .env (0600) with fresh secrets
+# Set the pinned web and browser artifact inputs in .env (see below).
 sh install.sh      # setup + build + up --wait
 sh check.sh        # config/health/auth/assets smoke
 ```
+
+The installer reads the current checkout's `VERSION` for the image tags
+and the app's OCI version label. Use `sh compose.sh --env-file .env`
+for direct Compose commands with the same version resolution.
 
 HTTPS: set `NOD_PUBLIC_URL=https://<domain>` in `.env`, then
 `sh install.sh --https` (Caddy profile, port 443).
@@ -79,5 +83,5 @@ copies). Base tooling + the network guardian are ported.
   slice: buildx amd64+arm64 push on VERSION tag with the OCI
   labels the Dockerfile already carries, plus a
   bundle.mjs-equivalent private-bundle export as the offline
-  path. No push-to-nowhere workflow is fabricated before the
-  registry exists; `ci-docker.yml` stays build-only.
+  path. `ci-docker.yml` builds the app image and smoke-tests authenticated
+  chat persistence in an isolated Compose project.

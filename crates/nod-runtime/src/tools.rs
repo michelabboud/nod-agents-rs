@@ -19,9 +19,15 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+/// Owner-facing text for a write whose result could not be confirmed.
+pub const WRITE_OUTCOME_UNKNOWN_TEXT: &str =
+    "An action may have completed. Check its result before taking further action.";
+
+/// Guidance for requests blocked after an unresolved write.
+pub const WRITE_OUTCOME_BLOCKED_TEXT: &str = "An action may have completed. You can check its result, ask the owner, or give an update. Do not repeat the action or attempt another write during this turn.";
+
 /// Fixed tool-result text for an `appConfirmation` sentinel
-/// (upstream `confirmationNotice`). The segment still ends as a
-/// waiting/approval settle; the notice is what the model saw.
+/// (upstream `confirmationNotice`).
 pub const CONFIRMATION_NOTICE: &str = "The confirmation question is in chat. Wait for the reply.";
 
 /// Context handed to the registry for one dispatch.
@@ -72,10 +78,15 @@ pub enum ToolDispatch {
         presentation: Option<Value>,
         reply_to: Option<Uuid>,
         schedule_completed: bool,
+        attachments: Vec<Value>,
     },
     /// Tool failed or has no wired substrate. The text is
     /// model-visible and the loop continues to the next step.
     Failed(String),
+    /// A write may have taken effect before its result could be confirmed.
+    OutcomeUnknown(String),
+    /// The requested result failed after a confirmed side effect.
+    FailedAfterWrite(String),
 }
 
 impl ToolDispatch {
@@ -96,6 +107,25 @@ impl ToolDispatch {
             presentation,
             reply_to,
             schedule_completed,
+            attachments: Vec::new(),
+        }
+    }
+
+    /// Terminal `send_message` final carrying staged `share_file`
+    /// attachments (F3) so settlement persists them atomically.
+    pub fn final_answer_with_attachments(
+        text: impl Into<String>,
+        presentation: Option<Value>,
+        reply_to: Option<Uuid>,
+        schedule_completed: bool,
+        attachments: Vec<Value>,
+    ) -> Self {
+        Self::Final {
+            text: text.into(),
+            presentation,
+            reply_to,
+            schedule_completed,
+            attachments,
         }
     }
 
@@ -116,6 +146,19 @@ impl ToolDispatch {
     }
 }
 
+/// What the executor could confirm about a recorded write attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolWriteOutcome {
+    NoEffect,
+    /// A confirmation was published, but the requested action has not run.
+    AwaitingConfirmation,
+    /// The tool paused for the owner before reporting a result.
+    AwaitingOwner,
+    Completed,
+    FailedAfterWrite,
+    Unknown,
+}
+
 /// Dispatch port between the executor loop (runtime) and the
 /// server-side tool executors (approvals → integrations/discovered,
 /// reply, memory, tasks, …). Implementations must be fail-closed:
@@ -123,6 +166,43 @@ impl ToolDispatch {
 #[async_trait]
 pub trait ToolRegistry: Send + Sync {
     async fn dispatch(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch;
+
+    /// Classify a specific call when a tool definition covers multiple actions.
+    async fn classify_read_only(&self, _call: &ToolCall) -> Option<bool> {
+        None
+    }
+
+    /// Use the same verdict for admission, journaling and execution.
+    async fn dispatch_classified(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolDispatchContext,
+        _read_only: Option<bool>,
+    ) -> ToolDispatch {
+        self.dispatch(call, ctx).await
+    }
+
+    /// Record the attempt before polling a potentially mutating dispatch.
+    async fn begin_write(
+        &self,
+        _call: &ToolCall,
+        _ctx: &ToolDispatchContext,
+    ) -> Result<Option<Uuid>, String> {
+        Ok(None)
+    }
+
+    /// Accept the outcome even if the dispatch lost its claim.
+    async fn finish_write(
+        &self,
+        _attempt_id: Uuid,
+        _outcome: ToolWriteOutcome,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Release turn-scoped staged artifacts after a terminal
+    /// settlement commits (no-op for registries without staging).
+    fn release_staged(&self, _turn_id: Uuid) {}
 }
 
 /// Fail-closed registry used when no server executor is wired
@@ -338,7 +418,9 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         def(
             "proactive_issue",
             "List, read, prepare, or resolve a private proactive update. Put action and all its fields directly in input. The server checks evidence and controls notification delivery. It never sends the draft to another person.",
-            json!({"type":"object","properties":{"input":{"type":"object"}},"required":["input"]}),
+            json!({"type":"object","properties":{"input":{"type":"object","properties":{
+                "action":{"type":"string","enum":["list","read","save","resolve"]}
+            },"required":["action"]}},"required":["input"]}),
             false,
             false,
         ),
@@ -442,7 +524,25 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         def(
             "nod",
             "Nod's own docs, schedules, models, usage, chat apps, limits, prepared work and bug reports. Read current values before a change. Change only the requested fields.",
-            action_args_schema(),
+            action_enum_schema(&[
+                "models_get",
+                "model_select",
+                "schedule_list",
+                "schedule_create",
+                "schedule_update",
+                "schedule_pause",
+                "schedule_cancel",
+                "schedule_record_observation",
+                "usage_get",
+                "limits_update",
+                "docs_search",
+                "docs_read",
+                "channels_get",
+                "prepared_list",
+                "prepared_update",
+                "bug_report_draft",
+                "bug_report_send",
+            ]),
             false,
             false,
         ),
@@ -1379,6 +1479,7 @@ mod tests {
                 presentation: Some(json!({"items": []})),
                 reply_to: Some(reply_to),
                 schedule_completed: true,
+                attachments: Vec::new(),
             }
         );
     }
@@ -1404,7 +1505,7 @@ mod tests {
             ("skills", json!({"action": "list"})),
             ("send_message", json!({"text": "done"})),
             ("read_source", json!({"input": {"sourceId": "src-1"}})),
-            ("proactive_issue", json!({"input": {}})),
+            ("proactive_issue", json!({"input": {"action": "list"}})),
             ("delegate", json!({"title": "task", "instruction": "do it"})),
             ("ask_user", json!({"question": "Which city?"})),
             ("react_to_message", json!({"messageId": "m1", "reaction": "👍"})),

@@ -8,12 +8,16 @@
 
 use base64::Engine;
 use regex::Regex;
-use serde_json::{Map, Value};
-use std::collections::HashSet;
+use serde_json::{Map, Value, value::RawValue};
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 const HIDDEN: &str = "[redacted]";
 const PAYLOAD_DEFAULT: usize = 16_384;
+const HTTP_PREVIEW_SCAN_LIMIT: usize = 4 * 1024 * 1024;
+const HTTP_PREVIEW_VALUE_DEPTH: usize = 128;
+const HTTP_PREVIEW_NESTING_LIMIT: usize = 8;
 const SECRET_NAMES: &str = "password|passwd|pwd|passphrase|secret|clientsecret|authorization|proxyauthorization|cookie|setcookie|apikey|xapikey|xauthtoken|xcsrftoken|csrftoken|sessiontoken|accesskey|privatekey|signingkey|masterkey|vaultkey|token|accesstoken|refreshtoken|idtoken|bottoken|credential|credentials|otp|otpcode|verificationcode|totp|totpsecret|cvv|cvc|pan|cardnumber";
 
 #[derive(Debug, Clone)]
@@ -24,7 +28,13 @@ struct Span {
 }
 
 fn add_span(spans: &mut Vec<Span>, start: usize, end: usize, replacement: &str) {
-    if end <= start || spans.len() >= 4096 {
+    if spans.len() < 4096 {
+        push_span(spans, start, end, replacement);
+    }
+}
+
+fn push_span(spans: &mut Vec<Span>, start: usize, end: usize, replacement: &str) {
+    if end <= start {
         return;
     }
     spans.push(Span {
@@ -252,8 +262,7 @@ fn assignment_value_end(input: &str, start: usize) -> usize {
     }
 }
 
-fn secret_assignment_spans(input: &str) -> Vec<Span> {
-    let mut spans = Vec::new();
+fn for_each_secret_assignment(input: &str, mut add: impl FnMut(usize, usize, usize)) {
     let mut search_from = 0usize;
     while search_from < input.len() {
         let Some(captures) = assignment_prefix_re()
@@ -284,15 +293,13 @@ fn secret_assignment_spans(input: &str) -> Vec<Span> {
         }
         let value_end = assignment_value_end(input, value_start);
         if value_end > value_start {
-            add_span(&mut spans, value_start, value_end, HIDDEN);
+            add(base, value_start, value_end);
             search_from = value_end;
         }
     }
-    spans
 }
 
-fn secret_text_spans(input: &str) -> Vec<Span> {
-    let mut spans = Vec::new();
+fn for_each_credential_span(input: &str, mut add: impl FnMut(usize, usize)) {
     // PEM private key blocks first (whole block when an END marker or
     // nested BEGIN bounds it, otherwise to end of input).
     let mut key_end = 0usize;
@@ -312,20 +319,25 @@ fn secret_text_spans(input: &str) -> Vec<Span> {
             (Some(end), _) if nested.is_none_or(|n| n > end) => end + end_marker.len(),
             _ => input.len(),
         };
-        add_span(&mut spans, m.start(), key_end, HIDDEN);
+        add(m.start(), key_end);
     }
     for m in bearer_re().find_iter(input) {
-        add_span(&mut spans, m.start(), m.end(), HIDDEN);
+        add(m.start(), m.end());
     }
     for captures in basic_re().captures_iter(input) {
         if valid_basic(captures.get(1).expect("token").as_str()) {
             let whole = captures.get(0).expect("match");
-            add_span(&mut spans, whole.start(), whole.end(), HIDDEN);
+            add(whole.start(), whole.end());
         }
     }
     for m in private_header_re().find_iter(input) {
-        add_span(&mut spans, m.start(), m.end(), HIDDEN);
+        add(m.start(), m.end());
     }
+}
+
+fn secret_text_spans(input: &str) -> Vec<Span> {
+    let mut spans = Vec::new();
+    for_each_credential_span(input, |start, end| add_span(&mut spans, start, end, HIDDEN));
     for m in token_shapes_re().find_iter(input) {
         add_span(&mut spans, m.start(), m.end(), HIDDEN);
     }
@@ -349,9 +361,9 @@ fn secret_text_spans(input: &str) -> Vec<Span> {
             HIDDEN,
         );
     }
-    for span in secret_assignment_spans(input) {
-        add_span(&mut spans, span.start, span.end, &span.replacement);
-    }
+    for_each_secret_assignment(input, |_, start, end| {
+        add_span(&mut spans, start, end, HIDDEN)
+    });
     for m in base64_data_re().find_iter(input) {
         add_span(&mut spans, m.start(), m.end(), "[binary omitted]");
     }
@@ -422,19 +434,469 @@ impl TextRedactor {
 
     pub fn redact(&self, value: &str) -> String {
         let mut spans = secret_text_spans(value);
-        for variant in &self.variants {
-            if variant.is_empty() {
-                continue;
-            }
-            let mut from = 0usize;
-            while let Some(offset) = value[from..].find(variant) {
-                let start = from + offset;
-                add_span(&mut spans, start, start + variant.len(), HIDDEN);
-                from = start + variant.len();
-            }
-        }
+        self.for_each_literal_span(value, |start, end| add_span(&mut spans, start, end, HIDDEN));
         render_spans(value, &spans)
     }
+
+    fn for_each_literal_span(&self, value: &str, mut add: impl FnMut(usize, usize)) {
+        for variant in &self.variants {
+            if !variant.is_empty() {
+                for (start, matched) in value.match_indices(variant.as_str()) {
+                    add(start, start + matched.len());
+                }
+            }
+        }
+    }
+}
+
+/// An approval must display every part of the request except its secrets.
+pub(crate) fn redact_http_preview(value: &Value, secrets: &[String]) -> Result<Value, String> {
+    HttpPreviewRedactor {
+        text: TextRedactor::new(secrets),
+        remaining_scan: Cell::new(HTTP_PREVIEW_SCAN_LIMIT),
+    }
+    .value(value, 0)
+}
+
+struct HttpPreviewRedactor {
+    text: TextRedactor,
+    remaining_scan: Cell<usize>,
+}
+
+impl HttpPreviewRedactor {
+    fn charge_scan(&self, bytes: usize) -> Result<(), String> {
+        let remaining = self
+            .remaining_scan
+            .get()
+            .checked_sub(bytes)
+            .ok_or_else(|| "HTTP request preview scan limit exceeded.".to_string())?;
+        self.remaining_scan.set(remaining);
+        Ok(())
+    }
+
+    fn value(&self, value: &Value, depth: usize) -> Result<Value, String> {
+        if depth > HTTP_PREVIEW_VALUE_DEPTH {
+            return Err("HTTP request preview nesting limit exceeded.".to_string());
+        }
+        self.charge_scan(1)?;
+        match value {
+            Value::Object(fields) => {
+                let named_secret = fields
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(secret_field);
+                let mut shown = Map::new();
+                for (key, value) in fields {
+                    let masked = secret_field(key) || (named_secret && key == "value");
+                    let key = self.text(key)?;
+                    let value = if masked {
+                        Value::String(HIDDEN.into())
+                    } else {
+                        self.value(value, depth + 1)?
+                    };
+                    if shown.insert(key, value).is_some() {
+                        return Err("Redacted request field names would overlap.".to_string());
+                    }
+                }
+                Ok(Value::Object(shown))
+            }
+            Value::Array(items) => {
+                let named_secret = items
+                    .first()
+                    .and_then(Value::as_str)
+                    .is_some_and(secret_field);
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| {
+                        if index == 1 && named_secret {
+                            Ok(Value::String(HIDDEN.into()))
+                        } else {
+                            self.value(value, depth + 1)
+                        }
+                    })
+                    .collect()
+            }
+            Value::String(text) => Ok(Value::String(self.text(text)?)),
+            other => Ok(other.clone()),
+        }
+    }
+
+    fn text(&self, input: &str) -> Result<String, String> {
+        Ok(render_spans(input, &self.text_spans(input, 0)?))
+    }
+
+    fn text_spans(&self, input: &str, depth: usize) -> Result<Vec<Span>, String> {
+        if depth > HTTP_PREVIEW_NESTING_LIMIT {
+            return Err("HTTP request preview nesting limit exceeded.".to_string());
+        }
+        self.charge_scan(input.len())?;
+        let trimmed = input.trim();
+        let mut fragments = Vec::new();
+        let mut ends = HashMap::new();
+        if trimmed.starts_with('"')
+            && let Ok(raw) = serde_json::from_str::<&RawValue>(trimmed)
+        {
+            let start = input.len() - input.trim_start().len();
+            fragments.push((start, raw));
+        } else {
+            let mut offset = 0;
+            for start in opening_positions(input) {
+                if start < offset {
+                    continue;
+                }
+                let end = if let Some(end) = ends.get(&start) {
+                    *end
+                } else {
+                    let end = record_matching_ends(input, start, |opening, end| {
+                        ends.insert(opening, end);
+                    });
+                    self.charge_scan(end.unwrap_or(input.len()) - start)?;
+                    end
+                };
+                if let Some(end) = end {
+                    // Malformed candidates can overlap even with cached bracket boundaries.
+                    self.charge_scan(end - start)?;
+                    if let Ok(raw) = serde_json::from_str::<&RawValue>(&input[start..end]) {
+                        fragments.push((start, raw));
+                        offset = end;
+                    }
+                }
+            }
+        }
+        let plain = |offset| {
+            let index = fragments.partition_point(|(start, _)| *start <= offset);
+            index == 0 || offset >= fragments[index - 1].0 + fragments[index - 1].1.get().len()
+        };
+
+        let mut spans = Vec::new();
+        let urls: Vec<_> = preview_url_re()
+            .find_iter(input)
+            .filter(|m| plain(m.start()))
+            .collect();
+        let outside_urls = |offset| {
+            let index = urls.partition_point(|url| url.start() <= offset);
+            index == 0 || offset >= urls[index - 1].end()
+        };
+        for_each_credential_span(input, |start, end| {
+            if plain(start) && outside_urls(start) {
+                push_span(&mut spans, start, end, HIDDEN);
+            }
+        });
+        for_each_secret_assignment(input, |key, start, end| {
+            if plain(key) && outside_urls(key) {
+                let end = fragments
+                    .binary_search_by_key(&start, |(offset, _)| *offset)
+                    .map_or(end, |i| end.max(start + fragments[i].1.get().len()));
+                push_span(&mut spans, start, end, HIDDEN);
+            }
+        });
+        self.credential_literals(input, |start, end| {
+            if plain(start) {
+                push_span(&mut spans, start, end, HIDDEN);
+            }
+        });
+
+        for url in &urls {
+            self.url_spans(url.as_str(), url.start(), depth, &mut spans)?;
+        }
+        for pair in preview_query_re().captures_iter(input) {
+            let start = pair.get(0).expect("query pair").start();
+            if plain(start) && outside_urls(start) {
+                self.query_span(&pair, 0, depth, &mut spans)?;
+            }
+        }
+
+        for (start, raw) in fragments {
+            self.json_spans(raw, start, &ends, depth, &mut spans)?;
+        }
+        Ok(spans)
+    }
+
+    fn url_spans(
+        &self,
+        url: &str,
+        base: usize,
+        depth: usize,
+        spans: &mut Vec<Span>,
+    ) -> Result<(), String> {
+        if depth > HTTP_PREVIEW_NESTING_LIMIT {
+            return Err("HTTP request preview nesting limit exceeded.".to_string());
+        }
+        self.charge_scan(url.len())?;
+        let scheme_end = url.find("://").expect("URL scheme matched") + 3;
+        let rest = &url[scheme_end..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if let Some(at) = rest[..authority_end].rfind('@') {
+            push_span(spans, base + scheme_end, base + scheme_end + at, HIDDEN);
+        }
+        let target = &rest[authority_end..];
+        let base = base + scheme_end + authority_end;
+        let path_end = target.find(['?', '#']).unwrap_or(target.len());
+        self.encoded_url_spans(&target[..path_end], base, false, depth, spans)?;
+        for pair in preview_query_re().captures_iter(&target[path_end..]) {
+            self.query_span(&pair, base + path_end, depth, spans)?;
+        }
+        Ok(())
+    }
+
+    fn query_span(
+        &self,
+        pair: &regex::Captures<'_>,
+        base: usize,
+        depth: usize,
+        spans: &mut Vec<Span>,
+    ) -> Result<(), String> {
+        let name = percent_decode(&pair[1]).to_ascii_lowercase();
+        let value = pair.get(2).expect("query value");
+        if secret_field(&name)
+            || matches!(
+                name.as_str(),
+                "signature" | "sig" | "x-amz-signature" | "x-goog-signature"
+            )
+        {
+            push_span(spans, base + value.start(), base + value.end(), HIDDEN);
+        } else {
+            let base = base + value.start();
+            self.nested_url_spans(value.as_str(), base, depth + 1, spans)?;
+            self.encoded_url_spans(value.as_str(), base, true, depth, spans)?;
+        }
+        Ok(())
+    }
+
+    fn nested_url_spans(
+        &self,
+        input: &str,
+        base: usize,
+        depth: usize,
+        spans: &mut Vec<Span>,
+    ) -> Result<(), String> {
+        for url in preview_url_re().find_iter(input) {
+            self.url_spans(url.as_str(), base + url.start(), depth, spans)?;
+        }
+        Ok(())
+    }
+
+    fn credential_literals(&self, text: &str, mut add: impl FnMut(usize, usize)) {
+        for token in token_shapes_re().find_iter(text) {
+            add(token.start(), token.end());
+        }
+        self.text.for_each_literal_span(text, add);
+    }
+
+    fn encoded_url_spans(
+        &self,
+        component: &str,
+        base: usize,
+        form_encoded: bool,
+        depth: usize,
+        spans: &mut Vec<Span>,
+    ) -> Result<(), String> {
+        if !(component.contains('%') || (form_encoded && component.contains('+'))) {
+            return Ok(());
+        }
+        self.charge_scan(component.len())?;
+        let mut offsets = Vec::new();
+        let mut bytes = Vec::new();
+        let mut index = 0;
+        while index < component.len() {
+            offsets.push(index);
+            let byte = component.as_bytes()[index];
+            if byte == b'%'
+                && let Some(hex) = component.get(index + 1..index + 3)
+                && let Ok(byte) = u8::from_str_radix(hex, 16)
+            {
+                bytes.push(byte);
+                index += 3;
+            } else {
+                bytes.push(if form_encoded && byte == b'+' {
+                    b' '
+                } else {
+                    byte
+                });
+                index += 1;
+            }
+        }
+        offsets.push(component.len());
+        if form_encoded {
+            // Invalid escaped bytes can still be part of a nested URL's userinfo or query.
+            // Preserve their width and keep them from becoming URL delimiters.
+            let mut rest = bytes.as_mut_slice();
+            while let Err(error) = std::str::from_utf8(rest) {
+                let start = error.valid_up_to();
+                let end = start + error.error_len().unwrap_or(rest.len() - start);
+                rest[start..end].fill(b'~');
+                rest = &mut rest[end..];
+            }
+        }
+        let mut offset = 0;
+        for chunk in bytes.utf8_chunks() {
+            let decoded = chunk.valid();
+            self.credential_literals(decoded, |start, end| {
+                push_span(
+                    spans,
+                    base + offsets[offset + start],
+                    base + offsets[offset + end],
+                    HIDDEN,
+                );
+            });
+            if form_encoded {
+                let mut nested = Vec::new();
+                self.nested_url_spans(decoded, 0, depth + 1, &mut nested)?;
+                for span in nested {
+                    push_span(
+                        spans,
+                        base + offsets[offset + span.start],
+                        base + offsets[offset + span.end],
+                        &span.replacement,
+                    );
+                }
+            }
+            offset += decoded.len() + chunk.invalid().len();
+        }
+        Ok(())
+    }
+
+    fn json_spans<'a>(
+        &self,
+        raw: &'a RawValue,
+        start: usize,
+        ends: &HashMap<usize, Option<usize>>,
+        depth: usize,
+        spans: &mut Vec<Span>,
+    ) -> Result<(), String> {
+        let fragment = raw.get();
+        let offset_of = |part: &str| start + (part.as_ptr() as usize - fragment.as_ptr() as usize);
+        // Use the indexed container boundaries so a deep value is scanned once.
+        let take_value = |rest: &mut &'a str| {
+            *rest = rest.trim_start();
+            let offset = offset_of(rest);
+            if let Some(Some(end)) = ends.get(&offset) {
+                let (value, after) = (*rest).split_at(end - offset);
+                *rest = after;
+                Ok(value)
+            } else {
+                take_raw_json(rest)
+            }
+        };
+        let mut pending = vec![fragment];
+        while let Some(raw) = pending.pop() {
+            let base = offset_of(raw);
+            if raw.starts_with('"') {
+                let decoded =
+                    serde_json::from_str::<String>(raw).map_err(|error| error.to_string())?;
+                let inside = self.text_spans(&decoded, depth + 1)?;
+                if inside.is_empty() {
+                    continue;
+                }
+                let offsets = raw
+                    .contains('\\')
+                    .then(|| json_string_offsets(raw, &decoded));
+                let offset = |i| base + offsets.as_ref().map_or(i + 1, |offsets| offsets[i]);
+                for span in inside {
+                    let replacement = serde_json::to_string(&span.replacement)
+                        .map_err(|error| error.to_string())?;
+                    push_span(
+                        spans,
+                        offset(span.start),
+                        offset(span.end),
+                        &replacement[1..replacement.len() - 1],
+                    );
+                }
+            } else if raw.starts_with(['{', '[']) {
+                let object = raw.starts_with('{');
+                let mut rest = &raw[1..];
+                let mut children = Vec::new();
+                while !rest.trim_start().starts_with(['}', ']']) {
+                    let key = if object {
+                        let key = take_raw_json(&mut rest)?;
+                        rest = rest
+                            .trim_start()
+                            .strip_prefix(':')
+                            .ok_or("Missing JSON member separator.")?;
+                        pending.push(key);
+                        Some(
+                            serde_json::from_str::<String>(key)
+                                .map_err(|error| error.to_string())?,
+                        )
+                    } else {
+                        None
+                    };
+                    children.push((key, take_value(&mut rest)?));
+                    rest = rest.trim_start();
+                    if let Some(after) = rest.strip_prefix(',') {
+                        rest = after;
+                    }
+                }
+                let named_secret = |value: &str| {
+                    serde_json::from_str::<String>(value).is_ok_and(|name| secret_field(&name))
+                };
+                let secret_pair = !object
+                    && children
+                        .first()
+                        .is_some_and(|(_, value)| named_secret(value));
+                let secret_object = object
+                    && children
+                        .iter()
+                        .any(|(key, value)| key.as_deref() == Some("name") && named_secret(value));
+                for (index, (key, value)) in children.into_iter().enumerate() {
+                    if (secret_pair && index == 1)
+                        || key.as_deref().is_some_and(|key| {
+                            secret_field(key) || (secret_object && key == "value")
+                        })
+                    {
+                        let offset = offset_of(value);
+                        push_span(spans, offset, offset + value.len(), r#""[redacted]""#);
+                    } else {
+                        pending.push(value);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn take_raw_json<'a>(rest: &mut &'a str) -> Result<&'a str, String> {
+    let mut values = serde_json::Deserializer::from_str(rest).into_iter::<&RawValue>();
+    let raw = values
+        .next()
+        .ok_or("Missing JSON value.")?
+        .map_err(|error| error.to_string())?;
+    *rest = &rest[values.byte_offset()..];
+    Ok(raw.get())
+}
+
+// Keep untouched escape sequences when replacing text inside a JSON string.
+fn json_string_offsets(raw: &str, decoded: &str) -> Vec<usize> {
+    let bytes = raw.as_bytes();
+    let mut offsets = vec![1; decoded.len() + 1];
+    let mut index = 1;
+    for (offset, ch) in decoded.char_indices() {
+        index += if bytes[index] != b'\\' {
+            ch.len_utf8()
+        } else if bytes[index + 1] != b'u' {
+            2
+        } else if ch.len_utf16() == 1 {
+            6
+        } else {
+            12
+        };
+        offsets[offset + ch.len_utf8()] = index;
+    }
+    offsets
+}
+
+fn preview_url_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)https?://[^\s"'<>]+"#).expect("preview URL regex"))
+}
+
+fn preview_query_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"[?&#]([^?&#=\s"'<>]+)=([^&#\s"'<>]*)"#).expect("preview query regex")
+    })
 }
 
 /// Port of `createTextRedactor`.
@@ -651,8 +1113,16 @@ fn opening_positions(text: &str) -> Vec<usize> {
 /// End (exclusive) of the balanced bracket run starting at `start`,
 /// respecting quoted strings; `None` when it never closes cleanly.
 fn matching_end(text: &str, start: usize) -> Option<usize> {
+    record_matching_ends(text, start, |_, _| {})
+}
+
+fn record_matching_ends(
+    text: &str,
+    start: usize,
+    mut record: impl FnMut(usize, Option<usize>),
+) -> Option<usize> {
     let bytes = text.as_bytes();
-    let mut stack: Vec<u8> = Vec::new();
+    let mut stack = Vec::new();
     let mut quoted = false;
     let mut escaped = false;
     let mut i = start;
@@ -669,16 +1139,22 @@ fn matching_end(text: &str, start: usize) -> Option<usize> {
         } else if b == b'"' {
             quoted = true;
         } else if b == b'{' || b == b'[' {
-            stack.push(if b == b'{' { b'}' } else { b']' });
+            stack.push((i, if b == b'{' { b'}' } else { b']' }));
         } else if b == b'}' || b == b']' {
-            if stack.pop() != Some(b) {
-                return None;
+            let (opening, close) = stack.pop()?;
+            if close != b {
+                record(opening, None);
+                break;
             }
+            record(opening, Some(i + 1));
             if stack.is_empty() {
                 return Some(i + 1);
             }
         }
         i += 1;
+    }
+    for (opening, _) in stack {
+        record(opening, None);
     }
     None
 }
@@ -802,7 +1278,11 @@ fn percent_decode(value: &str) -> String {
 pub fn environment_secrets(environment: &[(String, String)]) -> Vec<String> {
     let mut secrets: Vec<String> = environment
         .iter()
-        .filter(|(key, value)| !value.is_empty() && env_secret_key_re().is_match(key))
+        .filter(|(key, value)| {
+            !value.is_empty()
+                && !matches!(key.as_str(), "PWD" | "OLDPWD")
+                && env_secret_key_re().is_match(key)
+        })
         .map(|(_, value)| value.clone())
         .collect();
     if let Some((_, database_url)) = environment.iter().find(|(key, _)| key == "DATABASE_URL")
@@ -831,6 +1311,159 @@ pub fn environment_secrets_from_process() -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn http_preview_keeps_body_values_and_embedded_json_spelling() {
+        let body = json!({
+            "text": r#"Ticket [10:30] [[Page]] [2026-12-13] done: { "password": ["fixture"], "title" : "\u0041" } end"#,
+            "emptyObject": "{}",
+            "nestedJson": r#"{"note":"{\"pass\u0077ord\":\"hidden\",\"keep\" : \"\\u0041\"}"}"#,
+            "nested": {"metadata": {"apiToken": {"secretPayload": "hidden"}, "keep": 42}},
+            "header": {"name": "X-API-Key", "value": "hidden", "keep": true},
+            "pair": ["clientSecret", "hidden", 3],
+            "values": (0..101).collect::<Vec<_>>(),
+            "base64": "Y29udGVudA==",
+            "binaryUrl": "data:text/plain;base64,Y29udGVudA==",
+            "large": "x".repeat(9000),
+        });
+        let mut expected = body.clone();
+        expected["text"] = json!(
+            r#"Ticket [10:30] [[Page]] [2026-12-13] done: { "password": "[redacted]", "title" : "\u0041" } end"#
+        );
+        expected["nestedJson"] =
+            json!(r#"{"note":"{\"pass\u0077ord\":\"[redacted]\",\"keep\" : \"\\u0041\"}"}"#);
+        expected["nested"]["metadata"]["apiToken"] = json!(HIDDEN);
+        expected["header"]["value"] = json!(HIDDEN);
+        expected["pair"][1] = json!(HIDDEN);
+        assert_eq!(redact_http_preview(&body, &[]).unwrap(), expected);
+    }
+
+    #[test]
+    fn http_preview_preserves_deep_embedded_json_around_a_secret() {
+        let open = "[".repeat(200);
+        let close = "]".repeat(200);
+        let original = format!(r#"{open}{{"password": "fixture", "keep": 1}}{close}"#);
+        let expected = format!(r#"{open}{{"password": "[redacted]", "keep": 1}}{close}"#);
+        assert_eq!(
+            redact_http_preview(&json!(original), &[]).unwrap(),
+            json!(expected)
+        );
+    }
+
+    #[test]
+    fn http_preview_masks_secrets_without_hiding_route_or_state_and_code() {
+        let body = json!({
+            "url": "https://example.test/approvals/expense-9/approve?state=closed&code=ok&api%5Fkey=hidden&ref=env%20secret&x-amz-signature=hidden",
+            "documentUrl": "https://example.test/vault/s%6b-abcdefghijklmnop/reject",
+            "pathAssignment": "https://example.test/credentials/confirm&password=reset/approve",
+            "userinfo": "See https://user:password@example.test/items",
+            "header": "Authorization: Bearer fixture-value\nkeep this",
+            "assignment": "password=fixture-value keep this",
+            "known": "before env secret after",
+            "tokenQuery": "https://example.test/?state=review%20s%6b-abcdefghijklmnop%20after&code=ok",
+            "formUrl": "https://example.test/?state=open+env+secret+review"
+        });
+        let shown = redact_http_preview(&body, &["env secret".into()]).unwrap();
+        assert_eq!(
+            shown,
+            json!({
+                "url": "https://example.test/approvals/expense-9/approve?state=closed&code=ok&api%5Fkey=[redacted]&ref=[redacted]&x-amz-signature=[redacted]",
+                "documentUrl": "https://example.test/vault/[redacted]/reject",
+                "pathAssignment": body["pathAssignment"],
+                "userinfo": "See https://[redacted]@example.test/items",
+                "header": "[redacted]\nkeep this",
+                "assignment": "password=[redacted] keep this",
+                "known": "before [redacted] after",
+                "tokenQuery": "https://example.test/?state=review%20[redacted]%20after&code=ok",
+                "formUrl": "https://example.test/?state=open+[redacted]+review"
+            })
+        );
+    }
+
+    #[test]
+    fn http_preview_shows_plain_query_keys_and_masks_google_key_shapes() {
+        let body = json!({
+            "issue": "https://example.test/issues?key=PROJ-12",
+            "google": "https://example.test/search?key=AIza01234567890123456789012345678901234",
+        });
+        assert_eq!(
+            redact_http_preview(&body, &[]).unwrap(),
+            json!({
+                "issue": body["issue"],
+                "google": "https://example.test/search?key=[redacted]",
+            })
+        );
+    }
+
+    #[test]
+    fn http_preview_masks_credentials_in_plain_and_encoded_nested_urls() {
+        let body = json!({
+            "query": "https://example.test/?callback=https://hooks.test/in?token=private%26value&key=PROJ-12",
+            "userinfo": "https://example.test/?target=https://user:password@host.test/path&keep=yes",
+            "encodedQuery": "https://example.test/?callback=https%3A%2F%2Fhooks.test%2Fin%3Ftoken%3Dprivate%26key%3DPROJ-12&keep=yes",
+            "encodedUserinfo": "https://example.test/?target=https%3A%2F%2Fuser%3Apassword%40host.test%2Fpath&keep=yes",
+            "encodedInvalidUtf8": "https://example.test/?target=https%3A%2F%2Fuser%3Apa%FFssword%40host.test%2Fpath",
+        });
+        assert_eq!(
+            redact_http_preview(&body, &[]).unwrap(),
+            json!({
+                "query": "https://example.test/?callback=https://hooks.test/in?token=[redacted]&key=PROJ-12",
+                "userinfo": "https://example.test/?target=https://[redacted]@host.test/path&keep=yes",
+                "encodedQuery": "https://example.test/?callback=https%3A%2F%2Fhooks.test%2Fin%3Ftoken%3D[redacted]%26key%3DPROJ-12&keep=yes",
+                "encodedUserinfo": "https://example.test/?target=https%3A%2F%2F[redacted]%40host.test%2Fpath&keep=yes",
+                "encodedInvalidUtf8": "https://example.test/?target=https%3A%2F%2F[redacted]%40host.test%2Fpath",
+            })
+        );
+    }
+
+    #[test]
+    fn http_preview_keeps_short_literals_and_working_directories_visible() {
+        let env = [
+            ("DATABASE_URL", "postgres://u:cat@h/db"),
+            ("PWD", "/"),
+            ("OLDPWD", "/old/workdir"),
+            ("DB_PWD", "fixture-db-password"),
+        ]
+        .map(|(name, value)| (name.into(), value.into()));
+        let secrets = environment_secrets(&env);
+        assert_eq!(
+            secrets,
+            ["fixture-db-password", "postgres://u:cat@h/db", "cat"]
+        );
+        let body = json!("https://example.test/category/old/workdir fixture-db-password");
+        assert_eq!(
+            redact_http_preview(&body, &secrets).unwrap(),
+            json!("https://example.test/category/old/workdir [redacted]")
+        );
+    }
+
+    #[test]
+    fn http_preview_refuses_overlapping_json_candidates_after_the_scan_limit() {
+        let input = format!("{}x{}", "[".repeat(100_000), "]".repeat(100_000));
+        assert_eq!(
+            redact_http_preview(&json!(input), &[]).unwrap_err(),
+            "HTTP request preview scan limit exceeded."
+        );
+    }
+
+    #[test]
+    fn http_preview_refuses_excessive_json_inside_strings() {
+        let mut input = r#"{"token":"private"}"#.to_string();
+        for _ in 0..=HTTP_PREVIEW_NESTING_LIMIT {
+            input = serde_json::to_string(&input).unwrap();
+        }
+        assert_eq!(
+            redact_http_preview(&json!(input), &[]).unwrap_err(),
+            "HTTP request preview nesting limit exceeded."
+        );
+    }
+
+    #[test]
+    fn http_preview_redacts_every_occurrence_in_a_large_string() {
+        let input = "password=fixture-value\n".repeat(4100);
+        let shown = redact_http_preview(&json!(input), &[]).unwrap();
+        assert_eq!(shown, json!("password=[redacted]\n".repeat(4100)));
+    }
 
     #[test]
     fn secret_fields_are_detected() {

@@ -1913,6 +1913,33 @@ impl Approvals {
     /// Allowed actions execute immediately through the executor;
     /// others persist a pending approval + confirmation message.
     pub async fn request(&self, req: &ApprovalRequest) -> Result<RequestOutcome, ApprovalError> {
+        let prepared = self.prepare_request(req).await.map_err(|mut error| {
+            error.not_run = true;
+            error.message = self.failure_reason(&error.message);
+            error
+        })?;
+        let (executor, context) = match prepared {
+            PreparedRequest::Immediate(outcome) => return Ok(outcome),
+            PreparedRequest::Execute { executor, context } => (executor, context),
+        };
+        match executor.execute(&req.action, &req.args, &context).await {
+            Ok(result) => Ok(RequestOutcome::Completed(Some(result))),
+            Err(ExecFailure::NotRun(message)) => Err(ApprovalError {
+                status: 500,
+                message: self.failure_reason(&message),
+                not_run: true,
+            }),
+            Err(ExecFailure::Failed(message)) => {
+                Err(ApprovalError::plain(&self.failure_reason(&message)))
+            }
+        }
+    }
+
+    // All failures up to this boundary happen before the action executor runs.
+    async fn prepare_request(
+        &self,
+        req: &ApprovalRequest,
+    ) -> Result<PreparedRequest<'_>, ApprovalError> {
         if !req.args.is_object() {
             return Err(ApprovalError::plain("The action has no arguments to save."));
         }
@@ -2040,15 +2067,19 @@ impl Approvals {
             None::<String>,
         );
         let inspected_fresh = match &first {
-            Inspect::Cached { result, .. } => return Ok(RequestOutcome::Completed(result.clone())),
+            Inspect::Cached { result, .. } => {
+                return Ok(PreparedRequest::Immediate(RequestOutcome::Completed(
+                    result.clone(),
+                )));
+            }
             Inspect::Pending {
                 approval_id,
                 question: pending_question,
             } => {
-                return Ok(RequestOutcome::Pending {
+                return Ok(PreparedRequest::Immediate(RequestOutcome::Pending {
                     approval_id: *approval_id,
                     question: pending_question.clone(),
-                });
+                }));
             }
             Inspect::Fresh { repeated_scope, .. } => {
                 if *repeated_scope {
@@ -2062,8 +2093,7 @@ impl Approvals {
             // Re-inspect after admit-equivalent (no admit hook in this
             // port) to catch changes while describing.
             let work = inspected_fresh.work.clone();
-            // Upstream: channel and the schedule definition ride
-            // along only for instruction-replacing schedule actions.
+            // The schedule definition applies to instruction-replacing actions.
             let has_instruction_change = req.instruction_change.is_some();
             let description_details = {
                 let mut details = req.details.clone();
@@ -2088,11 +2118,7 @@ impl Approvals {
             let description = ApprovalDescription {
                 turn_id: req.turn_id,
                 thread_id: req.thread_id,
-                channel: if replaces_instruction && has_instruction_change {
-                    Some(inspected_fresh.channel.clone())
-                } else {
-                    None
-                },
+                channel: Some(inspected_fresh.channel),
                 action: req.action.clone(),
                 args: req.args.clone(),
                 details: description_details,
@@ -2102,7 +2128,10 @@ impl Approvals {
                 .presenter
                 .present(&description)
                 .await
-                .map_err(|m| ApprovalError::plain(&m))?;
+                .map_err(|message| ApprovalError {
+                    not_run: true,
+                    ..ApprovalError::plain(&message)
+                })?;
             if presentation.question.trim().is_empty() {
                 return Err(ApprovalError::plain(
                     "The confirmation formatter did not produce a valid question.",
@@ -2236,17 +2265,16 @@ impl Approvals {
         tx.commit().await.map_err(ApprovalError::db)?;
 
         match save_outcome {
-            SaveOutcome::Cached(result) if question.is_none() => {
-                Ok(RequestOutcome::Completed(result))
-            }
-            SaveOutcome::Cached(result) => Ok(RequestOutcome::Completed(result)),
+            SaveOutcome::Cached(result) => Ok(PreparedRequest::Immediate(
+                RequestOutcome::Completed(result),
+            )),
             SaveOutcome::Pending {
                 approval_id,
                 question: pending_question,
-            } => Ok(RequestOutcome::Pending {
+            } => Ok(PreparedRequest::Immediate(RequestOutcome::Pending {
                 approval_id,
                 question: pending_question,
-            }),
+            })),
             SaveOutcome::Ready { author_message_id } => {
                 let executor = self
                     .executor
@@ -2277,20 +2305,21 @@ impl Approvals {
                         not_run: true,
                     });
                 }
-                match executor.execute(&req.action, &req.args, &context).await {
-                    Ok(result) => Ok(RequestOutcome::Completed(Some(result))),
-                    Err(ExecFailure::NotRun(message)) => Err(ApprovalError {
-                        status: 500,
-                        message: self.failure_reason(&message),
-                        not_run: true,
-                    }),
-                    Err(ExecFailure::Failed(message)) => {
-                        Err(ApprovalError::plain(&self.failure_reason(&message)))
-                    }
-                }
+                Ok(PreparedRequest::Execute {
+                    executor: executor.as_ref(),
+                    context: Box::new(context),
+                })
             }
         }
     }
+}
+
+enum PreparedRequest<'a> {
+    Immediate(RequestOutcome),
+    Execute {
+        executor: &'a dyn ActionExecutor,
+        context: Box<ExecContext>,
+    },
 }
 
 enum SaveOutcome {
@@ -2634,6 +2663,7 @@ impl Approvals {
         let approval_id: Uuid = row.get("id");
         let action: String = row.get("action");
         let args: Value = row.get("args");
+        let details: Option<Value> = row.try_get("details").map_err(ApprovalError::db)?;
         let expected_revision: Option<i32> = row.try_get("expected_revision").unwrap_or(None);
         let instruction_change: Option<Value> = row.try_get("instruction_change").unwrap_or(None);
         let proactive: bool =
@@ -2645,8 +2675,12 @@ impl Approvals {
                 .map_err(ApprovalError::db)?
                 .unwrap_or(false);
         let refused: Option<String> = {
-            let mut refused = None;
-            if let Some(change) = &instruction_change
+            // Older HTTP questions omitted the account and could truncate the body.
+            let mut refused = (action == "CONNECTED_HTTP"
+                && details.as_ref().and_then(|value| value.get("requestComplete")) != Some(&Value::Bool(true)))
+                .then(|| "This HTTP approval was saved without a complete request preview. Ask for a new confirmation. The request was not sent.".to_string());
+            if refused.is_none()
+                && let Some(change) = &instruction_change
                 && let Err(error) =
                     validate_instruction_change(&mut tx, &self.owner_id, change).await
             {
@@ -2740,7 +2774,7 @@ impl Approvals {
                         thread_id: row.get("thread_id"),
                         turn_id,
                         source_message_id: row.try_get("source_message_id").unwrap_or(None),
-                        details: row.try_get("details").unwrap_or(None),
+                        details,
                         expected_revision,
                         basis: None,
                         instruction_change: enriched_change,
@@ -2925,6 +2959,9 @@ impl Approvals {
         wait_for_send: bool,
     ) -> Result<(), ApprovalError> {
         let mut tx = self.pool.begin().await.map_err(ApprovalError::db)?;
+        thread::lock_thread(&mut tx, &self.owner_id)
+            .await
+            .map_err(ApprovalError::db)?;
         let pending = sqlx::query(
             "SELECT a.id,a.action,a.turn_id,a.confirmation_message_id,u.source \
              FROM approvals a JOIN turns u ON u.id=a.turn_id AND u.owner_id=a.owner_id \
@@ -3018,7 +3055,7 @@ impl Approvals {
         for task in &tasks {
             let message_id = Uuid::new_v4();
             sqlx::query(
-                "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text) VALUES($1,$2,$3,$4,'assistant',$5)",
+                "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,stream_id) VALUES($1,$2,$3,$4,'assistant',$5,'schedule-changed:' || $4::uuid)",
             )
             .bind(message_id)
             .bind(&self.owner_id)
@@ -3036,14 +3073,19 @@ impl Approvals {
                 .await
                 .map_err(ApprovalError::db)?;
         }
-        sqlx::query(
-            "UPDATE turns SET status='cancelled',finished_at=now() WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND status IN ('running','waiting')",
+        let cancelled: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE turns SET status='cancelled',finished_at=now(),lease_expires_at=NULL,
+             fence_token=fence_token+1
+             WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND status IN ('running','waiting') RETURNING id",
         )
         .bind(&self.owner_id)
         .bind(&turn_ids)
-        .execute(tx.as_mut())
+        .fetch_all(tx.as_mut())
         .await
         .map_err(ApprovalError::db)?;
+        thread::record_cancelled_turns(tx.as_mut(), &self.owner_id, &cancelled)
+            .await
+            .map_err(ApprovalError::db)?;
         tx.commit().await.map_err(ApprovalError::db)?;
         Ok(())
     }

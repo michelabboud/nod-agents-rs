@@ -6,7 +6,9 @@
 set -eu
 cd "$(dirname "$0")"
 umask 077
-compose='docker compose --file ../../docker-compose.yml --env-file .env'
+compose() {
+  sh compose.sh --env-file .env "$@"
+}
 
 [ -f .env ] || { echo 'No .env here yet. Run sh setup.sh first.' >&2; exit 1; }
 for key in NOD_WEB_ARTIFACT_URL NOD_WEB_ARTIFACT_SHA256 NOD_BROWSER_BUNDLE_URL NOD_BROWSER_BUNDLE_SHA256; do
@@ -15,10 +17,10 @@ for key in NOD_WEB_ARTIFACT_URL NOD_WEB_ARTIFACT_SHA256 NOD_BROWSER_BUNDLE_URL N
 done
 
 echo 'check: compose config'
-$compose config --quiet
+compose config --quiet
 
 echo 'check: stack up'
-$compose up -d --build --wait --wait-timeout 300
+compose up -d --build --wait --wait-timeout 300
 
 port=$(grep -E '^PORT=' .env | cut -d= -f2-)
 port=${port:-4310}

@@ -25,7 +25,10 @@ if env | grep -Eq '^(NOD_AUTH_TOKEN|NOD_VAULT_KEY|NOD_POSTGRES_PASSWORD)='; then
   exit 1
 fi
 if [ -f source-revision ]; then revision=$(cat source-revision); else revision=$(git -C ../.. rev-parse HEAD); fi
-[ "${#revision}" -eq 40 ] && printf '%s\n' "$revision" | grep -Eq '^[a-f0-9]{40}$' || { echo 'Invalid installation source revision.' >&2; exit 1; }
+if [ "${#revision}" -ne 40 ] || ! printf '%s\n' "$revision" | grep -Eq '^[a-f0-9]{40}$'; then
+  echo 'Invalid installation source revision.' >&2
+  exit 1
+fi
 [ "$revision" = "$(cat "$backup/source-commit")" ] || { echo 'Use the bundle or source checkout recorded in source-commit before restoring.' >&2; exit 1; }
 if [ -n "${DATABASE_URL:-}" ] || grep -Eq '^[[:space:]]*(export[[:space:]]+)?DATABASE_URL[[:space:]]*=[[:space:]]*[^[:space:]]' "$backup/.env"; then
   echo 'This restore command supports the bundled database only. Use your external database restore procedure.' >&2
@@ -61,8 +64,8 @@ cleanup() {
     echo 'Restore incomplete. The new project was kept for inspection; no assistant was started.' >&2
   else
     printf '%s\n' 'Restored into a new project. Review .env before starting Nod.' \
-      'Start with: docker compose --file ../../docker-compose.yml --env-file .env up -d --build --wait' \
-      'For public HTTPS: docker compose --file ../../docker-compose.yml --env-file .env --profile https up -d --build --wait'
+      'Start with sh install.sh.' \
+      'For public HTTPS, run sh install.sh --https.'
   fi
   exit "$result"
 }

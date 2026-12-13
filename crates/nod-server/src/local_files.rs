@@ -1090,6 +1090,10 @@ impl LocalFilesService {
         let real = resolved_as_far_as_exists(&lexical_resolve(Path::new(&input)))
             .to_string_lossy()
             .into_owned();
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        crate::account::lock_account_tx(&mut tx, &self.owner_id)
+            .await
+            .map_err(internal)?;
         let row: Option<(Vec<String>,)> = sqlx::query_as(
             "INSERT INTO preferences(owner_id,local_keep_out) VALUES($1,ARRAY[$2::text]) \
              ON CONFLICT(owner_id) DO UPDATE SET local_keep_out=CASE \
@@ -1102,9 +1106,10 @@ impl LocalFilesService {
         .bind(&self.owner_id)
         .bind(&real)
         .bind(KEEP_OUT_LIMIT as i32)
-        .fetch_optional(&self.pool)
+        .fetch_optional(tx.as_mut())
         .await
         .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         row.map(|(list,)| list).ok_or_else(|| {
             IntegrationError::new(
                 409,
@@ -1122,15 +1127,20 @@ impl LocalFilesService {
         if !self.available {
             return Err(unavailable());
         }
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        crate::account::lock_account_tx(&mut tx, &self.owner_id)
+            .await
+            .map_err(internal)?;
         let row: Option<(Vec<String>,)> = sqlx::query_as(
             "UPDATE preferences SET local_keep_out=array_remove(local_keep_out,$2) \
              WHERE owner_id=$1 RETURNING local_keep_out AS list",
         )
         .bind(&self.owner_id)
         .bind(path)
-        .fetch_optional(&self.pool)
+        .fetch_optional(tx.as_mut())
         .await
         .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         Ok(row.map(|(list,)| list).unwrap_or_default())
     }
 }
@@ -1728,12 +1738,9 @@ impl LocalFilesService {
         cancel: &Option<CancellationToken>,
     ) -> Result<(), IntegrationError> {
         if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
-            return Err(IntegrationError::new(
-                502,
-                "The connected request was cancelled.",
-            ));
+            return Err(not_run(Self::cancelled()));
         }
-        self.trash_ready().await?;
+        self.trash_ready().await.map_err(not_run)?;
         self.trash.put(source).await.map_err(plain)
     }
 }
@@ -1782,16 +1789,16 @@ impl LocalFilesService {
         cancel: &Option<CancellationToken>,
     ) -> Result<Option<&'static str>, IntegrationError> {
         if is_text && data.len() > WRITE_BYTES {
-            return Err(plain(
+            return Err(not_run(plain(
                 "The file text must be at most 1 MB. Nothing was changed.",
-            ));
+            )));
         }
         if previous.is_some() {
-            self.trash_ready().await?;
+            self.trash_ready().await.map_err(not_run)?;
         }
         let folder = path.parent().unwrap_or(Path::new("/")).to_path_buf();
         let temporary = folder.join(format!(".nod-{}.tmp", uuid::Uuid::new_v4()));
-        write_new_file(&temporary, data)?;
+        write_new_file(&temporary, data).map_err(not_run)?;
         let Some(previous) = previous else {
             return place_checked(rules, &temporary, path, keep)
                 .inspect_err(|_error| {
@@ -1837,6 +1844,8 @@ impl LocalFilesService {
         }
         if step.is_ok() {
             step = self.to_trash(path, cancel).await;
+        } else {
+            step = step.map_err(not_run);
         }
         if let Err(error) = step {
             let _ = std::fs::remove_file(&temporary);
@@ -2008,9 +2017,9 @@ impl LocalFilesService {
         if action == "LOCAL_FILES_KEEP_OUT" {
             return Err(invalid(action, "unknown action"));
         }
-        let parsed = validate(action, args, &self.home)?;
+        let parsed = validate(action, args, &self.home).map_err(not_run)?;
         if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
-            return Err(Self::cancelled());
+            return Err(not_run(Self::cancelled()));
         }
         let rules = self.rules();
         let text_of = |path: &Path| path.to_string_lossy().into_owned();
@@ -2141,27 +2150,23 @@ impl LocalFilesService {
             }
             "LOCAL_FILES_CREATE_FOLDER" => {
                 let requested = parsed.path.as_deref().unwrap_or_default();
-                let path = destination_checked(&rules, action, keep, requested, None)?;
+                let path =
+                    destination_checked(&rules, action, keep, requested, None).map_err(not_run)?;
                 let shown = text_of(&path);
-                std::fs::create_dir(&path).map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::AlreadyExists {
-                        taken_error(&shown)
-                    } else {
-                        io_plain(&error)
-                    }
-                })?;
+                std::fs::create_dir(&path).map_err(|error| not_run(place_fail(&error, &shown)))?;
                 Ok(json!({ "created": shown }))
             }
             "LOCAL_FILES_WRITE" | "LOCAL_FILES_EXPORT" => {
                 let requested = parsed.path.as_deref().unwrap_or_default();
-                let path = destination_checked(&rules, action, keep, requested, None)?;
+                let path =
+                    destination_checked(&rules, action, keep, requested, None).map_err(not_run)?;
                 let shown = text_of(&path);
-                let previous = regular_file_checked(&rules, &path)?;
+                let previous = regular_file_checked(&rules, &path).map_err(not_run)?;
                 if previous.is_some() && parsed.overwrite != Some(true) {
-                    return Err(IntegrationError::new(
+                    return Err(not_run(IntegrationError::new(
                         409,
                         format!("{shown} already exists. Set overwrite to replace it."),
-                    ));
+                    )));
                 }
                 let (data, is_text): (Vec<u8>, bool) = if action == "LOCAL_FILES_WRITE" {
                     (
@@ -2176,17 +2181,20 @@ impl LocalFilesService {
                 } else {
                     let file = parsed.file.clone().unwrap_or(Value::Null);
                     let Some(reader) = &self.workspace_read else {
-                        return Err(IntegrationError::new(
+                        return Err(not_run(IntegrationError::new(
                             503,
                             "Workspace files are unavailable.",
-                        ));
+                        )));
                     };
-                    let bytes = reader.read_workspace_file(&file, cancel.clone()).await?;
+                    let bytes = reader
+                        .read_workspace_file(&file, cancel.clone())
+                        .await
+                        .map_err(not_run)?;
                     if bytes.is_empty() || bytes.len() > FILE_BYTES {
-                        return Err(plain(format!(
+                        return Err(not_run(plain(format!(
                             "The file must be between 1 byte and {} MB.",
                             FILE_BYTES / 1024 / 1024
-                        )));
+                        ))));
                     }
                     if let Some(pin) = file.get("sha256").and_then(Value::as_str) {
                         let size_ok =
@@ -2196,12 +2204,12 @@ impl LocalFilesService {
                                 .get("workspaceFile")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default();
-                            return Err(IntegrationError::new(
+                            return Err(not_run(IntegrationError::new(
                                 409,
                                 format!(
                                     "{reference} changed after this action was confirmed, so nothing was written."
                                 ),
-                            ));
+                            )));
                         }
                     }
                     (bytes, false)
@@ -2227,29 +2235,30 @@ impl LocalFilesService {
             }
             "LOCAL_FILES_EDIT" => {
                 let requested = parsed.path.as_deref().unwrap_or_default();
-                let path = target_checked(&rules, action, keep, requested)?;
+                let path = target_checked(&rules, action, keep, requested).map_err(not_run)?;
                 let shown = text_of(&path);
-                let Some(info) = regular_file_checked(&rules, &path)? else {
-                    return Err(IntegrationError::new(
+                let Some(info) = regular_file_checked(&rules, &path).map_err(not_run)? else {
+                    return Err(not_run(IntegrationError::new(
                         404,
                         format!("{shown} does not exist."),
-                    ));
+                    )));
                 };
                 if info.len() > WRITE_BYTES as u64 {
-                    return Err(plain("Only files up to 1 MB can be edited."));
+                    return Err(not_run(plain("Only files up to 1 MB can be edited.")));
                 }
-                let (_size, bytes) = read_local_file(&path, WRITE_BYTES, None, false)?;
+                let (_size, bytes) =
+                    read_local_file(&path, WRITE_BYTES, None, false).map_err(not_run)?;
                 if bytes.contains(&0) {
-                    return Err(plain(format!(
+                    return Err(not_run(plain(format!(
                         "{shown} is not a UTF-8 text file. Nothing was changed."
-                    )));
+                    ))));
                 }
                 let mut text = match String::from_utf8(bytes) {
                     Ok(text) => text,
                     Err(_) => {
-                        return Err(plain(format!(
+                        return Err(not_run(plain(format!(
                             "{shown} is not a UTF-8 text file. Nothing was changed."
-                        )));
+                        ))));
                     }
                 };
                 for (old_text, new_text) in parsed.edits.as_deref().unwrap_or(&[]) {
@@ -2259,9 +2268,9 @@ impl LocalFilesService {
                             .and_then(|rest| rest.find(old_text.as_str()).map(|i| at + 1 + i))
                     });
                     let Some(at) = first.filter(|_| second.is_none()) else {
-                        return Err(plain(format!(
+                        return Err(not_run(plain(format!(
                             "Each oldText must appear exactly once in {shown}. Nothing was changed."
-                        )));
+                        ))));
                     };
                     text.replace_range(at..at + old_text.len(), new_text);
                 }
@@ -2357,14 +2366,14 @@ impl LocalFilesService {
     ) -> Result<Value, IntegrationError> {
         if action == "LOCAL_FILES_KEEP_OUT" {
             if !self.available {
-                return Err(unavailable());
+                return Err(not_run(unavailable()));
             }
-            let input = self.keep_out_path(args)?;
+            let input = self.keep_out_path(args).map_err(not_run)?;
             let list = self.keep_out_add(&input).await?;
             return Ok(json!({ "keptOut": list }));
         }
-        self.assert_enabled().await?;
-        let keep = self.kept_out().await?;
+        self.assert_enabled().await.map_err(not_run)?;
+        let keep = self.kept_out().await.map_err(not_run)?;
         self.execute_with(action, args, &keep, &cancel).await
     }
 }
@@ -2451,8 +2460,18 @@ mod tests {
         }
     }
 
+    struct FixtureDir(PathBuf);
+
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                eprintln!("could not remove fixture {}: {error}", self.0.display());
+            }
+        }
+    }
+
     struct Fixture {
-        root: PathBuf,
+        root: FixtureDir,
         home: PathBuf,
         data: PathBuf,
         xdg: PathBuf,
@@ -2465,12 +2484,14 @@ mod tests {
             "nod-local-files-{tag}-{}-{serial}",
             std::process::id()
         ));
-        std::fs::create_dir_all(raw_root.join("home/docs")).expect("mkdir home");
-        std::fs::create_dir_all(raw_root.join("data")).expect("mkdir data");
-        let root = std::fs::canonicalize(&raw_root).expect("canonical root");
-        let home = root.join("home");
-        let data = root.join("data");
-        let xdg = root.join("xdg");
+        std::fs::create_dir(&raw_root).expect("mkdir fixture");
+        let root = FixtureDir(raw_root);
+        std::fs::create_dir_all(root.0.join("home/docs")).expect("mkdir home");
+        std::fs::create_dir(root.0.join("data")).expect("mkdir data");
+        let canonical = std::fs::canonicalize(&root.0).expect("canonical root");
+        let home = canonical.join("home");
+        let data = canonical.join("data");
+        let xdg = canonical.join("xdg");
         let pool =
             sqlx::PgPool::connect_lazy("postgres://nod:nod@127.0.0.1:1/nod").expect("lazy pool");
         let trash = Arc::new(nod_providers::XdgTrash::with_root(xdg.clone()));
@@ -2495,10 +2516,6 @@ mod tests {
 
     fn write(path: &Path, contents: impl AsRef<[u8]>) {
         std::fs::write(path, contents).expect("write fixture file");
-    }
-
-    fn cleanup(fixture: &Fixture) {
-        let _ = std::fs::remove_dir_all(&fixture.root);
     }
 
     #[test]
@@ -2691,9 +2708,58 @@ mod tests {
             .expect("binary read");
         assert_eq!(binary["binary"], json!(true));
         assert!(binary.get("text").is_none(), "{binary}");
-
-        cleanup(&fixture);
     }
+    #[tokio::test]
+    async fn editing_a_missing_file_is_not_run() {
+        let fixture = make_fixture("missing-edit", None);
+        let path = fixture.home.join("docs/missing.txt");
+        let error = fixture
+            .service
+            .execute_with(
+                "LOCAL_FILES_EDIT",
+                &json!({
+                    "path": text(&path),
+                    "edits": [{ "oldText": "before", "newText": "after" }],
+                }),
+                &[],
+                &None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.status_code, 404);
+        assert_eq!(error.message, format!("{} does not exist.", path.display()));
+        assert!(error.not_run);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn create_dir_os_failure_is_not_run() {
+        let fixture = make_fixture("create-dir-error", None);
+        let parent = fixture.home.join("docs/file.txt");
+        write(&parent, "still a file");
+        let path = parent.join("child");
+        let prepared = fixture
+            .service
+            .prepare_with(
+                "LOCAL_FILES_CREATE_FOLDER",
+                &json!({ "path": text(&path) }),
+                &[],
+            )
+            .await
+            .expect("parent resolves before the mkdir system call");
+        let expected = std::fs::create_dir(&path).unwrap_err();
+
+        let error = fixture
+            .service
+            .execute_with("LOCAL_FILES_CREATE_FOLDER", &prepared, &[], &None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, expected.to_string());
+        assert!(error.not_run);
+        assert_eq!(std::fs::read_to_string(parent).unwrap(), "still a file");
+    }
+
     #[tokio::test]
     async fn write_edit_create_folder_and_move() {
         let fixture = make_fixture("write", None);
@@ -2899,8 +2965,6 @@ mod tests {
             .expect_err("write program name");
         assert!(program.message.contains("would be a program"), "{program}");
         assert!(!docs.join("run.sh").exists());
-
-        cleanup(&fixture);
     }
     #[tokio::test]
     async fn trash_round_trip_and_confinement_rejections() {
@@ -2980,7 +3044,7 @@ mod tests {
             .expect_err("dotfile");
         assert_eq!(hidden.status_code, 403, "{hidden}");
 
-        let outside_file = fixture.root.join("outside.txt");
+        let outside_file = fixture.root.0.join("outside.txt");
         write(&outside_file, "outside");
         symlink_create(&outside_file, &docs.join("escape.txt")).expect("escape link");
         let escaped = fixture
@@ -3120,8 +3184,6 @@ mod tests {
             .filter_map(|entry| entry["name"].as_str())
             .collect();
         assert!(!names.contains(&"private"), "{names:?}");
-
-        cleanup(&fixture);
     }
 
     #[tokio::test]
@@ -3205,8 +3267,5 @@ mod tests {
             .expect_err("export without reader");
         assert_eq!(unavailable.status_code, 503, "{unavailable}");
         assert_eq!(unavailable.message, "Workspace files are unavailable.");
-
-        cleanup(&fixture);
-        cleanup(&bare);
     }
 }

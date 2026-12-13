@@ -8,30 +8,106 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   checks:
     name: Format, clippy, tests and build
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: nod
+          POSTGRES_PASSWORD: nod-local
+          POSTGRES_DB: nod
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U nod -d nod"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install build and test prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config jq python3 postgresql-client \
+            libssl-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev \
+            libxcb1-dev libwayland-dev libasound2-dev libgtk-3-dev \
+            libfontconfig1-dev libfreetype-dev libayatana-appindicator3-dev
+      - name: Install and check the pinned Rust toolchain
+        run: |
+          rustup show
+          cargo --version
+          cargo fmt --version
+          cargo clippy --version
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-debug0-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-debug0-
+      - name: Check that the crates carry the product version
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 | jq -er --arg expected "$(cat VERSION)" '
+            [.packages[] | select(.version != $expected) | "\(.name) \(.version)"]
+            | if length == 0 then "Crate versions match VERSION (\($expected))"
+              else error("Expected VERSION \($expected) in every crate, got \(join(", "))") end
+          '
+      - name: Check Compose version defaults and source launcher
+        env:
+          NOD_AUTH_TOKEN: ci-smoke-auth-token-not-a-real-secret-0123456789ab
+          NOD_VAULT_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+          NOD_POSTGRES_PASSWORD: ci-smoke-postgres-password
+        run: |
+          version=$(cat VERSION)
+          check_version() {
+            jq -er --arg expected "$version" '
+              [ .services.app.build.args.NOD_VERSION,
+                (.services.app.image | split(":")[-1]),
+                (.services.browser.image | split(":")[-1]),
+                (.services.workspace.image | split(":")[-1]),
+                (.services["workspace-network"].image | split(":")[-1]) ]
+              | if all(.[]; . == $expected) then "Compose versions match VERSION (\($expected))"
+                else error("Expected VERSION \($expected) in every Compose image tag and the build argument, got \(.)") end
+            '
+          }
+          env -u NOD_VERSION docker compose -f docker-compose.yml --env-file /dev/null config --format json | check_version
+
+          stale_env=$(mktemp "$RUNNER_TEMP/nod-ci-stale-env.XXXXXX")
+          trap 'rm -f "$stale_env"' EXIT
+          printf 'NOD_VERSION=0.0.0\n' > "$stale_env"
+          NOD_VERSION=0.0.0 sh deployment/self-host/compose.sh --env-file "$stale_env" config --format json | check_version
+      - name: Check packaging output refusal paths
+        run: python3 .github/scripts/check-packaging-refusal.py
       - name: Format check
         run: cargo fmt --all --check
       - name: Clippy (warnings denied)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Tests
-        run: cargo test --workspace
-      - name: Build release binary
-        run: cargo build --release -p nod-server
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tier 1 workspace tests
+        run: cargo test --workspace --locked
+      - name: Tier 2 Postgres tests
+        env:
+          TEST_DATABASE_URL: postgresql://nod:nod-local@127.0.0.1:${{ job.services.postgres.ports[5432] }}/nod
+        run: |
+          psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c 'SELECT 1'
+          cargo test -p nod-server --locked -- --ignored
+      - name: Recorded eval corpus
+        run: cargo run --locked -p nod-server --bin nod-evals -- run crates/nod-server/evals/fixtures
+      - name: Build release server and desktop binaries
+        run: |
+          cargo build --release --locked -p nod-server --bin nod-server
+          cargo build --locked -p nod-desktop

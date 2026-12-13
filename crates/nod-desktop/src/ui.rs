@@ -34,9 +34,9 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ShapedLine, SharedString, Style, Subscription, Task, TextRun, UTF16Selection, UnderlineStyle,
-    Window, WindowBounds, WindowOptions, actions, div, fill, hsla, point, prelude::*, px, relative,
-    rgb, rgba, size,
+    ShapedLine, SharedString, Style, StyledImage, Subscription, Task, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WindowBounds, WindowOptions, actions, div, fill, hsla, point,
+    prelude::*, px, relative, rgb, rgba, size,
 };
 use gpui_platform::application;
 
@@ -55,6 +55,8 @@ use crate::state::{
     parse_launch_args, parse_saved_config, resolve_mode, safe_download_name, saved_config_to_json,
     should_notify,
 };
+
+mod presentation;
 
 actions!(
     nod_desktop,
@@ -838,6 +840,12 @@ struct BootOutcome {
     state: Result<StateResponse, ClientError>,
 }
 
+enum PresentationImage {
+    Loading,
+    Loaded(Arc<gpui::Image>),
+    Failed(String),
+}
+
 async fn boot(client: &NodClient) -> BootOutcome {
     match client.fetch_session().await {
         Err(e) => BootOutcome {
@@ -888,6 +896,7 @@ pub struct ChatView {
     /// relaunch) so the stream follows the current server.
     _events_task: Option<Task<()>>,
     refreshing: bool,
+    refresh_requested: bool,
     launching: bool,
     loading_older: bool,
     /// Desktop preferences store (D11); persisted with the
@@ -915,6 +924,8 @@ pub struct ChatView {
     seen_assistant: std::collections::HashSet<uuid::Uuid>,
     /// Downloaded-artifact staging (D12), FIFO-capped.
     staging: StagingCache,
+    presentation_image: Option<(uuid::Uuid, PresentationImage)>,
+    presentation_image_task: Option<Task<()>>,
     /// System tray (D7); `None` when construction failed or in
     /// headless tests (failure is logged, never faked).
     tray: Option<crate::platform::Tray>,
@@ -1029,6 +1040,7 @@ impl ChatView {
             _poll_task: None,
             _events_task: None,
             refreshing: false,
+            refresh_requested: false,
             launching: false,
             loading_older: false,
             prefs,
@@ -1049,6 +1061,8 @@ impl ChatView {
             _feedback_observer: feedback_observer,
             seen_assistant: std::collections::HashSet::new(),
             staging: StagingCache::new(),
+            presentation_image: None,
+            presentation_image_task: None,
             tray,
             keep_awake: crate::platform::KeepAwake::new(),
         };
@@ -1150,6 +1164,7 @@ impl ChatView {
                         if let Ok(mut slot) = server_slot.lock() {
                             *slot = Some(launched.process);
                         }
+                        view.clear_presentation_image(cx);
                         view.client = Some(launched.client);
                         view.mode = ModeChoice::Local;
                         view._events_task = None;
@@ -1194,6 +1209,7 @@ impl ChatView {
             }
             match seed.client {
                 Some(client) => {
+                    self.clear_presentation_image(cx);
                     self.client = Some(client);
                     self._events_task = None;
                     self.state.begin_connect();
@@ -1228,9 +1244,8 @@ impl ChatView {
                 .spawn(async move { handle.block_on(boot(&client)) })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.refreshing = false;
                 view.apply_boot(outcome, cx);
-                cx.notify();
+                view.finish_refresh(cx);
             });
         })
         .detach();
@@ -1250,30 +1265,41 @@ impl ChatView {
             return;
         }
         self.sync_draft_from_input(cx);
-        let Some((text, client_message_id)) = self.state.take_draft_for_send() else {
+        let Some(outgoing) = self.state.take_draft_for_send() else {
             return;
         };
         let Some(client) = self.client.clone() else {
+            self.state
+                .mark_send_failed(&outgoing, "Server client is unavailable.");
+            cx.notify();
             return;
         };
+        self.update_keep_awake();
+        cx.notify();
         let handle = self.handle();
+        let send_text = outgoing.text.clone();
+        let client_message_id = outgoing.client_message_id;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(
-                    async move { handle.block_on(client.send_message(&text, client_message_id)) },
-                )
+                .spawn(async move {
+                    handle.block_on(client.send_message(&send_text, client_message_id))
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 match result {
-                    Ok(_outcome) => {
-                        view.state.mark_sent(client_message_id);
+                    Ok(outcome) => {
+                        let Some(cleared) = view.state.mark_sent(&outgoing, outcome) else {
+                            return;
+                        };
                         view.update_keep_awake();
-                        view.input.update(cx, |input, cx| input.clear(cx));
+                        if cleared {
+                            view.input.update(cx, |input, cx| input.clear(cx));
+                        }
                         view.refresh_state(cx);
                     }
                     Err(e) => {
-                        view.state.mark_send_failed(e.to_string());
+                        view.state.mark_send_failed(&outgoing, e.to_string());
                         view.update_keep_awake();
                     }
                 }
@@ -1287,7 +1313,8 @@ impl ChatView {
         if self.loading_older {
             return;
         }
-        let Some(cursor) = self.state.older_cursor().map(|s| s.to_string()) else {
+        let (Some(thread_id), Some(cursor)) = (self.state.thread_id(), self.state.older_cursor())
+        else {
             return;
         };
         let Some(client) = self.client.clone() else {
@@ -1296,15 +1323,21 @@ impl ChatView {
         self.loading_older = true;
         let handle = self.handle();
         cx.spawn(async move |this, cx| {
+            let request_cursor = cursor.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { handle.block_on(client.fetch_older_messages(&cursor)) })
+                .spawn(async move { handle.block_on(client.fetch_older_messages(&request_cursor)) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.loading_older = false;
-                match result {
-                    Ok(page) => view.state.apply_older_page(page),
-                    Err(e) => view.state.record_error(e.to_string()),
+                // A refresh may switch threads or invalidate the page boundary.
+                if view.state.thread_id() == Some(thread_id)
+                    && view.state.older_cursor().as_deref() == Some(cursor.as_str())
+                {
+                    match result {
+                        Ok(page) => view.state.apply_older_page(page),
+                        Err(e) => view.state.record_error(e.to_string()),
+                    }
                 }
                 cx.notify();
             });
@@ -1499,7 +1532,8 @@ impl ChatView {
     /// upstream also gates on waiting-for-user and battery,
     /// named manual-smoke remainders).
     fn update_keep_awake(&mut self) {
-        let want = self.prefs.keep_awake && self.state.is_sending();
+        let want = self.prefs.keep_awake
+            && (self.state.is_sending() || self.state.is_awaiting_send_confirmation());
         if let Err(error) = self.keep_awake.set_hold(want) {
             self.state.record_error(error);
         }
@@ -1797,6 +1831,119 @@ impl ChatView {
         .detach();
     }
 
+    fn clear_presentation_image(&mut self, cx: &mut Context<Self>) {
+        self.presentation_image_task = None;
+        if let Some((_, PresentationImage::Loaded(image))) = self.presentation_image.take() {
+            image.remove_asset(cx);
+        }
+    }
+
+    fn load_presentation_image(&mut self, id: uuid::Uuid, cx: &mut Context<Self>) {
+        self.clear_presentation_image(cx);
+        let Some(client) = self.client.clone() else {
+            self.presentation_image = Some((
+                id,
+                PresentationImage::Failed("Server client is unavailable.".into()),
+            ));
+            cx.notify();
+            return;
+        };
+        self.presentation_image = Some((id, PresentationImage::Loading));
+        let handle = self.handle();
+        self.presentation_image_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let (mime, bytes) = handle
+                        .block_on(client.download_artifact_preview(id))
+                        .map_err(|e| e.to_string())?;
+                    let format = gpui::ImageFormat::from_mime_type(&mime)
+                        .ok_or_else(|| format!("Image previews for {mime} are unavailable."))?;
+                    Ok(Arc::new(gpui::Image::from_bytes(format, bytes)))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let image = match result {
+                    Ok(image) => PresentationImage::Loaded(image),
+                    Err(error) => PresentationImage::Failed(error),
+                };
+                view.presentation_image = Some((id, image));
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn render_presentation(
+        &self,
+        message_id: uuid::Uuid,
+        value: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let content = presentation::content(value);
+        let mut card = div()
+            .mt_1()
+            .px_3()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_sm()
+            .text_color(rgb(TEXT_PRIMARY));
+        if let Some(title) = value["title"].as_str().filter(|s| !s.trim().is_empty()) {
+            card = card.child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(title.to_string()),
+            );
+        }
+        for line in content.lines {
+            let row = div();
+            #[cfg(test)]
+            let row = row.debug_selector(|| format!("presentation:{line}"));
+            card = card.child(row.child(line));
+        }
+        for (id, alt) in content.images {
+            card = card.child(div().child(alt));
+            let preview = self
+                .presentation_image
+                .as_ref()
+                .filter(|(image_id, _)| *image_id == id);
+            if let Some((_, PresentationImage::Loaded(image))) = preview {
+                card = card.child(
+                    gpui::img(Arc::clone(image))
+                        .w_full()
+                        .h(px(300.))
+                        .with_fallback(|| {
+                            div()
+                                .child("This image could not be displayed.")
+                                .into_any_element()
+                        }),
+                );
+            } else if matches!(preview, Some((_, PresentationImage::Loading))) {
+                card = card.child("Loading image…");
+            } else {
+                if let Some((_, PresentationImage::Failed(error))) = preview {
+                    card = card.child(div().text_color(rgb(BG_DANGER)).child(error.clone()));
+                }
+                card = card.child(
+                    div()
+                        .id(SharedString::from(format!("preview-{message_id}-{id}")))
+                        .cursor_pointer()
+                        .text_color(rgb(BG_ACCENT))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.load_presentation_image(id, cx)),
+                        )
+                        .child("Show image"),
+                );
+            }
+        }
+        card
+    }
+
     // -- Feedback dialog actions (D14) --------------------------------
 
     fn pick_feedback_attachment(&mut self, cx: &mut Context<Self>) {
@@ -1845,7 +1992,20 @@ impl ChatView {
         .detach();
     }
 
+    fn feedback_enabled(&self) -> bool {
+        self.state
+            .session()
+            .is_some_and(|session| session.capabilities.feedback)
+    }
+
     fn send_feedback(&mut self, cx: &mut Context<Self>) {
+        if !self.feedback_enabled() {
+            let msg = "Feedback delivery is disabled in this build.";
+            self.feedback_draft.mark_failed(msg);
+            self.state.record_error(msg);
+            cx.notify();
+            return;
+        }
         let text = self.feedback_input.read(cx).content_string();
         self.feedback_draft.set_text(text);
         if !self.feedback_draft.can_send() {
@@ -1969,6 +2129,7 @@ impl ChatView {
                     ) {
                         Ok(()) => {
                             view.stop_local_processes();
+                            view.clear_presentation_image(cx);
                             view.client = Some(client);
                             view.mode = ModeChoice::Remote(connection);
                             view._events_task = None;
@@ -2000,6 +2161,7 @@ impl ChatView {
             return;
         }
         self.stop_local_processes();
+        self.clear_presentation_image(cx);
         self.client = None;
         self.mode = ModeChoice::Local;
         self._events_task = None;
@@ -2048,42 +2210,72 @@ impl ChatView {
         lines
     }
 
-    /// State-only refetch (poll tick and post-send confirmation).
+    /// Poll, SSE refresh, and post-send confirmation use the same live snapshot paths.
     fn refresh_state(&mut self, cx: &mut Context<Self>) {
         if self.refreshing {
+            self.refresh_requested = true;
             return;
         }
         let Some(client) = self.client.clone() else {
             return;
         };
         self.refreshing = true;
-        let handle = self.handle();
+        let request = self
+            .handle()
+            .spawn(async move { tokio::join!(client.fetch_state(), client.fetch_configuration()) });
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { handle.block_on(client.fetch_state()) })
-                .await;
+            let result = request.await;
             let _ = this.update(cx, |view, cx| {
-                view.refreshing = false;
                 match result {
-                    Ok(state) => {
-                        let was_ready = view.state.is_ready();
-                        view.state.apply_state(state);
-                        view.notify_new_assistant(was_ready, cx);
-                        view.update_keep_awake();
-                    }
-                    Err(e) => {
-                        if view.state.is_ready() {
-                            view.state.record_error(e.to_string());
-                        } else {
-                            view.state.fail(e.to_string());
+                    Ok((state, configuration)) => {
+                        let configuration_error = match configuration {
+                            Ok(configuration) => {
+                                view.state.apply_configuration(configuration);
+                                None
+                            }
+                            Err(e) => Some(format!("Could not refresh server configuration: {e}")),
+                        };
+                        match state {
+                            Ok(state) => {
+                                let was_ready = view.state.is_ready();
+                                view.state.apply_state(state);
+                                view.notify_new_assistant(was_ready, cx);
+                                if let Some(error) = configuration_error {
+                                    view.state.record_error(error);
+                                }
+                            }
+                            Err(e) => {
+                                let error = configuration_error.map_or_else(
+                                    || e.to_string(),
+                                    |config| format!("{e} {config}"),
+                                );
+                                view.report_refresh_error(error);
+                            }
                         }
                     }
+                    Err(e) => view.report_refresh_error(format!("Could not refresh server: {e}")),
                 }
-                cx.notify();
+                view.finish_refresh(cx);
             });
         })
         .detach();
+    }
+
+    fn report_refresh_error(&mut self, message: String) {
+        if self.state.is_ready() {
+            self.state.record_error(message);
+        } else {
+            self.state.fail(message);
+        }
+    }
+
+    fn finish_refresh(&mut self, cx: &mut Context<Self>) {
+        self.refreshing = false;
+        self.update_keep_awake();
+        if std::mem::take(&mut self.refresh_requested) {
+            self.refresh_state(cx);
+        }
+        cx.notify();
     }
 
     fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
@@ -2413,19 +2605,30 @@ impl ChatView {
                     .child("Automatic screenshot capture is not available in this build — attach an image instead."),
             )
             .child(div().text_sm().text_color(rgb(TEXT_PRIMARY)).child(phase_line))
-            .child(
+            .when(!self.feedback_enabled(), |el| {
+                el.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(TEXT_MUTED))
+                        .child("Feedback delivery is disabled in this build."),
+                )
+            })
+            .child({
+                let enabled = self.feedback_enabled();
                 div()
                     .id("feedback-send")
                     .px_4()
                     .py_2()
                     .rounded_md()
-                    .bg(rgb(BG_ACCENT))
-                    .text_color(rgb(TEXT_ON_ACCENT))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0xb4befe)))
-                    .on_click(cx.listener(|this, _, _, cx| this.send_feedback(cx)))
-                    .child("Review & send"),
-            )
+                    .bg(rgb(if enabled { BG_ACCENT } else { BG_USER_MSG }))
+                    .text_color(rgb(if enabled { TEXT_ON_ACCENT } else { TEXT_MUTED }))
+                    .when(enabled, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(rgb(0xb4befe)))
+                            .on_click(cx.listener(|this, _, _, cx| this.send_feedback(cx)))
+                    })
+                    .child("Review & send")
+            })
     }
 
     /// GPUI SetupView panel (D5): mode + storage choices over
@@ -2599,7 +2802,7 @@ impl Render for ChatView {
                 .child(banner),
         };
 
-        let stop_button = if self.state.is_sending() {
+        let stop_button = if self.state.is_sending() || self.state.is_awaiting_send_confirmation() {
             div()
                 .id("stop-button")
                 .px_3()
@@ -3011,6 +3214,16 @@ impl Render for ChatView {
                             ),
                     );
                 }
+                let rendered_text = msg
+                    .display_text
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&msg.text)
+                    .to_string();
+                let presentation = msg
+                    .presentation
+                    .as_ref()
+                    .map(|value| self.render_presentation(msg.id, value, cx));
                 let mut bubble = div()
                     .w_full()
                     .flex()
@@ -3025,7 +3238,10 @@ impl Render for ChatView {
                         BG_ASSISTANT_MSG
                     }))
                     .child(div().text_sm().text_color(rgb(TEXT_MUTED)).child(header))
-                    .child(div().text_color(rgb(TEXT_PRIMARY)).child(msg.text.clone()))
+                    .when(!rendered_text.is_empty(), |bubble| {
+                        bubble.child(div().text_color(rgb(TEXT_PRIMARY)).child(rendered_text))
+                    })
+                    .children(presentation)
                     .child(approval_div)
                     .child(attachments_div);
                 if scroll_target == Some(msg.id) {
@@ -3043,6 +3259,9 @@ impl Render for ChatView {
         } else {
             "Send"
         };
+        let send_button = div().id("send-button");
+        #[cfg(test)]
+        let send_button = send_button.debug_selector(|| "send-button".into());
         let compose = div()
             .w_full()
             .flex()
@@ -3055,8 +3274,7 @@ impl Render for ChatView {
             .border_color(rgb(BORDER))
             .child(div().flex_1().child(self.input.clone()))
             .child(
-                div()
-                    .id("send-button")
+                send_button
                     .h(px(38.))
                     .px_4()
                     .flex()
@@ -3550,6 +3768,9 @@ mod tests {
             id: uuid::Uuid::new_v4(),
             role,
             text: text.to_string(),
+            display_text: None,
+            reply_to_message_id: None,
+            presentation: None,
             turn_id: None,
             created_at: "2026-12-10T12:00:00Z".to_string(),
             approval: None,
@@ -3564,6 +3785,7 @@ mod tests {
                 theme: "system".to_string(),
                 onboarding_completed: true,
             },
+            capabilities: crate::client::SessionCapabilities::default(),
         });
         state.apply_configuration(Configuration {
             llm_ready: true,
@@ -3572,6 +3794,7 @@ mod tests {
         state.apply_state(StateResponse {
             thread_id: uuid::Uuid::new_v4(),
             messages,
+            has_more: false,
         });
         state
     }
@@ -3593,6 +3816,31 @@ mod tests {
         });
         assert_eq!(count, 2);
         assert!(thread.is_some());
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn presentation_only_answer_paints_the_order_reference(cx: &mut TestAppContext) {
+        let message: MessageView = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::new_v4(),
+            "role": "assistant",
+            "text": "",
+            "createdAt": "2026-12-10T12:00:00Z",
+            "presentation": {
+                "version": 1,
+                "type": "facts",
+                "title": "Order lookup",
+                "reference": {"label": "Order", "value": "A1"}
+            }
+        }))
+        .unwrap();
+        let (_, vcx) = cx.add_window_view(|_, cx| {
+            ChatView::with_initial_state(test_client(), ready_state(vec![message]), cx)
+        });
+        let bounds = vcx
+            .debug_bounds("presentation:Order · A1")
+            .expect("order reference paints in the message bubble");
+        assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
     }
 
     #[gpui::test]
@@ -3628,20 +3876,240 @@ mod tests {
         });
     }
 
+    #[cfg(debug_assertions)]
     #[gpui::test]
-    fn send_button_path_preserves_draft_on_failure(cx: &mut TestAppContext) {
+    fn send_button_click_preserves_draft_on_failure(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
-        let view =
-            cx.new(|cx| ChatView::with_initial_state(test_client(), ready_state(vec![]), cx));
-        let input = view.read_with(cx, |view, _| view.input.clone());
-        input.update(cx, |input, cx| input.set_content("retry me", cx));
-        view.update(cx, |view, cx| view.send_draft(cx));
-        cx.run_until_parked();
-        view.read_with(cx, |view, cx| {
+        let (view, vcx) = cx.add_window_view(|_, cx| {
+            ChatView::with_initial_state(test_client(), ready_state(vec![]), cx)
+        });
+        let input = view.read_with(vcx, |view, _| view.input.clone());
+        input.update(vcx, |input, cx| input.set_content("retry me", cx));
+        let bounds = vcx
+            .debug_bounds("send-button")
+            .expect("send button is painted");
+        vcx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        view.read_with(vcx, |view, cx| {
+            assert!(view.state.last_error().is_some(), "click tried to send");
+            assert!(!view.state.is_sending());
             assert_eq!(view.state.draft(), "retry me");
             let content = view.input.read(cx).content_string();
             assert_eq!(content, "retry me", "input keeps text for retry");
         });
+    }
+
+    fn serve_test_requests(
+        count: usize,
+        mut respond: impl FnMut(&str) -> (&'static str, String) + Send + 'static,
+    ) -> (NodClient, std::thread::JoinHandle<()>) {
+        use std::io::{self, BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = NodClient::new(&url, Auth::Bearer("test-token".into())).unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..count {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(
+                                Instant::now() < deadline,
+                                "timed out waiting for test request"
+                            );
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("accept test request: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut content_length = 0;
+                loop {
+                    let mut header = String::new();
+                    assert_ne!(
+                        reader.read_line(&mut header).unwrap(),
+                        0,
+                        "incomplete HTTP headers"
+                    );
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                assert_eq!(
+                    io::copy(&mut reader.take(content_length), &mut io::sink()).unwrap(),
+                    content_length
+                );
+                let (content_type, body) = respond(&request);
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        (client, server)
+    }
+
+    fn drive_until(
+        cx: &mut TestAppContext,
+        view: &Entity<ChatView>,
+        condition: impl Fn(&ChatView) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if view.read_with(cx, |view, _| condition(view)) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "desktop did not finish processing the test requests"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn send_button_click_succeeds_and_echoes_against_loopback(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let thread_id = uuid::Uuid::new_v4();
+        let msg_id = uuid::Uuid::new_v4();
+        let turn_id = uuid::Uuid::new_v4();
+        let (state_requested, state_request) = std::sync::mpsc::channel();
+        let (release_state, state_release) = std::sync::mpsc::channel();
+        let (client, server) = serve_test_requests(3, move |request| {
+            let body = if request.starts_with("POST /api/messages ") {
+                serde_json::json!({"messageId": msg_id, "turnId": turn_id, "threadId": thread_id})
+                    .to_string()
+            } else if request.starts_with("GET /api/state ") {
+                state_requested.send(()).unwrap();
+                state_release.recv_timeout(Duration::from_secs(10)).unwrap();
+                serde_json::json!({
+                    "threadId": thread_id,
+                    "hasMore": false,
+                    "messages": [{
+                        "id": msg_id,
+                        "role": "user",
+                        "text": "hello loopback",
+                        "turnId": turn_id,
+                        "createdAt": "2026-12-10T12:00:00Z"
+                    }]
+                })
+                .to_string()
+            } else if request.starts_with("GET /api/configuration ") {
+                serde_json::to_string(&Configuration::default()).unwrap()
+            } else {
+                panic!("unexpected test request: {request}");
+            };
+            ("application/json", body)
+        });
+
+        let mut initial = ready_state(vec![]);
+        initial.apply_state(StateResponse {
+            thread_id,
+            messages: vec![],
+            has_more: false,
+        });
+        let (view, vcx) =
+            cx.add_window_view(|_, cx| ChatView::with_initial_state(client, initial, cx));
+        let input = view.read_with(vcx, |view, _| view.input.clone());
+        input.update(vcx, |input, cx| input.set_content("hello loopback", cx));
+        let bounds = vcx
+            .debug_bounds("send-button")
+            .expect("send button is painted");
+        vcx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        drive_until(cx, &view, |view| {
+            view.refreshing && !view.state.is_sending()
+        });
+        state_request.recv_timeout(Duration::from_secs(5)).unwrap();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.state.draft(), "");
+            assert_eq!(view.input.read(cx).content_string(), "");
+            assert!(
+                view.state.messages().is_empty(),
+                "state response is still held"
+            );
+            let visible = view.state.visible_messages();
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].id, msg_id);
+            assert_eq!(visible[0].text, "hello loopback");
+            assert!(
+                visible[0].created_at.is_empty(),
+                "the visible message is the local echo"
+            );
+        });
+
+        release_state.send(()).unwrap();
+        drive_until(cx, &view, |view| !view.refreshing);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.state.messages()[0].id, msg_id);
+            assert!(view.state.echoes().is_empty());
+            assert!(view.state.last_error().is_none());
+        });
+        server.join().unwrap();
+    }
+
+    #[gpui::test]
+    fn server_refresh_event_clears_the_unconfigured_model_banner(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut initial = ready_state(vec![]);
+        initial.apply_configuration(Configuration::default());
+        let thread_id = initial.thread_id().unwrap();
+        let (client, server) = serve_test_requests(3, move |request| {
+            if request.starts_with("GET /api/events ") {
+                (
+                    "text/event-stream",
+                    "event: refresh\ndata: {}\n\n".to_string(),
+                )
+            } else if request.starts_with("GET /api/state ") {
+                (
+                    "application/json",
+                    serde_json::json!({"threadId": thread_id, "messages": [], "hasMore": false})
+                        .to_string(),
+                )
+            } else if request.starts_with("GET /api/configuration ") {
+                (
+                    "application/json",
+                    serde_json::to_string(&Configuration {
+                        llm_ready: true,
+                        ..Configuration::default()
+                    })
+                    .unwrap(),
+                )
+            } else {
+                panic!("unexpected test request: {request}");
+            }
+        });
+        let view = cx.new(|cx| ChatView::with_initial_state(client, initial, cx));
+        assert!(view.read_with(cx, |view, _| {
+            view.banner_lines()
+                .iter()
+                .any(|line| line.starts_with("No model"))
+        }));
+        view.update(cx, |view, cx| view.start_events_task(cx));
+        drive_until(cx, &view, |view| view.state.llm_ready() == Some(true));
+        assert!(!view.read_with(cx, |view, _| {
+            view.banner_lines()
+                .iter()
+                .any(|line| line.starts_with("No model"))
+        }));
+        server.join().unwrap();
     }
 
     #[test]
@@ -3652,6 +4120,7 @@ mod tests {
                 theme: "system".to_string(),
                 onboarding_completed: false,
             },
+            capabilities: crate::client::SessionCapabilities::default(),
         });
         state.apply_configuration(Configuration {
             llm_ready: false,

@@ -23,6 +23,21 @@ use uuid::Uuid;
 
 const DATABASE_PREFIX: &str = "nod_freshboot_";
 
+struct TempDir(std::path::PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "could not remove test directory {}: {error}",
+                self.0.display()
+            );
+        }
+    }
+}
+
 /// Replace the database name in a connection URL, preserving any
 /// query string.
 fn with_database(url: &str, database: &str) -> String {
@@ -75,13 +90,15 @@ async fn create_database(base_url: &str, name: &str) {
 async fn drop_database(base_url: &str, name: &str) {
     guard_probe_name(name);
     let maintenance = with_database(base_url, "postgres");
-    let Ok(pool) = PgPoolOptions::new().connect(&maintenance).await else {
-        return;
-    };
+    let pool = PgPoolOptions::new()
+        .connect(&maintenance)
+        .await
+        .expect("connect to clean up the probe database");
     let sql = format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)");
-    let _ = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+    sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
         .execute(&pool)
-        .await;
+        .await
+        .expect("drop the disposable probe database");
 }
 
 /// The tables/columns whose absence crashed fresh boot: services
@@ -164,10 +181,12 @@ async fn fresh_empty_database_boots_to_health_ok() {
     let database = fresh_database_name();
     create_database(&base_url, &database).await;
 
-    let temp = std::env::temp_dir().join(format!("nod-freshboot-test-{}", Uuid::new_v4().simple()));
-    let data_root = temp.join("data");
+    let temp = TempDir(
+        std::env::temp_dir().join(format!("nod-freshboot-test-{}", Uuid::new_v4().simple())),
+    );
+    let data_root = temp.0.join("data");
     std::fs::create_dir_all(&data_root).expect("create scratch data root");
-    let log_path = temp.join("server.log");
+    let log_path = temp.0.join("server.log");
     let log_file = std::fs::File::create(&log_path).expect("create server log");
     let log_file_err = log_file.try_clone().expect("clone server log handle");
 
@@ -179,11 +198,11 @@ async fn fresh_empty_database_boots_to_health_ok() {
 
     let probe_url = with_database(&base_url, &database);
     let mut child = Command::new(env!("CARGO_BIN_EXE_nod-server"))
-        .current_dir(&temp)
+        .current_dir(&temp.0)
         .env("DATABASE_URL", &probe_url)
         .env("PORT", port.to_string())
         .env("NOD_DATA_ROOT", &data_root)
-        .env("NOD_WEB_ROOT", temp.join("missing-web-root"))
+        .env("NOD_WEB_ROOT", temp.0.join("missing-web-root"))
         .env_remove("NOD_VAULT_KEY")
         .env_remove("NOD_DESKTOP")
         .env_remove("NOD_DESKTOP_OWNER_ID")
@@ -240,7 +259,6 @@ async fn fresh_empty_database_boots_to_health_ok() {
     };
 
     drop_database(&base_url, &database).await;
-    let _ = std::fs::remove_dir_all(&temp);
 
     if let Err(error) = boot {
         panic!("fresh-database boot failed: {error}");
@@ -285,4 +303,280 @@ async fn initialize_database_twice_on_fresh_database() {
     if let Err(error) = outcome {
         panic!("initialize_database on a fresh database failed: {error}");
     }
+}
+
+async fn initialized_probe<F, Fut>(test: F)
+where
+    F: FnOnce(sqlx::PgPool) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let base_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let database = fresh_database_name();
+    create_database(&base_url, &database).await;
+    let url = with_database(&base_url, &database);
+    let result = tokio::spawn(async move {
+        let pool = PgPoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect to probe");
+        nod_server::db::initialize_database(&pool, "brief-probe")
+            .await
+            .expect("initialize probe");
+        test(pool).await;
+    })
+    .await;
+    drop_database(&base_url, &database).await;
+    result.expect("database probe");
+}
+
+async fn seed_legacy_message(pool: &sqlx::PgPool) -> Uuid {
+    let thread_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO threads(id, owner_id) VALUES($1, 'legacy-owner')")
+        .bind(thread_id)
+        .execute(pool)
+        .await
+        .expect("insert legacy thread");
+    sqlx::query(
+        "INSERT INTO messages(id, owner_id, thread_id, role, text) VALUES($1, 'legacy-owner', $2, 'user', 'hi')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(thread_id)
+    .execute(pool)
+    .await
+    .expect("insert legacy message");
+    thread_id
+}
+
+async fn reset_brief_marker(pool: &sqlx::PgPool) {
+    sqlx::query("DELETE FROM schema_migrations WHERE name = 'first_briefs_seed_v1'")
+        .execute(pool)
+        .await
+        .expect("remove the marker from the disposable probe");
+}
+
+async fn brief_marker(pool: &sqlx::PgPool) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE name = 'first_briefs_seed_v1')",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read brief migration marker")
+}
+
+async fn brief_owners(pool: &sqlx::PgPool) -> Vec<String> {
+    sqlx::query_scalar("SELECT owner_id FROM first_briefs ORDER BY owner_id")
+        .fetch_all(pool)
+        .await
+        .expect("read brief owners")
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres that may CREATE DATABASE"]
+async fn established_unmarked_first_briefs_preserves_rows_without_backfill() {
+    initialized_probe(|pool| async move {
+        seed_legacy_message(&pool).await;
+        sqlx::query("INSERT INTO first_briefs(owner_id, created_at) VALUES('brief-already-sent', '2021-01-01T00:00:00Z')")
+            .execute(&pool)
+            .await
+            .expect("record historical brief");
+        reset_brief_marker(&pool).await;
+
+        nod_server::db::initialize_database(&pool, "brief-probe").await.expect("upgrade");
+        assert!(brief_marker(&pool).await);
+        assert_eq!(brief_owners(&pool).await, ["brief-already-sent"]);
+        let preserved: bool = sqlx::query_scalar("SELECT created_at = '2021-01-01T00:00:00Z' FROM first_briefs")
+            .fetch_one(&pool)
+            .await
+            .expect("read historical timestamp");
+        assert!(preserved);
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres that may CREATE DATABASE"]
+async fn absent_first_briefs_table_is_backfilled_once() {
+    initialized_probe(|pool| async move {
+        seed_legacy_message(&pool).await;
+        reset_brief_marker(&pool).await;
+        sqlx::query("DROP TABLE first_briefs")
+            .execute(&pool)
+            .await
+            .expect("simulate pre-table schema");
+
+        nod_server::db::initialize_database(&pool, "brief-probe")
+            .await
+            .expect("upgrade");
+        assert!(brief_marker(&pool).await);
+        assert_eq!(brief_owners(&pool).await, ["legacy-owner"]);
+
+        sqlx::query("DELETE FROM first_briefs")
+            .execute(&pool)
+            .await
+            .expect("clear probe rows");
+        nod_server::db::initialize_database(&pool, "brief-probe")
+            .await
+            .expect("restart");
+        assert!(brief_owners(&pool).await.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres that may CREATE DATABASE"]
+async fn interrupted_first_briefs_seed_rolls_back_table_and_retries() {
+    initialized_probe(|pool| async move {
+        seed_legacy_message(&pool).await;
+        reset_brief_marker(&pool).await;
+        sqlx::query("DROP TABLE first_briefs").execute(&pool).await.expect("simulate pre-table schema");
+        sqlx::query(
+            "ALTER TABLE schema_migrations ADD CONSTRAINT interrupt_seed_marker CHECK (name <> 'first_briefs_seed_v1')",
+        )
+        .execute(&pool)
+        .await
+        .expect("inject a failure after the backfill");
+
+        let error = nod_server::db::initialize_database(&pool, "brief-probe").await.expect_err("marker write fails");
+        assert_eq!(error.as_database_error().and_then(|err| err.constraint()), Some("interrupt_seed_marker"));
+        let table_exists: bool = sqlx::query_scalar("SELECT to_regclass('first_briefs') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .expect("check rolled-back table creation");
+        assert!(!table_exists);
+        assert!(!brief_marker(&pool).await);
+
+        sqlx::query("ALTER TABLE schema_migrations DROP CONSTRAINT interrupt_seed_marker")
+            .execute(&pool)
+            .await
+            .expect("allow marker again");
+        nod_server::db::initialize_database(&pool, "brief-probe").await.expect("retry upgrade");
+        assert!(brief_marker(&pool).await);
+        assert_eq!(brief_owners(&pool).await, ["legacy-owner"]);
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres whose role may create event triggers"]
+async fn failed_turn_trigger_replacement_keeps_the_old_trigger() {
+    initialized_probe(|pool| async move {
+        let thread_id = seed_legacy_message(&pool).await;
+        sqlx::raw_sql(
+            "CREATE FUNCTION interrupt_trigger_replacement() RETURNS event_trigger LANGUAGE plpgsql AS $$
+                 BEGIN RAISE EXCEPTION 'interrupted trigger replacement'; END
+             $$;
+             CREATE EVENT TRIGGER interrupt_trigger_replacement ON ddl_command_start
+             WHEN TAG IN ('CREATE TRIGGER') EXECUTE FUNCTION interrupt_trigger_replacement()",
+        )
+        .execute(&pool)
+        .await
+        .expect("interrupt trigger installation after the drop");
+        let error = nod_server::db::initialize_database(&pool, "brief-probe").await.expect_err("trigger replacement fails");
+        assert!(error.to_string().contains("interrupted trigger replacement"), "{error}");
+        let session_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO turns(id, owner_id, thread_id, source, prompt) \
+             VALUES($1, 'legacy-owner', $2, 'user', 'session filled by trigger') RETURNING session_id",
+        )
+        .bind(Uuid::new_v4())
+        .bind(thread_id)
+        .fetch_one(&pool)
+        .await
+        .expect("old trigger is still present");
+        assert_eq!(session_id, thread_id);
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres that may CREATE DATABASE"]
+async fn create_audio_reports_unsaved_audio_when_commit_definitely_rolls_back() {
+    use nod_ports::speech::{
+        GeneratedAudio, SpeechAudioInput, SpeechProvider, SpeechProviderError,
+        SpeechSynthesisOptions, SpeechUsageReporter,
+    };
+    use nod_runtime::tools::{ToolDispatch, ToolDispatchContext};
+    use nod_server::{speech, thread};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    struct FixedSpeech;
+    #[async_trait::async_trait]
+    impl SpeechProvider for FixedSpeech {
+        fn id(&self) -> &str {
+            "fixture"
+        }
+        fn configured(&self) -> bool {
+            true
+        }
+        async fn synthesize(
+            &self,
+            _: &str,
+            _: CancellationToken,
+            _: Option<SpeechUsageReporter>,
+            _: SpeechSynthesisOptions,
+        ) -> Result<GeneratedAudio, SpeechProviderError> {
+            Ok(GeneratedAudio {
+                bytes: b"audio fixture".to_vec(),
+                mime_type: "audio/mpeg".to_string(),
+                file_name: "speech.mp3".to_string(),
+            })
+        }
+        async fn transcribe(
+            &self,
+            _: SpeechAudioInput,
+            _: CancellationToken,
+            _: Option<SpeechUsageReporter>,
+        ) -> Result<String, SpeechProviderError> {
+            Err(SpeechProviderError::message("transcription is unused"))
+        }
+    }
+
+    initialized_probe(|pool| async move {
+        let owner = "audio-commit-probe";
+        let temp = TempDir(std::env::temp_dir().join(format!("nod-audio-commit-{}", Uuid::new_v4())));
+        let source = thread::submit_user_message(&pool, owner, "Read this aloud", None, None, 0)
+            .await.expect("submit");
+        let claimed = thread::claim_turns(&pool, owner, source.thread_id)
+            .await.expect("claim").remove(0);
+        sqlx::raw_sql(
+            "CREATE FUNCTION interrupt_audio_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN RAISE EXCEPTION 'audio commit failure' USING ERRCODE = '23514'; END
+             $$;
+             CREATE CONSTRAINT TRIGGER interrupt_audio_commit AFTER INSERT ON messages
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.role = 'assistant')
+             EXECUTE FUNCTION interrupt_audio_commit()",
+        )
+        .execute(&pool).await.expect("force failure at commit after successful insert");
+        let speech = Arc::new(FixedSpeech);
+        let built = thread::build_tool_registry_with_services(
+            &pool, owner, None, None, None, None, None, None, None, temp.0.join("workspaces"), None,
+            thread::RuntimeToolServices {
+                speech: Some(Arc::new(speech::SpeechService::new(speech::SpeechRouter::new(
+                    speech.clone(), speech.clone(), speech.clone(), speech,
+                )))),
+                ..Default::default()
+            },
+        ).await.expect("compose production tool registry");
+        let outcome = built.registry.dispatch(
+            &nod_ports::ToolCall {
+                id: "speak".to_string(),
+                name: "create_audio".to_string(),
+                arguments: serde_json::json!({"text": "speech fixture"}),
+            },
+            &ToolDispatchContext {
+                turn_id: claimed.id,
+                thread_id: claimed.thread_id,
+                session_id: claimed.session_id,
+                fence_token: claimed.fence_token,
+                cancel: CancellationToken::new(),
+                is_delegate_child: false,
+            },
+        ).await;
+        assert!(matches!(outcome, ToolDispatch::FailedAfterWrite(text) if text.contains("The audio was generated but was not saved.")));
+        let messages: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE owner_id = $1 AND role = 'assistant'")
+            .bind(owner).fetch_one(&pool).await.expect("read committed rows");
+        assert_eq!(messages, 0, "the deferred failure happens at COMMIT");
+        let artifacts: i64 = sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE owner_id=$1")
+            .bind(owner).fetch_one(&pool).await.expect("read committed artifact rows");
+        assert_eq!(artifacts, 0);
+        let artifact_dir = nod_server::artifacts::owner_directory(&temp.0, owner);
+        assert!(std::fs::read_dir(artifact_dir).expect("read artifact directory").next().is_none());
+    }).await;
 }

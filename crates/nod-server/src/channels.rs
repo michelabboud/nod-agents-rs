@@ -639,32 +639,28 @@ impl ChannelDrain {
             Ok(id) => id,
             Err(_) => return TapResult::Unavailable,
         };
-        let row: Option<(Uuid, Value)> = sqlx::query_as(
-            "SELECT message_id, options FROM card_interactions \
-             WHERE id = $1 AND owner_id = $2 AND status = 'open'",
+        let row: Result<Option<(Uuid, Value, Value)>, _> = sqlx::query_as(
+            "SELECT c.message_id, c.options, m.answer_choices FROM card_interactions c
+             JOIN messages m ON m.id=c.message_id AND m.owner_id=c.owner_id AND m.thread_id=c.thread_id
+             WHERE c.id=$1 AND c.owner_id=$2 AND c.status='open'
+               AND (c.valid_until IS NULL OR c.valid_until > now())
+               AND m.answer_choices IS NOT NULL AND m.hidden_at IS NULL",
         )
         .bind(interaction_uuid)
         .bind(&self.owner_id)
         .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten();
-        let Some((message_id, options)) = row else {
-            return TapResult::Unavailable;
+        .await;
+        let (message_id, options, answer_choices) = match row {
+            Ok(Some(row)) => row,
+            Ok(None) => return TapResult::Unavailable,
+            Err(error) => {
+                tracing::error!(event = "channel_interaction_lookup_failed", %interaction_uuid, %error);
+                return TapResult::Unavailable;
+            }
         };
-        let option = options
-            .as_array()
-            .and_then(|items| items.get(tap.option_index));
-        let choice_id = option
-            .and_then(|item| item.get("id"))
-            .and_then(Value::as_str)
-            .and_then(|value| Uuid::parse_str(value).ok())
-            .or_else(|| {
-                option
-                    .and_then(Value::as_str)
-                    .and_then(|value| Uuid::parse_str(value).ok())
-            });
-        let Some(choice_id) = choice_id else {
+        let Some((choice_id, text)) =
+            interaction_answer(&options, &answer_choices, tap.option_index)
+        else {
             return TapResult::Unavailable;
         };
         let channel =
@@ -680,7 +676,7 @@ impl ChannelDrain {
         match thread::submit_user_message_with_options(
             &self.pool,
             &self.owner_id,
-            "Selected an answer.",
+            &text,
             &options,
             self.burst_coalesce_ms,
         )
@@ -729,6 +725,22 @@ impl PollSink for ChannelDrain {
     async fn accept(&self, events: Vec<NormalizedUpdate>) -> Result<(), TransportError> {
         self.accept_updates(events).await
     }
+}
+
+fn interaction_answer(
+    options: &Value,
+    answer_choices: &Value,
+    index: usize,
+) -> Option<(Uuid, String)> {
+    let option = options.as_array()?.get(index)?;
+    let id = option
+        .get("id")
+        .and_then(Value::as_str)
+        .or_else(|| option.as_str())?;
+    let id = Uuid::parse_str(id).ok()?;
+    let (choices, _) = thread::parse_answer_choices(answer_choices).ok()?;
+    let selected = choices.into_iter().find(|choice| choice.id == id)?;
+    Some((id, thread::choice_answer_text(&[selected])))
 }
 
 fn attachments_json(msg: &InboundMessage) -> Value {

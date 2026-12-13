@@ -208,6 +208,10 @@ pub struct ApiError {
 }
 
 impl ApiError {
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
     fn new(status: StatusCode, message: &str) -> Self {
         Self {
             status,
@@ -287,8 +291,15 @@ async fn health(State(state): State<AppState>) -> Response {
     })
 }
 
+fn effective_configuration(state: &AppState) -> Configuration {
+    match &state.models {
+        Some(models) => models.configuration_for(&state.configuration),
+        None => models::configuration_without_model(&state.configuration),
+    }
+}
+
 async fn configuration(State(state): State<AppState>) -> Json<Configuration> {
-    Json(state.configuration.clone())
+    Json(effective_configuration(&state))
 }
 
 #[derive(Debug, Deserialize)]
@@ -346,16 +357,18 @@ async fn privacy(State(state): State<AppState>) -> Response {
 struct StateResponse {
     thread_id: Uuid,
     messages: Vec<thread::MessageView>,
+    has_more: bool,
 }
 
 async fn chat_state(State(state): State<AppState>) -> ApiResult<StateResponse> {
     let pool = state.require_pool()?;
-    let (thread_id, messages) = thread::state_messages(pool, &state.owner_id)
+    let (thread_id, messages, has_more) = thread::state_messages(pool, &state.owner_id)
         .await
         .map_err(|e| ApiError::internal("state_messages", e))?;
     Ok(Json(StateResponse {
         thread_id,
         messages,
+        has_more,
     }))
 }
 
@@ -372,18 +385,30 @@ struct MessagesResponse {
     has_more: bool,
 }
 
+fn parse_before_cursor(raw: &str) -> Result<(OffsetDateTime, Option<Uuid>), ApiError> {
+    if let Some((ts_raw, id_raw)) = raw.split_once('|') {
+        let ts = OffsetDateTime::parse(ts_raw, &time::format_description::well_known::Rfc3339)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid before cursor."))?;
+        let id = Uuid::parse_str(id_raw)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid before cursor."))?;
+        Ok((ts, Some(id)))
+    } else {
+        let ts = OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid before cursor."))?;
+        Ok((ts, None))
+    }
+}
+
 async fn list_messages(
     State(state): State<AppState>,
     Query(query): Query<MessagesQuery>,
 ) -> ApiResult<MessagesResponse> {
     let pool = state.require_pool()?;
-    let before = match &query.before {
-        None => None,
-        Some(raw) => Some(
-            OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
-                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid before cursor."))?,
-        ),
-    };
+    let before = query
+        .before
+        .as_deref()
+        .map(parse_before_cursor)
+        .transpose()?;
     let (thread_id, messages, has_more) = thread::list_messages(pool, &state.owner_id, before)
         .await
         .map_err(|e| ApiError::internal("list_messages", e))?;
@@ -604,7 +629,7 @@ async fn react_to_message(
         &state.owner_id,
         id,
         body.reaction.as_deref(),
-        state.configuration.llm_ready,
+        effective_configuration(&state).llm_ready,
         Some("web"),
         state.burst_coalesce_ms,
     )
@@ -806,7 +831,15 @@ async fn select_interaction(
     axum::extract::Path(raw_id): axum::extract::Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult<Value> {
-    let id = raw_id;
+    let not_found = || {
+        interaction_error(
+            StatusCode::NOT_FOUND,
+            "Interaction not found.",
+            "not_found",
+            "not_found",
+        )
+    };
+    let id = Uuid::parse_str(&raw_id).map_err(|_| not_found())?;
     let option_ids: Vec<String> = body
         .get("optionIds")
         .and_then(Value::as_array)
@@ -819,7 +852,7 @@ async fn select_interaction(
         })
         .filter(|items| !items.is_empty())
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "Invalid selection."))?;
-    if !state.configuration.llm_ready {
+    if !effective_configuration(&state).llm_ready {
         return Err(ApiError::with_code(
             StatusCode::SERVICE_UNAVAILABLE,
             "Choose a model in Models before sending a message.",
@@ -853,7 +886,7 @@ async fn select_interaction(
          LEFT JOIN tasks t ON t.id = ci.task_id AND t.owner_id = ci.owner_id \
          WHERE ci.id = $1 AND ci.owner_id = $2 FOR UPDATE OF ci",
     )
-    .bind(&id)
+    .bind(id)
     .bind(&state.owner_id)
     .fetch_optional(tx.as_mut())
     .await
@@ -872,19 +905,9 @@ async fn select_interaction(
     )) = row
     else {
         tx.rollback().await.ok();
-        return Err(interaction_error(
-            StatusCode::NOT_FOUND,
-            "Interaction not found.",
-            "not_found",
-            "not_found",
-        ));
+        return Err(not_found());
     };
     let options: Vec<Value> = options.as_array().cloned().unwrap_or_default();
-    let option_by_id = |option_id: &str| {
-        options
-            .iter()
-            .find(|option| option.get("id").and_then(Value::as_str) == Some(option_id))
-    };
     // Already-selected replay with the same option set.
     if status == "selected"
         && let Some(existing) = selected_ids.as_ref().and_then(Value::as_array)
@@ -915,7 +938,7 @@ async fn select_interaction(
             "UPDATE card_interactions SET status = 'expired', updated_at = now() \
              WHERE id = $1 AND owner_id = $2",
         )
-        .bind(&id)
+        .bind(id)
         .bind(&state.owner_id)
         .execute(tx.as_mut())
         .await
@@ -939,7 +962,7 @@ async fn select_interaction(
             "UPDATE card_interactions SET status = 'superseded', updated_at = now() \
              WHERE id = $1 AND owner_id = $2",
         )
-        .bind(&id)
+        .bind(id)
         .bind(&state.owner_id)
         .execute(tx.as_mut())
         .await
@@ -960,9 +983,15 @@ async fn select_interaction(
             unique.push(oid.clone());
         }
     }
-    let selected: Vec<Value> = unique
-        .iter()
-        .filter_map(|oid| option_by_id(oid).cloned())
+    // Intake validates the answer text in the displayed option order.
+    let selected: Vec<Value> = options
+        .into_iter()
+        .filter(|option| {
+            option
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| unique.iter().any(|selected| selected == id))
+        })
         .collect();
     if unique.is_empty()
         || unique.len() != option_ids.len()
@@ -981,7 +1010,7 @@ async fn select_interaction(
         "UPDATE card_interactions SET status = 'selected', selected_option_ids = $3::jsonb, \
          updated_at = now() WHERE id = $1 AND owner_id = $2",
     )
-    .bind(&id)
+    .bind(id)
     .bind(&state.owner_id)
     .bind(json!(unique.clone()))
     .execute(tx.as_mut())
@@ -1077,18 +1106,55 @@ async fn submit_message(
     State(state): State<AppState>,
     Json(body): Json<SubmitRequest>,
 ) -> ApiResult<SubmitResponse> {
-    if body.text.contains('\0') {
+    if body.text.contains('\0')
+        || body
+            .display_text
+            .as_deref()
+            .is_some_and(|text| text.contains('\0'))
+    {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "Message text must not contain a null character.",
         ));
     }
+    let requested_attachment_ids: Vec<Uuid> = match &body.attachments {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            if items.len() > 20 {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "Attach at most 20 files per message.",
+                ));
+            }
+            let mut ids = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(raw_id) = item
+                    .as_object()
+                    .and_then(|obj| obj.get("id"))
+                    .and_then(Value::as_str)
+                else {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "Invalid attachment.",
+                    ));
+                };
+                let id = Uuid::parse_str(raw_id)
+                    .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid attachment."))?;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            ids
+        }
+        Some(_) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Invalid attachments.",
+            ));
+        }
+    };
     let pool = state.require_pool()?.clone();
-    let has_attachments = body
-        .attachments
-        .as_ref()
-        .and_then(|v| v.as_array())
-        .is_some_and(|items| !items.is_empty());
+    let has_attachments = !requested_attachment_ids.is_empty();
     if body.approval_answer.is_some()
         && (body.question_answer.is_some()
             || body.reply_to_message_id.is_none()
@@ -1177,12 +1243,66 @@ async fn submit_message(
         }
     }
 
-    let outcome = thread::submit_user_message(
-        &pool,
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("submit_tx", e))?;
+    let mut resolved_attachments = Vec::with_capacity(requested_attachment_ids.len());
+    if !requested_attachment_ids.is_empty() {
+        thread::lock_thread(&mut tx, &state.owner_id)
+            .await
+            .map_err(|e| ApiError::internal("submit_lock", e))?;
+        let active_thread_id = thread::active_thread_tx(&mut tx, &state.owner_id)
+            .await
+            .map_err(|e| ApiError::internal("submit_thread", e))?;
+        let rows = sqlx::query(
+            "SELECT * FROM artifacts WHERE owner_id = $1 AND id = ANY($2) \
+             AND deleting_at IS NULL AND (expires_at IS NULL OR expires_at > now()) \
+             AND (thread_id IS NULL OR thread_id = $3) FOR UPDATE",
+        )
+        .bind(&state.owner_id)
+        .bind(&requested_attachment_ids)
+        .bind(active_thread_id)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(|e| ApiError::internal("submit_attachments", e))?;
+        if rows.len() != requested_attachment_ids.len() {
+            tx.rollback().await.ok();
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "An attachment is unavailable.",
+            ));
+        }
+        for want_id in &requested_attachment_ids {
+            let row = rows
+                .iter()
+                .map(artifacts::ArtifactRow::from_pgrow)
+                .find(|row| row.id == *want_id)
+                .ok_or_else(|| {
+                    ApiError::new(StatusCode::CONFLICT, "An attachment is unavailable.")
+                })?;
+            resolved_attachments.push(
+                serde_json::to_value(artifacts::artifact_view(&row))
+                    .map_err(|e| ApiError::internal("submit_attachment_json", e))?,
+            );
+        }
+    }
+
+    let options = thread::SubmitUserMessageOptions {
+        client_message_id: body.client_message_id,
+        source_id: body.source_id.clone(),
+        channel: Some("web".to_string()),
+        display_text: body.display_text.clone(),
+        reply_to_message_id: body.reply_to_message_id,
+        question_answer: body.question_answer.clone(),
+        attachments: resolved_attachments,
+        ..thread::SubmitUserMessageOptions::default()
+    };
+    let outcome = thread::submit_user_message_on_conn(
+        tx.as_mut(),
         &state.owner_id,
         &body.text,
-        body.client_message_id,
-        body.source_id.as_deref(),
+        &options,
         state.burst_coalesce_ms,
     )
     .await
@@ -1193,6 +1313,22 @@ async fn submit_message(
         }
         thread::IntakeError::Db(db_error) => ApiError::internal("submit_user_message", db_error),
     })?;
+    if outcome.inserted && !requested_attachment_ids.is_empty() {
+        sqlx::query(
+            "UPDATE artifacts SET thread_id = $1, expires_at = NULL \
+             WHERE owner_id = $2 AND id = ANY($3) AND deleting_at IS NULL \
+               AND (thread_id IS NULL OR thread_id = $1)",
+        )
+        .bind(outcome.thread_id)
+        .bind(&state.owner_id)
+        .bind(&requested_attachment_ids)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|e| ApiError::internal("submit_retain_attachments", e))?;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("submit_commit", e))?;
     // Ordinary submit closes other sessions' open questions
     // (upstream confirmAction.close on the live path).
     if let Some(service) = &state.approvals {
@@ -1302,7 +1438,14 @@ async fn dismiss_interaction(
     State(state): State<AppState>,
     axum::extract::Path(raw_id): axum::extract::Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let id = raw_id;
+    let not_found = || {
+        ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "Interaction not found.",
+            "interaction_not_found",
+        )
+    };
+    let id = Uuid::parse_str(&raw_id).map_err(|_| not_found())?;
     let pool = state.require_pool()?.clone();
     let mut tx = pool
         .begin()
@@ -1311,20 +1454,16 @@ async fn dismiss_interaction(
     thread::lock_thread(&mut tx, &state.owner_id)
         .await
         .map_err(|e| ApiError::internal("dismiss_lock", e))?;
-    let row: Option<(String, String, bool)> = sqlx::query_as(
-        "SELECT status,message_id::text,(status='cancelled') FROM card_interactions WHERE id=$1 AND owner_id=$2",
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM card_interactions WHERE id=$1 AND owner_id=$2 FOR UPDATE",
     )
-    .bind(&id)
+    .bind(id)
     .bind(&state.owner_id)
     .fetch_optional(tx.as_mut())
     .await
     .map_err(|e| ApiError::internal("dismiss_read", e))?;
-    let Some((status, _message_id, already_cancelled)) = row else {
-        return Err(ApiError::with_code(
-            StatusCode::NOT_FOUND,
-            "Interaction not found.",
-            "interaction_not_found",
-        ));
+    let Some(status) = status else {
+        return Err(not_found());
     };
     if status != "cancelled" && status != "open" {
         return Err(ApiError::with_code(
@@ -1337,7 +1476,7 @@ async fn dismiss_interaction(
         sqlx::query(
             "UPDATE card_interactions SET status='cancelled',updated_at=now() WHERE id=$1 AND owner_id=$2",
         )
-        .bind(&id)
+        .bind(id)
         .bind(&state.owner_id)
         .execute(tx.as_mut())
         .await
@@ -1349,8 +1488,8 @@ async fn dismiss_interaction(
     state.events.refresh();
     Ok(Json(json!({
         "interactionId": id,
-        "status": if already_cancelled { "cancelled".to_string() } else { status },
-        "alreadyCancelled": already_cancelled,
+        "status": "cancelled",
+        "alreadyCancelled": status == "cancelled",
     })))
 }
 

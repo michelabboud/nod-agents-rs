@@ -19,12 +19,8 @@
 //! re-enters `StartingServer` via [`AppState::begin_start`]. Remote
 //! mode never enters either state.
 //!
-//! Echo reconciliation: a successful POST persists the user message
-//! server-side before responding, so the next full-state application
-//! ([`AppState::apply_state`]) already contains it. Applying full
-//! state therefore drops pending echoes. A state fetch that raced the
-//! POST can briefly duplicate or flicker one echo; the next refresh
-//! reconciles. Older-page application never touches echoes.
+//! The POST attempt controls send admission. State refreshes reconcile
+//! successful sends by their server message IDs, independent of POST timing.
 
 use std::path::PathBuf;
 
@@ -32,7 +28,9 @@ use nod_shared::Configuration;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::client::{MessageRole, MessageView, MessagesPage, Session, StateResponse};
+use crate::client::{
+    MessageRole, MessageView, MessagesPage, Session, StateResponse, SubmitOutcome,
+};
 
 /// Top-level connection status shown by the shell chrome.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +54,8 @@ pub enum AppStatus {
 /// fetch confirms the server persisted it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingEcho {
-    pub client_message_id: Uuid,
+    thread_id: Uuid,
+    pub message_id: Uuid,
     pub text: String,
 }
 
@@ -75,11 +74,14 @@ pub struct AppState {
     has_more_older: bool,
     /// Composer content. Preserved across send failures.
     draft: String,
+    /// Monotonically incremented whenever `draft` changes, so an in-flight
+    /// send settling later never clears newer composer edits (F17).
+    draft_revision: u64,
     /// Idempotency key for the current draft send. Generated lazily on
-    /// first take, reused on retry, cleared when the draft clears.
+    /// first take, reused on retry, cleared when the draft edits or clears.
     pending_client_message_id: Option<Uuid>,
-    /// True between a successful send and the confirming state fetch.
-    sending: bool,
+    /// Identity of the in-flight POST, distinct from the draft's retry key.
+    pending_send: Option<Uuid>,
     /// Approval ids with an answer POST in flight (desktop D1a).
     /// Guards against double-clicks sending the same approval twice;
     /// entries are removed by [`AppState::finish_approval_answer`]
@@ -103,6 +105,82 @@ pub struct AppState {
     window_focused: bool,
 }
 
+/// Immutable snapshot of one taken outgoing draft bound to its revision (F17).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingDraft {
+    pub text: String,
+    pub client_message_id: Uuid,
+    revision: u64,
+    attempt_id: Uuid,
+}
+
+fn message_key(message: &MessageView) -> Option<((i64, u32), Uuid)> {
+    Some((timestamp_key(&message.created_at)?, message.id))
+}
+
+/// Compare the RFC3339 instants returned by PostgreSQL, including fractional
+/// seconds and offsets. Keep the original spelling for the server cursor.
+fn timestamp_key(timestamp: &str) -> Option<(i64, u32)> {
+    let (date, time) = timestamp.split_once(['T', 't'])?;
+    let (year, month_day) = date.split_once('-')?;
+    let (month, day) = month_day.split_once('-')?;
+    let year: i64 = year.parse().ok()?;
+    let month: usize = month.parse().ok()?;
+    let day: i64 = day.parse().ok()?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let months = [
+        31,
+        28 + i64::from(leap),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let month_index = month.checked_sub(1)?;
+    if !(1..=9999).contains(&year) || !(1..=*months.get(month_index)?).contains(&day) {
+        return None;
+    }
+    let previous_year = year - 1;
+    let ordinal = 365 * previous_year + previous_year / 4 - previous_year / 100
+        + previous_year / 400
+        + months[..month_index].iter().sum::<i64>()
+        + day;
+
+    let (wall_time, offset) = if let Some(utc) = time.strip_suffix(['Z', 'z']) {
+        (utc, 0)
+    } else {
+        let (wall_time, zone) = time.split_at(time.find(['+', '-'])?);
+        let (hours, minutes) = zone[1..].split_once(':')?;
+        let sign = if zone.starts_with('-') { -1 } else { 1 };
+        (
+            wall_time,
+            sign * (60 * clock_part(hours, 23)? + clock_part(minutes, 59)?),
+        )
+    };
+    let (hours, min_sec) = wall_time.split_once(':')?;
+    let (minutes, sec_frac) = min_sec.split_once(':')?;
+    let (seconds, fraction) = sec_frac.split_once('.').unwrap_or((sec_frac, ""));
+    let nanos = if fraction.is_empty() {
+        0
+    } else {
+        let padding = 9_u32.checked_sub(u32::try_from(fraction.len()).ok()?)?;
+        fraction.parse::<u32>().ok()? * 10_u32.pow(padding)
+    };
+    let minutes = ordinal * 1440 + 60 * clock_part(hours, 23)? + clock_part(minutes, 59)?;
+    Some(((minutes - offset) * 60 + clock_part(seconds, 59)?, nanos))
+}
+
+fn clock_part(part: &str, max: i64) -> Option<i64> {
+    let number = part.parse().ok()?;
+    (part.len() == 2 && (0..=max).contains(&number)).then_some(number)
+}
+
 impl Default for AppState {
     fn default() -> Self {
         Self::new()
@@ -120,8 +198,9 @@ impl AppState {
             echoes: Vec::new(),
             has_more_older: false,
             draft: String::new(),
+            draft_revision: 0,
             pending_client_message_id: None,
-            sending: false,
+            pending_send: None,
             pending_approval_answers: std::collections::HashSet::new(),
             last_error: None,
             scroll_target: None,
@@ -182,20 +261,27 @@ impl AppState {
         &self.messages
     }
 
+    #[cfg(test)]
     pub fn echoes(&self) -> &[PendingEcho] {
         &self.echoes
     }
 
     /// What the chat should render: confirmed messages followed by
-    /// unconfirmed echoes (as synthetic user messages with no server
-    /// id/timestamp yet; UI keys those by `client_message_id`).
+    /// unconfirmed echoes (synthetic user messages without a timestamp).
     pub fn visible_messages(&self) -> Vec<MessageView> {
         let mut visible = self.messages.clone();
-        for echo in &self.echoes {
+        for echo in self
+            .echoes
+            .iter()
+            .filter(|e| Some(e.thread_id) == self.thread_id)
+        {
             visible.push(MessageView {
-                id: echo.client_message_id,
+                id: echo.message_id,
                 role: MessageRole::User,
                 text: echo.text.clone(),
+                display_text: None,
+                reply_to_message_id: None,
+                presentation: None,
                 turn_id: None,
                 created_at: String::new(),
                 approval: None,
@@ -209,11 +295,13 @@ impl AppState {
         self.has_more_older
     }
 
-    /// Cursor for the next older-page fetch: `createdAt` of the oldest
-    /// confirmed message, if any older history is known to exist.
-    pub fn older_cursor(&self) -> Option<&str> {
+    /// Cursor for the next older-page fetch: `<createdAt>|<id>` of the
+    /// oldest confirmed message, if any older history is known to exist.
+    pub fn older_cursor(&self) -> Option<String> {
         if self.has_more_older {
-            self.messages.first().map(|m| m.created_at.as_str())
+            self.messages
+                .first()
+                .map(|m| format!("{}|{}", m.created_at, m.id))
         } else {
             None
         }
@@ -224,7 +312,13 @@ impl AppState {
     }
 
     pub fn is_sending(&self) -> bool {
-        self.sending
+        self.pending_send.is_some()
+    }
+
+    pub fn is_awaiting_send_confirmation(&self) -> bool {
+        self.echoes
+            .iter()
+            .any(|echo| Some(echo.thread_id) == self.thread_id)
     }
 
     pub fn last_error(&self) -> Option<&str> {
@@ -264,35 +358,70 @@ impl AppState {
         self.configuration = Some(configuration);
     }
 
-    /// Applies a full `GET /api/state` response: replaces confirmed
-    /// messages, adopts the thread id, confirms (drops) all pending
-    /// echoes, clears `sending`, and marks the app Ready. Older
-    /// history beyond this window may exist but is unknown until an
-    /// older-page fetch reports `has_more`; conservatively reset to
-    /// false unless messages were loaded from older pages already —
-    /// the page fetch that follows a scroll-to-top sets it properly.
-    pub fn apply_state(&mut self, state: StateResponse) {
+    /// Applies a full `GET /api/state` response: adopts the thread id,
+    /// preserves older pages for the same thread, reconciles echoes, and
+    /// marks the app Ready.
+    pub fn apply_state(&mut self, mut state: StateResponse) {
+        let incoming_start = state.messages.first().and_then(message_key);
+        let incoming_ids: std::collections::HashSet<Uuid> =
+            state.messages.iter().map(|m| m.id).collect();
+        // A disjoint window must page from its own boundary to recover the gap.
+        let covered_start = incoming_start.filter(|_| {
+            self.thread_id == Some(state.thread_id)
+                && state.has_more
+                && self
+                    .messages
+                    .iter()
+                    .rev()
+                    .any(|m| incoming_ids.contains(&m.id))
+        });
         self.thread_id = Some(state.thread_id);
-        self.messages = state.messages;
-        self.echoes.clear();
-        self.sending = false;
+        if let Some(start) = covered_start {
+            self.messages.retain(|m| {
+                !incoming_ids.contains(&m.id) && message_key(m).is_some_and(|key| key < start)
+            });
+            if self.messages.is_empty() {
+                self.has_more_older = state.has_more;
+            }
+            self.messages.append(&mut state.messages);
+        } else {
+            self.messages = state.messages;
+            self.has_more_older = state.has_more;
+        }
+        self.reconcile_echoes();
         self.last_error = None;
         self.status = AppStatus::Ready;
     }
 
-    /// Prepends one older page, deduplicating by message id (a page
-    /// boundary can overlap after a refresh). Echoes untouched.
+    /// Prepends a page for the active thread and reconciles any echoes it confirms.
     pub fn apply_older_page(&mut self, page: MessagesPage) {
-        self.thread_id = Some(page.thread_id);
+        if self.thread_id != Some(page.thread_id) {
+            return;
+        }
         self.has_more_older = page.has_more;
-        let known: std::collections::HashSet<Uuid> = self.messages.iter().map(|m| m.id).collect();
+        let start = self.messages.first().and_then(message_key);
+        let mut known: std::collections::HashSet<Uuid> =
+            self.messages.iter().map(|m| m.id).collect();
         let mut fresh: Vec<MessageView> = page
             .messages
             .into_iter()
-            .filter(|m| !known.contains(&m.id))
+            .filter(|m| {
+                start
+                    .zip(message_key(m))
+                    .is_some_and(|(start, key)| key < start)
+                    && known.insert(m.id)
+            })
             .collect();
         fresh.append(&mut self.messages);
         self.messages = fresh;
+        self.reconcile_echoes();
+    }
+
+    fn reconcile_echoes(&mut self) {
+        self.echoes.retain(|echo| {
+            Some(echo.thread_id) == self.thread_id
+                && !self.messages.iter().any(|m| m.id == echo.message_id)
+        });
     }
 
     /// Fatal failure (session probe 401, unreachable server at boot):
@@ -311,53 +440,75 @@ impl AppState {
         self.last_error = None;
     }
 
-    /// Replaces the composer content. Changing the text after a failed
-    /// send mints a fresh idempotency key on next take only if the
-    /// draft text actually changed — see `take_draft_for_send`.
+    /// Replaces the composer content. Any change increments
+    /// `draft_revision` and clears `pending_client_message_id`, so a
+    /// retry after editing mints a fresh idempotency key and in-flight
+    /// sends never clobber newer text (F17).
     pub fn set_draft(&mut self, text: impl Into<String>) {
-        self.draft = text.into();
-        if self.draft.trim().is_empty() {
+        let next = text.into();
+        if next != self.draft {
+            self.draft = next;
+            self.draft_revision = self.draft_revision.wrapping_add(1);
             self.pending_client_message_id = None;
         }
     }
 
-    /// Takes the draft for sending: returns the trimmed text and the
-    /// stable `clientMessageId` for this draft. Repeated takes before
-    /// [`Self::mark_sent`] return the same id, so a retry after a
-    /// failure replays idempotently server-side. `None` when the
-    /// draft is empty/whitespace (nothing is consumed).
-    pub fn take_draft_for_send(&mut self) -> Option<(String, Uuid)> {
+    /// Takes the draft for sending: returns an immutable [`OutgoingDraft`]
+    /// snapshot bound to the current `draft_revision` and reserves a POST attempt.
+    /// Returns `None` if already sending or empty/whitespace.
+    pub fn take_draft_for_send(&mut self) -> Option<OutgoingDraft> {
+        if self.is_sending() {
+            return None;
+        }
         let text = self.draft.trim().to_string();
         if text.is_empty() {
             return None;
         }
-        let id = *self
+        let client_message_id = *self
             .pending_client_message_id
             .get_or_insert_with(Uuid::new_v4);
-        Some((text, id))
+        let attempt_id = Uuid::new_v4();
+        self.pending_send = Some(attempt_id);
+        self.last_error = None;
+        Some(OutgoingDraft {
+            text,
+            client_message_id,
+            revision: self.draft_revision,
+            attempt_id,
+        })
     }
 
-    /// The POST succeeded: clear the composer, append the echo, and
-    /// mark sending until the next full-state fetch confirms it.
-    pub fn mark_sent(&mut self, client_message_id: Uuid) {
-        let text = self.draft.trim().to_string();
-        self.draft.clear();
-        self.pending_client_message_id = None;
-        if !text.is_empty() {
+    /// Settles the matching POST and echoes its message if it is still absent.
+    /// Returns whether to clear the composer, or `None` for a stale completion.
+    pub fn mark_sent(&mut self, sent: &OutgoingDraft, outcome: SubmitOutcome) -> Option<bool> {
+        if self.pending_send != Some(sent.attempt_id) {
+            return None;
+        }
+        self.pending_send = None;
+        if !self.messages.iter().any(|m| m.id == outcome.message_id) {
             self.echoes.push(PendingEcho {
-                client_message_id,
-                text,
+                thread_id: outcome.thread_id,
+                message_id: outcome.message_id,
+                text: sent.text.clone(),
             });
         }
-        self.sending = true;
         self.last_error = None;
+        if self.draft_revision == sent.revision {
+            self.draft.clear();
+            self.pending_client_message_id = None;
+            Some(true)
+        } else {
+            Some(false)
+        }
     }
 
     /// The POST failed: keep the draft (and its idempotency key for
     /// retry), stop the sending spinner, surface the error.
-    pub fn mark_send_failed(&mut self, message: impl Into<String>) {
-        self.sending = false;
-        self.last_error = Some(message.into());
+    pub fn mark_send_failed(&mut self, sent: &OutgoingDraft, message: impl Into<String>) {
+        if self.pending_send == Some(sent.attempt_id) {
+            self.pending_send = None;
+            self.last_error = Some(message.into());
+        }
     }
 
     /// True while an answer POST for this approval is in flight.
@@ -1738,6 +1889,9 @@ mod tests {
             id,
             role,
             text: text.to_string(),
+            display_text: None,
+            reply_to_message_id: None,
+            presentation: None,
             turn_id: None,
             created_at: created_at.to_string(),
             approval: None,
@@ -1751,6 +1905,15 @@ mod tests {
                 theme: "system".to_string(),
                 onboarding_completed,
             },
+            capabilities: crate::client::SessionCapabilities::default(),
+        }
+    }
+
+    fn outcome(thread_id: Uuid) -> SubmitOutcome {
+        SubmitOutcome {
+            message_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            thread_id,
         }
     }
 
@@ -1768,6 +1931,7 @@ mod tests {
                 "hi",
                 "2026-12-10T12:00:00Z",
             )],
+            has_more: false,
         });
         assert!(state.is_ready());
         assert_eq!(state.messages().len(), 1);
@@ -1785,6 +1949,7 @@ mod tests {
                 "hi",
                 "2026-12-10T12:00:00Z",
             )],
+            has_more: false,
         });
         state.fail("Enter your server authentication token.");
         assert_eq!(
@@ -1804,37 +1969,99 @@ mod tests {
         state.set_draft("   ");
         assert_eq!(state.take_draft_for_send(), None);
         state.set_draft(" hello ");
-        let (text, id) = state.take_draft_for_send().unwrap();
-        assert_eq!(text, "hello");
-        // Retry after failure reuses the same idempotency key.
-        state.mark_send_failed("boom");
-        let (_, retry_id) = state.take_draft_for_send().unwrap();
-        assert_eq!(id, retry_id);
-        assert_eq!(state.draft(), " hello ", "draft preserved on failure");
-        assert!(!state.is_sending());
-        // Success clears draft + key; next draft mints a fresh key.
-        state.mark_sent(id);
-        assert_eq!(state.draft(), "");
+        let first = state.take_draft_for_send().unwrap();
+        assert_eq!(first.text, "hello");
         assert!(state.is_sending());
+        // Cannot take again while already in-flight.
+        assert_eq!(state.take_draft_for_send(), None);
+        // Retry without editing after failure reuses the same idempotency key.
+        state.mark_send_failed(&first, "boom");
+        assert!(!state.is_sending());
+        let retry = state.take_draft_for_send().unwrap();
+        assert_eq!(first.client_message_id, retry.client_message_id);
+        assert_eq!(state.draft(), " hello ", "draft preserved on failure");
+        // Success clears draft + key when revision matches; next draft mints a fresh key.
+        assert_eq!(state.mark_sent(&retry, outcome(Uuid::new_v4())), Some(true));
+        assert_eq!(state.draft(), "");
+        assert!(!state.is_sending());
         state.set_draft("again");
-        let (_, next_id) = state.take_draft_for_send().unwrap();
-        assert_ne!(id, next_id);
+        let next = state.take_draft_for_send().unwrap();
+        assert_ne!(first.client_message_id, next.client_message_id);
+    }
+
+    #[test]
+    fn draft_edited_in_flight_is_preserved_and_failed_edit_mints_new_id() {
+        let mut state = AppState::new();
+        state.set_draft("first message");
+        let sent = state.take_draft_for_send().unwrap();
+        // User starts typing the next message while POST is in flight.
+        state.set_draft("typing next message");
+        assert_eq!(state.mark_sent(&sent, outcome(Uuid::new_v4())), Some(false));
+        assert_eq!(state.draft(), "typing next message");
+        assert_eq!(state.echoes().len(), 1);
+        assert_eq!(state.echoes()[0].text, "first message");
+
+        // Editing a failed draft mints a brand new client_message_id.
+        let mut failed_state = AppState::new();
+        failed_state.set_draft("original");
+        let d1 = failed_state.take_draft_for_send().unwrap();
+        failed_state.mark_send_failed(&d1, "network error");
+        failed_state.set_draft("edited draft");
+        let d2 = failed_state.take_draft_for_send().unwrap();
+        assert_ne!(d1.client_message_id, d2.client_message_id);
+    }
+
+    #[test]
+    fn polls_leave_pending_post_owned_by_its_attempt() {
+        let mut state = AppState::new();
+        let snapshot = StateResponse {
+            thread_id: Uuid::new_v4(),
+            messages: vec![],
+            has_more: false,
+        };
+        state.apply_state(snapshot.clone());
+        state.set_draft("one draft");
+        let first = state.take_draft_for_send().unwrap();
+        state.apply_state(snapshot);
+        assert!(state.is_sending());
+        assert!(state.take_draft_for_send().is_none());
+
+        state.mark_send_failed(&first, "first attempt timed out");
+        let retry = state.take_draft_for_send().unwrap();
+        assert_eq!(retry.client_message_id, first.client_message_id);
+        state.mark_send_failed(&first, "stale failure");
+        assert_eq!(
+            state.mark_sent(&first, outcome(state.thread_id().unwrap())),
+            None
+        );
+        assert!(state.is_sending());
+        assert!(state.last_error().is_none());
+
+        let result = outcome(state.thread_id().unwrap());
+        assert_eq!(state.mark_sent(&retry, result.clone()), Some(true));
+        state.mark_send_failed(&first, "stale failure after retry succeeded");
+        assert!(state.last_error().is_none());
+        assert_eq!(state.visible_messages()[0].id, result.message_id);
     }
 
     #[test]
     fn echo_shows_then_full_state_confirms_it() {
         let mut state = AppState::new();
-        let server_id = Uuid::new_v4();
-        state.apply_state(StateResponse {
+        let empty = StateResponse {
             thread_id: Uuid::new_v4(),
             messages: vec![],
-        });
+            has_more: false,
+        };
+        state.apply_state(empty.clone());
         state.set_draft("hello");
-        let (_, client_id) = state.take_draft_for_send().unwrap();
-        state.mark_sent(client_id);
+        let outgoing = state.take_draft_for_send().unwrap();
+        let result = outcome(empty.thread_id);
+        let server_id = result.message_id;
+        assert_eq!(state.mark_sent(&outgoing, result), Some(true));
+        state.apply_state(empty);
         let visible = state.visible_messages();
         assert_eq!(visible.len(), 1);
-        assert_eq!(visible[0].id, client_id);
+        assert_eq!(visible[0].id, server_id);
         assert_eq!(visible[0].role, MessageRole::User);
         assert_eq!(visible[0].text, "hello");
         // Server now includes the persisted message under its own id.
@@ -1846,6 +2073,7 @@ mod tests {
                 "hello",
                 "2026-12-10T12:00:01Z",
             )],
+            has_more: false,
         });
         assert!(state.echoes().is_empty());
         assert!(!state.is_sending());
@@ -1855,7 +2083,29 @@ mod tests {
     }
 
     #[test]
-    fn older_page_prepends_dedupes_and_tracks_cursor() {
+    fn confirmation_before_post_response_does_not_duplicate_the_message() {
+        let mut state = AppState::new();
+        let result = outcome(Uuid::new_v4());
+        let persisted = msg(
+            result.message_id,
+            MessageRole::User,
+            "hello",
+            "2026-12-10T12:00:01Z",
+        );
+        state.set_draft("hello");
+        let outgoing = state.take_draft_for_send().unwrap();
+        state.apply_state(StateResponse {
+            thread_id: result.thread_id,
+            messages: vec![persisted.clone()],
+            has_more: false,
+        });
+        assert!(state.is_sending());
+        assert_eq!(state.mark_sent(&outgoing, result), Some(true));
+        assert_eq!(state.visible_messages(), [persisted]);
+    }
+
+    #[test]
+    fn older_page_prepends_dedupes_and_tracks_cursor_and_survives_refresh() {
         let mut state = AppState::new();
         let newest = msg(
             Uuid::new_v4(),
@@ -1879,11 +2129,12 @@ mod tests {
         state.apply_state(StateResponse {
             thread_id,
             messages: vec![middle.clone(), newest.clone()],
+            has_more: true,
         });
         assert_eq!(
             state.older_cursor(),
-            None,
-            "no cursor before has_more known"
+            Some(format!("{}|{}", middle.created_at, middle.id)),
+            "initial state carries has_more and composite cursor"
         );
         state.apply_older_page(MessagesPage {
             thread_id,
@@ -1895,22 +2146,138 @@ mod tests {
         assert_eq!(state.messages()[0].id, oldest.id);
         assert!(!state.has_more_older());
         assert_eq!(state.older_cursor(), None);
+
+        // Subsequent GET /api/state refresh on same thread preserves loaded `oldest`.
+        state.apply_state(StateResponse {
+            thread_id,
+            messages: vec![middle.clone(), newest.clone()],
+            has_more: true,
+        });
+        assert_eq!(state.messages().len(), 3);
+        assert_eq!(state.messages()[0].id, oldest.id);
+        assert!(!state.has_more_older());
     }
 
     #[test]
-    fn older_cursor_is_oldest_created_at_when_more_exist() {
+    fn older_cursor_is_oldest_created_at_and_id_when_more_exist() {
         let mut state = AppState::new();
-        state.apply_older_page(MessagesPage {
+        let id = Uuid::new_v4();
+        state.apply_state(StateResponse {
             thread_id: Uuid::new_v4(),
-            messages: vec![msg(
-                Uuid::new_v4(),
-                MessageRole::User,
-                "a",
-                "2026-12-08T12:00:00Z",
-            )],
+            messages: vec![msg(id, MessageRole::User, "a", "2026-12-08T12:00:00Z")],
             has_more: true,
         });
-        assert_eq!(state.older_cursor(), Some("2026-12-08T12:00:00Z"));
+        assert_eq!(
+            state.older_cursor(),
+            Some(format!("2026-12-08T12:00:00Z|{id}"))
+        );
+    }
+
+    #[test]
+    fn overlapping_history_orders_by_instant_then_id() {
+        let mut state = AppState::new();
+        let thread_id = Uuid::new_v4();
+        let first = msg(
+            Uuid::from_u128(1),
+            MessageRole::User,
+            "first",
+            "2026-12-10T12:00:00Z",
+        );
+        let second = msg(
+            Uuid::from_u128(2),
+            MessageRole::User,
+            "second",
+            "2026-12-10T13:00:00.1+01:00",
+        );
+        let third = msg(
+            Uuid::from_u128(3),
+            MessageRole::User,
+            "third",
+            "2026-12-10T12:00:00.100Z",
+        );
+        state.apply_state(StateResponse {
+            thread_id,
+            messages: vec![first.clone(), second.clone(), third.clone()],
+            has_more: false,
+        });
+        state.apply_state(StateResponse {
+            thread_id,
+            messages: vec![third.clone()],
+            has_more: true,
+        });
+        assert_eq!(state.messages(), &[first, second, third]);
+        assert!(!state.has_more_older());
+    }
+
+    #[test]
+    fn disjoint_state_window_pages_through_the_gap() {
+        let mut state = AppState::new();
+        let thread_id = Uuid::new_v4();
+        let history = (1..=154)
+            .map(|id| {
+                msg(
+                    Uuid::from_u128(id),
+                    MessageRole::User,
+                    "message",
+                    "2026-12-10T12:00:00Z",
+                )
+            })
+            .collect::<Vec<_>>();
+        state.apply_state(StateResponse {
+            thread_id,
+            messages: history[..2].to_vec(),
+            has_more: false,
+        });
+        state.apply_state(StateResponse {
+            thread_id,
+            messages: history[3..].to_vec(),
+            has_more: true,
+        });
+        assert_eq!(state.messages(), &history[3..]);
+        let first = &history[3];
+        assert_eq!(
+            state.older_cursor(),
+            Some(format!("{}|{}", first.created_at, first.id))
+        );
+        state.apply_older_page(MessagesPage {
+            thread_id,
+            messages: history[..3].to_vec(),
+            has_more: false,
+        });
+        assert_eq!(state.messages(), history);
+        assert!(!state.has_more_older());
+    }
+
+    #[test]
+    fn older_page_for_previous_thread_leaves_current_history_untouched() {
+        let mut state = AppState::new();
+        let old_thread = Uuid::new_v4();
+        let current_thread = Uuid::new_v4();
+        let current = msg(
+            Uuid::new_v4(),
+            MessageRole::User,
+            "current",
+            "2026-12-10T12:00:00Z",
+        );
+        for thread_id in [old_thread, current_thread] {
+            state.apply_state(StateResponse {
+                thread_id,
+                messages: vec![current.clone()],
+                has_more: true,
+            });
+        }
+        let before = state.clone();
+        state.apply_older_page(MessagesPage {
+            thread_id: old_thread,
+            messages: vec![msg(
+                Uuid::new_v4(),
+                MessageRole::Assistant,
+                "old",
+                "2026-12-09T12:00:00Z",
+            )],
+            has_more: false,
+        });
+        assert_eq!(state, before);
     }
 
     #[test]
@@ -1919,6 +2286,7 @@ mod tests {
         state.apply_state(StateResponse {
             thread_id: Uuid::new_v4(),
             messages: vec![],
+            has_more: false,
         });
         state.record_error("HTTP 500: Request failed.");
         assert!(state.is_ready());
@@ -1966,6 +2334,7 @@ mod tests {
         state.apply_state(StateResponse {
             thread_id: Uuid::new_v4(),
             messages: vec![message],
+            has_more: false,
         });
         let approval = state.messages()[0].approval.as_ref().unwrap();
         assert!(approval.state.is_pending());
@@ -2045,6 +2414,7 @@ mod tests {
                 "hi",
                 "2026-12-10T12:00:00Z",
             )],
+            has_more: false,
         });
         assert!(state.is_ready());
         // A relaunch attempt keeps loaded history, clears errors.
@@ -2522,5 +2892,17 @@ mod tests {
         assert!(!state.window_focused());
         state.set_window_focused(true);
         assert!(state.window_focused());
+    }
+
+    #[test]
+    fn session_capabilities_default_disables_feedback() {
+        let raw = r#"{"settings":{"theme":"dark","onboardingCompleted":true}}"#;
+        let parsed: Session = serde_json::from_str(raw).expect("backwards-compatible session JSON");
+        assert!(!parsed.capabilities.feedback);
+
+        let enabled: Session =
+            serde_json::from_str(r#"{"settings":{},"capabilities":{"feedback":true}}"#)
+                .expect("session with capabilities");
+        assert!(enabled.capabilities.feedback);
     }
 }
