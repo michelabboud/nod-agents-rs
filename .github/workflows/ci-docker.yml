@@ -71,3 +71,29 @@ jobs:
         run: >-
           docker run --rm --entrypoint /bin/sh nod-agents-rs:ci-smoke
           -c 'test -x /app/nod-server && test -f /app/dist/web/index.html && grep -q "/assets/index-" /app/dist/web/index.html && ! grep -q "API-only build" /app/dist/web/index.html'
+      - name: Runtime container health, config, and static assets smoke check
+        run: |
+          docker network create nod-smoke-net
+          docker run -d --name nod-smoke-pg --network nod-smoke-net \
+            -e POSTGRES_USER=nod -e POSTGRES_PASSWORD=nod-smoke -e POSTGRES_DB=nod \
+            postgres:16
+          for i in $(seq 1 30); do
+            docker exec nod-smoke-pg pg_isready -U nod -d nod >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker run -d --name nod-smoke-app --network nod-smoke-net -p 127.0.0.1:14310:4310 \
+            -e DATABASE_URL=postgresql://nod:nod-smoke@nod-smoke-pg:5432/nod \
+            -e NOD_HOST=0.0.0.0 -e PORT=4310 \
+            nod-agents-rs:ci-smoke
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:14310/api/health >/dev/null 2>&1 && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:14310/api/health | grep -q '"ok":true'
+          curl -fsS http://127.0.0.1:14310/api/configuration >/dev/null
+          curl -fsS http://127.0.0.1:14310/ | grep -q '/assets/index-'
+      - name: Cleanup smoke containers
+        if: always()
+        run: |
+          docker rm -f nod-smoke-app nod-smoke-pg >/dev/null 2>&1 || true
+          docker network rm nod-smoke-net >/dev/null 2>&1 || true

@@ -1178,15 +1178,40 @@ fn write_pg_state(db_root: &Path, state: &PgState) -> Result<(), LaunchError> {
 }
 
 /// Loads the persisted Postgres state, creating it (fresh
-/// password, `ready: false`) on first use or when corrupt —
-/// mirrors [`load_or_create_owner_id`] semantics. The caller
-/// owns `db_root` creation.
+/// password, `ready: false`) ONLY when neither `state.json` nor an
+/// initialized `data/PG_VERSION` directory exists. Refuses to
+/// overwrite a corrupt `state.json` or mint fresh credentials against
+/// an existing Postgres data directory (F20).
 fn load_or_create_pg_state(db_root: &Path) -> Result<PgState, LaunchError> {
     let path = db_root.join("state.json");
-    if let Ok(raw) = fs::read_to_string(&path)
-        && let Some(state) = parse_pg_state(&raw)
-    {
-        return Ok(state);
+    if path.exists() {
+        let raw = fs::read_to_string(&path).map_err(|source| LaunchError::PgSetup {
+            step: "database state",
+            message: format!(
+                "Could not read {}: {source}. Restore it or remove {} before retrying.",
+                path.display(),
+                db_root.display()
+            ),
+        })?;
+        return parse_pg_state(&raw).ok_or_else(|| LaunchError::PgSetup {
+            step: "database state",
+            message: format!(
+                "Refusing to regenerate corrupt {}: restore it or remove {} before retrying.",
+                path.display(),
+                db_root.display()
+            ),
+        });
+    }
+    let data_version = db_root.join("data").join("PG_VERSION");
+    if data_version.exists() {
+        return Err(LaunchError::PgSetup {
+            step: "database state",
+            message: format!(
+                "Database directory {} exists without {}; refusing to regenerate credentials.",
+                db_root.join("data").display(),
+                path.display()
+            ),
+        });
     }
     let state = PgState {
         version: 1,
@@ -2000,9 +2025,37 @@ mod tests {
         assert!(!shown.contains(&first.password));
 
         fs::write(db_root.join("state.json"), "{corrupt").unwrap();
-        let regenerated = load_or_create_pg_state(&db_root).unwrap();
-        assert_ne!(regenerated.password, first.password);
-        assert_eq!(load_or_create_pg_state(&db_root).unwrap(), regenerated);
+        let corrupt_err = load_or_create_pg_state(&db_root).unwrap_err();
+        assert!(
+            matches!(
+                corrupt_err,
+                LaunchError::PgSetup {
+                    step: "database state",
+                    ..
+                }
+            ),
+            "corrupt state.json must refuse overwrite: {corrupt_err:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(db_root.join("state.json")).unwrap(),
+            "{corrupt",
+            "corrupt state.json must not be clobbered"
+        );
+
+        fs::remove_file(db_root.join("state.json")).unwrap();
+        fs::create_dir_all(db_root.join("data")).unwrap();
+        fs::write(db_root.join("data/PG_VERSION"), "16\n").unwrap();
+        let existing_data_err = load_or_create_pg_state(&db_root).unwrap_err();
+        assert!(
+            matches!(
+                existing_data_err,
+                LaunchError::PgSetup {
+                    step: "database state",
+                    ..
+                }
+            ),
+            "existing PG_VERSION without state.json must refuse fresh state creation: {existing_data_err:?}"
+        );
     }
 
     /// Stub `postgres` binary: binds the `-p` port and sleeps, so
@@ -2026,9 +2079,7 @@ while True:
     #[cfg(unix)]
     #[test]
     fn embedded_postgres_opens_against_stub_binaries() {
-        if !python3_available() {
-            return;
-        }
+        require_python3();
         let dir = TestDir::new("pg-stub");
         let bin_dir = dir.path().join("pgbin");
         fs::create_dir_all(&bin_dir).unwrap();
@@ -2226,6 +2277,14 @@ HTTPServer(("127.0.0.1", port), Handler).serve_forever()
     }
 
     #[cfg(unix)]
+    fn require_python3() {
+        assert!(
+            python3_available(),
+            "python3 prerequisite missing for Unix stub-server tests"
+        );
+    }
+
+    #[cfg(unix)]
     fn write_stub_server(dir: &Path) -> PathBuf {
         let py = dir.join("stub.py");
         fs::write(&py, STUB_PY).unwrap();
@@ -2275,9 +2334,7 @@ HTTPServer(("127.0.0.1", port), Handler).serve_forever()
     #[cfg(unix)]
     #[tokio::test]
     async fn launch_against_stub_becomes_ready() {
-        if !python3_available() {
-            return;
-        }
+        require_python3();
         let dir = TestDir::new("stub-ok");
         let mut process = ServerProcess::spawn(stub_spec(&dir, "ok")).unwrap();
         process.wait_ready(Duration::from_secs(15)).await.unwrap();
@@ -2313,9 +2370,7 @@ HTTPServer(("127.0.0.1", port), Handler).serve_forever()
     #[cfg(unix)]
     #[tokio::test]
     async fn never_ready_times_out_and_kills_child() {
-        if !python3_available() {
-            return;
-        }
+        require_python3();
         let dir = TestDir::new("stub-never-ready");
         let mut process = ServerProcess::spawn(stub_spec(&dir, "never-ready")).unwrap();
         let port = process.port();
@@ -2343,9 +2398,7 @@ HTTPServer(("127.0.0.1", port), Handler).serve_forever()
     #[cfg(unix)]
     #[tokio::test]
     async fn early_exit_surfaces_stderr_tail_promptly() {
-        if !python3_available() {
-            return;
-        }
+        require_python3();
         let dir = TestDir::new("stub-exit-early");
         let mut process = ServerProcess::spawn(stub_spec(&dir, "exit-early")).unwrap();
 
@@ -2376,9 +2429,7 @@ HTTPServer(("127.0.0.1", port), Handler).serve_forever()
     #[cfg(unix)]
     #[tokio::test]
     async fn dropping_guard_kills_child() {
-        if !python3_available() {
-            return;
-        }
+        require_python3();
         let dir = TestDir::new("stub-drop");
         let port = {
             let mut process = ServerProcess::spawn(stub_spec(&dir, "ok")).unwrap();

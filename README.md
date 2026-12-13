@@ -34,14 +34,16 @@ the Rust server).
 
 ## Status
 
-Current checkpoint: **1.36.3** (`checkpoint/1.36.3`). The migration is
+Current version: **1.36.7** (`VERSION`). The migration is
 complete by the parity standard recorded in
 [docs/parity-audit.md](docs/parity-audit.md): 310 audited upstream
 surfaces — 267 done in Rust, 43 carried as evidence-backed seams, zero
-gaps. A two-model code review at 1.36.1 found two blockers (browser
-`evaluate` skipping approval; legacy-SSE endpoint SSRF); both are fixed
-in 1.36.2 together with the delegate-child dispatch boundary, and an
-independent second-model pass verified the diff.
+gaps. Following the `1.36.6` code review
+([docs/code-review-1.36.6.md](docs/code-review-1.36.6.md)), all 26
+actionable findings (F1–F26) have been resolved and verified:
+
+- **No outbound telemetry/traces/feedback/onboarding-email to n8n:** PostHog analytics, n8n trace export, n8n feedback intake, and onboarding email delivery are disabled in this build regardless of persisted legacy settings or environment variables.
+- **Full runtime & concurrency hardening:** structured `/api/messages` intake and atomic attachment claiming, `send_message(intent: "final")` attachment settlement, write-tool overflow protection, fenced `nod_jobs` claim tokens, CAS session recovery & crash reconciliation, lazy OAuth/Claude CLI refresh, live configuration/context-window updates, desktop draft revision safety, composite keyset pagination, and fail-closed `PG_VERSION`/eval schema guards.
 
 What ships today:
 
@@ -86,7 +88,7 @@ automatically; without it, use `cargo +1.100.0 ...`.
 
 ```sh
 docker compose up -d postgres   # dev database on 127.0.0.1:54329
-DATABASE_URL=postgresql://nod:nod-local@127.0.0.1:54329/nod cargo run -p nod-server
+DATABASE_URL=postgresql://nod:nod-local@127.0.0.1:54329/nod cargo run -p nod-server --bin nod-server
 cargo test --workspace
 ```
 

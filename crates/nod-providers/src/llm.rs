@@ -2030,7 +2030,7 @@ impl ChatClient {
                     .header("Authorization", self.auth_header()),
             )
             .await?;
-        Ok(Self::parse_openai_models(&parsed, per_million))
+        Self::parse_openai_models(&parsed, per_million)
     }
 
     /// Parses an OpenAI-compatible model list. API-key responses
@@ -2040,31 +2040,29 @@ impl ChatClient {
     /// the array by login method and keeps subscription entries
     /// whose visibility is absent or `list`; this parser accepts
     /// both shapes so the one OpenAI catalog arm serves API-key
-    /// and subscription connections. Ids are deduped in order.
-    fn parse_openai_models(parsed: &Value, per_million: f64) -> Vec<DiscoveredModel> {
+    /// and subscription connections. Ids are trimmed and deduped in
+    /// order; malformed envelopes without a `data` or `models` array
+    /// return `ProviderError::Decode` instead of wiping catalogs.
+    fn parse_openai_models(
+        parsed: &Value,
+        per_million: f64,
+    ) -> Result<Vec<DiscoveredModel>, ProviderError> {
+        let data_items = parsed.get("data").and_then(Value::as_array);
+        let model_items = parsed.get("models").and_then(Value::as_array);
+        if data_items.is_none() && model_items.is_none() {
+            return Err(ProviderError::Decode {
+                message: "model catalog response is missing a 'data' or 'models' array".to_string(),
+            });
+        }
         let mut models = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        if let Some(items) = parsed.get("data").and_then(Value::as_array) {
+        if let Some(items) = data_items {
             for item in items {
-                let Some(id) = item.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                if seen.insert(id.to_string()) {
-                    models.push(Self::discovered_openai_model(item, id, per_million));
-                }
-            }
-        }
-        if let Some(items) = parsed.get("models").and_then(Value::as_array) {
-            for item in items {
-                if let Some(visibility) = item.get("visibility").and_then(Value::as_str)
-                    && visibility != "list"
-                {
-                    continue;
-                }
                 let Some(id) = item
-                    .get("slug")
+                    .get("id")
                     .and_then(Value::as_str)
-                    .or_else(|| item.get("id").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
                 else {
                     continue;
                 };
@@ -2073,7 +2071,28 @@ impl ChatClient {
                 }
             }
         }
-        models
+        if let Some(items) = model_items {
+            for item in items {
+                if let Some(visibility) = item.get("visibility")
+                    && visibility.as_str() != Some("list")
+                {
+                    continue;
+                }
+                let Some(id) = item
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("id").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                if seen.insert(id.to_string()) {
+                    models.push(Self::discovered_openai_model(item, id, per_million));
+                }
+            }
+        }
+        Ok(models)
     }
 
     fn discovered_openai_model(item: &Value, id: &str, per_million: f64) -> DiscoveredModel {
@@ -3627,16 +3646,40 @@ mod tests {
                 { "id": "gpt-legacy" },
             ],
         });
-        let models = ChatClient::parse_openai_models(&subscription, 1_000_000.0);
+        let models = ChatClient::parse_openai_models(&subscription, 1_000_000.0).unwrap();
         let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids, ["gpt-5-codex", "gpt-5", "gpt-legacy"]);
         assert_eq!(models[0].name.as_deref(), Some("GPT-5 Codex"));
 
         let api_key = json!({ "data": [{ "id": "m1", "context_length": 128000 }] });
-        let models = ChatClient::parse_openai_models(&api_key, 1_000_000.0);
+        let models = ChatClient::parse_openai_models(&api_key, 1_000_000.0).unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "m1");
         assert_eq!(models[0].context_window, Some(128_000));
+
+        // F10: malformed envelopes error; explicitly empty arrays succeed;
+        // whitespace/duplicate ids and non-string visibilities are handled cleanly.
+        assert!(ChatClient::parse_openai_models(&json!({"error": "bad"}), 1.0).is_err());
+        assert!(ChatClient::parse_openai_models(&json!(null), 1.0).is_err());
+        assert!(
+            ChatClient::parse_openai_models(&json!({"data": []}), 1.0)
+                .unwrap()
+                .is_empty()
+        );
+        let messy = json!({
+            "data": [{ "id": "  " }, { "id": " a " }, { "id": "a" }],
+            "models": [
+                { "slug": "b", "visibility": 42 },
+                { "slug": " c ", "visibility": "list" },
+                { "slug": "a" }
+            ]
+        });
+        let messy_ids: Vec<String> = ChatClient::parse_openai_models(&messy, 1.0)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(messy_ids, vec!["a".to_string(), "c".to_string()]);
     }
 
     #[test]

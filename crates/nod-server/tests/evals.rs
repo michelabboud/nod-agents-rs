@@ -89,3 +89,28 @@ async fn missing_fixture_directory_is_an_error_not_a_pass() {
     let error = load_scenarios(&missing).expect_err("missing directory must error");
     assert!(error.to_string().contains("does-not-exist"), "{error}");
 }
+
+#[test]
+fn empty_fixture_directory_and_duplicate_ids_are_rejected() {
+    let base = std::env::temp_dir().join(format!("nod-eval-strict-{}", uuid::Uuid::new_v4()));
+    let empty_dir = base.join("empty");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    let err = load_scenarios(&empty_dir).expect_err("empty fixture directory must error");
+    assert!(err.to_string().contains("no .json fixtures"), "{err}");
+
+    let dup_dir = base.join("dup");
+    std::fs::create_dir_all(&dup_dir).unwrap();
+    let fixture = r#"{
+      "version": 1,
+      "id": "same-id",
+      "context": { "user_text": "hi", "owner_message_count": 1 },
+      "steps": [{ "outcome": { "kind": "text", "text": "ok" } }],
+      "expect": { "settle": "succeeded" }
+    }"#;
+    std::fs::write(dup_dir.join("01.json"), fixture).unwrap();
+    std::fs::write(dup_dir.join("02.json"), fixture).unwrap();
+    let err = load_scenarios(&dup_dir).expect_err("duplicate scenario ids must fail");
+    assert!(err.to_string().contains("duplicate scenario id"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

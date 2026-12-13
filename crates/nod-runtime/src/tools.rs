@@ -72,6 +72,7 @@ pub enum ToolDispatch {
         presentation: Option<Value>,
         reply_to: Option<Uuid>,
         schedule_completed: bool,
+        attachments: Vec<Value>,
     },
     /// Tool failed or has no wired substrate. The text is
     /// model-visible and the loop continues to the next step.
@@ -96,6 +97,25 @@ impl ToolDispatch {
             presentation,
             reply_to,
             schedule_completed,
+            attachments: Vec::new(),
+        }
+    }
+
+    /// Terminal `send_message` final carrying staged `share_file`
+    /// attachments (F3) so settlement persists them atomically.
+    pub fn final_answer_with_attachments(
+        text: impl Into<String>,
+        presentation: Option<Value>,
+        reply_to: Option<Uuid>,
+        schedule_completed: bool,
+        attachments: Vec<Value>,
+    ) -> Self {
+        Self::Final {
+            text: text.into(),
+            presentation,
+            reply_to,
+            schedule_completed,
+            attachments,
         }
     }
 
@@ -123,6 +143,10 @@ impl ToolDispatch {
 #[async_trait]
 pub trait ToolRegistry: Send + Sync {
     async fn dispatch(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch;
+
+    /// Release turn-scoped staged artifacts after a terminal
+    /// settlement commits (no-op for registries without staging).
+    fn release_staged(&self, _turn_id: Uuid) {}
 }
 
 /// Fail-closed registry used when no server executor is wired
@@ -1379,6 +1403,7 @@ mod tests {
                 presentation: Some(json!({"items": []})),
                 reply_to: Some(reply_to),
                 schedule_completed: true,
+                attachments: Vec::new(),
             }
         );
     }

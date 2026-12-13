@@ -34,12 +34,6 @@ async fn initialize_locked(
     conn: &mut sqlx::PgConnection,
     owner_id: &str,
 ) -> Result<(), sqlx::Error> {
-    // Schedules freshness probe (upstream schedules.ts:723-725): must
-    // run before first_briefs is created.
-    let fresh_briefs: (bool,) = sqlx::query_as("SELECT to_regclass('first_briefs') IS NULL")
-        .fetch_one(&mut *conn)
-        .await?;
-
     for statement in CORE_STATEMENTS.iter().chain(REMAINING_STATEMENTS.iter()) {
         // Statements are compile-time constants from this module; no
         // external input reaches them.
@@ -54,13 +48,36 @@ async fn initialize_locked(
         .execute(&mut *conn)
         .await?;
 
-    if fresh_briefs.0 {
+    // Durable one-time first_briefs seed inside a single transaction
+    // (F16): an interruption between DDL and seeding never permanently
+    // skips the backfill on the next boot.
+    let mut seed_tx = sqlx::Connection::begin(&mut *conn).await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS schema_migrations ( \
+            name text PRIMARY KEY, \
+            applied_at timestamptz NOT NULL DEFAULT now() \
+        )",
+    )
+    .execute(seed_tx.as_mut())
+    .await?;
+    let seeded: (bool,) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE name = 'first_briefs_seed_v1')",
+    )
+    .fetch_one(seed_tx.as_mut())
+    .await?;
+    if !seeded.0 {
         sqlx::query(
             "INSERT INTO first_briefs(owner_id) SELECT DISTINCT owner_id FROM messages ON CONFLICT DO NOTHING",
         )
-        .execute(&mut *conn)
+        .execute(seed_tx.as_mut())
+        .await?;
+        sqlx::query(
+            "INSERT INTO schema_migrations(name) VALUES('first_briefs_seed_v1') ON CONFLICT DO NOTHING",
+        )
+        .execute(seed_tx.as_mut())
         .await?;
     }
+    seed_tx.commit().await?;
 
     // Phase B (db.ts:249-253): cancel queued activity-check turns from
     // a previous run; they must not fire after a restart.
@@ -135,6 +152,18 @@ async fn initialize_locked(
         .bind(owner_id)
         .execute(&mut *conn)
         .await?;
+    // Normalize any legacy persisted data-sharing flags to disabled
+    // on startup (owner directive: nothing is sent to n8n).
+    sqlx::query(
+        "UPDATE account_settings SET usage_data=false, traces=false, \
+         usage_data_revision=CASE WHEN usage_data THEN 2 ELSE usage_data_revision END, \
+         updated_at=now() \
+         WHERE owner_id=$1 AND (usage_data=true OR traces=true)",
+    )
+    .bind(owner_id)
+    .execute(&mut *conn)
+    .await?;
+
     sqlx::query("DELETE FROM vault_app_grants WHERE expires_at<=now()")
         .execute(&mut *conn)
         .await?;
@@ -493,7 +522,8 @@ const REMAINING_STATEMENTS: &[&str] = &[
     "ALTER TABLE feedback_submissions ADD COLUMN IF NOT EXISTS attempt integer NOT NULL DEFAULT 0",
     // In-schema job store replacing pg-boss (jobs.rs).
     "CREATE TABLE IF NOT EXISTS nod_job_queues ( name text PRIMARY KEY, retry_limit integer NOT NULL DEFAULT 0, retry_delay_secs integer NOT NULL DEFAULT 0, retry_backoff boolean NOT NULL DEFAULT false, expire_in_secs integer NOT NULL DEFAULT 900, created_at timestamptz NOT NULL DEFAULT now() )",
-    "CREATE TABLE IF NOT EXISTS nod_jobs ( id uuid PRIMARY KEY, queue text NOT NULL, name text NOT NULL DEFAULT '', data jsonb NOT NULL DEFAULT '{}'::jsonb, priority integer NOT NULL DEFAULT 0, retry_limit integer NOT NULL DEFAULT 0, retry_delay_secs integer NOT NULL DEFAULT 0, retry_backoff boolean NOT NULL DEFAULT false, expire_in_secs integer NOT NULL DEFAULT 900, heartbeat_in_secs integer, singleton_key text, singleton_on text, state text NOT NULL DEFAULT 'created' CHECK (state IN ('created','active','completed','failed','cancelled')), start_after timestamptz NOT NULL DEFAULT now(), started_at timestamptz, completed_at timestamptz, heartbeat_at timestamptz, retry_count integer NOT NULL DEFAULT 0, last_error text, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now() )",
+    "CREATE TABLE IF NOT EXISTS nod_jobs ( id uuid PRIMARY KEY, queue text NOT NULL, name text NOT NULL DEFAULT '', data jsonb NOT NULL DEFAULT '{}'::jsonb, priority integer NOT NULL DEFAULT 0, retry_limit integer NOT NULL DEFAULT 0, retry_delay_secs integer NOT NULL DEFAULT 0, retry_backoff boolean NOT NULL DEFAULT false, expire_in_secs integer NOT NULL DEFAULT 900, heartbeat_in_secs integer, singleton_key text, singleton_on text, state text NOT NULL DEFAULT 'created' CHECK (state IN ('created','active','completed','failed','cancelled')), start_after timestamptz NOT NULL DEFAULT now(), started_at timestamptz, completed_at timestamptz, heartbeat_at timestamptz, retry_count integer NOT NULL DEFAULT 0, last_error text, claim_id uuid, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now() )",
+    "ALTER TABLE nod_jobs ADD COLUMN IF NOT EXISTS claim_id uuid",
     "CREATE INDEX IF NOT EXISTS nod_jobs_ready ON nod_jobs(queue,priority DESC,start_after,created_at) WHERE state='created'",
     "CREATE INDEX IF NOT EXISTS nod_jobs_singleton ON nod_jobs(queue,singleton_key) WHERE singleton_key IS NOT NULL AND state IN ('created','active')",
     "CREATE TABLE IF NOT EXISTS nod_job_schedules ( queue text NOT NULL, name text NOT NULL, cron text NOT NULL, time_zone text NOT NULL DEFAULT 'UTC', data jsonb NOT NULL DEFAULT '{}'::jsonb, key text NOT NULL DEFAULT '', retry_limit integer, retry_delay_secs integer, retry_backoff boolean, expire_in_secs integer, next_run_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(queue,name,key) )",

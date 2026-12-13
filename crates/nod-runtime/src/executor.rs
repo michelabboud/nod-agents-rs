@@ -138,6 +138,9 @@ pub struct SettlePlan {
     /// Terminal-final reply target, persisted alongside the
     /// presentation. `None` outside a final naming one.
     pub assistant_reply_to: Option<Uuid>,
+    /// Terminal-final attachments (`share_file` staged values),
+    /// carried so `settle_turn` persists them atomically.
+    pub assistant_attachments: Vec<serde_json::Value>,
     pub failure: Option<ModelFailure>,
     pub usage: Option<Usage>,
     pub retryable: bool,
@@ -157,6 +160,7 @@ impl SettlePlan {
             assistant_text: Some(text),
             assistant_presentation: None,
             assistant_reply_to: None,
+            assistant_attachments: Vec::new(),
             failure: None,
             usage,
             retryable: false,
@@ -172,6 +176,7 @@ impl SettlePlan {
             assistant_text: None,
             assistant_presentation: None,
             assistant_reply_to: None,
+            assistant_attachments: Vec::new(),
             failure: Some(failure),
             usage,
             retryable: false,
@@ -187,6 +192,7 @@ impl SettlePlan {
             assistant_text: None,
             assistant_presentation: None,
             assistant_reply_to: None,
+            assistant_attachments: Vec::new(),
             failure: None,
             usage: None,
             retryable: false,
@@ -202,6 +208,7 @@ impl SettlePlan {
             assistant_text: None,
             assistant_presentation: None,
             assistant_reply_to: None,
+            assistant_attachments: Vec::new(),
             failure: Some(ModelFailure::simple(ModelFailureKind::Unknown)),
             usage: None,
             retryable: false,
@@ -217,6 +224,7 @@ impl SettlePlan {
             assistant_text: None,
             assistant_presentation: None,
             assistant_reply_to: None,
+            assistant_attachments: Vec::new(),
             failure: Some(failure),
             usage,
             retryable: true,
@@ -232,6 +240,7 @@ impl SettlePlan {
             assistant_text: None,
             assistant_presentation: None,
             assistant_reply_to: None,
+            assistant_attachments: Vec::new(),
             failure: None,
             usage,
             retryable: false,
@@ -1006,13 +1015,54 @@ impl TurnExecutor {
                     cancel: cancel.clone(),
                     is_delegate_child: delegate_child,
                 };
+                let mut tool_lease_wait: std::pin::Pin<
+                    Box<dyn std::future::Future<Output = ()> + Send>,
+                > = match &lease_lost {
+                    Some(token) => Box::pin(token.cancelled()),
+                    None => Box::pin(std::future::pending::<()>()),
+                };
                 let dispatched = tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => return SettlePlan::cancelled(ran_non_read_tool),
-                    result = tools.dispatch(call, &dispatch_ctx) => result,
+                    _ = cancel.cancelled() => {
+                        if !read_only {
+                            ran_non_read_tool = true;
+                        }
+                        return SettlePlan::cancelled(ran_non_read_tool);
+                    }
+                    _ = &mut tool_lease_wait => {
+                        if !read_only {
+                            ran_non_read_tool = true;
+                        }
+                        return SettlePlan::interrupted(ran_non_read_tool);
+                    }
+                    result = tokio::time::timeout_at(deadline, tools.dispatch(call, &dispatch_ctx)) => match result {
+                        Ok(dispatched) => dispatched,
+                        Err(_elapsed) => {
+                            if !read_only {
+                                ran_non_read_tool = true;
+                            }
+                            return SettlePlan::failed(
+                                ModelFailure::simple(ModelFailureKind::Timeout),
+                                total_usage,
+                                ran_non_read_tool,
+                            );
+                        }
+                    },
                 };
                 if cancel.is_cancelled() {
+                    if !read_only {
+                        ran_non_read_tool = true;
+                    }
                     return SettlePlan::cancelled(ran_non_read_tool);
+                }
+                if lease_lost
+                    .as_ref()
+                    .is_some_and(|token| token.is_cancelled())
+                {
+                    if !read_only {
+                        ran_non_read_tool = true;
+                    }
+                    return SettlePlan::interrupted(ran_non_read_tool);
                 }
 
                 match dispatched {
@@ -1091,15 +1141,20 @@ impl TurnExecutor {
                         presentation,
                         reply_to,
                         schedule_completed,
+                        attachments,
                     } => {
                         // Terminal final (upstream `finalDelivered`):
                         // settle succeeded with this text and stop
                         // the loop — no next step, no steered drain,
                         // and no later call in this step runs. The
-                        // presentation and reply target ride the
-                        // settle plan (plan B2 half 2) so the server
-                        // settle persists them on the terminal row.
-                        if text.trim().is_empty() && presentation.is_none() && !schedule_completed {
+                        // presentation, reply target, and staged
+                        // attachments ride the settle plan so the
+                        // server settle persists them atomically.
+                        if text.trim().is_empty()
+                            && presentation.is_none()
+                            && attachments.is_empty()
+                            && !schedule_completed
+                        {
                             // Rule 6 + upstream `empty_message`: an
                             // empty final posts nothing. The model
                             // sees the error and the loop continues.
@@ -1127,6 +1182,7 @@ impl TurnExecutor {
                         let mut plan = SettlePlan::succeeded(text, total_usage, ran_non_read_tool);
                         plan.assistant_presentation = presentation;
                         plan.assistant_reply_to = reply_to;
+                        plan.assistant_attachments = attachments;
                         return plan;
                     }
                 }
@@ -1410,6 +1466,10 @@ impl ToolRegistry for BrowserToolRegistry {
             _ => self.inner.dispatch(call, ctx).await,
         }
     }
+
+    fn release_staged(&self, turn_id: Uuid) {
+        self.inner.release_staged(turn_id);
+    }
 }
 
 /// Sandbox tools that commit workspace state (upstream Pi
@@ -1645,6 +1705,10 @@ impl ToolRegistry for WorkspaceToolRegistry {
             // artifact storage, not workspace exec.
             _ => self.inner.dispatch(call, ctx).await,
         }
+    }
+
+    fn release_staged(&self, turn_id: Uuid) {
+        self.inner.release_staged(turn_id);
     }
 }
 
@@ -1895,6 +1959,10 @@ impl ToolRegistry for DelegateToolRegistry {
                  The action did not run.",
             ),
         }
+    }
+
+    fn release_staged(&self, turn_id: Uuid) {
+        self.inner.release_staged(turn_id);
     }
 }
 
@@ -4036,5 +4104,70 @@ mod tests {
         assert!(confine_workspace_path(base, "").is_err());
         assert!(confine_workspace_path(base, "a\0b").is_err());
         assert!(confine_workspace_path(base, "a\\b").is_err());
+    }
+
+    #[tokio::test]
+    async fn blocking_write_tool_aborts_on_timeout_and_lease_loss() {
+        struct BlockingRegistry;
+        #[async_trait::async_trait]
+        impl ToolRegistry for BlockingRegistry {
+            async fn dispatch(
+                &self,
+                _call: &ToolCall,
+                _ctx: &ToolDispatchContext,
+            ) -> ToolDispatch {
+                std::future::pending::<ToolDispatch>().await
+            }
+        }
+
+        let agent = ScriptedAgent::new(vec![AgentOutcome::tool_calls(
+            vec![tool_call("w1", "bash")],
+            None,
+        )]);
+        let plan = TurnExecutor::new(Duration::from_millis(30))
+            .execute_with_tools(
+                &agent,
+                &BlockingRegistry,
+                &ctx(),
+                CancellationToken::new(),
+                None,
+                &[test_def("bash", false)],
+                false,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Failed);
+        assert_eq!(
+            plan.failure.as_ref().map(|f| f.kind),
+            Some(ModelFailureKind::Timeout)
+        );
+        assert!(plan.ran_non_read_tool);
+
+        let agent2 = ScriptedAgent::new(vec![AgentOutcome::tool_calls(
+            vec![tool_call("w2", "bash")],
+            None,
+        )]);
+        let lease_lost = CancellationToken::new();
+        let trigger = lease_lost.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            trigger.cancel();
+        });
+        let plan2 = TurnExecutor::default()
+            .execute_with_tools(
+                &agent2,
+                &BlockingRegistry,
+                &ctx(),
+                CancellationToken::new(),
+                Some(lease_lost),
+                &[test_def("bash", false)],
+                false,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(plan2.status, SettleStatus::Interrupted);
+        assert!(plan2.ran_non_read_tool);
     }
 }

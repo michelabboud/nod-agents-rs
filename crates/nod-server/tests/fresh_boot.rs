@@ -286,3 +286,95 @@ async fn initialize_database_twice_on_fresh_database() {
         panic!("initialize_database on a fresh database failed: {error}");
     }
 }
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres that may CREATE DATABASE"]
+async fn first_briefs_seed_runs_once_even_if_cleared() {
+    let base_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let database = fresh_database_name();
+    create_database(&base_url, &database).await;
+
+    let outcome: Result<(), String> = async {
+        let url = with_database(&base_url, &database);
+        let pool = PgPoolOptions::new()
+            .connect(&url)
+            .await
+            .map_err(|error| format!("connect to fresh database: {error}"))?;
+        let result: Result<(), String> = async {
+            nod_server::db::initialize_database(&pool, "seed-once-owner")
+                .await
+                .map_err(|error| format!("first initialize_database: {error}"))?;
+            let (recorded,): (bool,) = sqlx::query_as(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE name = 'first_briefs_seed_v1')",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(|e| format!("check schema_migrations: {e}"))?;
+            if !recorded {
+                return Err("expected first_briefs_seed_v1 migration recorded".to_string());
+            }
+            // Simulate an existing pre-migration database where messages exist
+            // and `first_briefs_seed_v1` has not completed yet.
+            let thread_id = Uuid::new_v4();
+            let msg_id = Uuid::new_v4();
+            sqlx::query("DELETE FROM schema_migrations WHERE name = 'first_briefs_seed_v1'")
+                .execute(&pool)
+                .await
+                .map_err(|e| format!("reset migration marker: {e}"))?;
+            sqlx::query("INSERT INTO threads(id, owner_id) VALUES($1, 'legacy-owner')")
+                .bind(thread_id)
+                .execute(&pool)
+                .await
+                .map_err(|e| format!("insert legacy thread: {e}"))?;
+            sqlx::query(
+                "INSERT INTO messages(id, owner_id, thread_id, role, text) VALUES($1, 'legacy-owner', $2, 'user', 'hi')",
+            )
+            .bind(msg_id)
+            .bind(thread_id)
+            .execute(&pool)
+            .await
+            .map_err(|e| format!("insert legacy message: {e}"))?;
+
+            nod_server::db::initialize_database(&pool, "seed-once-owner")
+                .await
+                .map_err(|error| format!("backfill initialize_database: {error}"))?;
+            let (seeded_count,): (i64,) =
+                sqlx::query_as("SELECT count(*) FROM first_briefs WHERE owner_id = 'legacy-owner'")
+                    .fetch_one(&pool)
+                    .await
+                    .map_err(|e| format!("count first_briefs: {e}"))?;
+            if seeded_count != 1 {
+                return Err(format!(
+                    "expected legacy-owner backfilled into first_briefs, got {seeded_count}"
+                ));
+            }
+            // Clear first_briefs and re-run startup: migration marker must prevent re-seeding.
+            sqlx::query("DELETE FROM first_briefs")
+                .execute(&pool)
+                .await
+                .map_err(|e| format!("clear first_briefs: {e}"))?;
+            nod_server::db::initialize_database(&pool, "seed-once-owner")
+                .await
+                .map_err(|error| format!("second initialize_database: {error}"))?;
+            let (after_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM first_briefs")
+                .fetch_one(&pool)
+                .await
+                .map_err(|e| format!("recount first_briefs: {e}"))?;
+            if after_count != 0 {
+                return Err(format!(
+                    "expected cleared first_briefs to remain empty on reboot, got {after_count}"
+                ));
+            }
+            Ok(())
+        }
+        .await;
+        drop(pool);
+        result
+    }
+    .await;
+
+    drop_database(&base_url, &database).await;
+    if let Err(error) = outcome {
+        panic!("first_briefs seed-once check failed: {error}");
+    }
+}

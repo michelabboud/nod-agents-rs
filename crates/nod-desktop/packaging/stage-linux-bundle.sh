@@ -27,7 +27,8 @@ for tool in initdb postgres psql; do
 done
 [ -f "$web_dir/index.html" ] || { echo "missing web root: $web_dir/index.html (P2 artifact contents)" >&2; exit 1; }
 
-rm -rf "$out_dir"
+[ ! -e "$out_dir" ] || { echo "refusing to overwrite existing output directory: $out_dir" >&2; exit 1; }
+[ ! -e "$out_dir.tar.gz" ] || { echo "refusing to overwrite existing tarball: $out_dir.tar.gz" >&2; exit 1; }
 mkdir -p "$out_dir/postgres/bin" "$out_dir/dist/web" \
   "$out_dir/share/applications" "$out_dir/share/icons/hicolor/256x256/apps"
 install -m 755 "$bin_dir/nod-desktop" "$bin_dir/nod-server" "$out_dir/"

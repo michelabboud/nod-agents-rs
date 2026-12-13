@@ -577,18 +577,20 @@ async fn run() -> anyhow::Result<()> {
             .await
             .context("initialize models")?;
         state.models = Some(models_service);
-        // Analytics + traces (Phase 3c): the PostHog provider is
-        // only constructed when the environment enables analytics;
-        // consent/trace enablement syncs from persisted settings.
+        // Analytics + traces + onboarding updates-email (Phase 3c):
+        // Owner directive: nothing is sent to n8n / PostHog from this
+        // build, regardless of environment variables or persisted DB
+        // flags. Keep the local services constructed with `None`
+        // delivery adapters so no outbound telemetry/trace/email
+        // network calls can ever fire.
         let env_get = |key: &str| std::env::var(key).ok();
-        let analytics_enabled = nod_server::analytics::analytics_enabled(&env_get);
         let app_version = std::env::var("NOD_APP_VERSION").ok();
         let installation = nod_server::analytics::installation_id(
             &config.data_root,
             std::env::var("NOD_ANALYTICS_ID").ok().as_deref(),
         );
         let analytics_service = std::sync::Arc::new(nod_server::analytics::AnalyticsService::new(
-            nod_server::analytics::default_provider(analytics_enabled),
+            nod_server::analytics::default_provider(false),
             nod_server::analytics::analytics_environment(&env_get, app_version.as_deref()),
             installation,
             app_version.clone(),
@@ -599,51 +601,16 @@ async fn run() -> anyhow::Result<()> {
                 analytics: analytics_service.clone(),
                 owner: config.owner_id.clone(),
             });
-        let traces_url = std::env::var("NOD_TRACES_URL")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "https://internal.users.n8n.cloud/webhook/nod/traces".to_string());
-        let traces_token = std::env::var("NOD_TRACES_TOKEN")
-            .ok()
-            .filter(|value| !value.is_empty());
-        let traces_deliver: Option<std::sync::Arc<dyn nod_server::traces::TraceDelivery>> =
-            match nod_providers::N8nTraces::new(Some(&traces_url), traces_token.as_deref()) {
-                Ok(Some(deliver)) => Some(std::sync::Arc::new(deliver)),
-                Ok(None) => None,
-                Err(error) => {
-                    tracing::warn!(event = "traces_unavailable", error = %error);
-                    None
-                }
-            };
-        let traces_service = std::sync::Arc::new(nod_server::traces::ModelTraces::new(
-            traces_deliver,
-            app_version.clone(),
-        ));
+        let traces_service =
+            std::sync::Arc::new(nod_server::traces::ModelTraces::new(None, app_version.clone()));
         match nod_server::traces::trace_key(&config.data_root) {
             Ok(key) => {
-                let _ = traces_service.configure(None, None, None, None, Some(key), None);
+                let _ = traces_service.configure(Some(false), None, None, None, Some(key), None);
             }
             Err(_) => tracing::warn!(event = "trace_key_unavailable"),
         }
         state.traces = Some(traces_service);
-        // Onboarding updates-email delivery (upstream composition
-        // `adapters.onboardingEmail`): n8n webhook, env URL with
-        // the upstream default. The route additionally gates on
-        // the analytics consent snapshot per request.
-        let onboarding_email_url = env_get("NOD_ONBOARDING_EMAIL_URL")
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| {
-                "https://internal.users.n8n.cloud/webhook/nod/onboarding-updates".to_string()
-            });
-        match nod_providers::N8nOnboardingEmail::new(Some(&onboarding_email_url)) {
-            Ok(email) if email.configured() => {
-                state.onboarding_email = Some(std::sync::Arc::new(email));
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(event = "onboarding_email_unavailable", error = %error);
-            }
-        }
+        state.onboarding_email = None;
         // Link-preview provider (Phase 3d): SSRF-guarded public
         // fetcher behind the site-icon cache.
         state.link_previews = Some(std::sync::Arc::new(

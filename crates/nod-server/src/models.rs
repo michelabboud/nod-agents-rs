@@ -499,6 +499,7 @@ pub struct Cached {
     pub routes: Value,
     pub backups: Vec<Selection>,
     pub host_id: Uuid,
+    pub generation: u64,
 }
 
 pub struct Models {
@@ -507,6 +508,7 @@ pub struct Models {
     keys: Option<Arc<CheckedKeyStore>>,
     events: EventBus,
     cache: RwLock<Cached>,
+    next_generation: std::sync::atomic::AtomicU64,
     oauth_attempts: Arc<OAuthAttempts>,
     oauth_start_lock: Arc<tokio::sync::Mutex<()>>,
     oauth: nod_providers::ModelOAuth,
@@ -552,6 +554,7 @@ impl Models {
             keys,
             events,
             cache: RwLock::new(Cached::default()),
+            next_generation: std::sync::atomic::AtomicU64::new(1),
             oauth_attempts: Arc::new(OAuthAttempts::new()),
             oauth_start_lock: Arc::new(tokio::sync::Mutex::new(())),
             oauth,
@@ -759,15 +762,17 @@ impl Models {
                 .execute(tx.as_mut())
                 .await?;
         }
+        let generation = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let next_cached = Self::build_cached(state, generation);
         tx.commit().await?;
-        self.reload().await?;
+        self.publish_cached(next_cached);
+        self.events.refresh();
         Ok(result)
     }
 
-    pub async fn reload(&self) -> ServiceResult<()> {
-        let mut conn = self.pool.acquire().await?;
-        let state = self.read_state(&mut conn).await?;
-        drop(conn);
+    fn build_cached(state: ModelStateRaw, generation: u64) -> Cached {
         let mut rows: Vec<ModelRow> = Vec::new();
         for record in state.connections {
             let tag = credential_tag(record.credential.as_ref());
@@ -803,17 +808,37 @@ impl Models {
                 retry,
             });
         }
-        {
-            let mut cache = self.cache.write().unwrap();
-            *cache = Cached {
-                rows,
-                selection: state.selection,
-                routes: state.routes,
-                backups: state.backups,
-                host_id: state.host_id,
-            };
+        Cached {
+            rows,
+            selection: state.selection,
+            routes: state.routes,
+            backups: state.backups,
+            host_id: state.host_id,
+            generation,
         }
-        self.events.refresh();
+    }
+
+    pub(crate) fn publish_cached(&self, next: Cached) -> bool {
+        let mut cache = self.cache.write().unwrap();
+        if next.generation > cache.generation {
+            *cache = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn reload(&self) -> ServiceResult<()> {
+        let generation = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut conn = self.pool.acquire().await?;
+        let state = self.read_state(&mut conn).await?;
+        drop(conn);
+        let next = Self::build_cached(state, generation);
+        if self.publish_cached(next) {
+            self.events.refresh();
+        }
         Ok(())
     }
 
@@ -2257,6 +2282,126 @@ impl Models {
         self.light_model(&cache)
     }
 
+    /// Typed onboarding eligibility check (F9): matches runtime
+    /// `resolve_chat_access` conditions (connected status, usable
+    /// credential, selected model present with a usable spec).
+    pub fn onboarding_usable(&self) -> Result<(), &'static str> {
+        let cache = self.snapshot();
+        let Some(selection) = cache.selection.as_ref() else {
+            return Err("Connect an AI provider before continuing.");
+        };
+        let Some(row) = cache
+            .rows
+            .iter()
+            .find(|row| row.record.id == selection.connection_id)
+        else {
+            return Err("Connect an AI provider before continuing.");
+        };
+        if row.record.status != "connected" {
+            return Err("Connect an AI provider before continuing.");
+        }
+        if !row.record.managed {
+            let Some(credential) = row.record.credential.as_ref() else {
+                return Err("Connect an AI provider before continuing.");
+            };
+            if credential.get("type").and_then(Value::as_str) == Some("claude_cli") {
+                if nod_providers::parse_claude_cli_credential(credential).is_err() {
+                    return Err("Connect an AI provider before continuing.");
+                }
+            } else {
+                let has_key = credential
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| !k.is_empty())
+                    || credential
+                        .get("access")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| !k.is_empty());
+                if !has_key {
+                    return Err("Connect an AI provider before continuing.");
+                }
+            }
+        }
+        if selection.model_id.is_empty() {
+            return Err("Choose an AI model before continuing.");
+        }
+        let Some(def) = row
+            .record
+            .models
+            .iter()
+            .find(|model| model.id() == selection.model_id)
+        else {
+            return Err("Choose an AI model before continuing.");
+        };
+        let is_claude_cli = row
+            .record
+            .credential
+            .as_ref()
+            .and_then(|c| c.get("type"))
+            .and_then(Value::as_str)
+            == Some("claude_cli");
+        if !is_claude_cli
+            && def
+                .spec
+                .get("baseUrl")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err("Connect an AI provider before continuing.");
+        }
+        Ok(())
+    }
+
+    /// Live public configuration derived from the current model cache
+    /// (F11) so `/api/configuration`, interaction selection, and the
+    /// desktop see newly connected models without a restart.
+    pub fn configuration_for(&self, base: &nod_shared::Configuration) -> nod_shared::Configuration {
+        let cache = self.snapshot();
+        let mut out = base.clone();
+        out.model_reconnect = cache.rows.iter().any(|row| row.record.status == "reconnect");
+        if cache.rows.iter().any(|row| row.record.status == "loading") {
+            out.model_checking = Some(true);
+        }
+        let candidate = cache
+            .selection
+            .clone()
+            .or_else(|| self.light_model(&cache));
+        if let Some(selection) = candidate
+            && let Some(row) = cache
+                .rows
+                .iter()
+                .find(|row| row.record.id == selection.connection_id)
+            && row.record.status == "connected"
+            && row
+                .record
+                .models
+                .iter()
+                .any(|model| model.id() == selection.model_id)
+        {
+            let usable = row.record.managed
+                || row.record.credential.as_ref().is_some_and(|cred| {
+                    if cred.get("type").and_then(Value::as_str) == Some("claude_cli") {
+                        nod_providers::parse_claude_cli_credential(cred).is_ok()
+                    } else {
+                        cred.get("key")
+                            .and_then(Value::as_str)
+                            .is_some_and(|k| !k.is_empty())
+                            || cred
+                                .get("access")
+                                .and_then(Value::as_str)
+                                .is_some_and(|k| !k.is_empty())
+                    }
+                });
+            if usable {
+                out.provider = row.record.provider.clone();
+                out.model = selection.model_id;
+                out.llm_ready = true;
+            }
+        }
+        out
+    }
+
     /// Speech credential resolution (upstream `apiKeyConnection`,
     /// models.ts:667-678): connected `api_key` rows for the provider
     /// (OpenRouter also accepts `oauth` method rows), preferring the
@@ -2292,6 +2437,38 @@ impl Models {
     /// `hasApiKey`). Presence only; never logs credential material.
     pub fn speech_has_api_key(&self, provider: &str) -> bool {
         self.speech_connection(provider).is_some()
+    }
+
+    /// Whether `id`'s cached OAuth or Claude CLI credential is due
+    /// for lazy refresh (or marked `reconnect`) so chat turns can
+    /// invoke [`Self::read`] before hitting the model transport.
+    pub fn credential_needs_refresh(&self, id: Uuid) -> bool {
+        let cache = self.cache.read().unwrap();
+        let Some(row) = cache.rows.iter().find(|row| row.record.id == id) else {
+            return false;
+        };
+        if row.record.status == "reconnect" {
+            return true;
+        }
+        let Some(credential) = row.record.credential.as_ref() else {
+            return false;
+        };
+        let kind = credential
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let now = now_ms();
+        match kind {
+            "oauth" => {
+                let expires = credential.get("expires").and_then(Value::as_i64).unwrap_or(0);
+                oauth_refresh_due(expires, now)
+            }
+            "claude_cli" => {
+                let checked = credential.get("checkedAt").and_then(Value::as_i64);
+                claude_refresh_due(checked, now)
+            }
+            _ => false,
+        }
     }
 
     /// Speech API key for `openai`/`openrouter`/`elevenlabs`
@@ -5915,5 +6092,30 @@ mod tests {
         let empty =
             Models::picker_filtered_definitions(vec![definition("a"), definition("b")], Some(&[]));
         assert_eq!(empty.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn publish_cached_rejects_stale_generation() {
+        let models = test_models();
+        let newer_id = Uuid::new_v4();
+        let older_id = Uuid::new_v4();
+        assert!(models.publish_cached(Cached {
+            rows: Vec::new(),
+            selection: None,
+            routes: Value::Null,
+            backups: Vec::new(),
+            host_id: newer_id,
+            generation: 5,
+        }));
+        assert_eq!(models.snapshot().host_id, newer_id);
+        assert!(!models.publish_cached(Cached {
+            rows: Vec::new(),
+            selection: None,
+            routes: Value::Null,
+            backups: Vec::new(),
+            host_id: older_id,
+            generation: 3,
+        }));
+        assert_eq!(models.snapshot().host_id, newer_id);
     }
 }

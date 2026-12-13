@@ -1250,26 +1250,31 @@ impl ChatView {
             return;
         }
         self.sync_draft_from_input(cx);
-        let Some((text, client_message_id)) = self.state.take_draft_for_send() else {
+        let Some(outgoing) = self.state.take_draft_for_send() else {
             return;
         };
         let Some(client) = self.client.clone() else {
+            self.state.mark_send_failed("Server client is unavailable.");
             return;
         };
         let handle = self.handle();
+        let send_text = outgoing.text.clone();
+        let client_message_id = outgoing.client_message_id;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(
-                    async move { handle.block_on(client.send_message(&text, client_message_id)) },
-                )
+                .spawn(async move {
+                    handle.block_on(client.send_message(&send_text, client_message_id))
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 match result {
                     Ok(_outcome) => {
-                        view.state.mark_sent(client_message_id);
+                        let cleared = view.state.mark_sent(&outgoing);
                         view.update_keep_awake();
-                        view.input.update(cx, |input, cx| input.clear(cx));
+                        if cleared {
+                            view.input.update(cx, |input, cx| input.clear(cx));
+                        }
                         view.refresh_state(cx);
                     }
                     Err(e) => {
@@ -1287,7 +1292,7 @@ impl ChatView {
         if self.loading_older {
             return;
         }
-        let Some(cursor) = self.state.older_cursor().map(|s| s.to_string()) else {
+        let Some(cursor) = self.state.older_cursor() else {
             return;
         };
         let Some(client) = self.client.clone() else {
@@ -1845,7 +1850,20 @@ impl ChatView {
         .detach();
     }
 
+    fn feedback_enabled(&self) -> bool {
+        self.state
+            .session()
+            .is_some_and(|session| session.capabilities.feedback)
+    }
+
     fn send_feedback(&mut self, cx: &mut Context<Self>) {
+        if !self.feedback_enabled() {
+            let msg = "Feedback delivery is disabled in this build.";
+            self.feedback_draft.mark_failed(msg);
+            self.state.record_error(msg);
+            cx.notify();
+            return;
+        }
         let text = self.feedback_input.read(cx).content_string();
         self.feedback_draft.set_text(text);
         if !self.feedback_draft.can_send() {
@@ -2413,19 +2431,30 @@ impl ChatView {
                     .child("Automatic screenshot capture is not available in this build — attach an image instead."),
             )
             .child(div().text_sm().text_color(rgb(TEXT_PRIMARY)).child(phase_line))
-            .child(
+            .when(!self.feedback_enabled(), |el| {
+                el.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(TEXT_MUTED))
+                        .child("Feedback delivery is disabled in this build."),
+                )
+            })
+            .child({
+                let enabled = self.feedback_enabled();
                 div()
                     .id("feedback-send")
                     .px_4()
                     .py_2()
                     .rounded_md()
-                    .bg(rgb(BG_ACCENT))
-                    .text_color(rgb(TEXT_ON_ACCENT))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0xb4befe)))
-                    .on_click(cx.listener(|this, _, _, cx| this.send_feedback(cx)))
-                    .child("Review & send"),
-            )
+                    .bg(rgb(if enabled { BG_ACCENT } else { BG_USER_MSG }))
+                    .text_color(rgb(if enabled { TEXT_ON_ACCENT } else { TEXT_MUTED }))
+                    .when(enabled, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(rgb(0xb4befe)))
+                            .on_click(cx.listener(|this, _, _, cx| this.send_feedback(cx)))
+                    })
+                    .child("Review & send")
+            })
     }
 
     /// GPUI SetupView panel (D5): mode + storage choices over
@@ -3011,6 +3040,40 @@ impl Render for ChatView {
                             ),
                     );
                 }
+                let rendered_text = msg
+                    .display_text
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&msg.text)
+                    .to_string();
+                let presentation_div = match &msg.presentation {
+                    Some(pres) => {
+                        let kind = pres
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("visual");
+                        let title = pres
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let label = match title {
+                            Some(t) => format!("[{kind}] {t}"),
+                            None => format!("[{kind} presentation]"),
+                        };
+                        div()
+                            .mt_1()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .text_sm()
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(label)
+                    }
+                    None => div(),
+                };
                 let mut bubble = div()
                     .w_full()
                     .flex()
@@ -3025,7 +3088,8 @@ impl Render for ChatView {
                         BG_ASSISTANT_MSG
                     }))
                     .child(div().text_sm().text_color(rgb(TEXT_MUTED)).child(header))
-                    .child(div().text_color(rgb(TEXT_PRIMARY)).child(msg.text.clone()))
+                    .child(div().text_color(rgb(TEXT_PRIMARY)).child(rendered_text))
+                    .child(presentation_div)
                     .child(approval_div)
                     .child(attachments_div);
                 if scroll_target == Some(msg.id) {
@@ -3550,6 +3614,9 @@ mod tests {
             id: uuid::Uuid::new_v4(),
             role,
             text: text.to_string(),
+            display_text: None,
+            reply_to_message_id: None,
+            presentation: None,
             turn_id: None,
             created_at: "2026-12-10T12:00:00Z".to_string(),
             approval: None,
@@ -3564,6 +3631,7 @@ mod tests {
                 theme: "system".to_string(),
                 onboarding_completed: true,
             },
+            capabilities: crate::client::SessionCapabilities::default(),
         });
         state.apply_configuration(Configuration {
             llm_ready: true,
@@ -3572,6 +3640,7 @@ mod tests {
         state.apply_state(StateResponse {
             thread_id: uuid::Uuid::new_v4(),
             messages,
+            has_more: false,
         });
         state
     }
@@ -3644,6 +3713,83 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn send_button_path_succeeds_and_echoes_against_loopback(cx: &mut TestAppContext) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        cx.executor().allow_parking();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().unwrap();
+        let thread_id = uuid::Uuid::new_v4();
+        let msg_id = uuid::Uuid::new_v4();
+        let turn_id = uuid::Uuid::new_v4();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().expect("accept loopback request");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /api/messages") {
+                    serde_json::json!({
+                        "messageId": msg_id,
+                        "turnId": turn_id,
+                        "threadId": thread_id,
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "threadId": thread_id,
+                        "hasMore": false,
+                        "messages": [{
+                            "id": msg_id,
+                            "role": "user",
+                            "text": "hello loopback",
+                            "turnId": turn_id,
+                            "createdAt": "2026-12-10T12:00:00Z"
+                        }]
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                if req.starts_with("GET /api/state") {
+                    break;
+                }
+            }
+        });
+
+        let client = NodClient::new(
+            &format!("http://{addr}"),
+            crate::client::Auth::Bearer("test-token".to_string()),
+        )
+        .unwrap();
+        let mut initial = ready_state(vec![]);
+        initial.apply_state(StateResponse {
+            thread_id,
+            messages: vec![],
+            has_more: false,
+        });
+        let view = cx.new(|cx| ChatView::with_initial_state(client, initial, cx));
+        assert!(!view.read_with(cx, |view, _| view.feedback_enabled()));
+        let input = view.read_with(cx, |view, _| view.input.clone());
+        input.update(cx, |input, cx| input.set_content("hello loopback", cx));
+        view.update(cx, |view, cx| view.send_draft(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.state.draft(), "");
+            assert_eq!(view.input.read(cx).content_string(), "");
+            assert_eq!(view.state.messages().len(), 1);
+            assert_eq!(view.state.messages()[0].text, "hello loopback");
+            assert!(view.state.last_error().is_none());
+        });
+        let _ = server.join();
+    }
+
     #[test]
     fn banner_and_status_follow_state() {
         let mut state = AppState::new();
@@ -3652,6 +3798,7 @@ mod tests {
                 theme: "system".to_string(),
                 onboarding_completed: false,
             },
+            capabilities: crate::client::SessionCapabilities::default(),
         });
         state.apply_configuration(Configuration {
             llm_ready: false,

@@ -55,6 +55,7 @@ pub struct Job {
     pub started_at: Option<OffsetDateTime>,
     pub retry_count: i32,
     pub last_error: Option<String>,
+    pub claim_id: Option<Uuid>,
 }
 
 impl Job {
@@ -75,13 +76,14 @@ impl Job {
             started_at: row.get("started_at"),
             retry_count: row.get("retry_count"),
             last_error: row.get("last_error"),
+            claim_id: row.try_get("claim_id").unwrap_or(None),
         }
     }
 }
 
 pub const JOB_COLUMNS: &str = "id,queue,name,data,priority,retry_limit,retry_delay_secs,\
      retry_backoff,expire_in_secs,singleton_key,state,start_after,started_at,\
-     retry_count,last_error";
+     retry_count,last_error,claim_id";
 
 #[derive(Debug, Clone, Default)]
 pub struct QueueDefaults {
@@ -109,6 +111,7 @@ pub struct SendOptions {
 pub enum JobError {
     Db(sqlx::Error),
     Cron(String),
+    LostClaim,
 }
 
 impl std::fmt::Display for JobError {
@@ -116,6 +119,7 @@ impl std::fmt::Display for JobError {
         match self {
             JobError::Db(error) => write!(f, "database operation failed: {error}"),
             JobError::Cron(message) => write!(f, "{message}"),
+            JobError::LostClaim => write!(f, "job claim ownership lost"),
         }
     }
 }
@@ -468,7 +472,7 @@ pub async fn reclaim_expired(
             let delay = retry_delay(job.retry_delay_secs, job.retry_backoff, job.retry_count);
             sqlx::query(
                 "UPDATE nod_jobs SET state='created',retry_count=retry_count+1,\
-                   started_at=NULL,heartbeat_at=NULL,\
+                   started_at=NULL,heartbeat_at=NULL,claim_id=NULL,\
                    start_after=$3 + $4 * interval '1 second',\
                    last_error='job expired',updated_at=now() WHERE id=$1 AND queue=$2",
             )
@@ -480,7 +484,7 @@ pub async fn reclaim_expired(
             .await?;
         } else {
             sqlx::query(
-                "UPDATE nod_jobs SET state='failed',completed_at=now(),\
+                "UPDATE nod_jobs SET state='failed',completed_at=now(),claim_id=NULL,\
                    last_error='job expired',updated_at=now() WHERE id=$1 AND queue=$2",
             )
             .bind(job.id)
@@ -502,8 +506,9 @@ pub async fn claim_next(
     name: Option<&str>,
     now: OffsetDateTime,
 ) -> Result<Option<Job>, JobError> {
+    let claim_id = Uuid::new_v4();
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "UPDATE nod_jobs SET state='active',started_at=$3,heartbeat_at=$3,updated_at=now() \
+        "UPDATE nod_jobs SET state='active',started_at=$3,heartbeat_at=$3,claim_id=$4,updated_at=now() \
          WHERE id=(SELECT id FROM nod_jobs WHERE queue=$1 AND state='created' \
            AND start_after<=$3 AND ($2::text IS NULL OR name=$2) \
            ORDER BY priority DESC,start_after,created_at FOR UPDATE SKIP LOCKED LIMIT 1) \
@@ -512,20 +517,25 @@ pub async fn claim_next(
     .bind(queue)
     .bind(name)
     .bind(now)
+    .bind(claim_id)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|row| Job::from_row(&row)))
 }
 
 pub async fn complete(pool: &PgPool, job: &Job) -> Result<(), JobError> {
-    sqlx::query(
-        "UPDATE nod_jobs SET state='completed',completed_at=now(),updated_at=now() \
-         WHERE id=$1 AND queue=$2 AND state='active'",
+    let result = sqlx::query(
+        "UPDATE nod_jobs SET state='completed',completed_at=now(),claim_id=NULL,updated_at=now() \
+         WHERE id=$1 AND queue=$2 AND state='active' AND claim_id IS NOT DISTINCT FROM $3",
     )
     .bind(job.id)
     .bind(&job.queue)
+    .bind(job.claim_id)
     .execute(pool)
     .await?;
+    if result.rows_affected() != 1 {
+        return Err(JobError::LostClaim);
+    }
     Ok(())
 }
 
@@ -533,30 +543,36 @@ pub async fn complete(pool: &PgPool, job: &Job) -> Result<(), JobError> {
 /// `created` after the retry delay instead.
 pub async fn fail(pool: &PgPool, job: &Job, message: &str) -> Result<(), JobError> {
     let now = OffsetDateTime::now_utc();
-    if job.retry_count < job.retry_limit {
+    let result = if job.retry_count < job.retry_limit {
         let delay = retry_delay(job.retry_delay_secs, job.retry_backoff, job.retry_count);
         sqlx::query(
             "UPDATE nod_jobs SET state='created',retry_count=retry_count+1,started_at=NULL,\
-               heartbeat_at=NULL,start_after=$3 + $4 * interval '1 second',\
-               last_error=$5,updated_at=now() WHERE id=$1 AND queue=$2 AND state='active'",
+               heartbeat_at=NULL,claim_id=NULL,start_after=$3 + $4 * interval '1 second',\
+               last_error=$5,updated_at=now() \
+             WHERE id=$1 AND queue=$2 AND state='active' AND claim_id IS NOT DISTINCT FROM $6",
         )
         .bind(job.id)
         .bind(&job.queue)
         .bind(now)
         .bind(delay)
         .bind(message)
+        .bind(job.claim_id)
         .execute(pool)
-        .await?;
+        .await?
     } else {
         sqlx::query(
-            "UPDATE nod_jobs SET state='failed',completed_at=now(),last_error=$3,updated_at=now() \
-             WHERE id=$1 AND queue=$2 AND state='active'",
+            "UPDATE nod_jobs SET state='failed',completed_at=now(),claim_id=NULL,last_error=$3,updated_at=now() \
+             WHERE id=$1 AND queue=$2 AND state='active' AND claim_id IS NOT DISTINCT FROM $4",
         )
         .bind(job.id)
         .bind(&job.queue)
         .bind(message)
+        .bind(job.claim_id)
         .execute(pool)
-        .await?;
+        .await?
+    };
+    if result.rows_affected() != 1 {
+        return Err(JobError::LostClaim);
     }
     Ok(())
 }
@@ -569,29 +585,37 @@ pub async fn defer(
     until: OffsetDateTime,
     message: &str,
 ) -> Result<(), JobError> {
-    sqlx::query(
-        "UPDATE nod_jobs SET state='created',started_at=NULL,heartbeat_at=NULL,\
+    let result = sqlx::query(
+        "UPDATE nod_jobs SET state='created',started_at=NULL,heartbeat_at=NULL,claim_id=NULL,\
            start_after=$3,last_error=$4,updated_at=now() \
-         WHERE id=$1 AND queue=$2 AND state='active'",
+         WHERE id=$1 AND queue=$2 AND state='active' AND claim_id IS NOT DISTINCT FROM $5",
     )
     .bind(job.id)
     .bind(&job.queue)
     .bind(until)
     .bind(message)
+    .bind(job.claim_id)
     .execute(pool)
     .await?;
+    if result.rows_affected() != 1 {
+        return Err(JobError::LostClaim);
+    }
     Ok(())
 }
 
 pub async fn heartbeat(pool: &PgPool, job: &Job) -> Result<(), JobError> {
-    sqlx::query(
+    let result = sqlx::query(
         "UPDATE nod_jobs SET heartbeat_at=now(),updated_at=now() \
-         WHERE id=$1 AND queue=$2 AND state='active'",
+         WHERE id=$1 AND queue=$2 AND state='active' AND claim_id IS NOT DISTINCT FROM $3",
     )
     .bind(job.id)
     .bind(&job.queue)
+    .bind(job.claim_id)
     .execute(pool)
     .await?;
+    if result.rows_affected() != 1 {
+        return Err(JobError::LostClaim);
+    }
     Ok(())
 }
 
@@ -623,7 +647,33 @@ pub async fn process_one(
     let Some(job) = claim_next(pool, queue, name, now).await? else {
         return Ok(false);
     };
-    match handler.handle(&job).await {
+    let hb_stop = Arc::new(AtomicBool::new(false));
+    let hb_stop_task = hb_stop.clone();
+    let hb_pool = pool.clone();
+    let hb_job = job.clone();
+    let hb_interval = Duration::from_secs(((job.expire_in_secs.max(3) / 3).clamp(1, 15)) as u64);
+    let hb_notify = Arc::new(tokio::sync::Notify::new());
+    let hb_notify_task = hb_notify.clone();
+    let hb_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = hb_notify_task.notified() => break,
+                _ = tokio::time::sleep(hb_interval) => {
+                    if hb_stop_task.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Err(JobError::LostClaim) = heartbeat(&hb_pool, &hb_job).await {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let outcome = handler.handle(&job).await;
+    hb_stop.store(true, Ordering::SeqCst);
+    hb_notify.notify_waiters();
+    let _ = hb_handle.await;
+    match outcome {
         Ok(()) => complete(pool, &job).await?,
         Err(JobFailure::Failed(message)) => fail(pool, &job, &message).await?,
         Err(JobFailure::Defer { until, message }) => defer(pool, &job, until, &message).await?,

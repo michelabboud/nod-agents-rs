@@ -101,6 +101,44 @@ pub type AgentFactory = Arc<dyn Fn() -> Option<Arc<dyn Agent>> + Send + Sync>;
 /// it directly; several wrap in [`CandidateFallbackAgent`]
 /// (Slice 5 cross-model fallback). Returns `None` until a connected
 /// model with a usable credential and wire spec exists.
+struct RefreshingCandidateAgent {
+    models: Arc<crate::models::Models>,
+    selection: crate::models::Selection,
+    initial_access: ChatAccess,
+}
+
+#[async_trait::async_trait]
+impl Agent for RefreshingCandidateAgent {
+    async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+        let access = if self.models.credential_needs_refresh(self.selection.connection_id) {
+            match self.models.read(self.selection.connection_id).await {
+                Ok(_) => {
+                    let cache = self.models.snapshot();
+                    match resolve_chat_access(&cache, &self.selection) {
+                        Some(updated) => updated,
+                        None => {
+                            return Ok(AgentOutcome::failed(ModelFailure::simple(
+                                ModelFailureKind::Authentication,
+                            )));
+                        }
+                    }
+                }
+                Err(error) => {
+                    let kind = if error.status >= 500 {
+                        ModelFailureKind::Unavailable
+                    } else {
+                        ModelFailureKind::Authentication
+                    };
+                    return Ok(AgentOutcome::failed(ModelFailure::simple(kind)));
+                }
+            }
+        } else {
+            self.initial_access.clone()
+        };
+        agent_for_access(&access).run_turn(request).await
+    }
+}
+
 pub fn production_agent_factory(models: Option<Arc<crate::models::Models>>) -> AgentFactory {
     Arc::new(move || {
         let models = models.as_ref()?;
@@ -125,7 +163,11 @@ pub fn production_agent_factory(models: Option<Arc<crate::models::Models>>) -> A
                 continue;
             };
             windows.push(access.context_window);
-            candidates.push(agent_for_access(&access));
+            candidates.push(Arc::new(RefreshingCandidateAgent {
+                models: models.clone(),
+                selection: selection.clone(),
+                initial_access: access,
+            }));
         }
         match candidates.len() {
             0 => None,
@@ -238,6 +280,14 @@ pub struct MessageView {
     pub id: Uuid,
     pub role: String,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<serde_json::Value>,
     pub turn_id: Option<Uuid>,
     pub created_at: String,
 }
@@ -2482,20 +2532,21 @@ pub async fn insert_assistant_message_on_conn(
     .await
 }
 
-/// [`insert_assistant_message_on_conn`] with the presentation
-/// (upstream `insertAssistantMessage` visual parameter) persisted
-/// to `messages.presentation`. Empty text is accepted when a
-/// presentation rides along, matching the guard's own message.
-pub async fn insert_assistant_message_with_presentation_on_conn(
+/// [`insert_assistant_message_on_conn`] with presentation and
+/// attachments persisted atomically in the same `INSERT`. Empty text
+/// is accepted when a presentation or attachment rides along.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_assistant_message_full_on_conn(
     conn: &mut PgConnection,
     owner_id: &str,
     turn: &TurnRef,
     text: &str,
     reply_to: Option<Uuid>,
     presentation: Option<&Value>,
+    attachments: &[Value],
     registry: Option<&TurnRegistry>,
 ) -> Result<Uuid, IntakeError> {
-    if text.trim().is_empty() && presentation.is_none() {
+    if text.trim().is_empty() && presentation.is_none() && attachments.is_empty() {
         return Err(IntakeError::BadRequest(
             "A message needs text, an attachment or a presentation.".to_string(),
         ));
@@ -2524,8 +2575,8 @@ pub async fn insert_assistant_message_with_presentation_on_conn(
     assert_reply_target_on_conn(conn, owner_id, turn.thread_id, effective_reply, false).await?;
     let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,reply_to_message_id,presentation) \
-         VALUES($1,$2,'assistant',$3,$4,$5,$6,$7)",
+        "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,reply_to_message_id,presentation,attachments) \
+         VALUES($1,$2,'assistant',$3,$4,$5,$6,$7,$8)",
     )
     .bind(id)
     .bind(owner_id)
@@ -2534,9 +2585,36 @@ pub async fn insert_assistant_message_with_presentation_on_conn(
     .bind(turn.turn_id)
     .bind(effective_reply)
     .bind(presentation.cloned())
+    .bind(Value::Array(attachments.to_vec()))
     .execute(&mut *conn)
     .await?;
     Ok(id)
+}
+
+/// [`insert_assistant_message_on_conn`] with the presentation
+/// (upstream `insertAssistantMessage` visual parameter) persisted
+/// to `messages.presentation`. Empty text is accepted when a
+/// presentation rides along, matching the guard's own message.
+pub async fn insert_assistant_message_with_presentation_on_conn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    turn: &TurnRef,
+    text: &str,
+    reply_to: Option<Uuid>,
+    presentation: Option<&Value>,
+    registry: Option<&TurnRegistry>,
+) -> Result<Uuid, IntakeError> {
+    insert_assistant_message_full_on_conn(
+        conn,
+        owner_id,
+        turn,
+        text,
+        reply_to,
+        presentation,
+        &[],
+        registry,
+    )
+    .await
 }
 
 /// Arm a delayed thread wake on a caller-owned connection
@@ -2705,64 +2783,65 @@ pub async fn clear_chat_context_with_message_on_conn(
     })
 }
 
+type PublicMessageRow = (
+    Uuid,
+    String,
+    String,
+    Option<String>,
+    Option<Uuid>,
+    Option<Value>,
+    Value,
+    Option<Uuid>,
+    OffsetDateTime,
+);
+
 async fn message_rows(
     pool: &PgPool,
     owner_id: &str,
     thread_id: Uuid,
-    before: Option<OffsetDateTime>,
+    before: Option<(OffsetDateTime, Option<Uuid>)>,
     limit: i64,
 ) -> Result<Vec<MessageView>, sqlx::Error> {
-    let rows: Vec<(Uuid, String, String, Option<Uuid>, OffsetDateTime)> = sqlx::query_as(
-        "SELECT id, role, text, turn_id, created_at FROM messages \
+    let before_ts = before.map(|(ts, _)| ts);
+    let before_id = before.and_then(|(_, id)| id);
+    let rows: Vec<PublicMessageRow> = sqlx::query_as(
+        "SELECT id, role, text, display_text, reply_to_message_id, presentation, \
+                attachments, turn_id, created_at \
+         FROM messages \
          WHERE owner_id = $1 AND thread_id = $2 AND hidden_at IS NULL \
-           AND ($3::timestamptz IS NULL OR created_at < $3) \
-         ORDER BY created_at DESC, id DESC LIMIT $4",
+           AND ($3::timestamptz IS NULL OR created_at < $3 \
+                OR ($4::uuid IS NOT NULL AND created_at = $3 AND id < $4)) \
+         ORDER BY created_at DESC, id DESC LIMIT $5",
     )
     .bind(owner_id)
     .bind(thread_id)
-    .bind(before)
+    .bind(before_ts)
+    .bind(before_id)
     .bind(limit)
     .fetch_all(pool)
     .await?;
-    let mut views = Vec::new();
-    for (id, role, text, turn_id, created_at) in rows.into_iter().rev() {
-        let approval = if role == "assistant" {
-            crate::approvals::approval_view(pool, owner_id, id)
-                .await
-                .unwrap_or(None)
-        } else {
-            None
-        };
-        views.push(MessageView {
-            approval,
-            id,
-            role,
-            text,
-            turn_id,
-            created_at: created_at
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_default(),
-        });
-    }
-    Ok(views)
+    let chronological: Vec<PublicMessageRow> = rows.into_iter().rev().collect();
+    row_views(pool, owner_id, chronological).await
 }
 
 /// Latest saved chat state slice (upstream caps `/api/state` at 151
-/// messages; Phase 1a returns the same fields the web chat needs).
+/// messages and reports `hasMore` when older history exists).
 pub async fn state_messages(
     pool: &PgPool,
     owner_id: &str,
-) -> Result<(Uuid, Vec<MessageView>), sqlx::Error> {
+) -> Result<(Uuid, Vec<MessageView>, bool), sqlx::Error> {
     let thread_id = active_thread(pool, owner_id).await?;
-    let messages = message_rows(pool, owner_id, thread_id, None, 151).await?;
-    Ok((thread_id, messages))
+    let rows = message_rows(pool, owner_id, thread_id, None, 152).await?;
+    let has_more = rows.len() > 151;
+    let messages = rows.into_iter().skip(usize::from(has_more)).collect();
+    Ok((thread_id, messages, has_more))
 }
 
-/// Paged history (upstream page size 60).
+/// Paged history (upstream page size 60) with keyset `before` cursor.
 pub async fn list_messages(
     pool: &PgPool,
     owner_id: &str,
-    before: Option<OffsetDateTime>,
+    before: Option<(OffsetDateTime, Option<Uuid>)>,
 ) -> Result<(Uuid, Vec<MessageView>, bool), sqlx::Error> {
     let thread_id = active_thread(pool, owner_id).await?;
     let page = message_rows(pool, owner_id, thread_id, before, 61).await?;
@@ -2783,10 +2862,21 @@ pub struct SearchMessageView {
 async fn row_views(
     pool: &PgPool,
     owner_id: &str,
-    rows: Vec<(Uuid, String, String, Option<Uuid>, OffsetDateTime)>,
+    rows: Vec<PublicMessageRow>,
 ) -> Result<Vec<MessageView>, sqlx::Error> {
     let mut views = Vec::with_capacity(rows.len());
-    for (id, role, text, turn_id, created_at) in rows {
+    for (
+        id,
+        role,
+        text,
+        display_text,
+        reply_to_message_id,
+        presentation,
+        attachments,
+        turn_id,
+        created_at,
+    ) in rows
+    {
         let approval = if role == "assistant" {
             crate::approvals::approval_view(pool, owner_id, id)
                 .await
@@ -2799,6 +2889,10 @@ async fn row_views(
             id,
             role,
             text,
+            display_text,
+            reply_to_message_id,
+            presentation,
+            attachments: attachments.as_array().cloned().unwrap_or_default(),
             turn_id,
             created_at: created_at
                 .format(&time::format_description::well_known::Rfc3339)
@@ -2818,8 +2912,21 @@ pub async fn search_messages(
     q: &str,
 ) -> Result<Vec<SearchMessageView>, sqlx::Error> {
     let thread_id = active_thread(pool, owner_id).await?;
-    let rows: Vec<(Uuid, String, String, Option<Uuid>, OffsetDateTime, String)> = sqlx::query_as(
-        "SELECT id, role, text, turn_id, created_at, \
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        Uuid,
+        String,
+        String,
+        Option<String>,
+        Option<Uuid>,
+        Option<Value>,
+        Value,
+        Option<Uuid>,
+        OffsetDateTime,
+        String,
+    )> = sqlx::query_as(
+        "SELECT id, role, text, display_text, reply_to_message_id, presentation, \
+                attachments, turn_id, created_at, \
              ts_headline('english', text, websearch_to_tsquery('english', $3), \
                'StartSel=\"\", StopSel=\"\", MaxWords=35, MinWords=15, ShortWord=0') AS snippet \
              FROM messages \
@@ -2833,10 +2940,14 @@ pub async fn search_messages(
     .bind(q)
     .fetch_all(pool)
     .await?;
-    let snippets: Vec<String> = rows.iter().map(|row| row.5.clone()).collect();
-    let plain: Vec<(Uuid, String, String, Option<Uuid>, OffsetDateTime)> = rows
+    let snippets: Vec<String> = rows.iter().map(|row| row.9.clone()).collect();
+    let plain: Vec<PublicMessageRow> = rows
         .into_iter()
-        .map(|row| (row.0, row.1, row.2, row.3, row.4))
+        .map(|row| {
+            (
+                row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8,
+            )
+        })
         .collect();
     let views = row_views(pool, owner_id, plain).await?;
     Ok(views
@@ -2867,8 +2978,9 @@ pub async fn around_messages(
     let Some((hit_at,)) = hit else {
         return Ok(None);
     };
-    let rows: Vec<(Uuid, String, String, Option<Uuid>, OffsetDateTime)> = sqlx::query_as(
-        "SELECT id, role, text, turn_id, created_at FROM messages \
+    let rows: Vec<PublicMessageRow> = sqlx::query_as(
+        "SELECT id, role, text, display_text, reply_to_message_id, presentation, \
+                attachments, turn_id, created_at FROM messages \
          WHERE owner_id = $1 AND thread_id = $2 AND hidden_at IS NULL \
            AND created_at BETWEEN $3::timestamptz - interval '1 day' \
              AND $3::timestamptz + interval '1 day' \
@@ -3089,6 +3201,25 @@ pub async fn claim_turns(
 pub struct SessionRuntime {
     pub summarizer: Option<Arc<dyn Summarizer>>,
     pub context_window: Option<u64>,
+    pub models: Option<Arc<crate::models::Models>>,
+}
+
+impl SessionRuntime {
+    /// Resolves the live model context window (reflecting runtime model
+    /// switches/reloads when backed by `Models`), falling back to the
+    /// static test override `context_window` when `models` is absent.
+    pub fn resolved_context_window(&self) -> Option<u64> {
+        if let Some(models) = &self.models {
+            let cache = models.snapshot();
+            return cache
+                .selection
+                .clone()
+                .or_else(|| models.light_selection_now())
+                .and_then(|selection| resolve_chat_access(&cache, &selection))
+                .and_then(|access| access.context_window);
+        }
+        self.context_window
+    }
 }
 
 /// Conversation text handed to the summarizer: prior summary first
@@ -3175,6 +3306,7 @@ impl Summarizer for ModelSessionSummarizer {
 /// access, or the Claude CLI relay (plan G6) for `claude_cli`
 /// credentials, which carry no wire key/base URL. The relay
 /// payload is the credential's `configDir`, when present.
+#[derive(Clone)]
 enum ChatKind {
     Wire,
     ClaudeRelay(Option<String>),
@@ -3183,6 +3315,7 @@ enum ChatKind {
 /// One resolved chat candidate: wire access (or a relay kind for
 /// `claude_cli`) plus the model's catalogued context window,
 /// when the spec carries one.
+#[derive(Clone)]
 struct ChatAccess {
     kind: ChatKind,
     api: String,
@@ -3321,23 +3454,19 @@ fn resolve_chat_access(
 }
 
 /// Production session runtime: the model summarizer over the same
-/// `Models` handle as the agent factory, plus the primary
-/// selection's catalogued context window (snapshotted here; a
-/// selection change applies on restart, matching worker wiring).
+/// `Models` handle as the agent factory, resolving the live
+/// catalogued context window from `Models` on every load/compaction
+/// so selection changes take effect without restarting.
 pub fn production_session_runtime(models: Option<Arc<crate::models::Models>>) -> SessionRuntime {
     let Some(models) = models else {
         return SessionRuntime::default();
     };
-    let cache = models.snapshot();
-    let context_window = cache
-        .selection
-        .clone()
-        .or_else(|| models.light_selection_now())
-        .and_then(|selection| resolve_chat_access(&cache, &selection))
-        .and_then(|access| access.context_window);
     SessionRuntime {
-        summarizer: Some(Arc::new(ModelSessionSummarizer { models }) as Arc<dyn Summarizer>),
-        context_window,
+        summarizer: Some(Arc::new(ModelSessionSummarizer {
+            models: models.clone(),
+        }) as Arc<dyn Summarizer>),
+        context_window: None,
+        models: Some(models),
     }
 }
 
@@ -3417,7 +3546,6 @@ impl CandidateFallbackAgent {
 impl Agent for CandidateFallbackAgent {
     async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
         let estimated = estimate_request_tokens(&request);
-        let last_index = self.candidates.len().saturating_sub(1);
         let mut last_error: Option<AgentError> = None;
         for (index, candidate) in self.candidates.iter().enumerate() {
             if index > 0 {
@@ -3434,19 +3562,27 @@ impl Agent for CandidateFallbackAgent {
                     let kind = outcome
                         .failure
                         .map_or(ModelFailureKind::Unknown, |failure| failure.kind);
-                    if index == last_index
-                        || !fallback_moves_on(
-                            index,
-                            kind,
-                            estimated,
-                            self.windows.get(index + 1).copied().flatten(),
-                        )
-                    {
+                    let has_fitting_later = self
+                        .candidates
+                        .iter()
+                        .enumerate()
+                        .skip(index + 1)
+                        .any(|(next_index, _)| {
+                            fallback_moves_on(
+                                index,
+                                kind,
+                                estimated,
+                                self.windows.get(next_index).copied().flatten(),
+                            )
+                        });
+                    if !has_fitting_later {
                         return Ok(outcome);
                     }
                 }
                 Err(error) => {
-                    if matches!(error, AgentError::Cancelled) || index == last_index {
+                    if matches!(error, AgentError::Cancelled)
+                        || index + 1 >= self.candidates.len()
+                    {
                         return Err(error);
                     }
                     last_error = Some(error);
@@ -3595,6 +3731,40 @@ fn parse_session_entries(bytes: &[u8]) -> (Vec<SessionEntry>, bool) {
     (entries, dropped)
 }
 
+enum SessionBlobRead {
+    Missing,
+    Loaded {
+        entries: Vec<SessionEntry>,
+        version: String,
+        parse_dropped: bool,
+    },
+    OversizedOrCorrupt {
+        version: Option<String>,
+    },
+}
+
+fn serialize_bounded_session_entries(
+    entries: &[SessionEntry],
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let bytes = serialize_session_entries(entries);
+    if bytes.len() <= max_bytes {
+        return Some(bytes);
+    }
+    let rebased = rebase(entries);
+    let rebased_bytes = serialize_session_entries(&rebased);
+    if rebased_bytes.len() <= max_bytes {
+        tracing::warn!(
+            event = "session_log_rebased_on_write",
+            before_bytes = bytes.len(),
+            after_bytes = rebased_bytes.len(),
+        );
+        Some(rebased_bytes)
+    } else {
+        None
+    }
+}
+
 async fn write_session_blob(
     pool: &PgPool,
     owner_id: &str,
@@ -3602,11 +3772,19 @@ async fn write_session_blob(
     entries: &[SessionEntry],
     expected: &crate::objects::ExpectedVersion,
 ) -> Result<String, crate::objects::ObjectStoreError> {
+    let Some(bytes) = serialize_bounded_session_entries(entries, MAX_SESSION_BYTES) else {
+        tracing::error!(
+            event = "session_blob_oversize_rejected",
+            session_id = %session_id,
+            max_bytes = MAX_SESSION_BYTES,
+        );
+        return Err(crate::objects::ObjectStoreError::Failure);
+    };
     crate::objects::write_object(
         pool,
         owner_id,
         &session_object_key(session_id),
-        &serialize_session_entries(entries),
+        &bytes,
         expected,
     )
     .await
@@ -3616,20 +3794,24 @@ async fn read_session_blob(
     pool: &PgPool,
     owner_id: &str,
     session_id: Uuid,
-) -> Option<(Vec<SessionEntry>, Option<String>, bool)> {
+) -> SessionBlobRead {
     let key = session_object_key(session_id);
     match crate::objects::read_object(pool, owner_id, &key, MAX_SESSION_BYTES).await {
         Ok(Some((bytes, version))) => {
             let (entries, dropped) = parse_session_entries(&bytes);
-            Some((entries, Some(version), dropped))
+            SessionBlobRead::Loaded {
+                entries,
+                version,
+                parse_dropped: dropped,
+            }
         }
-        Ok(None) => None,
+        Ok(None) => SessionBlobRead::Missing,
         Err(error) => {
-            // Oversize (>64 MiB analogue) or unreadable blob: fail
-            // closed to the Postgres seed below; the product record
-            // is intact and the next append re-creates the blob.
             tracing::error!(event = "session_blob_read_failed", session_id = %session_id, error = %error);
-            None
+            let version = crate::objects::read_object_version(pool, owner_id, &key)
+                .await
+                .unwrap_or(None);
+            SessionBlobRead::OversizedOrCorrupt { version }
         }
     }
 }
@@ -3651,13 +3833,19 @@ fn expected_version(version: &Option<String>) -> crate::objects::ExpectedVersion
     }
 }
 
-/// Seed a fresh log from the product record exactly as the Slice 1
-/// loader did (last-30 visible user/assistant messages before the
-/// source, chronological), scoped to this session's turns so
-/// background turns never replay main-thread history. When a
-/// restart marker is in force, only post-restart messages seed.
+type SeedMessageRow = (Uuid, Option<Uuid>, String, String);
+
+fn entry_from_seed_row((id, turn_id, role, text): SeedMessageRow) -> SessionEntry {
+    let message = if role == "assistant" {
+        SessionMessage::assistant(text, Some("stop"))
+    } else {
+        SessionMessage::user(text)
+    };
+    SessionEntry::message(format!("msg:{id}"), turn_id, message)
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn seed_session_entries(
+async fn fetch_seed_rows(
     pool: &PgPool,
     owner_id: &str,
     thread_id: Uuid,
@@ -3666,8 +3854,8 @@ async fn seed_session_entries(
     source_message_id: Option<Uuid>,
     source_created_at: Option<OffsetDateTime>,
     restarted_at: Option<OffsetDateTime>,
-) -> Result<Vec<SessionEntry>, sqlx::Error> {
-    let rows: Vec<(Uuid, Option<Uuid>, String, String)> = sqlx::query_as(
+) -> Result<Vec<SeedMessageRow>, sqlx::Error> {
+    let rows: Vec<SeedMessageRow> = sqlx::query_as(
         "SELECT m.id, m.turn_id, m.role, m.text FROM messages m \
          WHERE m.owner_id = $1 AND m.thread_id = $2 AND m.hidden_at IS NULL \
            AND m.role IN ('user', 'assistant') \
@@ -3692,26 +3880,16 @@ async fn seed_session_entries(
     .fetch_all(pool)
     .await?;
     // Rows come back newest-first (bounded LIMIT); reverse once
-    // into chronological entry order.
-    let entries: Vec<SessionEntry> = rows
-        .into_iter()
-        .rev()
-        .map(|(id, turn_id, role, text)| {
-            let message = if role == "assistant" {
-                SessionMessage::assistant(text, Some("stop"))
-            } else {
-                SessionMessage::user(text)
-            };
-            SessionEntry::message(format!("msg:{id}"), turn_id, message)
-        })
-        .collect();
-    Ok(entries)
+    // into chronological order.
+    Ok(rows.into_iter().rev().collect())
 }
 
 /// Open one session log for a claimed turn (Slice 5): read the
-/// blob (seeding from Postgres when absent), apply the context-
-/// restart marker, rebase past 8 MiB, run checkpoint repair, and
-/// append pre-request bounding edits when a window is known.
+/// blob (seeding from Postgres when absent), reconcile any newer
+/// Postgres `messages` if a prior turn crashed after `settle_turn`
+/// before updating the blob, apply the context-restart marker, rebase
+/// past 8 MiB, run checkpoint repair, and append pre-request bounding
+/// edits when a window is known.
 /// Repairs/rebases persist best-effort under CAS; a conflict logs
 /// and serves the in-memory repaired log (next open re-repairs).
 #[allow(clippy::too_many_arguments)]
@@ -3737,31 +3915,87 @@ async fn load_session(
             .unwrap_or_else(|_| at.to_string())
     });
 
-    let blob = read_session_blob(pool, owner_id, session_id).await;
-    let (blob_entries, mut version, parse_dropped) = match blob {
-        Some((entries, version, dropped)) => (entries, version, dropped),
-        None => (Vec::new(), None, false),
-    };
-    // An empty/unparseable blob is no log yet: reseed from the
-    // product record instead of trusting the empty shell.
+    let (blob_entries, mut version, parse_dropped) =
+        match read_session_blob(pool, owner_id, session_id).await {
+            SessionBlobRead::Loaded {
+                entries,
+                version,
+                parse_dropped,
+            } => (entries, Some(version), parse_dropped),
+            SessionBlobRead::Missing => (Vec::new(), None, false),
+            SessionBlobRead::OversizedOrCorrupt { version } => (Vec::new(), version, true),
+        };
+    // An empty/unparseable/oversized blob is reseeded from Postgres;
+    // `version` is preserved from `OversizedOrCorrupt` so CAS replaces it in place.
     let had_blob = !blob_entries.is_empty();
     let (mut entries, restarted) = ensure_context_restart(blob_entries, marker.as_deref());
     let mut changed = restarted || parse_dropped;
 
+    let rows = fetch_seed_rows(
+        pool,
+        owner_id,
+        thread_id,
+        session_id,
+        claimed_turn_id,
+        source_message_id,
+        source_created_at,
+        restarted_at,
+    )
+    .await?;
     if !had_blob {
-        let seeds = seed_session_entries(
-            pool,
-            owner_id,
-            thread_id,
-            session_id,
-            claimed_turn_id,
-            source_message_id,
-            source_created_at,
-            restarted_at,
-        )
-        .await?;
-        entries.extend(seeds);
+        entries.extend(rows.into_iter().map(entry_from_seed_row));
         changed = true;
+    } else if !rows.is_empty() {
+        let mut known_msg_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+        let mut known_assistant_turn_ids: std::collections::HashSet<Uuid> =
+            std::collections::HashSet::new();
+        for entry in &entries {
+            if let Some(id) = entry
+                .id
+                .strip_prefix("msg:")
+                .and_then(|raw| Uuid::parse_str(raw).ok())
+            {
+                known_msg_ids.insert(id);
+            }
+            if let Some(tid) = entry
+                .id
+                .strip_prefix("assistant:")
+                .and_then(|raw| Uuid::parse_str(raw).ok())
+            {
+                known_assistant_turn_ids.insert(tid);
+            } else if let SessionEntryKind::Message { message } = &entry.kind
+                && message.role == "assistant"
+                && let Some(tid) = entry.turn_id
+            {
+                known_assistant_turn_ids.insert(tid);
+            }
+        }
+        let is_recorded = |(id, turn_id, role, _): &&SeedMessageRow| -> bool {
+            if known_msg_ids.contains(id) {
+                return true;
+            }
+            role == "assistant"
+                && turn_id.is_some_and(|tid| known_assistant_turn_ids.contains(&tid))
+        };
+        let last_present_idx = rows.iter().rposition(|row| is_recorded(&row));
+        let start_idx = match last_present_idx {
+            Some(idx) => Some(idx + 1),
+            None if !entries
+                .iter()
+                .any(|e| matches!(e.kind, SessionEntryKind::Compaction { .. })) =>
+            {
+                Some(0)
+            }
+            None => None,
+        };
+        if let Some(start) = start_idx {
+            for row in rows.into_iter().skip(start) {
+                if !is_recorded(&&row) {
+                    entries.push(entry_from_seed_row(row));
+                    changed = true;
+                }
+            }
+        }
     }
     if needs_rebase(serialized_len(&entries)) {
         entries = rebase(&entries);
@@ -3804,8 +4038,8 @@ async fn load_session(
     })
 }
 
-/// Append-only mutation of one session blob under CAS with one
-/// conflict retry (fresh read + dedupe-safe closure). Returns the
+/// Append-only mutation of one session blob under CAS with bounded
+/// conflict retries (fresh read + dedupe-safe closure). Returns the
 /// new version when a write landed.
 async fn mutate_session_blob<F>(
     pool: &PgPool,
@@ -3816,10 +4050,13 @@ async fn mutate_session_blob<F>(
 where
     F: FnMut(&mut Vec<SessionEntry>) -> bool,
 {
-    for _attempt in 0..2 {
+    for _attempt in 0..4 {
         let (mut entries, version) = match read_session_blob(pool, owner_id, session_id).await {
-            Some((entries, version, _)) => (entries, version),
-            None => (Vec::new(), None),
+            SessionBlobRead::Loaded {
+                entries, version, ..
+            } => (entries, Some(version)),
+            SessionBlobRead::Missing => (Vec::new(), None),
+            SessionBlobRead::OversizedOrCorrupt { version } => (Vec::new(), version),
         };
         if !append(&mut entries) {
             return version;
@@ -4009,7 +4246,8 @@ async fn compact_session(
     cancel: &CancellationToken,
     force_overflow: bool,
 ) -> bool {
-    let (Some(summarizer), Some(window)) = (&sessions.summarizer, sessions.context_window) else {
+    let (Some(summarizer), Some(window)) = (&sessions.summarizer, sessions.resolved_context_window())
+    else {
         return false;
     };
     if cancel.is_cancelled() {
@@ -9941,7 +10179,18 @@ impl ServerToolRegistry {
             .get("scheduleCompleted")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if schedule_completed && text.trim().is_empty() && presentation.is_none() {
+        let staged = self
+            .staged_artifacts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&ctx.turn_id)
+            .cloned()
+            .unwrap_or_default();
+        if schedule_completed
+            && text.trim().is_empty()
+            && presentation.is_none()
+            && staged.is_empty()
+        {
             return ToolDispatch::Completed(
                 serde_json::json!({
                     "delivered": true,
@@ -9951,7 +10200,7 @@ impl ServerToolRegistry {
                 .to_string(),
             );
         }
-        if text.trim().is_empty() && presentation.is_none() {
+        if text.trim().is_empty() && presentation.is_none() && staged.is_empty() {
             return ToolDispatch::Failed("A text answer or visual is required.".to_string());
         }
         let reply_to = match object.get("replyToMessageId") {
@@ -9968,25 +10217,16 @@ impl ServerToolRegistry {
             },
         };
         if intent == "final" {
-            // Staged `share_file` artifacts attach at settle
-            // upstream; the terminal row is written by the
-            // executor settle plan, so drain here and record
-            // the follow-up (Gap §7 leftover).
-            self.staged_artifacts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&ctx.turn_id);
-            // Terminal final (plan B1 + B2 half 2): the executor
-            // stops the loop and its settle plan carries the
-            // normalized presentation and reply target onto the
-            // single terminal row `settle_turn` inserts, so a
-            // presentation-only final settles an empty-text row
-            // with its visual instead of dropping it.
-            return ToolDispatch::final_answer(
+            // Terminal final: snapshot staged `share_file` artifacts
+            // onto the settle plan so `settle_turn` persists them in
+            // the same transaction and releases them only after commit
+            // (F3).
+            return ToolDispatch::final_answer_with_attachments(
                 text,
                 presentation.clone(),
                 reply_to,
                 schedule_completed,
+                staged,
             );
         }
         let (Some(pool), Some(owner_id)) = (&self.pool, &self.owner_id) else {
@@ -10005,36 +10245,24 @@ impl ServerToolRegistry {
                 ));
             }
         };
-        match insert_assistant_message_with_presentation_on_conn(
+        match insert_assistant_message_full_on_conn(
             &mut conn,
             owner_id,
             &turn_ref,
             text,
             reply_to,
             presentation.as_ref(),
+            &staged,
             None,
         )
         .await
         {
-            Ok(message_id) => {
-                // Drain this turn's staged `share_file`
-                // artifacts onto the row just inserted
-                // (upstream `shared` list semantics, Gap §7).
-                let staged = self
-                    .staged_artifacts
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&ctx.turn_id)
-                    .unwrap_or_default();
+            Ok(_message_id) => {
                 if !staged.is_empty() {
-                    let _ = sqlx::query(
-                        "UPDATE messages SET attachments=$1 WHERE id=$2 AND owner_id=$3",
-                    )
-                    .bind(Value::Array(staged))
-                    .bind(message_id)
-                    .bind(owner_id.as_str())
-                    .execute(&mut *conn)
-                    .await;
+                    self.staged_artifacts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&ctx.turn_id);
                 }
                 ToolDispatch::Completed(
                     serde_json::json!({
@@ -12888,6 +13116,13 @@ impl ToolRegistry for ServerToolRegistry {
             other => ToolDispatch::unavailable(other),
         }
     }
+
+    fn release_staged(&self, turn_id: Uuid) {
+        self.staged_artifacts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&turn_id);
+    }
 }
 
 // `delegate` dispatch itself lives in the runtime decorator
@@ -13244,6 +13479,7 @@ pub async fn settle_turn(
     assistant_text: Option<&str>,
     assistant_presentation: Option<&Value>,
     assistant_reply_to: Option<Uuid>,
+    assistant_attachments: &[Value],
 ) -> Result<bool, sqlx::Error> {
     let settle_status = match status {
         "succeeded" => SettleStatus::Succeeded,
@@ -13297,8 +13533,8 @@ pub async fn settle_turn(
             if !exists.0 {
                 sqlx::query(
                     "INSERT INTO messages(id, owner_id, role, text, thread_id, turn_id, \
-                     reply_to_message_id, presentation, stream_id) \
-                     VALUES($1, $2, 'assistant', $3, $4, $5, $6, $7, $8)",
+                     reply_to_message_id, presentation, attachments, stream_id) \
+                     VALUES($1, $2, 'assistant', $3, $4, $5, $6, $7, $8, $9)",
                 )
                 .bind(Uuid::new_v4())
                 .bind(owner_id)
@@ -13307,6 +13543,7 @@ pub async fn settle_turn(
                 .bind(claimed.id)
                 .bind(assistant_reply_to)
                 .bind(assistant_presentation.cloned())
+                .bind(Value::Array(assistant_attachments.to_vec()))
                 .bind(&stream_id)
                 .execute(tx.as_mut())
                 .await?;
@@ -13637,7 +13874,8 @@ async fn execute_claimed_registered(
     steer_queue: SteerQueue,
 ) -> Result<ExecuteOutcome, sqlx::Error> {
     let Some((mut ctx, mut session_load)) =
-        load_turn_context_detailed(pool, owner_id, claimed, sessions.context_window).await?
+        load_turn_context_detailed(pool, owner_id, claimed, sessions.resolved_context_window())
+            .await?
     else {
         return Ok(ExecuteOutcome::default());
     };
@@ -13842,6 +14080,7 @@ async fn execute_claimed_registered(
             Some(MODEL_UNCONFIGURED_TEXT),
             None,
             None,
+            &[],
         )
         .await?;
         if settled {
@@ -13942,6 +14181,7 @@ async fn execute_claimed_registered(
                 .is_some_and(|failure| failure.kind == ModelFailureKind::ContextTooLarge);
         if attempt >= 2
             || !overflowed
+            || plan.ran_non_read_tool
             || !compact_session(
                 pool,
                 owner_id,
@@ -14016,12 +14256,23 @@ async fn execute_claimed_registered(
                 Some(text.as_str()),
                 plan.assistant_presentation.as_ref(),
                 plan.assistant_reply_to,
+                &plan.assistant_attachments,
             )
             .await?;
         }
         SettleStatus::Cancelled => {
-            outcome.settled =
-                settle_turn(pool, owner_id, claimed, "cancelled", None, None, None, None).await?;
+            outcome.settled = settle_turn(
+                pool,
+                owner_id,
+                claimed,
+                "cancelled",
+                None,
+                None,
+                None,
+                None,
+                &[],
+            )
+            .await?;
         }
         SettleStatus::Interrupted => {
             outcome.settled = settle_turn(
@@ -14033,6 +14284,7 @@ async fn execute_claimed_registered(
                 Some(interruption_text(false, false)),
                 None,
                 None,
+                &[],
             )
             .await?;
         }
@@ -14047,6 +14299,7 @@ async fn execute_claimed_registered(
                 Some(MODEL_FAILURE_TEXT),
                 None,
                 None,
+                &[],
             )
             .await?;
         }
@@ -14068,6 +14321,7 @@ async fn execute_claimed_registered(
                     Some(MODEL_FAILURE_TEXT),
                     None,
                     None,
+                    &[],
                 )
                 .await?;
             }
@@ -14118,11 +14372,17 @@ async fn execute_claimed_registered(
                         Some(MODEL_FAILURE_TEXT),
                         None,
                         None,
+                        &[],
                     )
                     .await?;
                 }
             }
         }
+    }
+    if outcome.settled
+        && let Some(built) = &tools
+    {
+        built.registry.release_staged(claimed.id);
     }
     // Slice 5 session recording, only after the fenced settle
     // committed: a fenced-out executor never writes context. A
@@ -16307,6 +16567,7 @@ mod tests {
             started_at: None,
             retry_count: 0,
             last_error: None,
+            claim_id: None,
         };
         let outcome = crate::jobs::JobHandler::handle(&handler, &job).await;
         assert!(matches!(outcome, Ok(())), "{outcome:?}");
@@ -16350,6 +16611,7 @@ mod tests {
             routes: serde_json::Value::Null,
             backups: Vec::new(),
             host_id: Uuid::nil(),
+            generation: 0,
         };
         let selection = crate::models::Selection {
             connection_id,
@@ -16545,5 +16807,156 @@ mod tests {
         });
         assert_eq!(relay_message_text(&message), "hello");
         assert_eq!(relay_message_text(&serde_json::json!({})), "");
+    }
+
+    #[tokio::test]
+    async fn candidate_fallback_skips_small_intermediate_to_fitting_later() {
+        use std::sync::atomic::AtomicUsize;
+        struct ScriptedCandidate {
+            calls: Arc<AtomicUsize>,
+            outcome: AgentOutcome,
+        }
+        #[async_trait::async_trait]
+        impl Agent for ScriptedCandidate {
+            async fn run_turn(&self, _request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.outcome.clone())
+            }
+        }
+
+        let c0 = Arc::new(AtomicUsize::new(0));
+        let c1 = Arc::new(AtomicUsize::new(0));
+        let c2 = Arc::new(AtomicUsize::new(0));
+        let fallback = CandidateFallbackAgent::new(
+            vec![
+                Arc::new(ScriptedCandidate {
+                    calls: c0.clone(),
+                    outcome: AgentOutcome::failed(ModelFailure::simple(
+                        ModelFailureKind::RateLimited,
+                    )),
+                }),
+                Arc::new(ScriptedCandidate {
+                    calls: c1.clone(),
+                    outcome: AgentOutcome::succeeded("should be skipped", None),
+                }),
+                Arc::new(ScriptedCandidate {
+                    calls: c2.clone(),
+                    outcome: AgentOutcome::succeeded("from later candidate", None),
+                }),
+            ],
+            vec![Some(1000), Some(5), Some(10_000)],
+        );
+        let mut req = cancelled_turn_request();
+        req.user_text = "x".repeat(40);
+        let outcome = fallback
+            .run_turn(req)
+            .await
+            .expect("fallback succeeds via backup 2");
+        assert_eq!(outcome.status, AgentOutcomeStatus::Succeeded);
+        assert_eq!(
+            outcome.assistant_text.as_deref(),
+            Some("from later candidate")
+        );
+        assert_eq!(c0.load(Ordering::SeqCst), 1);
+        assert_eq!(c1.load(Ordering::SeqCst), 0);
+        assert_eq!(c2.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn serialize_bounded_session_entries_rebases_and_rejects_oversize() {
+        let mut entries = vec![SessionEntry::message(
+            "msg:old".to_string(),
+            None,
+            SessionMessage::user("x".repeat(400)),
+        )];
+        entries.push(SessionEntry {
+            id: "edit:drop-old".to_string(),
+            turn_id: None,
+            kind: SessionEntryKind::ContextEdit {
+                target_entry_id: "msg:old".to_string(),
+                edit: nod_ports::agent::ContextEdit::Drop,
+            },
+        });
+        entries.push(SessionEntry::message(
+            "msg:keep".to_string(),
+            None,
+            SessionMessage::user("hi".to_string()),
+        ));
+        // Unrebased has the 400-byte entry; rebased drops it cleanly below limit 250.
+        let rebased =
+            serialize_bounded_session_entries(&entries, 250).expect("rebased fits under 250");
+        assert!(rebased.len() <= 250);
+        // Even rebased cannot fit under a tiny limit -> None (fail closed).
+        assert!(serialize_bounded_session_entries(&entries, 20).is_none());
+    }
+
+    #[tokio::test]
+    async fn credential_needs_refresh_detects_expiring_oauth_and_claude_cli() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nod:nod@127.0.0.1:1/nod")
+            .expect("lazy pool");
+        let models = Arc::new(crate::models::Models::new(
+            pool,
+            "test-owner".to_string(),
+            None,
+            crate::events::EventBus::new(),
+            false,
+            "http://127.0.0.1:8080".to_string(),
+        ));
+        let expiring_oauth = Uuid::new_v4();
+        let fresh_oauth = Uuid::new_v4();
+        let stale_claude = Uuid::new_v4();
+        let api_key_id = Uuid::new_v4();
+        let make_row = |id: Uuid, status: &str, cred: serde_json::Value| crate::models::ModelRow {
+            record: crate::models::ModelRecord {
+                id,
+                provider: "openai".to_string(),
+                method: "oauth".to_string(),
+                label: String::new(),
+                status: status.to_string(),
+                models: Vec::new(),
+                managed: false,
+                credential: Some(cred),
+                request_failures: serde_json::Value::Null,
+            },
+            credential_tag: None,
+            key_ending: None,
+            issue: None,
+            retry: serde_json::Map::new(),
+        };
+        let cache = crate::models::Cached {
+            rows: vec![
+                make_row(
+                    expiring_oauth,
+                    "connected",
+                    serde_json::json!({"type": "oauth", "expires": 1}),
+                ),
+                make_row(
+                    fresh_oauth,
+                    "connected",
+                    serde_json::json!({"type": "oauth", "expires": i64::MAX}),
+                ),
+                make_row(
+                    stale_claude,
+                    "connected",
+                    serde_json::json!({"type": "claude_cli", "checkedAt": 1}),
+                ),
+                make_row(
+                    api_key_id,
+                    "connected",
+                    serde_json::json!({"type": "api_key", "key": "sk-test"}),
+                ),
+            ],
+            selection: None,
+            routes: serde_json::Value::Null,
+            backups: Vec::new(),
+            host_id: Uuid::nil(),
+            generation: 1,
+        };
+        assert!(models.publish_cached(cache));
+        assert!(models.credential_needs_refresh(expiring_oauth));
+        assert!(!models.credential_needs_refresh(fresh_oauth));
+        assert!(models.credential_needs_refresh(stale_claude));
+        assert!(!models.credential_needs_refresh(api_key_id));
     }
 }

@@ -26,13 +26,19 @@ for tool in initdb postgres psql; do
 done
 [ -f "$web_dir/index.html" ] || { echo "missing web root: $web_dir/index.html" >&2; exit 1; }
 
-rm -rf "$app_path"
+repo_root=$(cd "$(dirname "$0")/../../.." && pwd)
+version_file="$repo_root/VERSION"
+[ -f "$version_file" ] || { echo "missing VERSION file: $version_file" >&2; exit 1; }
+app_version=$(tr -d '[:space:]' < "$version_file")
+[ -n "$app_version" ] || { echo "empty VERSION file: $version_file" >&2; exit 1; }
+
+[ ! -e "$app_path" ] || { echo "refusing to overwrite existing output bundle: $app_path" >&2; exit 1; }
 mkdir -p "$app_path/Contents/MacOS/postgres/bin" "$app_path/Contents/MacOS/dist/web" "$app_path/Contents/Resources"
 install -m 755 "$bin_dir/nod-desktop" "$bin_dir/nod-server" "$app_path/Contents/MacOS/"
 install -m 755 "$pg_dir/initdb" "$pg_dir/postgres" "$pg_dir/psql" "$app_path/Contents/MacOS/postgres/bin/"
 cp -R "$web_dir/." "$app_path/Contents/MacOS/dist/web/"
 
-cat > "$app_path/Contents/Info.plist" <<'EOF'
+cat > "$app_path/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -42,7 +48,7 @@ cat > "$app_path/Contents/Info.plist" <<'EOF'
   <key>CFBundleIdentifier</key><string>io.n8n.Nod</string>
   <key>CFBundleExecutable</key><string>nod-desktop</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.35.5</string>
+  <key>CFBundleShortVersionString</key><string>$app_version</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>CFBundleURLTypes</key>
   <array>

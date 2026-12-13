@@ -502,7 +502,10 @@ async fn worker_loop_settles_submitted_turn_without_direct_execute() {
     }
     shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
     wake.notify_waiters();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("worker shut down within 5s")
+        .expect("worker task finished cleanly");
 
     assert_eq!(status, "succeeded");
     assert_eq!(
@@ -1457,7 +1460,10 @@ async fn enqueued_turn_executes_through_worker() {
     }
     shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
     wake.notify_waiters();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("worker shut down within 5s")
+        .expect("worker task finished cleanly");
 
     assert_eq!(status, "succeeded");
     assert_eq!(
@@ -1499,7 +1505,10 @@ async fn stop_fake_worker(
 ) {
     shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
     wake.notify_waiters();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("worker shut down within 5s")
+        .expect("worker task finished cleanly");
 }
 
 async fn wait_for_status(pool: &PgPool, turn_id: Uuid, want: &str) {
@@ -3085,6 +3094,7 @@ async fn compaction_persists_summary_and_later_turns_use_it() {
     let sessions = thread::SessionRuntime {
         summarizer: Some(summarizer.clone() as Arc<dyn Summarizer>),
         context_window: Some(128),
+        ..Default::default()
     };
 
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -3179,6 +3189,7 @@ async fn compaction_fallback_saves_context_and_serves_recovery() {
     let sessions = thread::SessionRuntime {
         summarizer: Some(summarizer as Arc<dyn Summarizer>),
         context_window: Some(128),
+        ..Default::default()
     };
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (_t, claimed) = submit_and_claim(&pool, &owner, "next question").await;
@@ -6484,6 +6495,32 @@ async fn send_message_presentation_only_final_settles_with_visual() {
     .await
     .expect("count settle-row facts presentation");
     assert_eq!(count, 1);
+
+    // F5: presentation-only message must serialize through /api/state and /api/messages.
+    let (_tid, state_msgs, _) = thread::state_messages(&pool, &owner)
+        .await
+        .expect("state_messages");
+    let state_json = serde_json::to_value(&state_msgs).expect("serialize state messages");
+    assert!(
+        state_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["presentation"]["type"] == "facts"),
+        "state_messages must expose presentation: {state_json}"
+    );
+    let (_tid, list_msgs, _) = thread::list_messages(&pool, &owner, None)
+        .await
+        .expect("list_messages");
+    let list_json = serde_json::to_value(&list_msgs).expect("serialize list messages");
+    assert!(
+        list_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["presentation"]["type"] == "facts"),
+        "list_messages must expose presentation: {list_json}"
+    );
 }
 
 /// Final-only turn on a channel thread: one fake-model step emits
@@ -7093,4 +7130,622 @@ async fn export_reads_through_production_workspace_reader() {
     assert!(!escape_destination.exists(), "nothing written on escape");
 
     let _ = std::fs::remove_dir_all(&raw_root);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn http_submit_preserves_structured_input_and_claims_artifacts() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use tower::ServiceExt;
+
+    let (pool, owner) = setup("f2-http-structured-submit").await;
+    let data_root = std::env::temp_dir().join(format!("nod-f2-test-{}", Uuid::new_v4()));
+    let mut state = nod_server::AppState::new(
+        Some(pool.clone()),
+        nod_shared::Configuration::default(),
+        std::path::PathBuf::from("dist/web"),
+    );
+    state.owner_id.clone_from(&owner);
+    state.data_root.clone_from(&data_root);
+    let app = nod_server::router(state);
+
+    let uploaded = nod_server::artifacts::store_upload(
+        &pool,
+        &data_root,
+        &owner,
+        b"hello attachment",
+        "note.txt",
+        Some("text/plain"),
+    )
+    .await
+    .expect("store upload");
+
+    let seed = thread::submit_user_message(&pool, &owner, "seed", None, None, 0)
+        .await
+        .expect("seed submit");
+    let choice_id = Uuid::new_v4();
+    let (_q_turn, question_msg_id, _q_session) =
+        waiting_question_fixture(&pool, &owner, seed.thread_id, choice_id).await;
+
+    let payload = json!({
+        "text": "Alpha",
+        "displayText": "Alpha (display)",
+        "replyToMessageId": question_msg_id,
+        "questionAnswer": { "choiceIds": [choice_id] },
+        "attachments": [{ "id": uploaded.id }],
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let submitted: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let msg_id = Uuid::parse_str(submitted["messageId"].as_str().unwrap()).unwrap();
+
+    // Artifact retained on thread with expires_at cleared.
+    let (att_thread, att_expires): (Option<Uuid>, Option<time::OffsetDateTime>) =
+        sqlx::query_as("SELECT thread_id, expires_at FROM artifacts WHERE id = $1")
+            .bind(uploaded.id)
+            .fetch_one(&pool)
+            .await
+            .expect("artifact retained");
+    assert_eq!(att_thread, Some(seed.thread_id));
+    assert!(att_expires.is_none());
+
+    // Stored message and /api/state preserve displayText, replyToMessageId, attachments.
+    let state_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/state")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state_resp.status(), StatusCode::OK);
+    let state_bytes = axum::body::to_bytes(state_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let state_json: serde_json::Value = serde_json::from_slice(&state_bytes).unwrap();
+    let found = state_json["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == msg_id.to_string())
+        .expect("submitted message in /api/state");
+    assert_eq!(found["displayText"], "Alpha (display)");
+    assert_eq!(found["replyToMessageId"], question_msg_id.to_string());
+    assert_eq!(found["attachments"][0]["id"], uploaded.id.to_string());
+    assert_eq!(found["attachments"][0]["name"], "note.txt");
+
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn share_file_with_final_send_message_persists_attachments_in_history() {
+    let (pool, owner) = setup("f3-final-share-file").await;
+    let (thread_id, claimed) = submit_and_claim(&pool, &owner, "deliver file").await;
+    let data_root = std::env::temp_dir().join(format!("nod-f3-test-{}", Uuid::new_v4()));
+    let workspace_root = data_root.join("workspaces");
+    let ws_dir = workspace_root.join(thread_id.to_string());
+    std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
+    std::fs::write(ws_dir.join("summary.pdf"), b"%PDF-final").expect("write pdf");
+
+    let mut reg = server_registry_with(&pool, &owner);
+    reg.data_root = Some(data_root.clone());
+    reg.workspace_root = Some(workspace_root);
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(reg),
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    let (agent, _steps) = scripted_agent(vec![
+        AgentOutcome::tool_calls(
+            vec![tool_call("c1", "share_file", json!({ "path": "summary.pdf" }))],
+            None,
+        ),
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c2",
+                "send_message",
+                json!({ "text": "Attached below.", "intent": "final" }),
+            )],
+            None,
+        ),
+    ]);
+
+    let (outcome, _) = execute_tools_turn(&pool, &owner, &claimed, agent, None, built).await;
+    assert!(outcome.settled && !outcome.requeued);
+    assert_eq!(status_of(&pool, claimed.id).await, "succeeded");
+
+    let (_tid, msgs, _) = thread::state_messages(&pool, &owner)
+        .await
+        .expect("state_messages");
+    let assistant_msg = msgs
+        .iter()
+        .find(|m| m.turn_id == Some(claimed.id) && m.role == "assistant")
+        .expect("assistant settle message in history");
+    assert_eq!(assistant_msg.text, "Attached below.");
+    assert_eq!(
+        assistant_msg.attachments.len(),
+        1,
+        "final send_message must persist staged share_file attachment: {assistant_msg:?}"
+    );
+    assert_eq!(assistant_msg.attachments[0]["name"], "summary.pdf");
+
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn write_tool_followed_by_context_overflow_does_not_repeat() {
+    let (pool, owner) = setup("f4-overflow-no-repeat").await;
+    let (thread_id, claimed) = submit_and_claim(&pool, &owner, "write once").await;
+    let data_root = std::env::temp_dir().join(format!("nod-f4-test-{}", Uuid::new_v4()));
+    let workspace_root = data_root.join("workspaces");
+    let ws_dir = workspace_root.join(thread_id.to_string());
+    std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
+    std::fs::write(ws_dir.join("out.txt"), b"durable payload").expect("write ws file");
+
+    let mut reg = server_registry_with(&pool, &owner);
+    reg.data_root = Some(data_root.clone());
+    reg.workspace_root = Some(workspace_root);
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(reg),
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    let (agent, steps) = scripted_agent(vec![
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "w1",
+                "share_file",
+                json!({ "path": "out.txt" }),
+            )],
+            None,
+        ),
+        AgentOutcome::failed(nod_ports::ModelFailure::simple(
+            nod_ports::ModelFailureKind::ContextTooLarge,
+        )),
+        AgentOutcome::succeeded("should never reach step 3", None),
+    ]);
+
+    let (outcome, _) = execute_tools_turn(&pool, &owner, &claimed, agent, None, built).await;
+    assert!(outcome.settled);
+    assert_eq!(status_of(&pool, claimed.id).await, "failed");
+    assert_eq!(
+        steps.lock().expect("steps lock").len(),
+        2,
+        "overflow after a non-read tool must not restart the turn"
+    );
+    let (artifact_count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM artifacts WHERE owner_id = $1")
+            .bind(&owner)
+            .fetch_one(&pool)
+            .await
+            .expect("count artifacts");
+    assert_eq!(artifact_count, 1, "durable artifact written exactly once");
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT type FROM turn_events WHERE turn_id = $1 ORDER BY created_at, id",
+    )
+    .bind(claimed.id)
+    .fetch_all(&pool)
+    .await
+    .expect("read turn_events");
+    assert!(
+        events.iter().any(|e| e == "tool_complete"),
+        "executed write tool events must be preserved: {events:?}"
+    );
+    assert_eq!(
+        events.iter().filter(|e| e.as_str() == "tool_start").count(),
+        1,
+        "write tool must start exactly once: {events:?}"
+    );
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn crash_after_settle_reconciles_missing_messages_without_resurrecting_compacted_history() {
+    let (pool, owner) = setup("f6-reconcile").await;
+    let (thread_id, _t1) = execute_text_turn(&pool, &owner, "turn 1 user", "turn 1 reply").await;
+    let (_t2_thread, _t2) = execute_text_turn(&pool, &owner, "turn 2 user", "turn 2 reply").await;
+
+    // Simulate a turn whose settle_turn committed user+assistant rows in Postgres
+    // before crashing prior to `append_turn_to_session`.
+    let crashed_turn_id = Uuid::new_v4();
+    let u3_id = Uuid::new_v4();
+    let a3_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO turns(id, owner_id, thread_id, session_id, source, prompt, status) \
+         VALUES($1, $2, $3, $3, 'user', 'turn 3 user (unappended)', 'succeeded')",
+    )
+    .bind(crashed_turn_id)
+    .bind(&owner)
+    .bind(thread_id)
+    .execute(&pool)
+    .await
+    .expect("insert crashed turn");
+    sqlx::query(
+        "INSERT INTO messages(id, owner_id, thread_id, turn_id, role, text) \
+         VALUES($1, $2, $3, $4, 'user', 'turn 3 user (unappended)'), \
+               ($5, $2, $3, $4, 'assistant', 'turn 3 reply (unappended)')",
+    )
+    .bind(u3_id)
+    .bind(&owner)
+    .bind(thread_id)
+    .bind(crashed_turn_id)
+    .bind(a3_id)
+    .execute(&pool)
+    .await
+    .expect("insert settled but unappended messages");
+
+    // Next turn loads session and reconciles turn 3 without duplicating turns 1-2.
+    let (_t4_thread, claimed4) = submit_and_claim(&pool, &owner, "turn 4 user").await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (registry, events, wake, shutdown) = harness();
+    let agent: Arc<dyn Agent> = Arc::new(CapturingAgent { seen: seen.clone() });
+    let outcome = thread::execute_claimed(
+        &pool,
+        &owner,
+        &claimed4,
+        Some(agent),
+        &registry,
+        &events,
+        &wake,
+        &shutdown,
+    )
+    .await
+    .expect("execute turn 4");
+    assert!(outcome.settled);
+    let captured = seen.lock().expect("seen lock");
+    let history_texts: Vec<&str> = captured[0].0.iter().map(|m| m.text.as_str()).collect();
+    assert!(
+        history_texts.contains(&"turn 3 user (unappended)")
+            && history_texts.contains(&"turn 3 reply (unappended)"),
+        "reconciled unappended settled turn: {history_texts:?}"
+    );
+    assert_eq!(
+        history_texts
+            .iter()
+            .filter(|t| **t == "turn 2 user")
+            .count(),
+        1,
+        "prior turn must not duplicate: {history_texts:?}"
+    );
+
+    // Now replace the session blob with a compacted summary keeping only turn 2+
+    // so turn 1 is superseded; adding a turn 5 settled row without blob append
+    // must reconcile turn 5 WITHOUT resurrecting turn 1.
+    let key = thread::session_object_key(thread_id);
+    let (_bytes, ver) = nod_server::objects::read_object(&pool, &owner, &key, 1024 * 1024)
+        .await
+        .expect("read blob")
+        .expect("blob present");
+    let compacted_entries = [
+        nod_ports::agent::SessionEntry::message(
+            format!("msg:{u3_id}"),
+            Some(crashed_turn_id),
+            nod_ports::agent::SessionMessage::user("turn 3 user (unappended)".to_string()),
+        ),
+        nod_ports::agent::SessionEntry {
+            id: "compaction:test".to_string(),
+            turn_id: None,
+            kind: nod_ports::agent::SessionEntryKind::Compaction {
+                summary: "Compacted summary covering turns 1-2".to_string(),
+                first_kept_entry_id: Some(format!("msg:{u3_id}")),
+                tokens_before: 100,
+                details: None,
+                system_message: None,
+            },
+        },
+        nod_ports::agent::SessionEntry::message(
+            format!("msg:{a3_id}"),
+            Some(crashed_turn_id),
+            nod_ports::agent::SessionMessage::assistant(
+                "turn 3 reply (unappended)".to_string(),
+                Some("stop"),
+            ),
+        ),
+    ];
+    let mut compacted_bytes = Vec::new();
+    for entry in &compacted_entries {
+        compacted_bytes.extend_from_slice(serde_json::to_string(entry).unwrap().as_bytes());
+        compacted_bytes.push(b'\n');
+    }
+    nod_server::objects::write_object(
+        &pool,
+        &owner,
+        &key,
+        &compacted_bytes,
+        &nod_server::objects::ExpectedVersion::Version(ver),
+    )
+    .await
+    .expect("overwrite with compacted blob");
+
+    let (_t5_thread, claimed5) = submit_and_claim(&pool, &owner, "turn 5 after compaction").await;
+    let seen5 = Arc::new(Mutex::new(Vec::new()));
+    let (r5, e5, w5, s5) = harness();
+    let agent5: Arc<dyn Agent> = Arc::new(CapturingAgent { seen: seen5.clone() });
+    let outcome5 = thread::execute_claimed(&pool, &owner, &claimed5, Some(agent5), &r5, &e5, &w5, &s5)
+        .await
+        .expect("execute turn 5");
+    assert!(outcome5.settled);
+    let captured5 = seen5.lock().expect("seen5 lock");
+    let texts5: Vec<&str> = captured5[0].0.iter().map(|m| m.text.as_str()).collect();
+    assert!(
+        !texts5.contains(&"turn 1 user") && !texts5.contains(&"turn 1 reply"),
+        "compacted history must NOT be resurrected: {texts5:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn oversized_session_blob_recovers_via_cas() {
+    let (pool, owner) = setup("f7-oversize-cas").await;
+    let (thread_id, _t1) = execute_text_turn(&pool, &owner, "kept question", "kept answer").await;
+
+    let key = thread::session_object_key(thread_id);
+    let (_bytes, old_version) =
+        nod_server::objects::read_object(&pool, &owner, &key, 64 * 1024 * 1024)
+            .await
+            .expect("read existing blob")
+            .expect("blob exists");
+
+    // Inject an oversized blob directly (> MAX_SESSION_BYTES = 64 MiB) with a distinct version.
+    let huge = vec![b'x'; nod_runtime::MAX_SESSION_BYTES + 128];
+    let oversized_version = Uuid::new_v4().to_string();
+    sqlx::query(
+        "UPDATE private_objects SET bytes = $3, version = $4 WHERE owner_id = $1 AND object_key = $2",
+    )
+    .bind(&owner)
+    .bind(&key)
+    .bind(&huge)
+    .bind(&oversized_version)
+    .execute(&pool)
+    .await
+    .expect("plant oversized blob");
+    assert_ne!(old_version, oversized_version);
+
+    let (_t2_thread, claimed2) = submit_and_claim(&pool, &owner, "after oversize").await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (registry, events, wake, shutdown) = harness();
+    let agent: Arc<dyn Agent> = Arc::new(CapturingAgent { seen: seen.clone() });
+    let outcome = thread::execute_claimed(
+        &pool,
+        &owner,
+        &claimed2,
+        Some(agent),
+        &registry,
+        &events,
+        &wake,
+        &shutdown,
+    )
+    .await
+    .expect("execute turn recovering oversized blob");
+    assert!(outcome.settled);
+    let captured = seen.lock().expect("seen lock");
+    let texts: Vec<&str> = captured[0].0.iter().map(|m| m.text.as_str()).collect();
+    assert!(
+        texts.contains(&"kept question") && texts.contains(&"kept answer"),
+        "Postgres seed must recover prior turn on oversize blob: {texts:?}"
+    );
+
+    // Stored blob is now readable under MAX_SESSION_BYTES and rotated to a new version.
+    let (repaired_bytes, repaired_version) =
+        nod_server::objects::read_object(&pool, &owner, &key, nod_runtime::MAX_SESSION_BYTES)
+            .await
+            .expect("repaired blob fits under MAX_SESSION_BYTES")
+            .expect("repaired blob exists");
+    assert!(repaired_bytes.len() <= nod_runtime::MAX_SESSION_BYTES);
+    assert_ne!(repaired_version, oversized_version);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn production_session_runtime_tracks_live_model_selection_updates() {
+    let (pool, owner) = setup("f24-live-window").await;
+    let keys = Arc::new(nod_server::vault::CheckedKeyStore::new(
+        Arc::new(nod_server::vault::EnvKeyStore {
+            value: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_string()),
+        }),
+        pool.clone(),
+        owner.clone(),
+    ));
+    let models = Arc::new(nod_server::models::Models::new(
+        pool.clone(),
+        owner.clone(),
+        Some(keys.clone()),
+        EventBus::new(),
+        false,
+        "http://127.0.0.1:8080".to_string(),
+    ));
+    models.initialize().await.expect("initialize models");
+
+    let conn_id = Uuid::new_v4();
+    let model_a = json!({
+        "choice": { "id": "model-a" },
+        "spec": { "api": "openai-completions", "baseUrl": "https://example.invalid/v1", "contextWindow": 32000 }
+    });
+    let model_b = json!({
+        "choice": { "id": "model-b" },
+        "spec": { "api": "openai-completions", "baseUrl": "https://example.invalid/v1", "contextWindow": 128000 }
+    });
+    sqlx::query(
+        "INSERT INTO model_connections(id, owner_id, provider, method, label, models, status, managed) \
+         VALUES($1, $2, 'openai', 'api_key', 'OpenAI', $3, 'connected', false)",
+    )
+    .bind(conn_id)
+    .bind(&owner)
+    .bind(json!([model_a, model_b]))
+    .execute(&pool)
+    .await
+    .expect("insert connection");
+    nod_server::vault::grant_put(
+        &pool,
+        &keys,
+        &owner,
+        &conn_id.to_string(),
+        &json!({ "type": "api_key", "key": "sk-test" }).to_string(),
+    )
+    .await
+    .expect("seal credential");
+    sqlx::query(
+        "INSERT INTO model_settings(owner_id, selection, selection_set) VALUES($1, $2, true) \
+         ON CONFLICT(owner_id) DO UPDATE SET selection=excluded.selection, selection_set=true",
+    )
+    .bind(&owner)
+    .bind(json!({ "connectionId": conn_id, "modelId": "model-a", "effort": "medium" }))
+    .execute(&pool)
+    .await
+    .expect("select model-a");
+    models.reload().await.expect("reload model-a");
+
+    let runtime = thread::production_session_runtime(Some(models.clone()));
+    assert_eq!(runtime.resolved_context_window(), Some(32_000));
+
+    // Switch selection in DB + reload Models without recreating SessionRuntime.
+    sqlx::query("UPDATE model_settings SET selection=$2 WHERE owner_id=$1")
+        .bind(&owner)
+        .bind(json!({ "connectionId": conn_id, "modelId": "model-b", "effort": "medium" }))
+        .execute(&pool)
+        .await
+        .expect("select model-b");
+    models.reload().await.expect("reload model-b");
+    assert_eq!(runtime.resolved_context_window(), Some(128_000));
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn state_has_more_and_composite_cursor_paginates_tied_timestamps() {
+    let (pool, owner) = setup("f18-pagination").await;
+    let outcome = thread::submit_user_message(&pool, &owner, "anchor", None, None, 0)
+        .await
+        .expect("create active thread");
+    sqlx::query("DELETE FROM messages WHERE owner_id = $1")
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .expect("clear anchor message");
+
+    let base_ts = time::OffsetDateTime::from_unix_timestamp(1_765_000_000).expect("valid ts");
+    let tied_ts = base_ts + time::Duration::seconds(3);
+    let mut expected_ids = Vec::with_capacity(155);
+    for i in 0..155usize {
+        let id = Uuid::new_v4();
+        expected_ids.push(id);
+        // Make messages 0..10 share identical timestamp `tied_ts`, so page boundaries
+        // cut right through tied timestamps and require the composite `<ts>|<id>` keyset.
+        let ts = if i < 10 {
+            tied_ts
+        } else {
+            tied_ts + time::Duration::seconds(i as i64)
+        };
+        sqlx::query(
+            "INSERT INTO messages(id, owner_id, thread_id, role, text, created_at) \
+             VALUES($1, $2, $3, 'user', $4, $5)",
+        )
+        .bind(id)
+        .bind(&owner)
+        .bind(outcome.thread_id)
+        .bind(format!("msg-{i:03}"))
+        .bind(ts)
+        .execute(&pool)
+        .await
+        .expect("insert paged message");
+    }
+
+    let mut state = AppState::new(
+        Some(pool.clone()),
+        nod_shared::Configuration::default(),
+        PathBuf::from("dist/web"),
+    );
+    state.owner_id.clone_from(&owner);
+    let app = router(state);
+
+    let state_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/state")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state_resp.status(), StatusCode::OK);
+    let state_bytes = axum::body::to_bytes(state_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let state_json: serde_json::Value = serde_json::from_slice(&state_bytes).unwrap();
+    assert_eq!(state_json["hasMore"], true);
+    let initial = state_json["messages"].as_array().unwrap();
+    assert_eq!(initial.len(), 151);
+
+    let mut collected_ids = std::collections::HashSet::new();
+    for msg in initial {
+        let id = Uuid::parse_str(msg["id"].as_str().unwrap()).unwrap();
+        assert!(collected_ids.insert(id), "duplicate in state: {id}");
+    }
+
+    let mut cursor = format!(
+        "{}%7C{}",
+        initial[0]["createdAt"].as_str().unwrap(),
+        initial[0]["id"].as_str().unwrap()
+    );
+    loop {
+        let page_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/messages?before={cursor}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page_resp.status(), StatusCode::OK);
+        let page_bytes = axum::body::to_bytes(page_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let page_json: serde_json::Value = serde_json::from_slice(&page_bytes).unwrap();
+        let page_msgs = page_json["messages"].as_array().unwrap();
+        for msg in page_msgs {
+            let id = Uuid::parse_str(msg["id"].as_str().unwrap()).unwrap();
+            assert!(collected_ids.insert(id), "duplicate in page: {id}");
+        }
+        if !page_json["hasMore"].as_bool().unwrap() {
+            break;
+        }
+        cursor = format!(
+            "{}%7C{}",
+            page_msgs[0]["createdAt"].as_str().unwrap(),
+            page_msgs[0]["id"].as_str().unwrap()
+        );
+    }
+
+    assert_eq!(
+        collected_ids.len(),
+        155,
+        "all 155 messages recovered across tied timestamps"
+    );
+    for id in expected_ids {
+        assert!(collected_ids.contains(&id), "missing message {id}");
+    }
 }

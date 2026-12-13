@@ -143,6 +143,12 @@ pub struct MessageView {
     pub id: Uuid,
     pub role: MessageRole,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<serde_json::Value>,
     pub turn_id: Option<Uuid>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,6 +179,15 @@ pub struct Health {
 pub struct Session {
     #[serde(default)]
     pub settings: SessionSettings,
+    #[serde(default)]
+    pub capabilities: SessionCapabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCapabilities {
+    #[serde(default)]
+    pub feedback: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -189,12 +204,14 @@ fn default_theme() -> String {
 }
 
 /// `GET /api/state` body: the active thread plus its latest messages,
-/// chronological (oldest first).
+/// chronological (oldest first), and whether older messages exist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateResponse {
     pub thread_id: Uuid,
     pub messages: Vec<MessageView>,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 /// `GET /api/messages?before=…` body: one older page plus `has_more`.

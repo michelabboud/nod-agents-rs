@@ -74,9 +74,13 @@ before: it is the development database (project
 `nod-agents-rs-local`, published on `127.0.0.1:54329`) serving a
 server run on the host. It is a different stack from this one.
 
-The image is tagged `nod-agents-rs:${NOD_VERSION:-1.34.0}` from
+The image is tagged `nod-agents-rs:${NOD_VERSION:-1.36.7}` from
 the `VERSION` file value passed as a build argument; set
 `NOD_VERSION` in your `.env` when `VERSION` moves.
+
+In this build, outbound telemetry, traces, feedback intake, and
+onboarding email delivery to `n8n.cloud` endpoints are disabled by
+default regardless of persisted settings or environment flags.
 
 ## Environment variables
 

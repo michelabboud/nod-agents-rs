@@ -128,6 +128,28 @@ pub async fn read_object(
     Ok(Some((bytes, version)))
 }
 
+/// Read only the stored CAS version for an object (even if its payload
+/// exceeds `max_bytes`), so callers recovering an oversized blob can
+/// replace it under `ExpectedVersion::Version`.
+pub async fn read_object_version(
+    pool: &PgPool,
+    owner_id: &str,
+    key: &str,
+) -> Result<Option<String>, ObjectStoreError> {
+    check_owner(owner_id)?;
+    if !valid_object_key(key) {
+        return Err(ObjectStoreError::InvalidKey);
+    }
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT version FROM private_objects WHERE owner_id = $1 AND object_key = $2",
+    )
+    .bind(owner_id)
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(version,)| version))
+}
+
 /// CAS write. `Absent` inserts only when missing; `Version(v)` updates
 /// only when the stored version still equals `v`. Returns the new version.
 pub async fn write_object(
