@@ -40,6 +40,27 @@ use sqlx::postgres::PgPoolOptions;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(prefix: &str) -> Self {
+        Self(std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4())))
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "could not remove test directory {}: {error}",
+                self.0.display()
+            );
+        }
+    }
+}
+
 struct FixedAgent(String);
 
 #[async_trait::async_trait]
@@ -103,6 +124,28 @@ async fn setup(owner_prefix: &str) -> (PgPool, String) {
         .await
         .expect("initialize schema");
     (pool, owner)
+}
+
+async fn wait_for_blocked_query(pool: &PgPool, blocker: i32, query_fragment: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)) AND strpos(query, $2) > 0)",
+            )
+            .bind(blocker)
+            .bind(query_fragment)
+            .fetch_one(pool)
+            .await
+            .expect("inspect blocked query");
+            if waiting {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("query reaches the deterministic lock barrier");
 }
 
 fn harness() -> (Arc<TurnRegistry>, EventBus, Arc<Notify>, Arc<AtomicBool>) {
@@ -466,7 +509,12 @@ async fn worker_loop_settles_submitted_turn_without_direct_execute() {
     let (registry, events, wake, shutdown) = harness();
     let factory: thread::AgentFactory = {
         let text = "worker reply".to_string();
-        Arc::new(move || Some(Arc::new(FixedAgent(text.clone())) as Arc<dyn Agent>))
+        Arc::new(move || {
+            Some(thread::TurnAgent {
+                agent: Arc::new(FixedAgent(text.clone())),
+                context_window: None,
+            })
+        })
     };
     let worker_pool = pool.clone();
     let worker_owner = owner.clone();
@@ -502,7 +550,7 @@ async fn worker_loop_settles_submitted_turn_without_direct_execute() {
     }
     shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
     wake.notify_waiters();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle)
         .await
         .expect("worker shut down within 5s")
         .expect("worker task finished cleanly");
@@ -1415,7 +1463,12 @@ async fn enqueued_turn_executes_through_worker() {
     let (registry, events, wake, shutdown) = harness();
     let factory: thread::AgentFactory = {
         let text = "enqueued reply".to_string();
-        Arc::new(move || Some(Arc::new(FixedAgent(text.clone())) as Arc<dyn Agent>))
+        Arc::new(move || {
+            Some(thread::TurnAgent {
+                agent: Arc::new(FixedAgent(text.clone())),
+                context_window: None,
+            })
+        })
     };
     let worker_pool = pool.clone();
     let worker_owner = owner.clone();
@@ -1460,7 +1513,7 @@ async fn enqueued_turn_executes_through_worker() {
     }
     shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
     wake.notify_waiters();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle)
         .await
         .expect("worker shut down within 5s")
         .expect("worker task finished cleanly");
@@ -1491,7 +1544,12 @@ fn spawn_fake_worker(
 ) -> tokio::task::JoinHandle<()> {
     let factory: thread::AgentFactory = {
         let text = "real runtime reply".to_string();
-        Arc::new(move || Some(Arc::new(FixedAgent(text.clone())) as Arc<dyn Agent>))
+        Arc::new(move || {
+            Some(thread::TurnAgent {
+                agent: Arc::new(FixedAgent(text.clone())),
+                context_window: None,
+            })
+        })
     };
     tokio::spawn(thread::run_worker(
         pool, owner, events, wake, shutdown, registry, factory,
@@ -1505,7 +1563,7 @@ async fn stop_fake_worker(
 ) {
     shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
     wake.notify_waiters();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle)
         .await
         .expect("worker shut down within 5s")
         .expect("worker task finished cleanly");
@@ -3094,7 +3152,6 @@ async fn compaction_persists_summary_and_later_turns_use_it() {
     let sessions = thread::SessionRuntime {
         summarizer: Some(summarizer.clone() as Arc<dyn Summarizer>),
         context_window: Some(128),
-        ..Default::default()
     };
 
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -3189,7 +3246,6 @@ async fn compaction_fallback_saves_context_and_serves_recovery() {
     let sessions = thread::SessionRuntime {
         summarizer: Some(summarizer as Arc<dyn Summarizer>),
         context_window: Some(128),
-        ..Default::default()
     };
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (_t, claimed) = submit_and_claim(&pool, &owner, "next question").await;
@@ -4178,7 +4234,7 @@ async fn discovered_reconnect_required_persists_and_blocks_binding() {
 const TELEGRAM_SECRET: &str = "0123456789abcdef0123456789abcdef0123456789ab";
 const TELEGRAM_ALLOWED: &str = "424242";
 
-async fn channel_test_state(pool: &PgPool, owner: &str) -> AppState {
+async fn channel_test_state(pool: &PgPool, owner: &str) -> (AppState, TestDir) {
     let mut managed: BTreeMap<ChannelProvider, BTreeMap<String, String>> = BTreeMap::new();
     let mut telegram: BTreeMap<String, String> = BTreeMap::new();
     telegram.insert("TELEGRAM_ENABLED".to_string(), "true".to_string());
@@ -4235,8 +4291,9 @@ async fn channel_test_state(pool: &PgPool, owner: &str) -> AppState {
     );
     state.owner_id = owner.to_string();
     state.channel_settings = Some(service);
-    state.data_root = std::env::temp_dir().join(format!("nod-slice7-test-{}", Uuid::new_v4()));
-    state
+    let temp = TestDir::new("nod-slice7-test");
+    state.data_root.clone_from(&temp.0);
+    (state, temp)
 }
 
 async fn post_json(
@@ -4278,7 +4335,7 @@ async fn telegram_webhook_message_creates_turn_and_links_inbox() {
         .execute(&pool)
         .await
         .expect("clear stale inbox row");
-    let state = channel_test_state(&pool, &owner).await;
+    let (state, _temp) = channel_test_state(&pool, &owner).await;
     let app = router(state);
     let update = json!({
         "update_id": 9001,
@@ -4375,7 +4432,7 @@ async fn telegram_webhook_message_creates_turn_and_links_inbox() {
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
 async fn whatsapp_synthetic_message_creates_turn_and_links_inbox() {
     let (pool, owner) = setup("slice7-whatsapp").await;
-    let state = channel_test_state(&pool, &owner).await;
+    let (state, _temp) = channel_test_state(&pool, &owner).await;
     // GET handshake through the real router.
     let app = router(state.clone());
     let response = app
@@ -4546,7 +4603,7 @@ async fn audio_message_transcribes_stores_artifact_and_turn_atomically() {
     let (pool, owner) = setup("slice7-audio").await;
     let thread_id = seed_thread_id(&pool, &owner).await;
     let (service, calls, _entered, _gate) = fake_speech_service(true, false, "hello transcript");
-    let mut state = channel_test_state(&pool, &owner).await;
+    let (mut state, _temp) = channel_test_state(&pool, &owner).await;
     state.speech = Some(service.clone());
     let app = router(state);
     let client_message_id = Uuid::new_v4();
@@ -4627,7 +4684,7 @@ async fn audio_without_speech_setup_fails_closed() {
     let (pool, owner) = setup("slice7-audio-nospeech").await;
     let thread_id = seed_thread_id(&pool, &owner).await;
     let (service, _calls, _entered, _gate) = fake_speech_service(false, false, "unused");
-    let mut state = channel_test_state(&pool, &owner).await;
+    let (mut state, _temp) = channel_test_state(&pool, &owner).await;
     state.speech = Some(service);
     let app = router(state);
     let message = json!({
@@ -4651,7 +4708,7 @@ async fn audio_pause_during_transcription_returns_409() {
     let (pool, owner) = setup("slice7-audio-pause").await;
     let thread_id = seed_thread_id(&pool, &owner).await;
     let (service, _calls, entered, _gate) = fake_speech_service(true, true, "late transcript");
-    let mut state = channel_test_state(&pool, &owner).await;
+    let (mut state, _temp) = channel_test_state(&pool, &owner).await;
     state.speech = Some(service.clone());
     let app = router(state);
     let message = json!({
@@ -6728,7 +6785,8 @@ async fn personal_manage_write_is_approval_gated() {
 async fn gap_share_file_versions_and_prepared_round_trip() {
     let (pool, owner) = setup("gap-tools").await;
     let (thread_id, claimed) = submit_and_claim(&pool, &owner, "publish this").await;
-    let data_root = std::env::temp_dir().join(format!("nod-gap-test-{}", Uuid::new_v4()));
+    let temp = TestDir::new("nod-gap-test");
+    let data_root = temp.0.clone();
     let workspace_root = data_root.join("workspaces");
     let ws_dir = workspace_root.join(thread_id.to_string());
     std::fs::create_dir_all(&ws_dir).expect("workspace dir");
@@ -6924,8 +6982,6 @@ async fn gap_share_file_versions_and_prepared_round_trip() {
             .await
             .expect("issue row");
     assert!(snoozed.is_some(), "snoozed_until persisted");
-
-    let _ = std::fs::remove_dir_all(&data_root);
 }
 
 /// Host-backed fake `Workspace` for the EXPORT composition test:
@@ -7031,7 +7087,8 @@ async fn export_reads_through_production_workspace_reader() {
     .await
     .expect("enable local files");
 
-    let raw_root = std::env::temp_dir().join(format!("nod-export-reader-{}", Uuid::new_v4()));
+    let temp = TestDir::new("nod-export-reader");
+    let raw_root = temp.0.clone();
     let home = raw_root.join("home");
     let data = raw_root.join("data");
     let workspace_root = raw_root.join("workspaces");
@@ -7128,8 +7185,6 @@ async fn export_reads_through_production_workspace_reader() {
         "{escape:?}"
     );
     assert!(!escape_destination.exists(), "nothing written on escape");
-
-    let _ = std::fs::remove_dir_all(&raw_root);
 }
 
 #[tokio::test]
@@ -7140,7 +7195,8 @@ async fn http_submit_preserves_structured_input_and_claims_artifacts() {
     use tower::ServiceExt;
 
     let (pool, owner) = setup("f2-http-structured-submit").await;
-    let data_root = std::env::temp_dir().join(format!("nod-f2-test-{}", Uuid::new_v4()));
+    let temp = TestDir::new("nod-f2-test");
+    let data_root = temp.0.clone();
     let mut state = nod_server::AppState::new(
         Some(pool.clone()),
         nod_shared::Configuration::default(),
@@ -7230,8 +7286,92 @@ async fn http_submit_preserves_structured_input_and_claims_artifacts() {
     assert_eq!(found["replyToMessageId"], question_msg_id.to_string());
     assert_eq!(found["attachments"][0]["id"], uploaded.id.to_string());
     assert_eq!(found["attachments"][0]["name"], "note.txt");
+}
 
-    let _ = std::fs::remove_dir_all(&data_root);
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn artifact_sweep_rechecks_an_upload_claimed_while_it_waits() {
+    let (pool, owner) = setup("sweep-claim-race").await;
+    let temp = TestDir::new("nod-sweep-claim");
+    let artifact = nod_server::artifacts::store_upload(
+        &pool,
+        &temp.0,
+        &owner,
+        b"retained bytes",
+        "note.txt",
+        Some("text/plain"),
+    )
+    .await
+    .expect("upload");
+    let thread_id = thread::active_thread(&pool, &owner).await.expect("thread");
+    sqlx::query("UPDATE artifacts SET expires_at = now() - interval '1 minute' WHERE id = $1")
+        .bind(artifact.id)
+        .execute(&pool)
+        .await
+        .expect("expire the upload");
+
+    let mut claim = pool.begin().await.expect("claim transaction");
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(claim.as_mut())
+        .await
+        .expect("claim backend");
+    sqlx::query("UPDATE artifacts SET thread_id = $2, expires_at = NULL WHERE id = $1")
+        .bind(artifact.id)
+        .bind(thread_id)
+        .execute(claim.as_mut())
+        .await
+        .expect("retain the upload");
+    sqlx::query("INSERT INTO messages(id, owner_id, thread_id, role, text, attachments) VALUES($1,$2,$3,'user','with file',$4)")
+        .bind(Uuid::new_v4()).bind(&owner).bind(thread_id)
+        .bind(json!([{ "id": artifact.id }]))
+        .execute(claim.as_mut()).await.expect("attach it in the claim transaction");
+
+    let sweep = tokio::spawn({
+        let pool = pool.clone();
+        let owner = owner.clone();
+        async move { nod_server::artifacts::sweep_eligible(&pool, &owner).await }
+    });
+    wait_for_blocked_query(&pool, pid, "UPDATE artifacts").await;
+    claim
+        .commit()
+        .await
+        .expect("commit claim before sweep continues");
+    assert_eq!(sweep.await.expect("join sweep").expect("run sweep"), 0);
+    let (_, bytes) =
+        nod_server::artifacts::read_artifact_bytes(&pool, &temp.0, &owner, artifact.id)
+            .await
+            .expect("claimed attachment is readable")
+            .expect("claimed row survives");
+    assert_eq!(bytes, b"retained bytes");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn artifact_sweep_reports_unlink_failure_and_keeps_the_row_for_retry() {
+    let (pool, owner) = setup("sweep-unlink-failure").await;
+    let temp = TestDir::new("nod-sweep-unlink");
+    std::fs::create_dir(&temp.0).expect("create directory in place of file");
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO artifacts(id,owner_id,name,mime_type,size,storage_path,expires_at) \
+                 VALUES($1,$2,'note.txt','text/plain',1,$3,now())",
+    )
+    .bind(id)
+    .bind(&owner)
+    .bind(temp.0.to_str().expect("test path"))
+    .execute(&pool)
+    .await
+    .expect("insert expired fixture");
+    let error = nod_server::artifacts::sweep_eligible(&pool, &owner)
+        .await
+        .expect_err("unlink must fail");
+    assert!(matches!(error, nod_server::artifacts::ArtifactError::Io(_)));
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = $1)")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect retry row");
+    assert!(exists);
 }
 
 #[tokio::test]
@@ -7239,7 +7379,8 @@ async fn http_submit_preserves_structured_input_and_claims_artifacts() {
 async fn share_file_with_final_send_message_persists_attachments_in_history() {
     let (pool, owner) = setup("f3-final-share-file").await;
     let (thread_id, claimed) = submit_and_claim(&pool, &owner, "deliver file").await;
-    let data_root = std::env::temp_dir().join(format!("nod-f3-test-{}", Uuid::new_v4()));
+    let temp = TestDir::new("nod-f3-test");
+    let data_root = temp.0.clone();
     let workspace_root = data_root.join("workspaces");
     let ws_dir = workspace_root.join(thread_id.to_string());
     std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
@@ -7291,278 +7432,785 @@ async fn share_file_with_final_send_message_persists_attachments_in_history() {
         "final send_message must persist staged share_file attachment: {assistant_msg:?}"
     );
     assert_eq!(assistant_msg.attachments[0]["name"], "summary.pdf");
+}
 
-    let _ = std::fs::remove_dir_all(&data_root);
+struct DeleteBeforeFinal {
+    inner: thread::ServerToolRegistry,
+    pool: PgPool,
+    owner: String,
+}
+
+#[async_trait::async_trait]
+impl ToolRegistry for DeleteBeforeFinal {
+    async fn dispatch(
+        &self,
+        call: &ToolCall,
+        ctx: &nod_runtime::tools::ToolDispatchContext,
+    ) -> nod_runtime::tools::ToolDispatch {
+        let result = self.inner.dispatch(call, ctx).await;
+        if let nod_runtime::tools::ToolDispatch::Final { attachments, .. } = &result {
+            let id = Uuid::parse_str(attachments[0]["id"].as_str().expect("staged id"))
+                .expect("valid id");
+            assert!(
+                nod_server::artifacts::delete_artifact(&self.pool, &self.owner, id)
+                    .await
+                    .expect("delete the staged artifact after dispatch")
+            );
+        }
+        result
+    }
 }
 
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
-async fn write_tool_followed_by_context_overflow_does_not_repeat() {
-    let (pool, owner) = setup("f4-overflow-no-repeat").await;
-    let (thread_id, claimed) = submit_and_claim(&pool, &owner, "write once").await;
-    let data_root = std::env::temp_dir().join(format!("nod-f4-test-{}", Uuid::new_v4()));
-    let workspace_root = data_root.join("workspaces");
+async fn deleting_staged_file_before_final_commit_reports_the_missing_attachment() {
+    let (pool, owner) = setup("f3-deleted-before-final").await;
+    let (thread_id, claimed) = submit_and_claim(&pool, &owner, "deliver file").await;
+    let temp = TestDir::new("nod-f3-deleted");
+    let workspace_root = temp.0.join("workspaces");
     let ws_dir = workspace_root.join(thread_id.to_string());
     std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
-    std::fs::write(ws_dir.join("out.txt"), b"durable payload").expect("write ws file");
-
-    let mut reg = server_registry_with(&pool, &owner);
-    reg.data_root = Some(data_root.clone());
-    reg.workspace_root = Some(workspace_root);
+    std::fs::write(ws_dir.join("report.pdf"), b"%PDF-final").expect("write pdf");
+    let mut inner = server_registry_with(&pool, &owner);
+    inner.data_root = Some(temp.0.clone());
+    inner.workspace_root = Some(workspace_root);
     let built = thread::BuiltToolRegistry {
-        registry: Arc::new(reg),
+        registry: Arc::new(DeleteBeforeFinal {
+            inner,
+            pool: pool.clone(),
+            owner: owner.clone(),
+        }),
         defs: bound_defs(),
         memory: None,
         learned_skills: None,
     };
     let (agent, steps) = scripted_agent(vec![
         AgentOutcome::tool_calls(
-            vec![tool_call("w1", "share_file", json!({ "path": "out.txt" }))],
+            vec![tool_call(
+                "stage",
+                "share_file",
+                json!({ "path": "report.pdf" }),
+            )],
             None,
         ),
-        AgentOutcome::failed(nod_ports::ModelFailure::simple(
-            nod_ports::ModelFailureKind::ContextTooLarge,
-        )),
-        AgentOutcome::succeeded("should never reach step 3", None),
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "final",
+                "send_message",
+                json!({ "text": "", "intent": "final" }),
+            )],
+            None,
+        ),
     ]);
-
     let (outcome, _) = execute_tools_turn(&pool, &owner, &claimed, agent, None, built).await;
     assert!(outcome.settled);
+    assert_eq!(steps.lock().expect("steps").len(), 2);
     assert_eq!(status_of(&pool, claimed.id).await, "failed");
-    assert_eq!(
-        steps.lock().expect("steps lock").len(),
-        2,
-        "overflow after a non-read tool must not restart the turn"
-    );
-    let (artifact_count,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM artifacts WHERE owner_id = $1")
-            .bind(&owner)
-            .fetch_one(&pool)
-            .await
-            .expect("count artifacts");
-    assert_eq!(artifact_count, 1, "durable artifact written exactly once");
-    let events: Vec<String> = sqlx::query_scalar(
-        "SELECT type FROM turn_events WHERE turn_id = $1 ORDER BY created_at, id",
+    let (text, attachments): (String, serde_json::Value) = sqlx::query_as(
+        "SELECT text, attachments FROM messages WHERE owner_id = $1 AND turn_id = $2 AND role = 'assistant'",
     )
-    .bind(claimed.id)
-    .fetch_all(&pool)
-    .await
-    .expect("read turn_events");
-    assert!(
-        events.iter().any(|e| e == "tool_complete"),
-        "executed write tool events must be preserved: {events:?}"
-    );
-    assert_eq!(
-        events.iter().filter(|e| e.as_str() == "tool_start").count(),
-        1,
-        "write tool must start exactly once: {events:?}"
-    );
-    let _ = std::fs::remove_dir_all(&data_root);
+    .bind(&owner).bind(claimed.id).fetch_one(&pool).await.expect("owner-visible failure");
+    assert_eq!(text, "An attachment is unavailable.");
+    assert_eq!(attachments, json!([]));
 }
 
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
-async fn crash_after_settle_reconciles_missing_messages_without_resurrecting_compacted_history() {
-    let (pool, owner) = setup("f6-reconcile").await;
-    let (thread_id, _t1) = execute_text_turn(&pool, &owner, "turn 1 user", "turn 1 reply").await;
-    let (_t2_thread, _t2) = execute_text_turn(&pool, &owner, "turn 2 user", "turn 2 reply").await;
-
-    // Simulate a turn whose settle_turn committed user+assistant rows in Postgres
-    // before crashing prior to `append_turn_to_session`.
-    let crashed_turn_id = Uuid::new_v4();
-    let u3_id = Uuid::new_v4();
-    let a3_id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO turns(id, owner_id, thread_id, session_id, source, prompt, status) \
-         VALUES($1, $2, $3, $3, 'user', 'turn 3 user (unappended)', 'succeeded')",
+async fn deleting_last_attachment_hides_only_contentless_messages() {
+    let (pool, owner) = setup("f3-delete-visibility").await;
+    let temp = TestDir::new("nod-f3-delete-visibility");
+    let artifact = nod_server::artifacts::store_upload(
+        &pool,
+        &temp.0,
+        &owner,
+        b"attached",
+        "note.txt",
+        Some("text/plain"),
     )
-    .bind(crashed_turn_id)
-    .bind(&owner)
-    .bind(thread_id)
-    .execute(&pool)
     .await
-    .expect("insert crashed turn");
-    sqlx::query(
-        "INSERT INTO messages(id, owner_id, thread_id, turn_id, role, text) \
-         VALUES($1, $2, $3, $4, 'user', 'turn 3 user (unappended)'), \
-               ($5, $2, $3, $4, 'assistant', 'turn 3 reply (unappended)')",
-    )
-    .bind(u3_id)
-    .bind(&owner)
-    .bind(thread_id)
-    .bind(crashed_turn_id)
-    .bind(a3_id)
-    .execute(&pool)
-    .await
-    .expect("insert settled but unappended messages");
+    .expect("upload");
+    let thread_id = thread::active_thread(&pool, &owner).await.expect("thread");
+    let mut expected = Vec::new();
+    for (text, display, presentation, question, hidden) in [
+        ("", None, None, None, true),
+        ("Letter", None, None, None, false),
+        ("", Some("Display text"), None, None, false),
+        (
+            "",
+            None,
+            Some(json!({"type":"facts","title":"Order"})),
+            None,
+            false,
+        ),
+        (
+            "",
+            None,
+            None,
+            Some(json!({"choiceIds":[],"text":"yes"})),
+            false,
+        ),
+    ] {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO messages(id,owner_id,thread_id,role,text,display_text,presentation,question_answer,attachments) \
+             VALUES($1,$2,$3,'assistant',$4,$5,$6,$7,$8)",
+        )
+        .bind(id).bind(&owner).bind(thread_id).bind(text).bind(display)
+        .bind(&presentation).bind(&question).bind(json!([{ "id": artifact.id }]))
+        .execute(&pool).await.expect("message fixture");
+        expected.push((id, hidden));
+    }
+    assert!(
+        nod_server::artifacts::delete_artifact(&pool, &owner, artifact.id)
+            .await
+            .expect("delete")
+    );
+    for (id, hidden) in expected {
+        let (actual_hidden, attachments): (bool, serde_json::Value) = sqlx::query_as(
+            "SELECT hidden_at IS NOT NULL, attachments FROM messages WHERE owner_id = $1 AND id = $2",
+        )
+        .bind(&owner).bind(id).fetch_one(&pool).await.expect("read a scrubbed message");
+        assert_eq!(actual_hidden, hidden);
+        assert_eq!(attachments, json!([]));
+    }
+}
 
-    // Next turn loads session and reconciles turn 3 without duplicating turns 1-2.
-    let (_t4_thread, claimed4) = submit_and_claim(&pool, &owner, "turn 4 user").await;
-    let seen = Arc::new(Mutex::new(Vec::new()));
+struct ShareWithLostAcknowledgement(thread::ServerToolRegistry);
+
+#[async_trait::async_trait]
+impl ToolRegistry for ShareWithLostAcknowledgement {
+    async fn dispatch(
+        &self,
+        call: &ToolCall,
+        ctx: &nod_runtime::tools::ToolDispatchContext,
+    ) -> nod_runtime::tools::ToolDispatch {
+        use nod_runtime::tools::ToolDispatch;
+        if call.name == "read_fixture" {
+            return ToolDispatch::completed("read succeeded");
+        }
+        match self.0.dispatch(call, ctx).await {
+            ToolDispatch::Completed(_) => ToolDispatch::OutcomeUnknown(
+                "Publishing the file may have completed. Check its result before repeating it."
+                    .to_string(),
+            ),
+            other => other,
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn overflow_restarts_only_after_a_read_and_never_repeats_confirmed_or_uncertain_writes() {
+    for (read_only, uncertain, model_failure) in [
+        (true, false, ModelFailureKind::ContextTooLarge),
+        (false, false, ModelFailureKind::ContextTooLarge),
+        (false, true, ModelFailureKind::ContextTooLarge),
+        (false, true, ModelFailureKind::Unavailable),
+    ] {
+        let (pool, owner) = setup("f4-overflow").await;
+        execute_text_turn(&pool, &owner, "earlier question", "earlier answer").await;
+        let (thread_id, claimed) = submit_and_claim(&pool, &owner, "write once").await;
+        let temp = TestDir::new("nod-f4-test");
+        let workspace_root = temp.0.join("workspaces");
+        let ws_dir = workspace_root.join(thread_id.to_string());
+        std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
+        std::fs::write(ws_dir.join("out.txt"), b"durable payload").expect("write ws file");
+        let mut reg = server_registry_with(&pool, &owner);
+        reg.data_root = Some(temp.0.clone());
+        reg.workspace_root = Some(workspace_root);
+        let mut defs = bound_defs();
+        let mut read_def = ToolDef::new("read_fixture", "read-only control");
+        read_def.read_only = true;
+        defs.push(read_def);
+        let registry: Arc<dyn ToolRegistry> = if read_only || uncertain {
+            Arc::new(ShareWithLostAcknowledgement(reg))
+        } else {
+            Arc::new(reg)
+        };
+        let built = thread::BuiltToolRegistry {
+            registry,
+            defs,
+            memory: None,
+            learned_skills: None,
+        };
+        let (name, args) = if read_only {
+            ("read_fixture", json!({}))
+        } else {
+            ("share_file", json!({ "path": "out.txt" }))
+        };
+        let (agent, steps) = scripted_agent(vec![
+            AgentOutcome::tool_calls(vec![tool_call("first", name, args.clone())], None),
+            AgentOutcome::failed(ModelFailure::simple(model_failure)),
+            AgentOutcome::tool_calls(vec![tool_call("repeated", name, args)], None),
+            AgentOutcome::succeeded("completed after restart", None),
+        ]);
+        let summaries = Arc::new(Mutex::new(0));
+        let (registry, events, wake, shutdown) = harness();
+        let outcome = thread::execute_claimed_with_sessions(
+            &pool,
+            &owner,
+            &claimed,
+            Some(agent),
+            &registry,
+            &events,
+            &wake,
+            &shutdown,
+            None,
+            Some(built),
+            thread::SessionRuntime {
+                summarizer: Some(Arc::new(StubSummarizer {
+                    result: Ok("Earlier context captured".to_string()),
+                    calls: summaries.clone(),
+                })),
+                context_window: Some(32_000),
+            },
+        )
+        .await
+        .expect("run scripted overflow or transient error");
+        assert!(outcome.settled && !outcome.requeued);
+        let step_count = steps.lock().expect("steps lock").len();
+        let summary_calls = *summaries.lock().expect("summarizer count");
+        assert_eq!(step_count, if read_only { 4 } else { 2 });
+        assert_eq!(summary_calls, usize::from(read_only));
+        assert_eq!(
+            status_of(&pool, claimed.id).await,
+            if read_only { "succeeded" } else { "failed" }
+        );
+        if !read_only {
+            let writes: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE owner_id = $1")
+                    .bind(&owner)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count durable writes");
+            assert_eq!(writes, 1);
+            let journal: Vec<(String, String)> = sqlx::query_as(
+                "SELECT type, detail FROM turn_events WHERE turn_id = $1 AND type IN ('tool_write_complete','tool_outcome_unknown')",
+            )
+            .bind(claimed.id).fetch_all(&pool).await.expect("write journal");
+            let expected = if uncertain {
+                "tool_outcome_unknown"
+            } else {
+                "tool_write_complete"
+            };
+            assert_eq!(journal, [(expected.to_string(), "first".to_string())]);
+            let replies = assistant_texts(&pool, &owner, claimed.id).await;
+            assert_eq!(
+                replies,
+                [if uncertain {
+                    nod_runtime::tools::WRITE_OUTCOME_UNKNOWN_TEXT
+                } else {
+                    thread::MODEL_FAILURE_TEXT
+                }],
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn owner_cancel_fences_the_turn_but_keeps_the_uncertain_write_event_and_notice() {
+    struct UnacknowledgedUpdate {
+        pool: PgPool,
+        owner: String,
+        committed: Notify,
+    }
+    #[async_trait::async_trait]
+    impl ToolRegistry for UnacknowledgedUpdate {
+        async fn dispatch(
+            &self,
+            _: &ToolCall,
+            ctx: &nod_runtime::tools::ToolDispatchContext,
+        ) -> nod_runtime::tools::ToolDispatch {
+            sqlx::query(
+                "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text) \
+                         VALUES($1,$2,$3,$4,'assistant','committed update')",
+            )
+            .bind(Uuid::new_v4())
+            .bind(&self.owner)
+            .bind(ctx.thread_id)
+            .bind(ctx.turn_id)
+            .execute(&self.pool)
+            .await
+            .expect("commit side effect");
+            self.committed.notify_one();
+            std::future::pending().await
+        }
+    }
+    for fence_elsewhere in [false, true] {
+        let (pool, owner) = setup("f13-fence").await;
+        let (_, claimed) = submit_and_claim(&pool, &owner, "send it").await;
+        let (registry, events, wake, shutdown) = harness();
+        let dispatch = Arc::new(UnacknowledgedUpdate {
+            pool: pool.clone(),
+            owner: owner.clone(),
+            committed: Notify::new(),
+        });
+        let built = thread::BuiltToolRegistry {
+            registry: dispatch.clone(),
+            defs: bound_defs(),
+            memory: None,
+            learned_skills: None,
+        };
+        let (agent, _) = scripted_agent(vec![AgentOutcome::tool_calls(
+            vec![tool_call(
+                "write-before-cancel",
+                "send_message",
+                json!({ "text": "update" }),
+            )],
+            None,
+        )]);
+        let running = tokio::spawn({
+            let pool = pool.clone();
+            let owner = owner.clone();
+            let claimed = claimed.clone();
+            let registry = registry.clone();
+            async move {
+                thread::execute_claimed_with_tools(
+                    &pool,
+                    &owner,
+                    &claimed,
+                    Some(agent),
+                    &registry,
+                    &events,
+                    &wake,
+                    &shutdown,
+                    None,
+                    Some(built),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            dispatch.committed.notified(),
+        )
+        .await
+        .expect("the write must commit before cancellation");
+        if fence_elsewhere {
+            // Exercise the fallback for callers that cancel outside the thread worker.
+            sqlx::query(
+                "UPDATE turns SET status='cancelled', fence_token=fence_token+1 WHERE id=$1",
+            )
+            .bind(claimed.id)
+            .execute(&pool)
+            .await
+            .expect("move the fence externally");
+            registry.cancel(claimed.id);
+        } else {
+            assert_eq!(
+                thread::stop_thread_with_registry(&pool, &owner, Some(&registry))
+                    .await
+                    .expect("stop turn"),
+                1
+            );
+        }
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), running)
+            .await
+            .expect("dispatch cancelled")
+            .expect("join executor")
+            .expect("execute");
+        assert!(!outcome.settled && !outcome.requeued);
+        assert_eq!(status_of(&pool, claimed.id).await, "cancelled");
+        let event: (String, i32) = sqlx::query_as(
+            "SELECT detail, (command->>'fenceToken')::integer FROM turn_events \
+             WHERE turn_id = $1 AND type = 'tool_outcome_unknown'",
+        )
+        .bind(claimed.id)
+        .fetch_one(&pool)
+        .await
+        .expect("durable outcome survives fence change");
+        assert_eq!(
+            event,
+            ("write-before-cancel".to_string(), claimed.fence_token)
+        );
+        let texts = assistant_texts(&pool, &owner, claimed.id).await;
+        assert_eq!(texts.len(), 2);
+        assert!(texts.iter().any(|text| text == "committed update"));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == nod_runtime::tools::WRITE_OUTCOME_UNKNOWN_TEXT)
+        );
+    }
+}
+
+async fn settle_without_applying(pool: &PgPool, owner: &str, claimed: &ClaimedTurn, reply: &str) {
+    assert!(
+        thread::settle_turn(
+            pool,
+            owner,
+            claimed,
+            "succeeded",
+            None,
+            Some(reply),
+            None,
+            None,
+            &[]
+        )
+        .await
+        .expect("commit settlement without applying session")
+    );
+}
+
+async fn pending_appends(pool: &PgPool, owner: &str, session: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM session_appends WHERE owner_id = $1 AND session_id = $2",
+    )
+    .bind(owner)
+    .bind(session)
+    .fetch_one(pool)
+    .await
+    .expect("count pending appends")
+}
+
+async fn load_session_for(
+    pool: &PgPool,
+    owner: &str,
+    claimed: &ClaimedTurn,
+) -> (nod_runtime::executor::TurnContext, thread::SessionLoad) {
+    thread::load_turn_context_detailed(pool, owner, claimed, None)
+        .await
+        .expect("load session")
+        .expect("running claim")
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn crash_after_settlement_replays_the_reply_even_when_the_next_turn_was_already_queued() {
+    let (pool, owner) = setup("f6-crash-queued").await;
+    let (session, _) = execute_text_turn(&pool, &owner, "old question", "old reply").await;
+    let (_, first) = submit_and_claim(&pool, &owner, "first queued question").await;
+    let second =
+        thread::submit_user_message(&pool, &owner, "already queued question", None, None, 0)
+            .await
+            .expect("queue the second turn before the first replies");
+    assert!(!second.steered);
+    let prior = session_blob_text(&pool, &owner, session).await;
+
+    settle_without_applying(&pool, &owner, &first, "first reply after the second queued").await;
+    assert_eq!(status_of(&pool, first.id).await, "succeeded");
+    assert_eq!(pending_appends(&pool, &owner, session).await, 1);
+    assert_eq!(session_blob_text(&pool, &owner, session).await, prior);
+
+    let claimed = thread::claim_turns(&pool, &owner, session)
+        .await
+        .expect("claim next")
+        .remove(0);
+    assert_eq!(claimed.id, second.turn_id);
+    let (context, load) = load_session_for(&pool, &owner, &claimed).await;
+    assert_eq!(
+        context.history,
+        [
+            HistoryMessage::user("old question"),
+            HistoryMessage::assistant("old reply"),
+            HistoryMessage::user("first queued question"),
+            HistoryMessage::assistant("first reply after the second queued"),
+        ]
+    );
+    assert_eq!(pending_appends(&pool, &owner, session).await, 0);
+    let (again, reopened) = load_session_for(&pool, &owner, &claimed).await;
+    assert_eq!(again.history, context.history);
+    assert_eq!(
+        reopened.version, load.version,
+        "reapplying an empty queue is a no-op"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn a_late_apply_cannot_resurrect_an_append_compacted_by_the_next_turn() {
+    let (pool, owner) = setup("f6-late-append").await;
+    let (session, _) = execute_text_turn(&pool, &owner, "old context", "old detail").await;
+    let (_, first) = submit_and_claim(&pool, &owner, "unapplied question").await;
+    settle_without_applying(&pool, &owner, &first, "unapplied reply").await;
+    assert_eq!(pending_appends(&pool, &owner, session).await, 1);
+
+    let (_, second) = submit_and_claim(&pool, &owner, "compact this context").await;
+    struct OverflowOnce(Arc<Mutex<Vec<Vec<HistoryMessage>>>>);
+    #[async_trait::async_trait]
+    impl Agent for OverflowOnce {
+        async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+            let mut steps = self.0.lock().expect("steps");
+            steps.push(request.history);
+            if steps.len() == 1 {
+                return Ok(AgentOutcome::failed(ModelFailure::simple(
+                    ModelFailureKind::ContextTooLarge,
+                )));
+            }
+            Ok(AgentOutcome::succeeded("reply after compaction", None))
+        }
+    }
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let agent = Arc::new(OverflowOnce(steps.clone()));
     let (registry, events, wake, shutdown) = harness();
-    let agent: Arc<dyn Agent> = Arc::new(CapturingAgent { seen: seen.clone() });
-    let outcome = thread::execute_claimed(
+    let summary = "Summary includes the earlier replies.";
+    let outcome = thread::execute_claimed_with_sessions(
         &pool,
         &owner,
-        &claimed4,
+        &second,
         Some(agent),
         &registry,
         &events,
         &wake,
         &shutdown,
-    )
-    .await
-    .expect("execute turn 4");
-    assert!(outcome.settled);
-    let captured = seen.lock().expect("seen lock");
-    let history_texts: Vec<&str> = captured[0].0.iter().map(|m| m.text.as_str()).collect();
-    assert!(
-        history_texts.contains(&"turn 3 user (unappended)")
-            && history_texts.contains(&"turn 3 reply (unappended)"),
-        "reconciled unappended settled turn: {history_texts:?}"
-    );
-    assert_eq!(
-        history_texts
-            .iter()
-            .filter(|t| **t == "turn 2 user")
-            .count(),
-        1,
-        "prior turn must not duplicate: {history_texts:?}"
-    );
-
-    // Now replace the session blob with a compacted summary keeping only turn 2+
-    // so turn 1 is superseded; adding a turn 5 settled row without blob append
-    // must reconcile turn 5 WITHOUT resurrecting turn 1.
-    let key = thread::session_object_key(thread_id);
-    let (_bytes, ver) = nod_server::objects::read_object(&pool, &owner, &key, 1024 * 1024)
-        .await
-        .expect("read blob")
-        .expect("blob present");
-    let compacted_entries = [
-        nod_ports::agent::SessionEntry::message(
-            format!("msg:{u3_id}"),
-            Some(crashed_turn_id),
-            nod_ports::agent::SessionMessage::user("turn 3 user (unappended)".to_string()),
-        ),
-        nod_ports::agent::SessionEntry {
-            id: "compaction:test".to_string(),
-            turn_id: None,
-            kind: nod_ports::agent::SessionEntryKind::Compaction {
-                summary: "Compacted summary covering turns 1-2".to_string(),
-                first_kept_entry_id: Some(format!("msg:{u3_id}")),
-                tokens_before: 100,
-                details: None,
-                system_message: None,
-            },
+        None,
+        None,
+        thread::SessionRuntime {
+            summarizer: Some(Arc::new(StubSummarizer {
+                result: Ok(summary.to_string()),
+                calls: Arc::new(Mutex::new(0)),
+            })),
+            context_window: Some(32_000),
         },
-        nod_ports::agent::SessionEntry::message(
-            format!("msg:{a3_id}"),
-            Some(crashed_turn_id),
-            nod_ports::agent::SessionMessage::assistant(
-                "turn 3 reply (unappended)".to_string(),
-                Some("stop"),
-            ),
-        ),
-    ];
-    let mut compacted_bytes = Vec::new();
-    for entry in &compacted_entries {
-        compacted_bytes.extend_from_slice(serde_json::to_string(entry).unwrap().as_bytes());
-        compacted_bytes.push(b'\n');
-    }
-    nod_server::objects::write_object(
-        &pool,
-        &owner,
-        &key,
-        &compacted_bytes,
-        &nod_server::objects::ExpectedVersion::Version(ver),
     )
     .await
-    .expect("overwrite with compacted blob");
-
-    let (_t5_thread, claimed5) = submit_and_claim(&pool, &owner, "turn 5 after compaction").await;
-    let seen5 = Arc::new(Mutex::new(Vec::new()));
-    let (r5, e5, w5, s5) = harness();
-    let agent5: Arc<dyn Agent> = Arc::new(CapturingAgent {
-        seen: seen5.clone(),
-    });
-    let outcome5 =
-        thread::execute_claimed(&pool, &owner, &claimed5, Some(agent5), &r5, &e5, &w5, &s5)
-            .await
-            .expect("execute turn 5");
-    assert!(outcome5.settled);
-    let captured5 = seen5.lock().expect("seen5 lock");
-    let texts5: Vec<&str> = captured5[0].0.iter().map(|m| m.text.as_str()).collect();
+    .expect("execute compaction turn");
+    assert!(outcome.settled);
+    {
+        let captured = steps.lock().expect("steps");
+        assert_eq!(captured.len(), 2);
+        assert!(captured[0].iter().any(|m| m.text == "unapplied reply"));
+        assert_eq!(captured[1].len(), 1);
+        assert_eq!(captured[1][0].text, summary);
+    }
+    // The original caller may arrive late, but its append was consumed before this compaction.
     assert!(
-        !texts5.contains(&"turn 1 user") && !texts5.contains(&"turn 1 reply"),
-        "compacted history must NOT be resurrected: {texts5:?}"
+        !thread::settle_turn(
+            &pool,
+            &owner,
+            &first,
+            "succeeded",
+            None,
+            Some("unapplied reply"),
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("duplicate old settlement is fenced")
     );
+    assert_eq!(pending_appends(&pool, &owner, session).await, 0);
+    let (_, third) = submit_and_claim(&pool, &owner, "open after compaction").await;
+    let (context, load) = load_session_for(&pool, &owner, &third).await;
+    assert!(context.history.iter().any(|m| m.text == summary));
+    assert!(
+        context
+            .history
+            .iter()
+            .all(|m| m.text != "unapplied reply" && m.text != "unapplied question")
+    );
+    let (again, reopened) = load_session_for(&pool, &owner, &third).await;
+    assert_eq!(again.history, context.history);
+    assert_eq!(reopened.version, load.version);
 }
 
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
-async fn oversized_session_blob_recovers_via_cas() {
-    let (pool, owner) = setup("f7-oversize-cas").await;
-    let (thread_id, _t1) = execute_text_turn(&pool, &owner, "kept question", "kept answer").await;
-
-    let key = thread::session_object_key(thread_id);
-    let (_bytes, old_version) =
-        nod_server::objects::read_object(&pool, &owner, &key, 64 * 1024 * 1024)
+async fn first_load_seeds_legacy_messages_and_applies_pending_turns_without_duplicates() {
+    let (pool, owner) = setup("f6-seed-with-pending").await;
+    let session = thread::active_thread(&pool, &owner).await.expect("thread");
+    sqlx::query("INSERT INTO messages(id,owner_id,thread_id,role,text) VALUES($1,$2,$3,'assistant','legacy reply')")
+        .bind(Uuid::new_v4()).bind(&owner).bind(session)
+        .execute(&pool).await.expect("seed historical message");
+    let (_, first) = submit_and_claim(&pool, &owner, "pending question").await;
+    settle_without_applying(&pool, &owner, &first, "pending reply").await;
+    let missing =
+        nod_server::objects::read_object(&pool, &owner, &thread::session_object_key(session), 1024)
             .await
-            .expect("read existing blob")
-            .expect("blob exists");
+            .expect("look up missing object");
+    assert!(missing.is_none());
 
-    // Inject an oversized blob directly (> MAX_SESSION_BYTES = 64 MiB) with a distinct version.
-    let huge = vec![b'x'; nod_runtime::MAX_SESSION_BYTES + 128];
+    let (_, next) = submit_and_claim(&pool, &owner, "new question").await;
+    let (context, _) = load_session_for(&pool, &owner, &next).await;
+    assert_eq!(
+        context.history,
+        [
+            HistoryMessage::assistant("legacy reply"),
+            HistoryMessage::user("pending question"),
+            HistoryMessage::assistant("pending reply"),
+        ]
+    );
+    assert_eq!(pending_appends(&pool, &owner, session).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn context_restart_discards_pre_restart_pending_rows_and_keeps_new_ones() {
+    let (pool, owner) = setup("f6-restart-pending").await;
+    let (session, _) = execute_text_turn(&pool, &owner, "old context", "old detail").await;
+    let (_, first) = submit_and_claim(&pool, &owner, "pre-restart pending question").await;
+    settle_without_applying(&pool, &owner, &first, "pre-restart pending reply").await;
+    sqlx::query("UPDATE threads SET chat_restarted_at = clock_timestamp() WHERE id = $1")
+        .bind(session)
+        .execute(&pool)
+        .await
+        .expect("stamp context restart");
+    let (_, after_restart) = submit_and_claim(&pool, &owner, "fresh question").await;
+    settle_without_applying(&pool, &owner, &after_restart, "fresh reply").await;
+    assert_eq!(pending_appends(&pool, &owner, session).await, 2);
+
+    let (_, next) = submit_and_claim(&pool, &owner, "latest question").await;
+    let (context, load) = load_session_for(&pool, &owner, &next).await;
+    assert!(!load.resumed);
+    assert_eq!(
+        context.history,
+        [
+            HistoryMessage::user("fresh question"),
+            HistoryMessage::assistant("fresh reply"),
+        ]
+    );
+    assert_eq!(pending_appends(&pool, &owner, session).await, 0);
+    let (_, reopened) = load_session_for(&pool, &owner, &next).await;
+    assert_eq!(reopened.version, load.version);
+}
+
+fn session_lines(entries: &[nod_ports::agent::SessionEntry]) -> Vec<u8> {
+    let mut lines = Vec::new();
+    for entry in entries {
+        serde_json::to_writer(&mut lines, entry).expect("serialize session entry");
+        lines.push(b'\n');
+    }
+    lines
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn oversized_session_repair_archives_the_original_and_preserves_summary_and_tool_results() {
+    use nod_ports::agent::{SessionEntry, SessionMessage};
+    let (pool, owner) = setup("f7-repair").await;
+    let (session, _) = execute_text_turn(&pool, &owner, "old context", "old reply").await;
+    let key = thread::session_object_key(session);
+    let mut calls = SessionMessage::assistant("", Some("toolUse"));
+    calls.tool_calls = vec![tool_call("lookup", "read", json!({}))];
+    let bytes = session_lines(&[
+        SessionEntry::compaction("summary", "The preserved summary", None, 100),
+        SessionEntry::message("calls", None, calls),
+        SessionEntry::message(
+            "tool",
+            None,
+            SessionMessage::tool_result("lookup", "read", "preserved tool result", false),
+        ),
+        SessionEntry::message(
+            "reply",
+            None,
+            SessionMessage::assistant("preserved reply", Some("stop")),
+        ),
+    ]);
     let oversized_version = Uuid::new_v4().to_string();
+    let padding = nod_runtime::MAX_SESSION_BYTES as i32;
     sqlx::query(
-        "UPDATE private_objects SET bytes = $3, version = $4 WHERE owner_id = $1 AND object_key = $2",
+        "UPDATE private_objects SET bytes = convert_to(repeat('x', $5) || chr(10), 'UTF8') || $3, \
+         version = $4 WHERE owner_id = $1 AND object_key = $2",
     )
     .bind(&owner)
     .bind(&key)
-    .bind(&huge)
+    .bind(&bytes)
     .bind(&oversized_version)
+    .bind(padding)
     .execute(&pool)
     .await
-    .expect("plant oversized blob");
-    assert_ne!(old_version, oversized_version);
-
-    let (_t2_thread, claimed2) = submit_and_claim(&pool, &owner, "after oversize").await;
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let (registry, events, wake, shutdown) = harness();
-    let agent: Arc<dyn Agent> = Arc::new(CapturingAgent { seen: seen.clone() });
-    let outcome = thread::execute_claimed(
-        &pool,
-        &owner,
-        &claimed2,
-        Some(agent),
-        &registry,
-        &events,
-        &wake,
-        &shutdown,
-    )
-    .await
-    .expect("execute turn recovering oversized blob");
-    assert!(outcome.settled);
-    let captured = seen.lock().expect("seen lock");
-    let texts: Vec<&str> = captured[0].0.iter().map(|m| m.text.as_str()).collect();
+    .expect("plant oversized log with a recoverable tail");
+    let (_, next) = submit_and_claim(&pool, &owner, "repair session").await;
+    let (context, load) = load_session_for(&pool, &owner, &next).await;
     assert!(
-        texts.contains(&"kept question") && texts.contains(&"kept answer"),
-        "Postgres seed must recover prior turn on oversize blob: {texts:?}"
+        context
+            .history
+            .iter()
+            .any(|m| m.text == "The preserved summary")
     );
-
-    // Stored blob is now readable under MAX_SESSION_BYTES and rotated to a new version.
-    let (repaired_bytes, repaired_version) =
-        nod_server::objects::read_object(&pool, &owner, &key, nod_runtime::MAX_SESSION_BYTES)
-            .await
-            .expect("repaired blob fits under MAX_SESSION_BYTES")
-            .expect("repaired blob exists");
-    assert!(repaired_bytes.len() <= nod_runtime::MAX_SESSION_BYTES);
-    assert_ne!(repaired_version, oversized_version);
+    assert!(load.entries.iter().any(|entry| matches!(
+        &entry.kind, nod_ports::agent::SessionEntryKind::Message { message }
+            if message.role == "toolResult" && message.text == "preserved tool result"
+    )));
+    let (saved_version, saved_length): (String, i32) = sqlx::query_as(
+        "SELECT version, octet_length(bytes) FROM private_objects WHERE owner_id = $1 AND object_key LIKE $2",
+    )
+    .bind(&owner).bind(format!("sessions/{session}/%"))
+    .fetch_one(&pool).await.expect("archive retains original object");
+    assert_eq!(saved_version, oversized_version);
+    assert_eq!(saved_length, padding + 1 + bytes.len() as i32);
+    assert_ne!(load.version.as_deref(), Some(oversized_version.as_str()));
 }
 
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
-async fn production_session_runtime_tracks_live_model_selection_updates() {
+async fn recovery_cannot_overwrite_a_newer_healthy_session_version() {
+    use nod_ports::agent::{SessionEntry, SessionMessage};
+    let (pool, owner) = setup("f7-cas").await;
+    let (session, _) = execute_text_turn(&pool, &owner, "old context", "old reply").await;
+    let key = thread::session_object_key(session);
+    let rejected_version = Uuid::new_v4().to_string();
+    sqlx::query(
+        "UPDATE private_objects SET bytes = convert_to(repeat('x', $3), 'UTF8'), version = $4 \
+         WHERE owner_id = $1 AND object_key = $2",
+    )
+    .bind(&owner)
+    .bind(&key)
+    .bind(nod_server::objects::FILE_BYTES as i32 + 1)
+    .bind(&rejected_version)
+    .execute(&pool)
+    .await
+    .expect("plant oversized object");
+
+    let (_, next) = submit_and_claim(&pool, &owner, "concurrent repair").await;
+    let mut writer = pool.begin().await.expect("write transaction");
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(writer.as_mut())
+        .await
+        .expect("writer backend");
+    sqlx::query("SELECT key FROM nod_locks WHERE key = $1 FOR UPDATE")
+        .bind(format!("nod:private-objects:{owner}"))
+        .fetch_one(writer.as_mut())
+        .await
+        .expect("hold the object writer lock");
+    let reader = tokio::spawn({
+        let pool = pool.clone();
+        let owner = owner.clone();
+        async move { load_session_for(&pool, &owner, &next).await }
+    });
+    wait_for_blocked_query(&pool, pid, "nod_locks").await;
+    let healthy_version = Uuid::new_v4().to_string();
+    let healthy = session_lines(&[SessionEntry::message(
+        "healthy-write",
+        None,
+        SessionMessage::assistant("newer healthy reply", Some("stop")),
+    )]);
+    sqlx::query("UPDATE private_objects SET bytes = $3, version = $4 WHERE owner_id = $1 AND object_key = $2")
+        .bind(&owner).bind(&key).bind(&healthy).bind(&healthy_version)
+        .execute(writer.as_mut()).await.expect("install the concurrent healthy version");
+    writer
+        .commit()
+        .await
+        .expect("commit healthy version ahead of recovery");
+    let (context, load) = reader.await.expect("join load");
+    assert_eq!(
+        context.history,
+        [HistoryMessage::assistant("newer healthy reply")]
+    );
+    assert_eq!(load.version.as_deref(), Some(healthy_version.as_str()));
+    let stored = nod_server::objects::read_object(&pool, &owner, &key, 1024)
+        .await
+        .expect("read healthy object")
+        .expect("healthy object remains");
+    assert_eq!(stored, (healthy, healthy_version));
+    let archives: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM private_objects WHERE owner_id = $1 AND object_key LIKE $2",
+    )
+    .bind(&owner)
+    .bind(format!("sessions/{session}/%"))
+    .fetch_one(&pool)
+    .await
+    .expect("count archives");
+    assert_eq!(
+        archives, 0,
+        "an obsolete recovery must not archive the newer version"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn selected_agent_keeps_its_window_and_model_but_uses_current_credentials_on_later_steps() {
     let (pool, owner) = setup("f24-live-window").await;
     let keys = Arc::new(nod_server::vault::CheckedKeyStore::new(
         Arc::new(nod_server::vault::EnvKeyStore {
@@ -7581,14 +8229,46 @@ async fn production_session_runtime_tracks_live_model_selection_updates() {
     ));
     models.initialize().await.expect("initialize models");
 
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let capture = requests.clone();
+    let fixture = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<serde_json::Value>| {
+            let capture = capture.clone();
+            async move {
+                let key = headers.get("authorization").and_then(|value| value.to_str().ok())
+                    .expect("authorization header").to_string();
+                capture.lock().expect("capture request").push((body["model"].as_str().unwrap().to_string(), key));
+                axum::Json(json!({
+                    "choices": [{"message": {"role":"assistant","content":"fixture response"},"finish_reason":"stop"}],
+                    "usage": {"prompt_tokens":9,"completion_tokens":2}
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind fake provider");
+    let base_url = format!(
+        "http://{}/v1",
+        listener.local_addr().expect("fake provider port")
+    );
+    let shutdown = CancellationToken::new();
+    let guard = shutdown.clone().drop_guard();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, fixture)
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+    });
+
     let conn_id = Uuid::new_v4();
     let model_a = json!({
         "choice": { "id": "model-a" },
-        "spec": { "api": "openai-completions", "baseUrl": "https://example.invalid/v1", "contextWindow": 32000 }
+        "spec": { "api": "openai-completions", "baseUrl": &base_url, "contextWindow": 32000 }
     });
     let model_b = json!({
         "choice": { "id": "model-b" },
-        "spec": { "api": "openai-completions", "baseUrl": "https://example.invalid/v1", "contextWindow": 128000 }
+        "spec": { "api": "openai-completions", "baseUrl": &base_url, "contextWindow": 128000 }
     });
     sqlx::query(
         "INSERT INTO model_connections(id, owner_id, provider, method, label, models, status, managed) \
@@ -7605,7 +8285,7 @@ async fn production_session_runtime_tracks_live_model_selection_updates() {
         &keys,
         &owner,
         &conn_id.to_string(),
-        &json!({ "type": "api_key", "key": "sk-test" }).to_string(),
+        &json!({ "type": "api_key", "key": "first-fixture-token" }).to_string(),
     )
     .await
     .expect("seal credential");
@@ -7620,10 +8300,42 @@ async fn production_session_runtime_tracks_live_model_selection_updates() {
     .expect("select model-a");
     models.reload().await.expect("reload model-a");
 
-    let runtime = thread::production_session_runtime(Some(models.clone()));
-    assert_eq!(runtime.resolved_context_window(), Some(32_000));
+    let factory = thread::production_agent_factory(Some(models.clone()));
+    let first = factory().expect("resolve model A");
+    assert_eq!(first.context_window, Some(32_000));
 
-    // Switch selection in DB + reload Models without recreating SessionRuntime.
+    let request = TurnRequest {
+        turn_id: Uuid::new_v4(),
+        thread_id: Uuid::new_v4(),
+        session_id: Uuid::new_v4(),
+        fence_token: 1,
+        system_prompt: "fixture".to_string(),
+        history: Vec::new(),
+        user_text: "hello".to_string(),
+        cancel: CancellationToken::new(),
+        tools: Vec::new(),
+        tool_exchange: Vec::new(),
+        steered_messages: Vec::new(),
+        steer_queue: nod_ports::SteerQueue::new(),
+    };
+    let initial = first
+        .agent
+        .run_turn(request.clone())
+        .await
+        .expect("first model step");
+    assert_eq!(initial.assistant_text.as_deref(), Some("fixture response"));
+
+    nod_server::vault::grant_put(
+        &pool,
+        &keys,
+        &owner,
+        &conn_id.to_string(),
+        &json!({ "type": "api_key", "key": "rotated-fixture-token" }).to_string(),
+    )
+    .await
+    .expect("rotate cached connection credential");
+
+    // Reload the rotated credential as the owner switches the selected model.
     sqlx::query("UPDATE model_settings SET selection=$2 WHERE owner_id=$1")
         .bind(&owner)
         .bind(json!({ "connectionId": conn_id, "modelId": "model-b", "effort": "medium" }))
@@ -7631,7 +8343,120 @@ async fn production_session_runtime_tracks_live_model_selection_updates() {
         .await
         .expect("select model-b");
     models.reload().await.expect("reload model-b");
-    assert_eq!(runtime.resolved_context_window(), Some(128_000));
+    let second = factory().expect("resolve model B");
+    assert_eq!(second.context_window, Some(128_000));
+    assert_eq!(first.context_window, Some(32_000));
+
+    let later = first
+        .agent
+        .run_turn(request)
+        .await
+        .expect("later step of the first turn");
+    assert_eq!(later.assistant_text.as_deref(), Some("fixture response"));
+    let summarizer = thread::ModelSessionSummarizer { models };
+    let summary = summarizer
+        .summarize(
+            SummarizeRequest {
+                messages: vec![HistoryMessage::user("hello")],
+                previous_summary: None,
+                instructions: "summarize".to_string(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("summarizer loads current credentials");
+    assert_eq!(summary, "fixture response");
+
+    let actual = requests.lock().expect("requests").clone();
+    assert_eq!(
+        actual,
+        [
+            (
+                "model-a".to_string(),
+                "Bearer first-fixture-token".to_string()
+            ),
+            (
+                "model-a".to_string(),
+                "Bearer rotated-fixture-token".to_string()
+            ),
+            (
+                "model-b".to_string(),
+                "Bearer rotated-fixture-token".to_string()
+            ),
+        ]
+    );
+    drop(guard);
+    server
+        .await
+        .expect("join fake provider")
+        .expect("close fake provider");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn worker_uses_the_resolved_agents_window_when_it_compacts() {
+    let (pool, owner) = setup("f24-worker-window").await;
+    let (thread_id, _) =
+        execute_text_turn(&pool, &owner, &"old question ".repeat(80), "old reply").await;
+    let submitted = thread::submit_user_message(&pool, &owner, "worker turn", None, None, 0)
+        .await
+        .expect("submit worker turn");
+    assert_eq!(submitted.thread_id, thread_id);
+    let (registry, events, wake, shutdown) = harness();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let agent = Arc::new(CapturingAgent { seen: seen.clone() });
+    let factory: thread::AgentFactory = Arc::new(move || {
+        Some(thread::TurnAgent {
+            agent: agent.clone(),
+            context_window: Some(128),
+        })
+    });
+    let calls = Arc::new(Mutex::new(0));
+    let worker = tokio::spawn(thread::run_worker_with_sessions(
+        pool.clone(),
+        owner.clone(),
+        events,
+        wake.clone(),
+        shutdown.clone(),
+        registry,
+        factory,
+        None,
+        None,
+        thread::SessionRuntime {
+            summarizer: Some(Arc::new(StubSummarizer {
+                result: Ok("budgeted summary".to_string()),
+                calls: calls.clone(),
+            })),
+            context_window: Some(128_000),
+        },
+    ));
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if status_of(&pool, submitted.turn_id).await == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    stop_fake_worker(worker, &shutdown, &wake).await;
+    finished.expect("worker turn settles");
+    assert_eq!(*calls.lock().expect("summarizer calls"), 1);
+    let blob = session_blob_text(&pool, &owner, thread_id).await;
+    assert!(
+        blob.lines().any(|line| {
+            use nod_ports::agent::{ContextEdit, SessionEntry, SessionEntryKind};
+            matches!(
+                serde_json::from_str::<SessionEntry>(line).expect("parse session entry").kind,
+                SessionEntryKind::ContextEdit { edit: ContextEdit::Replace { content }, .. }
+                    if content.chars().count() == 256
+            )
+        }),
+        "the worker also persisted a per-message bound for the 128-token window"
+    );
+    let seen = seen.lock().expect("capture");
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].0.iter().any(|m| m.text == "budgeted summary"));
 }
 
 #[tokio::test]

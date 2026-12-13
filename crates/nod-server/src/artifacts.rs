@@ -504,10 +504,11 @@ pub async fn delete_artifact(
         .bind(format!("artifact-group:{owner_id}:{group_key}"))
         .execute(tx.as_mut())
         .await?;
-    let deleted: Vec<(Uuid,)> = sqlx::query_as(
-        "UPDATE artifacts SET deleting_at=now(), thread_id=NULL \
-         WHERE owner_id=$1 AND (artifact_group_id=$2 OR id=$3) AND deleting_at IS NULL \
-         RETURNING id",
+    let deleted: Vec<Uuid> = sqlx::query_scalar(
+        "WITH targets AS (SELECT id FROM artifacts WHERE owner_id=$1 \
+             AND (artifact_group_id=$2 OR id=$3) AND deleting_at IS NULL ORDER BY id FOR UPDATE) \
+         UPDATE artifacts a SET deleting_at=now(), thread_id=NULL \
+         FROM targets WHERE a.id=targets.id RETURNING a.id",
     )
     .bind(owner_id)
     .bind(first.artifact_group_id)
@@ -518,47 +519,55 @@ pub async fn delete_artifact(
         tx.commit().await?;
         return Ok(false);
     }
-    let deleted_ids: Vec<Uuid> = deleted.into_iter().map(|(id,)| id).collect();
-    for deleted_id in &deleted_ids {
-        let needle = serde_json::json!([{ "id": deleted_id.to_string() }]);
-        let candidates: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
-            "SELECT id, text, attachments FROM messages \
-             WHERE owner_id=$1 AND attachments @> $2::jsonb",
-        )
-        .bind(owner_id)
-        .bind(&needle)
-        .fetch_all(tx.as_mut())
-        .await?;
-        for (message_id, text, attachments) in candidates {
-            let Some(items) = attachments.as_array() else {
-                continue;
-            };
-            let kept: Vec<&serde_json::Value> = items
-                .iter()
-                .filter(|item| {
-                    item.get("id").and_then(|v| v.as_str()) != Some(&deleted_id.to_string())
-                })
-                .collect();
-            if kept.len() == items.len() {
-                continue;
-            }
-            let kept_value = serde_json::Value::Array(kept.into_iter().cloned().collect());
-            let mut new_text = text;
-            for gone in &deleted_ids {
-                new_text = new_text.replace(&format!("](/api/artifacts/{gone})"), ")");
-            }
-            sqlx::query(
-                "UPDATE messages SET attachments=$3, text=$4, \
-                   hidden_at=CASE WHEN jsonb_array_length($3::jsonb)=0 THEN now() ELSE hidden_at END \
-                 WHERE id=$1 AND owner_id=$2",
-            )
-            .bind(message_id)
-            .bind(owner_id)
-            .bind(&kept_value)
-            .bind(&new_text)
-            .execute(tx.as_mut())
-            .await?;
+    let deleted_ids: Vec<_> = deleted.iter().map(Uuid::to_string).collect();
+    let candidates: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT id, text, attachments FROM messages m WHERE owner_id=$1 \
+         AND EXISTS(SELECT 1 FROM unnest($2::text[]) AS gone(id) \
+                    WHERE m.attachments @> jsonb_build_array(jsonb_build_object('id', gone.id))) \
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(owner_id)
+    .bind(&deleted_ids)
+    .fetch_all(tx.as_mut())
+    .await?;
+    for (message_id, mut text, attachments) in candidates {
+        let Some(items) = attachments.as_array() else {
+            continue;
+        };
+        let kept: Vec<_> = items
+            .iter()
+            .filter(|item| {
+                item.get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|id| !deleted_ids.iter().any(|gone| gone == id))
+            })
+            .cloned()
+            .collect();
+        for gone in &deleted_ids {
+            text = text.replace(&format!("](/api/artifacts/{gone})"), ")");
         }
+        sqlx::query(
+            "UPDATE messages SET attachments=$3, text=$4, \
+               hidden_at=CASE WHEN hidden_at IS NULL AND jsonb_array_length($3::jsonb)=0 \
+                 AND $4 !~ '[^[:space:]]' AND COALESCE(display_text,'') !~ '[^[:space:]]' \
+                 AND COALESCE(audio_caption,'') !~ '[^[:space:]]' AND COALESCE(reply_quote,'') !~ '[^[:space:]]' \
+                 AND COALESCE(presentation,'null'::jsonb) = 'null'::jsonb \
+                 AND COALESCE(answer_choices,'null'::jsonb) IN ('null'::jsonb,'[]'::jsonb) \
+                 AND COALESCE(suggestions,'null'::jsonb) IN ('null'::jsonb,'[]'::jsonb) \
+                 AND COALESCE(question_answer,'null'::jsonb) = 'null'::jsonb \
+                 AND approval_answer IS NULL AND NOT card_choice \
+                 AND reaction IS NULL AND assistant_reaction IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM card_interactions c WHERE c.message_id=$1 AND c.owner_id=$2) \
+                 AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.confirmation_message_id=$1 AND a.owner_id=$2) \
+                 THEN now() ELSE hidden_at END \
+             WHERE id=$1 AND owner_id=$2",
+        )
+        .bind(message_id)
+        .bind(owner_id)
+        .bind(serde_json::Value::Array(kept))
+        .bind(text)
+        .execute(tx.as_mut())
+        .await?;
     }
     tx.commit().await?;
     Ok(true)
@@ -567,9 +576,9 @@ pub async fn delete_artifact(
 /// Delete files+rows for expired/deleting unreferenced artifacts
 /// (upstream sweep eligibility, simplified to one bounded pass).
 pub async fn sweep_eligible(pool: &PgPool, owner_id: &str) -> Result<u64, ArtifactError> {
-    let rows = sqlx::query(
-        "SELECT * FROM artifacts a WHERE a.owner_id=$1 AND a.thread_id IS NULL \
-           AND (a.deleting_at IS NOT NULL OR (a.expires_at IS NOT NULL AND a.expires_at<=now())) \
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT a.id FROM artifacts a WHERE a.owner_id=$1 AND a.thread_id IS NULL \
+           AND (a.deleting_at IS NOT NULL OR a.expires_at<=now()) \
            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.owner_id=a.owner_id \
              AND m.attachments @> jsonb_build_array(jsonb_build_object('id',a.id::text))) \
          ORDER BY a.created_at LIMIT 100",
@@ -578,26 +587,75 @@ pub async fn sweep_eligible(pool: &PgPool, owner_id: &str) -> Result<u64, Artifa
     .fetch_all(pool)
     .await?;
     let mut removed = 0;
-    for row in &rows {
-        let parsed = ArtifactRow::from_pgrow(row);
-        sqlx::query(
-            "UPDATE artifacts SET deleting_at=COALESCE(deleting_at,now()) WHERE id=$1 AND owner_id=$2",
+    for id in ids {
+        let mut tx = pool.begin().await?;
+        let path: Option<String> = sqlx::query_scalar(
+            "UPDATE artifacts a SET deleting_at=COALESCE(a.deleting_at,now()) \
+             WHERE a.id=$1 AND a.owner_id=$2 AND a.thread_id IS NULL \
+               AND (a.deleting_at IS NOT NULL OR a.expires_at<=now()) \
+               AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.owner_id=a.owner_id \
+                 AND m.attachments @> jsonb_build_array(jsonb_build_object('id',a.id::text))) \
+             RETURNING a.storage_path",
         )
-        .bind(parsed.id)
+        .bind(id)
         .bind(owner_id)
-        .execute(pool)
+        .fetch_optional(tx.as_mut())
         .await?;
-        let _ = std::fs::remove_file(&parsed.storage_path);
-        let done = sqlx::query(
-            "DELETE FROM artifacts WHERE id=$1 AND owner_id=$2 AND deleting_at IS NOT NULL",
-        )
-        .bind(parsed.id)
-        .bind(owner_id)
-        .execute(pool)
-        .await?;
-        removed += done.rows_affected();
+        if let Some(path) = path {
+            // Hold the row lock through removal so competing sweeps can't unlink it.
+            if let Err(error) = tokio::fs::remove_file(path).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error.into());
+            }
+            let done = sqlx::query("DELETE FROM artifacts WHERE id=$1 AND owner_id=$2")
+                .bind(id)
+                .bind(owner_id)
+                .execute(tx.as_mut())
+                .await?;
+            removed += done.rows_affected();
+        }
+        tx.commit().await?;
     }
     Ok(removed)
+}
+
+/// Keep only attachments whose live rows and stored files are present.
+/// The caller holds these locks until the message transaction commits.
+pub(crate) async fn lock_publishable_attachments(
+    conn: &mut sqlx::PgConnection,
+    owner_id: &str,
+    staged: &[serde_json::Value],
+) -> Result<Vec<serde_json::Value>, sqlx::Error> {
+    if staged.is_empty() {
+        return Ok(Vec::new());
+    }
+    let attachment_id = |item: &serde_json::Value| Uuid::parse_str(item.get("id")?.as_str()?).ok();
+    let ids: Vec<_> = staged.iter().filter_map(attachment_id).collect();
+    let rows: Vec<(Uuid, String, i32)> = sqlx::query_as(
+        "SELECT id, storage_path, size FROM artifacts WHERE id=ANY($1) AND owner_id=$2 \
+         AND deleting_at IS NULL ORDER BY id FOR UPDATE",
+    )
+    .bind(ids)
+    .bind(owner_id)
+    .fetch_all(conn)
+    .await?;
+    let mut available = std::collections::HashSet::new();
+    for (id, path, size) in rows {
+        match tokio::fs::metadata(path).await {
+            Ok(metadata) if metadata.is_file() && metadata.len() == size as u64 => {
+                available.insert(id);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(staged
+        .iter()
+        .filter(|item| attachment_id(item).is_some_and(|id| available.contains(&id)))
+        .cloned()
+        .collect())
 }
 
 use axum::{

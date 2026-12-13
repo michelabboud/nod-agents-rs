@@ -49,7 +49,8 @@ use nod_runtime::session::{
 };
 use nod_runtime::tools::{
     McpServerDef, McpToolDef, ToolBindOptions, ToolDispatch, ToolDispatchContext, ToolRegistry,
-    bind_tool_defs, mcp_namespaces, mcp_tool_defs, mcp_tool_names, parse_mcp_tool_name,
+    ToolWriteOutcome, WRITE_OUTCOME_UNKNOWN_TEXT, bind_tool_defs, mcp_namespaces, mcp_tool_defs,
+    mcp_tool_names, parse_mcp_tool_name,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -62,6 +63,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::events::EventBus;
+use crate::objects::{BoundedObject, ExpectedVersion, ObjectStoreError};
 use crate::tasks::{CancelScope, CancelledTask, CancelledTurns, EnqueueOptions, TurnRef};
 
 pub use nod_runtime::TurnFence;
@@ -87,70 +89,59 @@ pub struct ExecuteOutcome {
     pub requeued: bool,
 }
 
-/// Per-turn agent resolution: `Some` builds the production agent for
-/// the currently selected model, `None` is the unconfigured fail-closed
-/// path. Resolved per turn so selection/credential changes apply
-/// without a restart (plan §2.2 items 2 and 6).
-pub type AgentFactory = Arc<dyn Fn() -> Option<Arc<dyn Agent>> + Send + Sync>;
+/// The agent and context window selected for one turn.
+pub struct TurnAgent {
+    pub agent: Arc<dyn Agent>,
+    pub context_window: Option<u64>,
+}
 
-/// Production agent factory over the `Models` service: the current
-/// selection (the curator's accessor pattern, plan §2.2 item 2
-/// pin 8) plus the configured `model_settings.backups` chain,
-/// credentials read from the cached connection rows and never
-/// crossing into `nod-runtime` types. One usable candidate returns
-/// it directly; several wrap in [`CandidateFallbackAgent`]
-/// (Slice 5 cross-model fallback). Returns `None` until a connected
-/// model with a usable credential and wire spec exists.
+pub type AgentFactory = Arc<dyn Fn() -> Option<TurnAgent> + Send + Sync>;
+
 struct RefreshingCandidateAgent {
     models: Arc<crate::models::Models>,
     selection: crate::models::Selection,
-    initial_access: ChatAccess,
+}
+
+async fn current_candidate_access(
+    models: &crate::models::Models,
+    selection: &crate::models::Selection,
+) -> Result<ChatAccess, ModelFailure> {
+    if models.credential_needs_refresh(selection.connection_id) {
+        models
+            .read(selection.connection_id)
+            .await
+            .map_err(|error| {
+                ModelFailure::simple(if error.status >= 500 {
+                    ModelFailureKind::Unavailable
+                } else {
+                    ModelFailureKind::Authentication
+                })
+            })?;
+    }
+    resolve_chat_access(&models.snapshot(), selection)
+        .ok_or_else(|| ModelFailure::simple(ModelFailureKind::Authentication))
 }
 
 #[async_trait::async_trait]
 impl Agent for RefreshingCandidateAgent {
     async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
-        let access = if self
-            .models
-            .credential_needs_refresh(self.selection.connection_id)
-        {
-            match self.models.read(self.selection.connection_id).await {
-                Ok(_) => {
-                    let cache = self.models.snapshot();
-                    match resolve_chat_access(&cache, &self.selection) {
-                        Some(updated) => updated,
-                        None => {
-                            return Ok(AgentOutcome::failed(ModelFailure::simple(
-                                ModelFailureKind::Authentication,
-                            )));
-                        }
-                    }
-                }
-                Err(error) => {
-                    let kind = if error.status >= 500 {
-                        ModelFailureKind::Unavailable
-                    } else {
-                        ModelFailureKind::Authentication
-                    };
-                    return Ok(AgentOutcome::failed(ModelFailure::simple(kind)));
-                }
-            }
-        } else {
-            self.initial_access.clone()
-        };
-        agent_for_access(&access).run_turn(request).await
+        match current_candidate_access(&self.models, &self.selection).await {
+            Ok(access) => agent_for_access(&access).run_turn(request).await,
+            Err(failure) => Ok(AgentOutcome::failed(failure)),
+        }
     }
 }
 
+/// Resolve the selected model and configured backups from one cached snapshot.
+/// The first usable candidate supplies the session window. Wire credentials
+/// stay in the server and are resolved again for each call.
 pub fn production_agent_factory(models: Option<Arc<crate::models::Models>>) -> AgentFactory {
     Arc::new(move || {
         let models = models.as_ref()?;
         let cache = models.snapshot();
-        let primary = cache
-            .selection
-            .clone()
-            .or_else(|| models.light_selection_now())?;
-        let mut selections: Vec<crate::models::Selection> = vec![primary];
+        // The light-model selector needs the primary selection from this same cache.
+        let primary = cache.selection.clone()?;
+        let mut selections = vec![primary];
         for backup in &cache.backups {
             if !selections
                 .iter()
@@ -160,23 +151,27 @@ pub fn production_agent_factory(models: Option<Arc<crate::models::Models>>) -> A
             }
         }
         let mut candidates: Vec<Arc<dyn Agent>> = Vec::new();
-        let mut windows: Vec<Option<u64>> = Vec::new();
-        for selection in &selections {
-            let Some(access) = resolve_chat_access(&cache, selection) else {
+        let mut windows = Vec::new();
+        for selection in selections {
+            let Some(access) = resolve_chat_access(&cache, &selection) else {
                 continue;
             };
             windows.push(access.context_window);
             candidates.push(Arc::new(RefreshingCandidateAgent {
                 models: models.clone(),
-                selection: selection.clone(),
-                initial_access: access,
+                selection,
             }));
         }
-        match candidates.len() {
-            0 => None,
-            1 => candidates.into_iter().next(),
-            _ => Some(Arc::new(CandidateFallbackAgent::new(candidates, windows))),
-        }
+        let context_window = windows.first().copied()?;
+        let agent = if candidates.len() == 1 {
+            candidates.pop()?
+        } else {
+            Arc::new(CandidateFallbackAgent::new(candidates, windows))
+        };
+        Some(TurnAgent {
+            agent,
+            context_window,
+        })
     })
 }
 
@@ -2441,6 +2436,8 @@ async fn cancel_turns_core(
     .bind(scope.background)
     .fetch_all(&mut *conn)
     .await?;
+    let cancelled_ids: Vec<Uuid> = cancelled.iter().map(|(id, _)| *id).collect();
+    warn_cancelled_tool_writes(conn, owner_id, thread_id, &cancelled_ids).await?;
     if withdraw {
         let stopped: std::collections::HashSet<Uuid> =
             cancelled.iter().map(|(id, _)| *id).collect();
@@ -3204,25 +3201,6 @@ pub async fn claim_turns(
 pub struct SessionRuntime {
     pub summarizer: Option<Arc<dyn Summarizer>>,
     pub context_window: Option<u64>,
-    pub models: Option<Arc<crate::models::Models>>,
-}
-
-impl SessionRuntime {
-    /// Resolves the live model context window (reflecting runtime model
-    /// switches/reloads when backed by `Models`), falling back to the
-    /// static test override `context_window` when `models` is absent.
-    pub fn resolved_context_window(&self) -> Option<u64> {
-        if let Some(models) = &self.models {
-            let cache = models.snapshot();
-            return cache
-                .selection
-                .clone()
-                .or_else(|| models.light_selection_now())
-                .and_then(|selection| resolve_chat_access(&cache, &selection))
-                .and_then(|access| access.context_window);
-        }
-        self.context_window
-    }
 }
 
 /// Conversation text handed to the summarizer: prior summary first
@@ -3261,14 +3239,12 @@ impl Summarizer for ModelSessionSummarizer {
         if cancel.is_cancelled() {
             return Err(ModelFailure::simple(ModelFailureKind::Unknown));
         }
-        let cache = self.models.snapshot();
-        let selection = cache
+        let selection = self
+            .models
+            .snapshot()
             .selection
-            .clone()
-            .or_else(|| self.models.light_selection_now())
             .ok_or_else(|| ModelFailure::simple(ModelFailureKind::Unavailable))?;
-        let access = resolve_chat_access(&cache, &selection)
-            .ok_or_else(|| ModelFailure::simple(ModelFailureKind::Unavailable))?;
+        let access = current_candidate_access(&self.models, &selection).await?;
         if let ChatKind::ClaudeRelay(config_dir) = &access.kind {
             // Relay summarizer (plan G6): same anthropic body the
             // relay agent builds for a text-only turn.
@@ -3456,20 +3432,15 @@ fn resolve_chat_access(
     })
 }
 
-/// Production session runtime: the model summarizer over the same
-/// `Models` handle as the agent factory, resolving the live
-/// catalogued context window from `Models` on every load/compaction
-/// so selection changes take effect without restarting.
+/// Production session runtime. The worker supplies the window from
+/// the same snapshot that selected the turn's agent.
 pub fn production_session_runtime(models: Option<Arc<crate::models::Models>>) -> SessionRuntime {
     let Some(models) = models else {
         return SessionRuntime::default();
     };
     SessionRuntime {
-        summarizer: Some(Arc::new(ModelSessionSummarizer {
-            models: models.clone(),
-        }) as Arc<dyn Summarizer>),
+        summarizer: Some(Arc::new(ModelSessionSummarizer { models })),
         context_window: None,
-        models: Some(models),
     }
 }
 
@@ -3703,55 +3674,40 @@ pub fn steered_audio_intake_entry(
     }
 }
 
-fn serialize_session_entries(entries: &[SessionEntry]) -> Vec<u8> {
+fn serialize_session_entries(entries: &[SessionEntry]) -> Result<Vec<u8>, serde_json::Error> {
     let mut bytes = Vec::new();
     for entry in entries {
-        if let Ok(line) = serde_json::to_string(entry) {
-            bytes.extend_from_slice(line.as_bytes());
-            bytes.push(b'\n');
-        }
+        serde_json::to_writer(&mut bytes, entry)?;
+        bytes.push(b'\n');
     }
-    bytes
+    Ok(bytes)
 }
 
 fn parse_session_entries(bytes: &[u8]) -> (Vec<SessionEntry>, bool) {
-    let text = String::from_utf8_lossy(bytes);
     let mut entries = Vec::new();
     let mut dropped = false;
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        match serde_json::from_str::<SessionEntry>(line) {
+    for line in bytes.split(|byte| *byte == b'\n') {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match serde_json::from_slice::<SessionEntry>(line) {
             Ok(entry) => entries.push(entry),
-            Err(error) => {
-                dropped = true;
-                tracing::warn!(event = "session_entry_parse_failed", error = %error);
-            }
+            Err(_) => dropped = true,
         }
     }
     (entries, dropped)
-}
-
-enum SessionBlobRead {
-    Missing,
-    Loaded {
-        entries: Vec<SessionEntry>,
-        version: String,
-        parse_dropped: bool,
-    },
-    OversizedOrCorrupt {
-        version: Option<String>,
-    },
 }
 
 fn serialize_bounded_session_entries(
     entries: &[SessionEntry],
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
-    let bytes = serialize_session_entries(entries);
+    let bytes = serialize_session_entries(entries).ok()?;
     if bytes.len() <= max_bytes {
         return Some(bytes);
     }
     let rebased = rebase(entries);
-    let rebased_bytes = serialize_session_entries(&rebased);
+    let rebased_bytes = serialize_session_entries(&rebased).ok()?;
     if rebased_bytes.len() <= max_bytes {
         tracing::warn!(
             event = "session_log_rebased_on_write",
@@ -3789,26 +3745,47 @@ async fn write_session_blob(
     .await
 }
 
-async fn read_session_blob(pool: &PgPool, owner_id: &str, session_id: Uuid) -> SessionBlobRead {
-    let key = session_object_key(session_id);
-    match crate::objects::read_object(pool, owner_id, &key, MAX_SESSION_BYTES).await {
-        Ok(Some((bytes, version))) => {
-            let (entries, dropped) = parse_session_entries(&bytes);
-            SessionBlobRead::Loaded {
-                entries,
-                version,
-                parse_dropped: dropped,
-            }
+#[derive(Default)]
+struct SessionBlob {
+    entries: Vec<SessionEntry>,
+    version: Option<String>,
+    rejected: bool,
+}
+
+async fn read_session_blob(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    session_id: Uuid,
+) -> Result<SessionBlob, ObjectStoreError> {
+    let object = crate::objects::read_object_bounded(
+        conn,
+        owner_id,
+        &session_object_key(session_id),
+        crate::objects::FILE_BYTES,
+        nod_runtime::session::REBASE_AT_BYTES,
+    )
+    .await?;
+    let (bytes, version, truncated) = match &object {
+        None => return Ok(SessionBlob::default()),
+        Some(BoundedObject::Loaded { bytes, version }) => (bytes.as_slice(), version, false),
+        Some(BoundedObject::Oversized { tail, version }) => {
+            // The first line may have started before the slice.
+            let complete = tail
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(&[][..], |index| &tail[index + 1..]);
+            (complete, version, true)
         }
-        Ok(None) => SessionBlobRead::Missing,
-        Err(error) => {
-            tracing::error!(event = "session_blob_read_failed", session_id = %session_id, error = %error);
-            let version = crate::objects::read_object_version(pool, owner_id, &key)
-                .await
-                .unwrap_or(None);
-            SessionBlobRead::OversizedOrCorrupt { version }
-        }
+    };
+    let (entries, dropped) = parse_session_entries(bytes);
+    if truncated || dropped || bytes.len() > MAX_SESSION_BYTES {
+        tracing::warn!(event = "session_blob_rejected", %session_id, truncated, dropped);
     }
+    Ok(SessionBlob {
+        entries,
+        version: Some(version.clone()),
+        rejected: truncated || dropped || bytes.len() > MAX_SESSION_BYTES,
+    })
 }
 
 /// Loaded session state for one claimed turn: the repaired entry
@@ -3821,10 +3798,10 @@ pub struct SessionLoad {
     pub resumed: bool,
 }
 
-fn expected_version(version: &Option<String>) -> crate::objects::ExpectedVersion {
+fn expected_version(version: &Option<String>) -> ExpectedVersion {
     match version {
-        Some(version) => crate::objects::ExpectedVersion::Version(version.clone()),
-        None => crate::objects::ExpectedVersion::Absent,
+        Some(version) => ExpectedVersion::Version(version.clone()),
+        None => ExpectedVersion::Absent,
     }
 }
 
@@ -3839,15 +3816,19 @@ fn entry_from_seed_row((id, turn_id, role, text): SeedMessageRow) -> SessionEntr
     SessionEntry::message(format!("msg:{id}"), turn_id, message)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct SessionSeed {
+    turn_id: Uuid,
+    source_message_id: Option<Uuid>,
+    source_created_at: Option<OffsetDateTime>,
+}
+
 async fn fetch_seed_rows(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     owner_id: &str,
     thread_id: Uuid,
     session_id: Uuid,
-    claimed_turn_id: Uuid,
-    source_message_id: Option<Uuid>,
-    source_created_at: Option<OffsetDateTime>,
+    seed: SessionSeed,
     restarted_at: Option<OffsetDateTime>,
 ) -> Result<Vec<SeedMessageRow>, sqlx::Error> {
     let rows: Vec<SeedMessageRow> = sqlx::query_as(
@@ -3862,170 +3843,232 @@ async fn fetch_seed_rows(
            AND (m.turn_id IS NULL OR EXISTS( \
              SELECT 1 FROM turns t WHERE t.id = m.turn_id \
                AND t.owner_id = m.owner_id AND t.session_id = $7)) \
+           AND NOT EXISTS (SELECT 1 FROM session_appends a WHERE a.owner_id = m.owner_id \
+                           AND a.session_id = $7 AND a.turn_id = m.turn_id) \
          ORDER BY m.created_at DESC, m.id DESC LIMIT $8",
     )
     .bind(owner_id)
     .bind(thread_id)
-    .bind(claimed_turn_id)
-    .bind(source_message_id)
-    .bind(source_created_at)
+    .bind(seed.turn_id)
+    .bind(seed.source_message_id)
+    .bind(seed.source_created_at)
     .bind(restarted_at)
     .bind(session_id)
     .bind(HISTORY_LIMIT as i64)
-    .fetch_all(pool)
+    .fetch_all(conn)
     .await?;
     // Rows come back newest-first (bounded LIMIT); reverse once
     // into chronological order.
     Ok(rows.into_iter().rev().collect())
 }
 
-/// Open one session log for a claimed turn (Slice 5): read the
-/// blob (seeding from Postgres when absent), reconcile any newer
-/// Postgres `messages` if a prior turn crashed after `settle_turn`
-/// before updating the blob, apply the context-restart marker, rebase
-/// past 8 MiB, run checkpoint repair, and append pre-request bounding
-/// edits when a window is known.
-/// Repairs/rebases persist best-effort under CAS; a conflict logs
-/// and serves the in-memory repaired log (next open re-repairs).
-#[allow(clippy::too_many_arguments)]
+/// Bound repair of a rejected blob before adding any new entries.
+fn salvage_session(entries: Vec<SessionEntry>) -> Vec<SessionEntry> {
+    let entries = rebase(&entries);
+    if serialized_len(&entries) <= MAX_SESSION_BYTES {
+        return entries;
+    }
+    // Keep the summary, restart marker and newest complete turns that fit.
+    // The complete original is archived before any repair is committed.
+    let (headers, messages): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| {
+        matches!(
+            entry.kind,
+            SessionEntryKind::Compaction { .. } | SessionEntryKind::ContextRestart { .. }
+        )
+    });
+    let mut remaining = MAX_SESSION_BYTES;
+    let mut kept = Vec::new();
+    for entry in headers {
+        let size = serialized_len(std::slice::from_ref(&entry));
+        if size <= remaining {
+            remaining -= size;
+            kept.push(entry);
+        }
+    }
+    let mut tail = Vec::new();
+    for group in messages
+        .chunk_by(|a, b| a.turn_id == b.turn_id && a.turn_id.is_some())
+        .rev()
+    {
+        let size = serialized_len(group);
+        if size > remaining {
+            break;
+        }
+        remaining -= size;
+        tail.push(group);
+    }
+    kept.extend(tail.into_iter().rev().flatten().cloned());
+    kept
+}
+
+fn session_storage_error(error: ObjectStoreError) -> sqlx::Error {
+    match error {
+        ObjectStoreError::Db(error) => error,
+        other => sqlx::Error::Protocol(other.to_string()),
+    }
+}
+
+/// Supply a seed only for a claimed load. Settlement can eagerly apply
+/// pending rows to an existing log, but a missing log is seeded by its
+/// next reader, which knows the source-message cutoff.
 async fn load_session(
     pool: &PgPool,
     owner_id: &str,
     thread_id: Uuid,
     session_id: Uuid,
-    claimed_turn_id: Uuid,
-    source_message_id: Option<Uuid>,
-    source_created_at: Option<OffsetDateTime>,
+    seed: Option<SessionSeed>,
     window: Option<u64>,
 ) -> Result<SessionLoad, sqlx::Error> {
-    let restarted_row: Option<(Option<OffsetDateTime>,)> =
-        sqlx::query_as("SELECT chat_restarted_at FROM threads WHERE id = $1 AND owner_id = $2")
+    for _ in 0..4 {
+        let mut tx = pool.begin().await?;
+        lock_thread(&mut tx, owner_id).await?;
+        match load_session_in_tx(&mut tx, owner_id, thread_id, session_id, seed, window).await {
+            Ok(load) => {
+                tx.commit().await?;
+                return Ok(load);
+            }
+            Err(ObjectStoreError::Conflict) => tx.rollback().await?,
+            Err(error) => return Err(session_storage_error(error)),
+        }
+    }
+    Err(session_storage_error(ObjectStoreError::Conflict))
+}
+
+async fn load_session_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_id: &str,
+    thread_id: Uuid,
+    session_id: Uuid,
+    seed: Option<SessionSeed>,
+    window: Option<u64>,
+) -> Result<SessionLoad, ObjectStoreError> {
+    let restarted_at: Option<OffsetDateTime> =
+        sqlx::query_scalar("SELECT chat_restarted_at FROM threads WHERE id = $1 AND owner_id = $2")
             .bind(thread_id)
             .bind(owner_id)
-            .fetch_optional(pool)
-            .await?;
-    let restarted_at = restarted_row.and_then(|(at,)| at);
+            .fetch_optional(tx.as_mut())
+            .await?
+            .flatten();
     let marker = restarted_at.map(|at| {
         at.format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_else(|_| at.to_string())
     });
+    let SessionBlob {
+        entries,
+        mut version,
+        rejected,
+    } = read_session_blob(tx.as_mut(), owner_id, session_id).await?;
+    let had_blob = version.is_some();
+    if !had_blob && seed.is_none() {
+        return Ok(SessionLoad {
+            entries,
+            version,
+            resumed: false,
+        });
+    }
 
-    let (blob_entries, mut version, parse_dropped) =
-        match read_session_blob(pool, owner_id, session_id).await {
-            SessionBlobRead::Loaded {
-                entries,
-                version,
-                parse_dropped,
-            } => (entries, Some(version), parse_dropped),
-            SessionBlobRead::Missing => (Vec::new(), None, false),
-            SessionBlobRead::OversizedOrCorrupt { version } => (Vec::new(), version, true),
+    let (mut entries, restarted) = ensure_context_restart(entries, marker.as_deref());
+    if rejected && !restarted {
+        entries = salvage_session(entries);
+    }
+    if !had_blob && let Some(seed) = seed {
+        entries.extend(
+            fetch_seed_rows(
+                tx.as_mut(),
+                owner_id,
+                thread_id,
+                session_id,
+                seed,
+                restarted_at,
+            )
+            .await?
+            .into_iter()
+            .map(entry_from_seed_row),
+        );
+    }
+    let mut changed = !had_blob || restarted || rejected;
+    // Both settlement and load hold the thread lock. The seed excludes
+    // every pending turn. The captured restart marker identifies which
+    // rows belong to the active context, regardless of transaction timestamps.
+    let mut last_id = 0i64;
+    loop {
+        let next: Option<(i64, bool, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT id, context_restarted_at IS NOT DISTINCT FROM $4::timestamptz, \
+                    CASE WHEN context_restarted_at IS NOT DISTINCT FROM $4::timestamptz \
+                                   AND octet_length(entries) <= $5 THEN entries END \
+             FROM session_appends WHERE owner_id = $1 AND session_id = $2 AND id > $3 \
+             ORDER BY id LIMIT 1",
+        )
+        .bind(owner_id)
+        .bind(session_id)
+        .bind(last_id)
+        .bind(restarted_at)
+        .bind(crate::objects::FILE_BYTES as i32)
+        .fetch_optional(tx.as_mut())
+        .await?;
+        let Some((id, replay, bytes)) = next else {
+            break;
         };
-    // An empty/unparseable/oversized blob is reseeded from Postgres;
-    // `version` is preserved from `OversizedOrCorrupt` so CAS replaces it in place.
-    let had_blob = !blob_entries.is_empty();
-    let (mut entries, restarted) = ensure_context_restart(blob_entries, marker.as_deref());
-    let mut changed = restarted || parse_dropped;
-
-    let rows = fetch_seed_rows(
-        pool,
-        owner_id,
-        thread_id,
-        session_id,
-        claimed_turn_id,
-        source_message_id,
-        source_created_at,
-        restarted_at,
-    )
-    .await?;
-    if !had_blob {
-        entries.extend(rows.into_iter().map(entry_from_seed_row));
-        changed = true;
-    } else if !rows.is_empty() {
-        let mut known_msg_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
-        let mut known_assistant_turn_ids: std::collections::HashSet<Uuid> =
-            std::collections::HashSet::new();
-        for entry in &entries {
-            if let Some(id) = entry
-                .id
-                .strip_prefix("msg:")
-                .and_then(|raw| Uuid::parse_str(raw).ok())
-            {
-                known_msg_ids.insert(id);
-            }
-            if let Some(tid) = entry
-                .id
-                .strip_prefix("assistant:")
-                .and_then(|raw| Uuid::parse_str(raw).ok())
-            {
-                known_assistant_turn_ids.insert(tid);
-            } else if let SessionEntryKind::Message { message } = &entry.kind
-                && message.role == "assistant"
-                && let Some(tid) = entry.turn_id
-            {
-                known_assistant_turn_ids.insert(tid);
-            }
+        last_id = id;
+        if !replay {
+            continue;
         }
-        let is_recorded = |(id, turn_id, role, _): &&SeedMessageRow| -> bool {
-            if known_msg_ids.contains(id) {
-                return true;
-            }
-            role == "assistant"
-                && turn_id.is_some_and(|tid| known_assistant_turn_ids.contains(&tid))
-        };
-        let last_present_idx = rows.iter().rposition(|row| is_recorded(&row));
-        let start_idx = match last_present_idx {
-            Some(idx) => Some(idx + 1),
-            None if !entries
-                .iter()
-                .any(|e| matches!(e.kind, SessionEntryKind::Compaction { .. })) =>
-            {
-                Some(0)
-            }
-            None => None,
-        };
-        if let Some(start) = start_idx {
-            for row in rows.into_iter().skip(start) {
-                if !is_recorded(&&row) {
-                    entries.push(entry_from_seed_row(row));
-                    changed = true;
-                }
+        let bytes = bytes.ok_or(ObjectStoreError::Failure)?;
+        let (append, dropped) = parse_session_entries(&bytes);
+        if dropped {
+            return Err(ObjectStoreError::Failure);
+        }
+        entries.extend(append);
+        changed = true;
+        if needs_rebase(serialized_len(&entries)) {
+            entries = rebase(&entries);
+            if serialized_len(&entries) > MAX_SESSION_BYTES {
+                return Err(ObjectStoreError::Failure);
             }
         }
     }
     if needs_rebase(serialized_len(&entries)) {
         entries = rebase(&entries);
         changed = true;
-        tracing::warn!(event = "session_log_rebased", session_id = %session_id);
     }
-    let (repaired, report) = repair_on_load(entries);
-    entries = repaired;
-    if report != RepairReport::default() {
-        changed = true;
-    }
+    let (mut entries, report) = repair_on_load(entries);
+    changed |= report != RepairReport::default();
     if let Some(window) = window.filter(|window| *window > 0) {
         let edits = bounding_edits(&entries, &budget_for_window(window));
-        if !edits.is_empty() {
-            entries.extend(edits);
-            changed = true;
+        changed |= !edits.is_empty();
+        entries.extend(edits);
+    }
+    if changed {
+        let bytes = serialize_session_entries(&entries)
+            .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+        if bytes.len() > MAX_SESSION_BYTES {
+            return Err(ObjectStoreError::Failure);
         }
+        let archive_key =
+            rejected.then(|| format!("sessions/{session_id}/{}.jsonl", Uuid::new_v4()));
+        version = Some(
+            crate::objects::write_object_in_tx(
+                tx,
+                owner_id,
+                &session_object_key(session_id),
+                &bytes,
+                &expected_version(&version),
+                archive_key.as_deref(),
+            )
+            .await?,
+        );
+    }
+    if last_id != 0 {
+        sqlx::query(
+            "DELETE FROM session_appends WHERE owner_id = $1 AND session_id = $2 AND id <= $3",
+        )
+        .bind(owner_id)
+        .bind(session_id)
+        .bind(last_id)
+        .execute(tx.as_mut())
+        .await?;
     }
     let resumed = had_blob && !restarted && has_context(&entries);
-    if changed {
-        match write_session_blob(
-            pool,
-            owner_id,
-            session_id,
-            &entries,
-            &expected_version(&version),
-        )
-        .await
-        {
-            Ok(new_version) => version = Some(new_version),
-            Err(error) => {
-                tracing::warn!(event = "session_blob_write_conflict", session_id = %session_id, error = %error);
-            }
-        }
-    }
     Ok(SessionLoad {
         entries,
         version,
@@ -4033,107 +4076,45 @@ async fn load_session(
     })
 }
 
-/// Append-only mutation of one session blob under CAS with bounded
-/// conflict retries (fresh read + dedupe-safe closure). Returns the
-/// new version when a write landed.
-async fn mutate_session_blob<F>(
-    pool: &PgPool,
-    owner_id: &str,
-    session_id: Uuid,
-    mut append: F,
-) -> Option<String>
-where
-    F: FnMut(&mut Vec<SessionEntry>) -> bool,
-{
-    for _attempt in 0..4 {
-        let (mut entries, version) = match read_session_blob(pool, owner_id, session_id).await {
-            SessionBlobRead::Loaded {
-                entries, version, ..
-            } => (entries, Some(version)),
-            SessionBlobRead::Missing => (Vec::new(), None),
-            SessionBlobRead::OversizedOrCorrupt { version } => (Vec::new(), version),
-        };
-        if !append(&mut entries) {
-            return version;
-        }
-        match write_session_blob(
-            pool,
-            owner_id,
-            session_id,
-            &entries,
-            &expected_version(&version),
-        )
-        .await
-        {
-            Ok(new_version) => return Some(new_version),
-            Err(crate::objects::ObjectStoreError::Conflict) => continue,
-            Err(error) => {
-                tracing::warn!(event = "session_blob_append_failed", session_id = %session_id, error = %error);
-                return None;
-            }
-        }
-    }
-    tracing::warn!(event = "session_blob_append_conflict", session_id = %session_id);
-    None
+#[derive(Default)]
+struct SessionAppend<'a> {
+    exchange: &'a [ToolExchange],
+    extra_entries: &'a [SessionEntry],
 }
 
-/// Record one settled turn in the session log (Slice 5): request
-/// marker, the turn's user rows (source + any steered rows bound
-/// to it, so an undrained steer is delayed, never lost), captured
-/// tool exchanges, and the final assistant entry — `error` stop
-/// for failed turns so next-open repair drops the failed segment,
-/// `aborted` for cancelled. Appends after the fenced settle
-/// commits; failures log and never fail the turn (the next open
-/// reconciles from `messages`).
-async fn append_turn_to_session(
-    pool: &PgPool,
+/// Queue the exact captured context with the fenced settlement.
+async fn queue_session_append(
+    tx: &mut Transaction<'_, Postgres>,
     owner_id: &str,
     claimed: &ClaimedTurn,
     session_id: Uuid,
     status: SettleStatus,
-    captured_exchange: &[ToolExchange],
-    extra_entries: &[SessionEntry],
-) {
-    let user_rows: Vec<(Uuid, String)> = match sqlx::query_as(
+    append: &SessionAppend<'_>,
+) -> Result<(), sqlx::Error> {
+    let user_rows: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT id, text FROM messages WHERE owner_id = $1 AND turn_id = $2 \
          AND role = 'user' ORDER BY created_at, id",
     )
     .bind(owner_id)
     .bind(claimed.id)
-    .fetch_all(pool)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(error) => {
-            tracing::warn!(event = "session_append_users_failed", turn_id = %claimed.id, error = %error);
-            Vec::new()
-        }
-    };
+    .fetch_all(tx.as_mut())
+    .await?;
     let stream_id = match status {
-        SettleStatus::Succeeded => format!("assistant:{}", claimed.id),
-        SettleStatus::Waiting => format!("waiting:{}", claimed.id),
+        SettleStatus::Succeeded => Some(format!("assistant:{}", claimed.id)),
+        SettleStatus::Waiting => Some(format!("waiting:{}", claimed.id)),
         SettleStatus::Failed | SettleStatus::Interrupted | SettleStatus::Retry => {
-            format!("failure:{}", claimed.id)
+            Some(format!("failure:{}", claimed.id))
         }
-        SettleStatus::Cancelled => String::new(),
+        SettleStatus::Cancelled => None,
     };
-    let assistant_text: Option<String> = if stream_id.is_empty() {
-        None
+    let assistant_text: Option<String> = if let Some(stream_id) = stream_id {
+        sqlx::query_scalar("SELECT text FROM messages WHERE owner_id = $1 AND stream_id = $2")
+            .bind(owner_id)
+            .bind(stream_id)
+            .fetch_optional(tx.as_mut())
+            .await?
     } else {
-        match sqlx::query_as::<_, (String,)>(
-            "SELECT text FROM messages WHERE owner_id = $1 AND stream_id = $2",
-        )
-        .bind(owner_id)
-        .bind(&stream_id)
-        .fetch_optional(pool)
-        .await
-        {
-            Ok(row) => row.map(|(text,)| text),
-            Err(error) => {
-                tracing::warn!(event = "session_append_assistant_failed", turn_id = %claimed.id, error = %error);
-                None
-            }
-        }
+        None
     };
 
     let turn_id = claimed.id;
@@ -4153,7 +4134,7 @@ async fn append_turn_to_session(
             SessionMessage::user(text.clone()),
         ));
     }
-    for (index, exchange) in captured_exchange.iter().enumerate() {
+    for (index, exchange) in append.exchange.iter().enumerate() {
         match exchange {
             ToolExchange::AssistantCalls(calls) => {
                 let mut message = SessionMessage::new("assistant", String::new());
@@ -4200,7 +4181,7 @@ async fn append_turn_to_session(
     // own compaction entry point is used) ride in log order before
     // the final assistant entry; empty on the server-compaction
     // path, where compact_session already persisted them.
-    new_entries.extend(extra_entries.iter().cloned());
+    new_entries.extend(append.extra_entries.iter().cloned());
     if let Some(message) = assistant_entry {
         new_entries.push(SessionEntry::message(
             format!("assistant:{turn_id}"),
@@ -4209,19 +4190,20 @@ async fn append_turn_to_session(
         ));
     }
 
-    mutate_session_blob(pool, owner_id, session_id, |entries| {
-        let existing: std::collections::HashSet<String> =
-            entries.iter().map(|entry| entry.id.clone()).collect();
-        let mut changed = false;
-        for entry in new_entries.iter() {
-            if !existing.contains(entry.id.as_str()) {
-                entries.push(entry.clone());
-                changed = true;
-            }
-        }
-        changed
-    })
-    .await;
+    let bytes = serialize_session_entries(&new_entries)
+        .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+    sqlx::query(
+        "INSERT INTO session_appends(owner_id, session_id, turn_id, context_restarted_at, entries) \
+         VALUES($1,$2,$3,(SELECT chat_restarted_at FROM threads WHERE owner_id=$1 AND id=$5),$4)",
+    )
+    .bind(owner_id)
+    .bind(session_id)
+    .bind(claimed.id)
+    .bind(bytes)
+    .bind(claimed.thread_id)
+    .execute(tx.as_mut())
+    .await?;
+    Ok(())
 }
 
 /// Run one compaction attempt over the loaded log and persist the
@@ -4241,9 +4223,7 @@ async fn compact_session(
     cancel: &CancellationToken,
     force_overflow: bool,
 ) -> bool {
-    let (Some(summarizer), Some(window)) =
-        (&sessions.summarizer, sessions.resolved_context_window())
-    else {
+    let (Some(summarizer), Some(window)) = (&sessions.summarizer, sessions.context_window) else {
         return false;
     };
     if cancel.is_cancelled() {
@@ -4409,9 +4389,11 @@ pub async fn load_turn_context_detailed(
         owner_id,
         thread_id,
         session_id,
-        claimed.id,
-        message_id,
-        source_created_at,
+        Some(SessionSeed {
+            turn_id: claimed.id,
+            source_message_id: message_id,
+            source_created_at,
+        }),
         window,
     )
     .await?;
@@ -9013,7 +8995,7 @@ impl ServerToolRegistry {
                 serde_json::json!({ "ok": true, "reaction": stored }).to_string(),
             ),
             Ok(None) => ToolDispatch::Failed("Message not found.".to_string()),
-            Err(IntakeError::BadRequest(message)) => ToolDispatch::Failed(message),
+            Err(IntakeError::Db(error)) => unknown_write("Saving the reaction", error),
             Err(error) => ToolDispatch::Failed(error.to_string()),
         }
     }
@@ -9041,7 +9023,8 @@ impl ServerToolRegistry {
             .await
         {
             Ok(value) => ToolDispatch::Completed(value.to_string()),
-            Err(error) => ToolDispatch::Failed(error.message),
+            Err(error) if error.not_run => ToolDispatch::Failed(error.message),
+            Err(error) => write_service_error("Changing the task", error.status, error.message),
         }
     }
 
@@ -9180,7 +9163,9 @@ impl ServerToolRegistry {
                     .await
                 {
                     Ok(value) => ToolDispatch::Completed(value.to_string()),
-                    Err(error) => ToolDispatch::Failed(error.message),
+                    Err(error) => {
+                        write_service_error("Saving to memory", error.status, error.message)
+                    }
                 }
             }
             "notification_preferences_update" => {
@@ -9335,7 +9320,12 @@ impl ServerToolRegistry {
                 }
                 match schedules.record_observation(ctx.turn_id, &args).await {
                     Ok(value) => ToolDispatch::Completed(value.to_string()),
-                    Err(error) => ToolDispatch::Failed(error.message),
+                    Err(error) if error.not_run => ToolDispatch::Failed(error.message),
+                    Err(error) => write_service_error(
+                        "Recording the observation",
+                        error.status,
+                        error.message,
+                    ),
                 }
             }
             "usage_get" => {
@@ -9542,9 +9532,7 @@ impl ServerToolRegistry {
                              Do not repeat the summary."
                                 .to_string(),
                         ),
-                        Err(error) => ToolDispatch::Failed(format!(
-                            "Drafting the bug report failed: {error}. The action did not run."
-                        )),
+                        Err(error) => unknown_write("Drafting the bug report", error),
                     },
                     Err(error) => ToolDispatch::Failed(format!(
                         "Drafting the bug report failed: {error}. The action did not run."
@@ -9814,7 +9802,9 @@ impl ServerToolRegistry {
                     .await
                 {
                     Ok(value) => ToolDispatch::Completed(value.to_string()),
-                    Err(error) => ToolDispatch::Failed(error.message),
+                    Err(error) => {
+                        write_service_error("Saving the skill", error.status, error.message)
+                    }
                 }
             }
             other => ToolDispatch::Failed(format!(
@@ -9940,7 +9930,8 @@ impl ServerToolRegistry {
                         .await
                     {
                         Ok(outcome) => outcome.url,
-                        Err(error) => return ToolDispatch::Failed(error.message),
+                        Err(error) if error.not_run => return ToolDispatch::Failed(error.message),
+                        Err(error) => return unknown_write("Starting app sign-in", error),
                     }
                 } else {
                     match integrations
@@ -9948,12 +9939,14 @@ impl ServerToolRegistry {
                         .await
                     {
                         Ok((link, _attempt)) => link,
-                        Err(error) => return ToolDispatch::Failed(error.message),
+                        Err(error) if error.not_run => return ToolDispatch::Failed(error.message),
+                        Err(error) => return unknown_write("Starting app sign-in", error),
                     }
                 };
                 if link.trim().is_empty() {
-                    return ToolDispatch::Failed(
-                        "The app did not provide a sign-in link.".to_string(),
+                    return unknown_write(
+                        "Starting app sign-in",
+                        "the provider returned an empty link",
                     );
                 }
                 ToolDispatch::Waiting {
@@ -10078,6 +10071,9 @@ impl ServerToolRegistry {
         .execute(pool)
         .await;
         if let Err(error) = inserted {
+            if !matches!(error, sqlx::Error::Database(_)) {
+                return unknown_write("Proposing the connection", error);
+            }
             return ToolDispatch::Failed(format!(
                 "Proposing the connection failed: {error}. The action did not run."
             ));
@@ -10233,7 +10229,7 @@ impl ServerToolRegistry {
             );
         };
         let turn_ref = self.turn_ref_for(ctx).await;
-        let mut conn = match pool.acquire().await {
+        let mut tx = match pool.begin().await {
             Ok(conn) => conn,
             Err(error) => {
                 return ToolDispatch::Failed(format!(
@@ -10241,8 +10237,51 @@ impl ServerToolRegistry {
                 ));
             }
         };
+        if let Err(error) = lock_thread(&mut tx, owner_id).await {
+            return ToolDispatch::Failed(format!(
+                "Sending the message failed: {error}. The message was not sent."
+            ));
+        }
+        let owns_turn: Result<Option<Uuid>, _> = sqlx::query_scalar(
+            "SELECT id FROM turns WHERE id=$1 AND owner_id=$2 AND status='running' \
+             AND fence_token=$3 FOR NO KEY UPDATE",
+        )
+        .bind(ctx.turn_id)
+        .bind(owner_id)
+        .bind(ctx.fence_token)
+        .fetch_optional(tx.as_mut())
+        .await;
+        match owns_turn {
+            Ok(Some(_)) => {}
+            Ok(None) => return ToolDispatch::Failed("This turn is no longer active.".to_string()),
+            Err(error) => {
+                return ToolDispatch::Failed(format!(
+                    "Sending the message failed: {error}. The message was not sent."
+                ));
+            }
+        }
+        let available =
+            match crate::artifacts::lock_publishable_attachments(tx.as_mut(), owner_id, &staged)
+                .await
+            {
+                Ok(available) => available,
+                Err(error) => {
+                    return ToolDispatch::Failed(format!(
+                        "Sending the message failed: {error}. The message was not sent."
+                    ));
+                }
+            };
+        if available.len() != staged.len() {
+            self.staged_artifacts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(ctx.turn_id, available);
+            return ToolDispatch::Failed(
+                "An attachment is unavailable. The message was not sent.".to_string(),
+            );
+        }
         match insert_assistant_message_full_on_conn(
-            &mut conn,
+            tx.as_mut(),
             owner_id,
             &turn_ref,
             text,
@@ -10254,6 +10293,9 @@ impl ServerToolRegistry {
         .await
         {
             Ok(_message_id) => {
+                if let Err(error) = tx.commit().await {
+                    return unknown_write("Sending the message", error);
+                }
                 if !staged.is_empty() {
                     self.staged_artifacts
                         .lock()
@@ -10323,7 +10365,10 @@ impl ServerToolRegistry {
         };
         match approvals.request(&request).await {
             Ok(outcome) => tool_dispatch_from_request_outcome(outcome),
-            Err(error) => ToolDispatch::Failed(error.message),
+            Err(error) if error.not_run || action == "SEARCH_TOOLS" => {
+                ToolDispatch::Failed(error.message)
+            }
+            Err(error) => unknown_write(action, error),
         }
     }
 
@@ -10641,9 +10686,7 @@ impl ServerToolRegistry {
         };
         let issue = proactive_public_issue(&ProactiveIssueRow::from_pgrow(&row));
         if let Err(error) = tx.commit().await {
-            return ToolDispatch::Failed(format!(
-                "prepared_update failed: {error}. The action did not run."
-            ));
+            return unknown_write("Updating prepared work", error);
         }
         ToolDispatch::Completed(
             serde_json::json!({
@@ -11298,9 +11341,7 @@ impl ServerToolRegistry {
                     Ok(Some(row)) => {
                         let issue = proactive_public_issue(&ProactiveIssueRow::from_pgrow(&row));
                         if let Err(error) = tx.commit().await {
-                            return fail(format!(
-                                "proactive_issue resolve failed: {error}. The action did not run."
-                            ));
+                            return unknown_write("Resolving the issue", error);
                         }
                         ToolDispatch::Completed(
                             serde_json::json!({ "status": "resolved", "issue": issue }).to_string(),
@@ -11888,9 +11929,7 @@ impl ServerToolRegistry {
         };
         let issue = proactive_public_issue(&ProactiveIssueRow::from_pgrow(&row));
         if let Err(error) = tx.commit().await {
-            return fail(format!(
-                "proactive_issue save failed: {error}. The action did not run."
-            ));
+            return unknown_write("Saving the issue", error);
         }
         ToolDispatch::Completed(
             serde_json::json!({
@@ -11925,24 +11964,37 @@ impl ServerToolRegistry {
         }
         let id = Uuid::new_v4();
         let directory = crate::artifacts::owner_directory(data_root, owner_id);
-        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        use tokio::io::AsyncWriteExt;
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .map_err(|error| error.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+            tokio::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+                .await
+                .map_err(|error| error.to_string())?;
         }
         let location = directory.join(id.to_string());
-        {
-            use std::io::Write;
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options
+            .open(&location)
+            .await
+            .map_err(|error| error.to_string())?;
+        let written = async {
+            file.write_all(bytes).await?;
+            file.flush().await
+        }
+        .await;
+        drop(file);
+        if let Err(error) = written {
+            if let Err(remove_error) = tokio::fs::remove_file(&location).await {
+                tracing::warn!(event = "artifact_write_cleanup_failed", artifact_id = %id, %remove_error);
             }
-            let mut file = options.open(&location).map_err(|error| error.to_string())?;
-            file.write_all(bytes).map_err(|error| error.to_string())?;
+            return Err(error.to_string());
         }
         let (group_id, group_version, title, source_path, artifact_type) = match version {
             Some((group, ver, title, source, kind)) => (
@@ -11977,7 +12029,9 @@ impl ServerToolRegistry {
                 &crate::artifacts::ArtifactRow::from_pgrow(&row),
             )),
             Err(error) => {
-                let _ = std::fs::remove_file(&location);
+                if let Err(remove_error) = tokio::fs::remove_file(&location).await {
+                    tracing::warn!(event = "artifact_insert_cleanup_failed", artifact_id = %id, %remove_error);
+                }
                 Err(error.to_string())
             }
         }
@@ -12030,23 +12084,15 @@ impl ServerToolRegistry {
         let host_path = workspace_root
             .join(ctx.thread_id.to_string())
             .join(&resolved.relative_path);
-        let metadata = match std::fs::metadata(&host_path) {
-            Ok(metadata) if metadata.is_file() => metadata,
-            _ => {
+        let bytes = match read_share_file(&host_path).await {
+            Ok(bytes) => bytes,
+            Err(ShareFileReadError::Size) => {
                 return fail(format!(
-                    "File not found or not readable: {path}. The action did not run."
+                    "Files must be between 1 byte and {} MB. The action did not run.",
+                    crate::objects::FILE_BYTES / 1024 / 1024
                 ));
             }
-        };
-        if metadata.len() == 0 || metadata.len() > crate::objects::FILE_BYTES as u64 {
-            return fail(format!(
-                "Files must be between 1 byte and {} MB. The action did not run.",
-                crate::objects::FILE_BYTES / 1024 / 1024
-            ));
-        }
-        let bytes = match std::fs::read(&host_path) {
-            Ok(bytes) => bytes,
-            Err(_) => {
+            Err(ShareFileReadError::Unavailable) => {
                 return fail(format!(
                     "File not found or not readable: {path}. The action did not run."
                 ));
@@ -12140,7 +12186,8 @@ impl ServerToolRegistry {
                 let unchanged = (artifact.is_some()
                     || latest_data.thread_id == Some(ctx.thread_id))
                     && latest_data.size as usize == bytes.len()
-                    && match std::fs::read(&latest_data.storage_path) {
+                    && match read_share_file(std::path::Path::new(&latest_data.storage_path)).await
+                    {
                         Ok(stored) => stored == bytes,
                         Err(_) => {
                             return fail("An attachment is unavailable.".to_string());
@@ -12215,9 +12262,7 @@ impl ServerToolRegistry {
             }
         };
         if let Err(error) = tx.commit().await {
-            return fail(format!(
-                "Publishing the file failed: {error}. The action did not run."
-            ));
+            return unknown_write("Publishing the file", error);
         }
         let staged_value = serde_json::to_value(&view).unwrap_or(Value::Null);
         self.staged_artifacts
@@ -12321,19 +12366,27 @@ impl ServerToolRegistry {
                 ));
             }
         };
-        let running: Option<(String,)> =
-            sqlx::query_as("SELECT status FROM turns WHERE id=$1 AND owner_id=$2 AND thread_id=$3")
-                .bind(ctx.turn_id)
-                .bind(owner_id.as_str())
-                .bind(ctx.thread_id)
-                .fetch_optional(tx.as_mut())
-                .await
-                .map_err(|error| error.to_string())
-                .unwrap_or(None);
-        if !matches!(running, Some((status,)) if status == "running") {
+        let reply_to: Option<(Option<Uuid>,)> = match sqlx::query_as(
+            "SELECT message_id FROM turns WHERE id=$1 AND owner_id=$2 AND thread_id=$3 \
+             AND status='running' AND fence_token=$4 FOR NO KEY UPDATE",
+        )
+        .bind(ctx.turn_id)
+        .bind(owner_id)
+        .bind(ctx.thread_id)
+        .bind(ctx.fence_token)
+        .fetch_optional(tx.as_mut())
+        .await
+        {
+            Ok(row) => row,
+            Err(error) => {
+                return fail(format!(
+                    "Audio generation failed: {error}. The action did not run."
+                ));
+            }
+        };
+        let Some((reply_to,)) = reply_to else {
             return fail("This turn is no longer active.".to_string());
-        }
-        let reply_to = self.turn_message_id(ctx).await;
+        };
         let view_value = serde_json::to_value(&view).unwrap_or(Value::Null);
         let message_id = Uuid::new_v4();
         if let Err(error) = sqlx::query(
@@ -12354,9 +12407,7 @@ impl ServerToolRegistry {
             ));
         }
         if let Err(error) = tx.commit().await {
-            return fail(format!(
-                "Audio generation failed: {error}. The action did not run."
-            ));
+            return unknown_write("Publishing the audio", error);
         }
         ToolDispatch::Completed(serde_json::to_string(&view).unwrap_or_default())
     }
@@ -12926,18 +12977,22 @@ impl ServerToolRegistry {
             }
             None => ctx.session_id.to_string(),
         };
+        let input = Value::Object(raw);
+        if let Err(error) = crate::payments::parse_payment_input(&input) {
+            return ToolDispatch::Failed(error.to_string());
+        }
         let turn = crate::payments::TurnRef {
             thread_id: ctx.thread_id,
             turn_id: ctx.turn_id,
             browser_id: Some(browser_id),
         };
-        match payments.request(&turn, &Value::Object(raw)).await {
+        match payments.request(&turn, &input).await {
             Ok(outcome) => ToolDispatch::Waiting {
                 reason: WaitingReason::Credentials,
                 message: Some(outcome.question),
                 browser_handoff: false,
             },
-            Err(error) => ToolDispatch::Failed(error.to_string()),
+            Err(error) => unknown_write("Opening the payment request", error),
         }
     }
 
@@ -13017,6 +13072,39 @@ impl ServerToolRegistry {
             browser_handoff: false,
         }
     }
+}
+
+#[derive(Debug)]
+enum ShareFileReadError {
+    Unavailable,
+    Size,
+}
+
+async fn read_share_file(path: &std::path::Path) -> Result<Vec<u8>, ShareFileReadError> {
+    use tokio::io::AsyncReadExt;
+
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|_| ShareFileReadError::Unavailable)?;
+    if !metadata.is_file() {
+        return Err(ShareFileReadError::Unavailable);
+    }
+    let max = crate::objects::FILE_BYTES as u64;
+    if !(1..=max).contains(&metadata.len()) {
+        return Err(ShareFileReadError::Size);
+    }
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(path)
+        .await
+        .map_err(|_| ShareFileReadError::Unavailable)?
+        .take(max + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| ShareFileReadError::Unavailable)?;
+    if !(1..=max).contains(&(bytes.len() as u64)) {
+        return Err(ShareFileReadError::Size);
+    }
+    Ok(bytes)
 }
 
 #[async_trait::async_trait]
@@ -13126,6 +13214,111 @@ impl ToolRegistry for ServerToolRegistry {
 // `ExecutorDelegateSpawner`); the builder below composes it
 // around the browser/workspace/server chain with the
 // child-bound definitions computed there.
+
+/// Journal writes around the complete dispatch chain, including decorators.
+struct JournaledToolRegistry<'a> {
+    inner: &'a dyn ToolRegistry,
+    pool: &'a PgPool,
+    owner_id: &'a str,
+    outcomes: Mutex<Vec<(Uuid, ToolWriteOutcome)>>,
+}
+
+#[async_trait::async_trait]
+impl ToolRegistry for JournaledToolRegistry<'_> {
+    async fn dispatch(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
+        self.inner.dispatch(call, ctx).await
+    }
+
+    async fn begin_write(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolDispatchContext,
+    ) -> Result<Option<Uuid>, String> {
+        let id = Uuid::new_v4();
+        let inserted = sqlx::query(
+            "INSERT INTO turn_events(id, turn_id, type, summary, detail, command) \
+             SELECT $1, u.id, 'tool_write_pending', $2, $3, jsonb_build_object('fenceToken', $6::integer) \
+             FROM (SELECT id FROM turns WHERE id = $4 AND owner_id = $5 AND fence_token = $6 \
+                   AND status = 'running' AND lease_expires_at > clock_timestamp() FOR NO KEY UPDATE) u",
+        )
+        .bind(id)
+        .bind(&call.name)
+        .bind(&call.id)
+        .bind(ctx.turn_id)
+        .bind(self.owner_id)
+        .bind(ctx.fence_token)
+        .execute(self.pool)
+        .await;
+        match inserted {
+            Ok(result) if result.rows_affected() == 1 => Ok(Some(id)),
+            Ok(_) => Err("This turn is no longer active.".to_string()),
+            Err(error) => {
+                tracing::error!(event = "tool_write_journal_start_failed", turn_id = %ctx.turn_id, %error);
+                Err("Could not record the tool attempt. The action did not run.".to_string())
+            }
+        }
+    }
+
+    fn finish_write(&self, attempt_id: Uuid, outcome: ToolWriteOutcome) {
+        self.outcomes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((attempt_id, outcome));
+    }
+}
+
+async fn flush_tool_writes(pool: &PgPool, outcomes: Vec<(Uuid, ToolWriteOutcome)>) {
+    for (id, outcome) in outcomes {
+        let event = match outcome {
+            ToolWriteOutcome::NoEffect => "tool_write_no_effect",
+            ToolWriteOutcome::Completed => "tool_write_complete",
+            ToolWriteOutcome::Unknown => "tool_outcome_unknown",
+        };
+        if let Err(error) = sqlx::query(
+            "UPDATE turn_events SET type = $2 WHERE id = $1 AND type = 'tool_write_pending'",
+        )
+        .bind(id)
+        .bind(event)
+        .execute(pool)
+        .await
+        {
+            // The durable pending event still records the unresolved outcome.
+            tracing::error!(event = "tool_write_journal_finish_failed", attempt_id = %id, %error);
+        }
+    }
+}
+
+async fn has_unknown_tool_write(
+    conn: &mut PgConnection,
+    turn_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM turn_events WHERE turn_id = $1 \
+         AND type IN ('tool_write_pending', 'tool_outcome_unknown'))",
+    )
+    .bind(turn_id)
+    .fetch_one(conn)
+    .await
+}
+
+fn unknown_write(action: &str, error: impl std::fmt::Display) -> ToolDispatch {
+    tracing::warn!(
+        event = "tool_write_unconfirmed",
+        action,
+        error_type = std::any::type_name_of_val(&error)
+    );
+    ToolDispatch::OutcomeUnknown(format!(
+        "{action} may have completed. Check its result before repeating it."
+    ))
+}
+
+fn write_service_error(action: &str, status: u16, message: String) -> ToolDispatch {
+    if status == 408 || status >= 500 {
+        unknown_write(action, message)
+    } else {
+        ToolDispatch::Failed(message)
+    }
+}
 
 /// Built tool registry: the dispatch executor plus the model-facing
 /// definitions bound for this owner (builtins via the runtime
@@ -13435,7 +13628,8 @@ pub async fn build_tool_registry_with_services(
         let agent = services
             .agent_factory
             .as_ref()
-            .and_then(|factory| factory());
+            .and_then(|factory| factory())
+            .map(|resolved| resolved.agent);
         match agent {
             Some(agent) => Arc::new(DelegateToolRegistry::with_spawner(
                 composed.clone(),
@@ -13477,33 +13671,94 @@ pub async fn settle_turn(
     assistant_reply_to: Option<Uuid>,
     assistant_attachments: &[Value],
 ) -> Result<bool, sqlx::Error> {
-    let settle_status = match status {
-        "succeeded" => SettleStatus::Succeeded,
-        "failed" => SettleStatus::Failed,
-        "cancelled" => SettleStatus::Cancelled,
-        _ => return Ok(false),
-    };
-    let (event_type, summary) =
-        terminal_turn_event(settle_status).expect("terminal statuses have turn events");
-
-    let mut tx = pool.begin().await?;
-    let updated: Option<(Uuid,)> = sqlx::query_as(
-        "UPDATE turns SET status = $1, error = $2, finished_at = now(), \
-         lease_expires_at = NULL, fence_token = fence_token + 1 \
-         WHERE id = $3 AND owner_id = $4 AND status = 'running' AND fence_token = $5 \
-         RETURNING id",
+    settle_turn_with_append(
+        pool,
+        owner_id,
+        claimed,
+        status,
+        error_text,
+        assistant_text,
+        assistant_presentation,
+        assistant_reply_to,
+        assistant_attachments,
+        &SessionAppend::default(),
     )
-    .bind(status)
-    .bind(error_text)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn settle_turn_with_append(
+    pool: &PgPool,
+    owner_id: &str,
+    claimed: &ClaimedTurn,
+    status: &str,
+    error_text: Option<&str>,
+    assistant_text: Option<&str>,
+    assistant_presentation: Option<&Value>,
+    assistant_reply_to: Option<Uuid>,
+    assistant_attachments: &[Value],
+    append: &SessionAppend<'_>,
+) -> Result<bool, sqlx::Error> {
+    if !matches!(status, "succeeded" | "failed" | "cancelled") {
+        return Ok(false);
+    }
+    let mut tx = pool.begin().await?;
+    lock_thread(&mut tx, owner_id).await?;
+    let session_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT session_id FROM turns WHERE id=$1 AND owner_id=$2 AND status='running' \
+         AND fence_token=$3 FOR NO KEY UPDATE",
+    )
     .bind(claimed.id)
     .bind(owner_id)
     .bind(claimed.fence_token)
     .fetch_optional(tx.as_mut())
     .await?;
-    if updated.is_none() {
+    let Some(session_id) = session_id else {
         tx.commit().await?;
         return Ok(false);
+    };
+    let available = crate::artifacts::lock_publishable_attachments(
+        tx.as_mut(),
+        owner_id,
+        assistant_attachments,
+    )
+    .await?;
+    let mut text = assistant_text.map(str::to_string);
+    let missing_attachments = available.len() != assistant_attachments.len();
+    let lost_answer = missing_attachments
+        && available.is_empty()
+        && assistant_presentation.is_none()
+        && assistant_text.is_none_or(|text| text.trim().is_empty());
+    let (status, error_text) = if status == "succeeded" && lost_answer {
+        ("failed", Some("attachment_unavailable"))
+    } else {
+        (status, error_text)
+    };
+    if missing_attachments {
+        let text = text.get_or_insert_with(String::new);
+        if !text.trim().is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str("An attachment is unavailable.");
     }
+    let settle_status = match status {
+        "succeeded" => SettleStatus::Succeeded,
+        "failed" => SettleStatus::Failed,
+        _ => SettleStatus::Cancelled,
+    };
+    let (event_type, summary) =
+        terminal_turn_event(settle_status).expect("terminal statuses have turn events");
+
+    sqlx::query(
+        "UPDATE turns SET status=$1, error=$2, finished_at=now(), \
+         lease_expires_at=NULL, fence_token=fence_token+1 WHERE id=$3 AND owner_id=$4",
+    )
+    .bind(status)
+    .bind(error_text)
+    .bind(claimed.id)
+    .bind(owner_id)
+    .execute(tx.as_mut())
+    .await?;
     sqlx::query("INSERT INTO turn_events(id, turn_id, type, summary) VALUES($1, $2, $3, $4)")
         .bind(Uuid::new_v4())
         .bind(claimed.id)
@@ -13512,10 +13767,11 @@ pub async fn settle_turn(
         .execute(tx.as_mut())
         .await?;
 
-    if let Some(text) = assistant_text {
+    if let Some(text) = text.as_deref() {
         let stream_id = match status {
             "failed" => format!("failure:{}", claimed.id),
             "succeeded" => format!("assistant:{}", claimed.id),
+            "cancelled" => format!("tool-uncertain:{}", claimed.id),
             _ => String::new(),
         };
         if !stream_id.is_empty() {
@@ -13539,13 +13795,22 @@ pub async fn settle_turn(
                 .bind(claimed.id)
                 .bind(assistant_reply_to)
                 .bind(assistant_presentation.cloned())
-                .bind(Value::Array(assistant_attachments.to_vec()))
+                .bind(Value::Array(available))
                 .bind(&stream_id)
                 .execute(tx.as_mut())
                 .await?;
             }
         }
     }
+    queue_session_append(
+        &mut tx,
+        owner_id,
+        claimed,
+        session_id,
+        settle_status,
+        append,
+    )
+    .await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -13610,7 +13875,27 @@ pub async fn settle_waiting(
     waiting: &WaitingOutcome,
     message_text: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
+    settle_waiting_with_append(
+        pool,
+        owner_id,
+        claimed,
+        waiting,
+        message_text,
+        &SessionAppend::default(),
+    )
+    .await
+}
+
+async fn settle_waiting_with_append(
+    pool: &PgPool,
+    owner_id: &str,
+    claimed: &ClaimedTurn,
+    waiting: &WaitingOutcome,
+    message_text: Option<&str>,
+    append: &SessionAppend<'_>,
+) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    lock_thread(&mut tx, owner_id).await?;
     let handoff_browser_id = if waiting.browser_handoff {
         waiting
             .pending_call
@@ -13621,12 +13906,12 @@ pub async fn settle_waiting(
     } else {
         None
     };
-    let updated: Option<(Uuid,)> = sqlx::query_as(
+    let session_id: Option<Uuid> = sqlx::query_scalar(
         "UPDATE turns SET status = 'waiting', waiting_reason = $1, \
          handoff_browser_id = $5, finished_at = NULL, \
          lease_expires_at = NULL, fence_token = fence_token + 1 \
          WHERE id = $2 AND owner_id = $3 AND status = 'running' AND fence_token = $4 \
-         RETURNING id",
+         RETURNING session_id",
     )
     .bind(waiting.reason.as_str())
     .bind(claimed.id)
@@ -13635,10 +13920,10 @@ pub async fn settle_waiting(
     .bind(handoff_browser_id.as_deref())
     .fetch_optional(tx.as_mut())
     .await?;
-    if updated.is_none() {
+    let Some(session_id) = session_id else {
         tx.commit().await?;
         return Ok(false);
-    }
+    };
     sqlx::query("INSERT INTO turn_events(id, turn_id, type, summary) VALUES($1, $2, $3, $4)")
         .bind(Uuid::new_v4())
         .bind(claimed.id)
@@ -13670,6 +13955,15 @@ pub async fn settle_waiting(
             .await?;
         }
     }
+    queue_session_append(
+        &mut tx,
+        owner_id,
+        claimed,
+        session_id,
+        SettleStatus::Waiting,
+        append,
+    )
+    .await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -13814,7 +14108,7 @@ pub async fn execute_claimed_with_tools(
 /// pre-request compaction past the budget threshold (and one
 /// reactive overflow compaction + retry), the steer queue handed
 /// to the executor on the tool path, and the settled turn's
-/// exchanges/steered rows appended to the log after settle.
+/// exchanges and steered rows recorded with settlement.
 /// Registers the turn's steer queue for the chat-submit producer
 /// for exactly the execution's lifetime.
 #[allow(clippy::too_many_arguments)]
@@ -13870,8 +14164,7 @@ async fn execute_claimed_registered(
     steer_queue: SteerQueue,
 ) -> Result<ExecuteOutcome, sqlx::Error> {
     let Some((mut ctx, mut session_load)) =
-        load_turn_context_detailed(pool, owner_id, claimed, sessions.resolved_context_window())
-            .await?
+        load_turn_context_detailed(pool, owner_id, claimed, sessions.context_window).await?
     else {
         return Ok(ExecuteOutcome::default());
     };
@@ -14080,18 +14373,7 @@ async fn execute_claimed_registered(
         )
         .await?;
         if settled {
-            // Record the failed segment like any failed settle so
-            // next-open repair drops its input from context.
-            append_turn_to_session(
-                pool,
-                owner_id,
-                claimed,
-                ctx.session_id,
-                SettleStatus::Failed,
-                &[],
-                &[],
-            )
-            .await;
+            apply_settled_session(pool, owner_id, &ctx).await;
             events.refresh();
         }
         return Ok(ExecuteOutcome {
@@ -14125,6 +14407,12 @@ async fn execute_claimed_registered(
     // captures reset per attempt so only the settled attempt's
     // observations persist.
     let captured_turn: Arc<Mutex<CapturedTurn>> = Arc::new(Mutex::new(CapturedTurn::default()));
+    let journal = tools.as_ref().map(|built| JournaledToolRegistry {
+        inner: built.registry.as_ref(),
+        pool,
+        owner_id,
+        outcomes: Mutex::new(Vec::new()),
+    });
     let mut tool_events: Arc<Mutex<Vec<ToolLoopEvent>>>;
     let mut plan;
     let mut attempt = 0u32;
@@ -14138,8 +14426,8 @@ async fn execute_claimed_registered(
             inner: agent.clone(),
             captured: captured_turn.clone(),
         };
-        plan = match &tools {
-            Some(built) => {
+        plan = match (&tools, &journal) {
+            (Some(built), Some(journal)) => {
                 let sink = Arc::clone(&tool_events);
                 let on_event = move |event: ToolLoopEvent| {
                     if let Ok(mut recorded) = sink.lock() {
@@ -14149,7 +14437,7 @@ async fn execute_claimed_registered(
                 TurnExecutor::default()
                     .execute_with_tools_and_steering(
                         &capturing,
-                        built.registry.as_ref(),
+                        journal,
                         &ctx,
                         cancel.clone(),
                         Some(lease_lost.clone()),
@@ -14161,7 +14449,7 @@ async fn execute_claimed_registered(
                     )
                     .await
             }
-            None => {
+            _ => {
                 // Single-shot path has no between-steps point, so
                 // steering is a no-op there by construction (the
                 // queued steered rows still land in the log at
@@ -14197,6 +14485,23 @@ async fn execute_claimed_registered(
     heartbeat_done.cancel();
     heartbeat.abort();
     let _ = heartbeat.await;
+
+    if let Some(journal) = journal {
+        let outcomes = journal
+            .outcomes
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        flush_tool_writes(pool, outcomes).await;
+    }
+    let mut conn = pool.acquire().await?;
+    let uncertain_write =
+        plan.write_outcome_unknown || has_unknown_tool_write(&mut conn, claimed.id).await?;
+    drop(conn);
+    let failure_message = if uncertain_write {
+        WRITE_OUTCOME_UNKNOWN_TEXT
+    } else {
+        MODEL_FAILURE_TEXT
+    };
 
     // Persist tool-loop progress fenced, before the settle moves
     // the fence. A persist failure is logged, never allowed to
@@ -14238,12 +14543,22 @@ async fn execute_claimed_registered(
         }
     }
 
+    let append = SessionAppend {
+        exchange: &captured_snapshot.exchange,
+        extra_entries: &plan.session_entries_appended,
+    };
     let failure = plan.failure;
     let mut outcome = ExecuteOutcome::default();
     match plan.status {
         SettleStatus::Succeeded => {
-            let text = plan.assistant_text.unwrap_or_default();
-            outcome.settled = settle_turn(
+            let mut text = plan.assistant_text.unwrap_or_default();
+            if uncertain_write {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(WRITE_OUTCOME_UNKNOWN_TEXT);
+            }
+            outcome.settled = settle_turn_with_append(
                 pool,
                 owner_id,
                 claimed,
@@ -14253,71 +14568,90 @@ async fn execute_claimed_registered(
                 plan.assistant_presentation.as_ref(),
                 plan.assistant_reply_to,
                 &plan.assistant_attachments,
+                &append,
             )
             .await?;
         }
         SettleStatus::Cancelled => {
-            outcome.settled = settle_turn(
+            outcome.settled = settle_turn_with_append(
                 pool,
                 owner_id,
                 claimed,
                 "cancelled",
                 None,
-                None,
+                uncertain_write.then_some(WRITE_OUTCOME_UNKNOWN_TEXT),
                 None,
                 None,
                 &[],
+                &append,
             )
             .await?;
         }
         SettleStatus::Interrupted => {
-            outcome.settled = settle_turn(
+            outcome.settled = settle_turn_with_append(
                 pool,
                 owner_id,
                 claimed,
                 "failed",
                 Some(INTERRUPTED_TEXT),
-                Some(interruption_text(false, false)),
+                Some(if uncertain_write {
+                    WRITE_OUTCOME_UNKNOWN_TEXT
+                } else {
+                    interruption_text(false, false)
+                }),
                 None,
                 None,
                 &[],
+                &append,
             )
             .await?;
         }
         SettleStatus::Failed => {
             let error_text = failure_error_text(failure);
-            outcome.settled = settle_turn(
+            outcome.settled = settle_turn_with_append(
                 pool,
                 owner_id,
                 claimed,
                 "failed",
                 Some(error_text.as_str()),
-                Some(MODEL_FAILURE_TEXT),
+                Some(failure_message),
                 None,
                 None,
                 &[],
+                &append,
             )
             .await?;
         }
         SettleStatus::Waiting => match &plan.waiting {
             Some(waiting) => {
-                let message = plan
+                let mut message = plan
                     .assistant_text
                     .as_deref()
                     .or(waiting.message.as_deref());
-                outcome.settled = settle_waiting(pool, owner_id, claimed, waiting, message).await?;
+                let appended_notice;
+                if uncertain_write {
+                    appended_notice = match message {
+                        Some(text) => format!("{text}\n\n{WRITE_OUTCOME_UNKNOWN_TEXT}"),
+                        None => WRITE_OUTCOME_UNKNOWN_TEXT.to_string(),
+                    };
+                    message = Some(&appended_notice);
+                }
+                outcome.settled =
+                    settle_waiting_with_append(pool, owner_id, claimed, waiting, message, &append)
+                        .await?;
             }
             None => {
-                outcome.settled = settle_turn(
+                outcome.settled = settle_turn_with_append(
                     pool,
                     owner_id,
                     claimed,
                     "failed",
                     Some(ModelFailureKind::Unknown.as_str()),
-                    Some(MODEL_FAILURE_TEXT),
+                    Some(failure_message),
                     None,
                     None,
                     &[],
+                    &append,
                 )
                 .await?;
             }
@@ -14328,7 +14662,7 @@ async fn execute_claimed_registered(
                 FailureClass::Model,
                 Some(kind.as_str()),
                 false,
-                plan.ran_non_read_tool,
+                plan.ran_non_read_tool || uncertain_write,
                 ctx.owner_message_count,
                 ctx.retry_count,
                 kind == ModelFailureKind::ContextTooLarge,
@@ -14359,16 +14693,17 @@ async fn execute_claimed_registered(
                 }
                 None => {
                     let error_text = failure_error_text(failure);
-                    outcome.settled = settle_turn(
+                    outcome.settled = settle_turn_with_append(
                         pool,
                         owner_id,
                         claimed,
                         "failed",
                         Some(error_text.as_str()),
-                        Some(MODEL_FAILURE_TEXT),
+                        Some(failure_message),
                         None,
                         None,
                         &[],
+                        &append,
                     )
                     .await?;
                 }
@@ -14380,26 +14715,34 @@ async fn execute_claimed_registered(
     {
         built.registry.release_staged(claimed.id);
     }
-    // Slice 5 session recording, only after the fenced settle
-    // committed: a fenced-out executor never writes context. A
-    // crash between settle and append reconciles from `messages`
-    // on the next open (seed/append dedupe by message id).
     if outcome.settled {
-        append_turn_to_session(
-            pool,
-            owner_id,
-            claimed,
-            ctx.session_id,
-            plan.status,
-            &captured_snapshot.exchange,
-            &plan.session_entries_appended,
-        )
-        .await;
+        apply_settled_session(pool, owner_id, &ctx).await;
     }
-    if outcome.settled || outcome.requeued {
+    let late_notice = if !outcome.settled && uncertain_write {
+        // A separate cancellation path may have moved the fence during dispatch.
+        let mut tx = pool.begin().await?;
+        lock_thread(&mut tx, owner_id).await?;
+        let inserted =
+            warn_cancelled_tool_writes(tx.as_mut(), owner_id, claimed.thread_id, &[claimed.id])
+                .await?;
+        tx.commit().await?;
+        inserted != 0
+    } else {
+        false
+    };
+    if outcome.settled || outcome.requeued || late_notice {
         events.refresh();
     }
     Ok(outcome)
+}
+
+async fn apply_settled_session(pool: &PgPool, owner_id: &str, ctx: &TurnContext) {
+    if let Err(error) =
+        load_session(pool, owner_id, ctx.thread_id, ctx.session_id, None, None).await
+    {
+        // Settlement is already durable; its queued entries remain for the next load.
+        tracing::warn!(event = "session_append_deferred", turn_id = %ctx.turn_id, %error);
+    }
 }
 
 /// Cancel queued/running/waiting turns for the active thread
@@ -14422,20 +14765,21 @@ pub async fn stop_thread_with_registry(
     let thread_id = active_thread(pool, owner_id).await?;
     let mut tx = pool.begin().await?;
     lock_thread(&mut tx, owner_id).await?;
-    let result = sqlx::query(
+    let cancelled: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE turns SET status = 'cancelled', finished_at = now(), lease_expires_at = NULL, \
          fence_token = fence_token + 1 \
-         WHERE owner_id = $1 AND thread_id = $2 AND status IN ('queued', 'running', 'waiting')",
+         WHERE owner_id = $1 AND thread_id = $2 AND status IN ('queued', 'running', 'waiting') RETURNING id",
     )
     .bind(owner_id)
     .bind(thread_id)
-    .execute(tx.as_mut())
+    .fetch_all(tx.as_mut())
     .await?;
+    warn_cancelled_tool_writes(tx.as_mut(), owner_id, thread_id, &cancelled).await?;
     tx.commit().await?;
     if let Some(registry) = registry {
         registry.cancel_thread(thread_id);
     }
-    Ok(result.rows_affected())
+    Ok(cancelled.len() as u64)
 }
 
 pub const INTERRUPTED_TEXT: &str = "Interrupted.";
@@ -14449,6 +14793,33 @@ pub fn interruption_text(paused_in_process: bool, desktop: bool) -> &'static str
     } else {
         "It stopped partway because Nod was paused for more than a minute"
     }
+}
+
+async fn warn_cancelled_tool_writes(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    thread_id: Uuid,
+    cancelled: &[Uuid],
+) -> Result<u64, sqlx::Error> {
+    if cancelled.is_empty() {
+        return Ok(0);
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO messages(id, owner_id, role, text, thread_id, turn_id, stream_id) \
+         SELECT gen_random_uuid(), $1, 'assistant', $4, $2, u.id, 'tool-uncertain:' || u.id \
+         FROM turns u WHERE u.id = ANY($3) AND u.owner_id = $1 AND u.thread_id = $2 \
+         AND u.status = 'cancelled' \
+         AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.owner_id=$1 AND m.stream_id='tool-uncertain:' || u.id) \
+         AND EXISTS (SELECT 1 FROM turn_events e WHERE e.turn_id = u.id \
+                     AND e.type IN ('tool_write_pending', 'tool_outcome_unknown'))",
+    )
+    .bind(owner_id)
+    .bind(thread_id)
+    .bind(cancelled)
+    .bind(WRITE_OUTCOME_UNKNOWN_TEXT)
+    .execute(conn)
+    .await?;
+    Ok(inserted.rows_affected())
 }
 
 /// Fail a running turn exactly once (upstream `failTurn` DB half):
@@ -14502,6 +14873,11 @@ pub async fn fail_turn(
     .bind(settled_id)
     .execute(tx.as_mut())
     .await?;
+    let message_text = if has_unknown_tool_write(tx.as_mut(), settled_id).await? {
+        WRITE_OUTCOME_UNKNOWN_TEXT
+    } else {
+        message_text
+    };
     let stream_id = format!("failure:{settled_id}");
     let exists: (bool,) = sqlx::query_as(
         "SELECT EXISTS(SELECT 1 FROM messages WHERE owner_id = $1 AND stream_id = $2)",
@@ -14703,6 +15079,8 @@ pub async fn requeue_read_only_retry(
            AND ($4::integer IS NULL OR u.fence_token = $4) \
            AND u.outside_action_at IS NULL \
            AND NOT EXISTS (SELECT 1 FROM turns x JOIN chain c ON c.id = x.id WHERE x.outside_action_at IS NOT NULL) \
+           AND NOT EXISTS (SELECT 1 FROM turn_events e JOIN chain c ON c.id = e.turn_id \
+             WHERE e.type IN ('tool_write_pending', 'tool_outcome_unknown', 'tool_write_complete')) \
            AND NOT EXISTS (SELECT 1 FROM approvals a JOIN chain c ON c.id IN (a.turn_id, a.execution_turn_id) \
              WHERE a.owner_id = u.owner_id AND a.status IN ('confirmed','executing','uncertain','completed')) \
            AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.owner_id = u.owner_id AND t.turn_id = u.id) \
@@ -15002,7 +15380,13 @@ pub async fn run_worker_with_sessions(
                     // turns. The claim rule still bounds concurrency
                     // to one running turn per session.
                     for turn in claimed {
-                        let agent = agent_factory();
+                        let resolved = agent_factory();
+                        let mut task_sessions = sessions.clone();
+                        if let Some(resolved) = &resolved {
+                            task_sessions.context_window =
+                                resolved.context_window.or(sessions.context_window);
+                        }
+                        let agent = resolved.map(|resolved| resolved.agent);
                         let task_pool = pool.clone();
                         let task_owner = owner_id.clone();
                         let task_events = events.clone();
@@ -15011,7 +15395,6 @@ pub async fn run_worker_with_sessions(
                         let task_registry = registry.clone();
                         let task_approvals = approvals.clone();
                         let task_tools = tools.clone();
-                        let task_sessions = sessions.clone();
                         tokio::spawn(async move {
                             if let Err(error) = execute_claimed_with_sessions(
                                 &task_pool,
@@ -15649,7 +16032,21 @@ mod tests {
             other => panic!("expected unavailable failure, got {other:?}"),
         }
 
-        let root = std::env::temp_dir().join(format!("nod-docs-test-{}", Uuid::new_v4()));
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                if let Err(error) = std::fs::remove_dir_all(&self.0)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!(
+                        "could not remove test directory {}: {error}",
+                        self.0.display()
+                    );
+                }
+            }
+        }
+        let temp = TempDir(std::env::temp_dir().join(format!("nod-docs-test-{}", Uuid::new_v4())));
+        let root = temp.0.clone();
         std::fs::create_dir_all(&root).expect("fixture dir");
         std::fs::write(
             root.join("tea.md"),
@@ -15732,7 +16129,6 @@ mod tests {
             ToolDispatch::Failed(text) => assert_eq!(text, "docs_read needs {id,offset?}."),
             other => panic!("expected guidance failure, got {other:?}"),
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -16856,6 +17252,23 @@ mod tests {
         assert_eq!(c0.load(Ordering::SeqCst), 1);
         assert_eq!(c1.load(Ordering::SeqCst), 0);
         assert_eq!(c2.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn database_failure_reading_session_is_not_recoverable_corruption() {
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+        let pool = PgPool::connect(&url).await.expect("connect to Postgres");
+        let mut tx = pool.begin().await.expect("begin read transaction");
+        sqlx::query("SET LOCAL search_path = pg_catalog")
+            .execute(tx.as_mut())
+            .await
+            .expect("hide the object table for this transaction");
+        let error = read_session_blob(tx.as_mut(), "test-owner", Uuid::new_v4()).await;
+        assert!(
+            matches!(error, Err(ObjectStoreError::Db(sqlx::Error::Database(error)))
+            if error.code().as_deref() == Some("42P01"))
+        );
     }
 
     #[test]
