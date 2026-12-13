@@ -22,7 +22,7 @@ use nod_server::speech::{CancellationToken, SpeechRouter, SpeechService};
 use nod_server::{AppState, router};
 use tower::ServiceExt;
 
-use nod_ports::agent::{SummarizeRequest, Summarizer};
+use nod_ports::agent::{SessionEntry, SessionMessage, SummarizeRequest, Summarizer};
 use nod_ports::{
     Agent, AgentError, AgentOutcome, HistoryMessage, ModelFailure, ModelFailureKind, ToolCall,
     ToolDef, ToolExchange, ToolResult, TurnRequest, WaitingOutcome, WaitingReason,
@@ -191,6 +191,21 @@ async fn assistant_texts(pool: &PgPool, owner: &str, turn_id: Uuid) -> Vec<Strin
     rows.into_iter().map(|(text,)| text).collect()
 }
 
+const STOP_NOTICE: &str = "This turn was stopped.";
+
+fn assert_stop_entry(entries: &[SessionEntry], turn_id: Uuid) {
+    let expected = SessionEntry::message(
+        format!("turn-stopped:{turn_id}"),
+        Some(turn_id),
+        SessionMessage::assistant(STOP_NOTICE, Some("aborted")),
+    );
+    let notices: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.id == expected.id)
+        .collect();
+    assert_eq!(notices, [&expected]);
+}
+
 async fn submit_and_claim(pool: &PgPool, owner: &str, text: &str) -> (Uuid, ClaimedTurn) {
     let outcome = thread::submit_user_message(pool, owner, text, None, None, 0)
         .await
@@ -279,7 +294,7 @@ async fn success_settles_with_assistant_row_and_fence_bump() {
 
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
-async fn stop_during_hang_cancels_without_assistant_row() {
+async fn stop_during_hang_records_the_notice_only_in_model_history() {
     let (pool, owner) = setup("phase4-stop").await;
     let (_thread_id, claimed) = submit_and_claim(&pool, &owner, "hang please").await;
     let (registry, events, wake, shutdown) = harness();
@@ -329,7 +344,17 @@ async fn stop_during_hang_cancels_without_assistant_row() {
     assert_eq!(status_of(&pool, claimed.id).await, "cancelled");
     assert!(
         assistant_texts(&pool, &owner, claimed.id).await.is_empty(),
-        "late model answer wrote no assistant row"
+        "Stop leaves the chat without an assistant reply"
+    );
+    let (_, next) = submit_and_claim(&pool, &owner, "continue after Stop").await;
+    let (ctx, loaded) = load_session_for(&pool, &owner, &next).await;
+    assert_stop_entry(&loaded.entries, claimed.id);
+    assert_eq!(
+        ctx.history,
+        [
+            HistoryMessage::user("hang please"),
+            HistoryMessage::assistant(STOP_NOTICE)
+        ]
     );
 }
 
@@ -1365,17 +1390,24 @@ async fn insert_assistant_message_requires_live_fence() {
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
 async fn clear_chat_context_full_replay_and_markers() {
     let (pool, owner) = setup("phase4-clear").await;
+    execute_text_turn(&pool, &owner, "old question", "old reply").await;
     let submitted = thread::submit_user_message(&pool, &owner, "before clear", None, None, 0)
         .await
         .expect("seed submit");
 
-    let mut conn = pool.acquire().await.expect("clear conn");
+    let mut tx = pool.begin().await.expect("begin clear");
     let message_id = Uuid::new_v4();
     let cleared = thread::clear_chat_context_with_message_on_conn(
-        &mut conn, &owner, message_id, "web", true, None,
+        tx.as_mut(),
+        &owner,
+        message_id,
+        "web",
+        true,
+        None,
     )
     .await
     .expect("full clear");
+    tx.commit().await.expect("commit clear");
     assert!(cleared.inserted);
     let (restarted, cleared_at): (Option<time::OffsetDateTime>, Option<time::OffsetDateTime>) =
         sqlx::query_as("SELECT chat_restarted_at, chat_cleared_at FROM threads WHERE id = $1")
@@ -1387,6 +1419,45 @@ async fn clear_chat_context_full_replay_and_markers() {
     assert!(cleared_at.is_some(), "cleared marker set");
     // Main-session turn was cancelled by the clear.
     assert_eq!(status_of(&pool, submitted.turn_id).await, "cancelled");
+    assert!(
+        assistant_texts(&pool, &owner, submitted.turn_id)
+            .await
+            .is_empty()
+    );
+    let (old_context, bytes): (Option<time::OffsetDateTime>, Vec<u8>) = sqlx::query_as(
+        "SELECT context_restarted_at, entries FROM session_appends WHERE owner_id=$1 AND turn_id=$2",
+    )
+    .bind(&owner)
+    .bind(submitted.turn_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read the append for the cleared context");
+    assert_eq!(old_context, None);
+    let entries: Vec<SessionEntry> = serde_json::Deserializer::from_slice(&bytes)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .expect("parse the cleared context's append");
+    assert_stop_entry(&entries, submitted.turn_id);
+    assert_eq!(
+        nod_runtime::session::history_from_entries(&entries),
+        [
+            HistoryMessage::user("before clear"),
+            HistoryMessage::assistant(STOP_NOTICE)
+        ]
+    );
+
+    let (_, next) = submit_and_claim(&pool, &owner, "after clear").await;
+    let (context, loaded) = load_session_for(&pool, &owner, &next).await;
+    assert!(
+        context.history.is_empty(),
+        "fresh chat starts with empty history"
+    );
+    assert_eq!(
+        loaded.entries.len(),
+        1,
+        "only the context restart marker remains"
+    );
+    assert_eq!(pending_appends(&pool, &owner, submitted.thread_id).await, 0);
     // /clear turn + ack message exist.
     let (prompt, status): (String, String) =
         sqlx::query_as("SELECT prompt, status FROM turns WHERE id = $1")
@@ -1406,6 +1477,7 @@ async fn clear_chat_context_full_replay_and_markers() {
 
     // Replay with the same message id returns the prior result;
     // a different channel conflicts.
+    let mut conn = pool.acquire().await.expect("clear replay conn");
     let replay = thread::clear_chat_context_with_message_on_conn(
         &mut conn, &owner, message_id, "web", true, None,
     )
@@ -1624,6 +1696,128 @@ async fn latest_turn_in_session(pool: &PgPool, owner: &str, session_id: Uuid) ->
     .await
     .expect("latest turn in session");
     id
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn replacing_a_waiting_schedule_run_records_the_stop_in_its_model_history() {
+    let (pool, owner) = setup("schedule-replacement-context").await;
+    let thread_id = thread::active_thread(&pool, &owner).await.unwrap();
+    let (registry, events, wake, shutdown) = harness();
+    let runtime = Arc::new(ThreadTaskRuntime::new(
+        owner.clone(),
+        registry,
+        wake,
+        shutdown,
+    ));
+    let schedules = Schedules::new(pool.clone(), owner.clone(), runtime, events);
+    schedules.initialize().await.expect("initialize schedules");
+    let schedule = schedules
+        .create(
+            &json!({"title":"Check in","prompt":"Check the inbox","cron":"0 9 * * *","timeZone":"UTC"}),
+            None,
+        )
+        .await
+        .expect("create recurring schedule");
+    let schedule_id: Uuid = serde_json::from_value(schedule["id"].clone()).unwrap();
+    let original = schedules
+        .run_now(
+            schedule_id,
+            &json!({"requestId":Uuid::new_v4(),"expectedRevision":schedule["revision"]}),
+        )
+        .await
+        .expect("start the original run");
+    let original_id: Uuid = serde_json::from_value(original["turnId"].clone()).unwrap();
+    let original = thread::claim_turns(&pool, &owner, thread_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|turn| turn.id == original_id)
+        .expect("claim the original run");
+    assert!(
+        thread::settle_waiting(
+            &pool,
+            &owner,
+            &original,
+            &WaitingOutcome {
+                reason: WaitingReason::Question,
+                message: None,
+                browser_handoff: false,
+                pending_call: None,
+                blocked_calls: Vec::new(),
+            },
+            Some("Which inbox?"),
+        )
+        .await
+        .expect("original run waits for the owner")
+    );
+
+    let job_id: Uuid =
+        sqlx::query_scalar("SELECT job_id FROM schedules WHERE id=$1 AND owner_id=$2")
+            .bind(schedule_id)
+            .bind(&owner)
+            .fetch_one(&pool)
+            .await
+            .expect("find the recurrence job");
+    sqlx::query("UPDATE nod_jobs SET name=$2,start_after=now()-interval '1 second' WHERE id=$1")
+        .bind(job_id)
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .expect("make the recurrence due");
+    assert!(
+        jobs::process_one(&pool, SCHEDULE_QUEUE, Some(&owner), &schedules)
+            .await
+            .unwrap()
+    );
+    let replacement: Uuid = sqlx::query_scalar(
+        "SELECT turn_id FROM schedule_runs WHERE schedule_id=$1 AND owner_id=$2 AND job_id=$3",
+    )
+    .bind(schedule_id)
+    .bind(&owner)
+    .bind(job_id)
+    .fetch_one(&pool)
+    .await
+    .expect("dispatch queued the replacement run");
+    assert_ne!(replacement, original.id);
+    assert_eq!(status_of(&pool, original.id).await, "cancelled");
+    assert_eq!(
+        assistant_texts(&pool, &owner, original.id).await,
+        ["Which inbox?"]
+    );
+
+    let continuation = enqueue_committed(
+        &pool,
+        &owner,
+        "Review the previous run",
+        &EnqueueOptions {
+            source: "resume".to_string(),
+            session_id: Some(original.session_id),
+            background: true,
+            parent_turn_id: Some(original.id),
+            ..EnqueueOptions::default()
+        },
+    )
+    .await;
+    let claimed = thread::claim_turns(&pool, &owner, thread_id).await.unwrap();
+    let follow_up = claimed.iter().find(|turn| turn.id == continuation).unwrap();
+    let (previous, loaded) = load_session_for(&pool, &owner, follow_up).await;
+    assert_stop_entry(&loaded.entries, original.id);
+    assert_eq!(
+        previous.history,
+        [
+            HistoryMessage::assistant("Which inbox?"),
+            HistoryMessage::assistant(STOP_NOTICE),
+        ]
+    );
+    let replacement = claimed.iter().find(|turn| turn.id == replacement).unwrap();
+    assert!(
+        load_session_for(&pool, &owner, replacement)
+            .await
+            .0
+            .history
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -5378,6 +5572,7 @@ struct Slice2FakeProvider {
     delete_calls: Mutex<Vec<String>>,
     inspect: Mutex<Option<InspectOutcome>>,
     parse_account_id: Mutex<Option<String>>,
+    authorize_error: Option<nod_ports::IntegrationConnectionError>,
 }
 
 impl Slice2FakeProvider {
@@ -5428,6 +5623,9 @@ impl IntegrationProvider for Slice2FakeProvider {
         _service: &str,
         _callback_url: &str,
     ) -> Result<IntegrationAuthorization, IntegrationError> {
+        if let Some(error) = &self.authorize_error {
+            return Err(IntegrationError::Connection(error.clone()));
+        }
         Ok(IntegrationAuthorization {
             account_id: "pending-1".to_string(),
             url: "https://provider.example.com/auth".to_string(),
@@ -7362,31 +7560,50 @@ async fn artifact_sweep_rechecks_an_upload_claimed_while_it_waits() {
 
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
-async fn artifact_sweep_reports_unlink_failure_and_keeps_the_row_for_retry() {
+async fn artifact_sweep_reports_unlink_failure_and_removes_later_files() {
     let (pool, owner) = setup("sweep-unlink-failure").await;
     let temp = TestDir::new("nod-sweep-unlink");
-    std::fs::create_dir(&temp.0).expect("create directory in place of file");
-    let id = Uuid::new_v4();
+    std::fs::create_dir(&temp.0).expect("create fixture directory");
+    let bad_path = temp.0.join("directory-instead-of-file");
+    let good_path = temp.0.join("good.txt");
+    std::fs::create_dir(&bad_path).expect("create directory in place of file");
+    std::fs::write(&good_path, b"a").expect("create later artifact file");
+    let bad_id = Uuid::new_v4();
+    let good_id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO artifacts(id,owner_id,name,mime_type,size,storage_path,expires_at) \
-                 VALUES($1,$2,'note.txt','text/plain',1,$3,now())",
+        "INSERT INTO artifacts(id,owner_id,name,mime_type,size,storage_path,expires_at,created_at)
+         VALUES($1,$2,'bad.txt','text/plain',1,$3,now(),now()-interval '1 day'),
+               ($4,$2,'good.txt','text/plain',1,$5,now(),now())",
     )
-    .bind(id)
+    .bind(bad_id)
     .bind(&owner)
-    .bind(temp.0.to_str().expect("test path"))
+    .bind(bad_path.to_str().expect("test path"))
+    .bind(good_id)
+    .bind(good_path.to_str().expect("test path"))
     .execute(&pool)
     .await
-    .expect("insert expired fixture");
+    .expect("insert expired fixtures");
     let error = nod_server::artifacts::sweep_eligible(&pool, &owner)
         .await
         .expect_err("unlink must fail");
     assert!(matches!(error, nod_server::artifacts::ArtifactError::Io(_)));
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = $1)")
-        .bind(id)
-        .fetch_one(&pool)
+    let remaining: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM artifacts WHERE owner_id=$1")
+        .bind(&owner)
+        .fetch_all(&pool)
         .await
         .expect("inspect retry row");
-    assert!(exists);
+    assert_eq!(remaining, [bad_id]);
+    assert!(bad_path.is_dir());
+    assert!(!good_path.exists());
+    std::fs::remove_dir(&bad_path).expect("repair the bad fixture");
+    std::fs::write(&bad_path, b"a").expect("replace the directory with a removable file");
+    assert_eq!(
+        nod_server::artifacts::sweep_eligible(&pool, &owner)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(!bad_path.exists());
 }
 
 #[tokio::test]
@@ -7449,14 +7666,15 @@ async fn share_file_with_final_send_message_persists_attachments_in_history() {
     assert_eq!(assistant_msg.attachments[0]["name"], "summary.pdf");
 }
 
-struct DeleteBeforeFinal {
+struct DamageBeforeFinal {
     inner: thread::ServerToolRegistry,
     pool: PgPool,
     owner: String,
+    unreadable_path: Option<PathBuf>,
 }
 
 #[async_trait::async_trait]
-impl ToolRegistry for DeleteBeforeFinal {
+impl ToolRegistry for DamageBeforeFinal {
     async fn dispatch(
         &self,
         call: &ToolCall,
@@ -7466,11 +7684,21 @@ impl ToolRegistry for DeleteBeforeFinal {
         if let nod_runtime::tools::ToolDispatch::Final { attachments, .. } = &result {
             let id = Uuid::parse_str(attachments[0]["id"].as_str().expect("staged id"))
                 .expect("valid id");
-            assert!(
-                nod_server::artifacts::delete_artifact(&self.pool, &self.owner, id)
+            if let Some(path) = &self.unreadable_path {
+                sqlx::query("UPDATE artifacts SET storage_path=$2 WHERE id=$1 AND owner_id=$3")
+                    .bind(id)
+                    .bind(path.to_str().expect("fixture path"))
+                    .bind(&self.owner)
+                    .execute(&self.pool)
                     .await
-                    .expect("delete the staged artifact after dispatch")
-            );
+                    .expect("point the staged row at a path with a metadata error");
+            } else {
+                assert!(
+                    nod_server::artifacts::delete_artifact(&self.pool, &self.owner, id)
+                        .await
+                        .expect("delete the staged artifact after dispatch")
+                );
+            }
         }
         result
     }
@@ -7479,7 +7707,17 @@ impl ToolRegistry for DeleteBeforeFinal {
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
 async fn deleting_staged_file_before_final_commit_reports_the_missing_attachment() {
-    let (pool, owner) = setup("f3-deleted-before-final").await;
+    unavailable_staged_file_settles(false).await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn staged_file_metadata_error_still_settles_the_answer_and_reports_the_missing_file() {
+    unavailable_staged_file_settles(true).await;
+}
+
+async fn unavailable_staged_file_settles(metadata_error: bool) {
+    let (pool, owner) = setup("f3-unavailable-before-final").await;
     let (thread_id, claimed) = submit_and_claim(&pool, &owner, "deliver file").await;
     let temp = TestDir::new("nod-f3-deleted");
     let workspace_root = temp.0.join("workspaces");
@@ -7489,11 +7727,25 @@ async fn deleting_staged_file_before_final_commit_reports_the_missing_attachment
     let mut inner = server_registry_with(&pool, &owner);
     inner.data_root = Some(temp.0.clone());
     inner.workspace_root = Some(workspace_root);
+    let unreadable_path = metadata_error.then(|| {
+        let path = ws_dir.join("report.pdf").join("not-a-directory");
+        let error = path
+            .metadata()
+            .expect_err("a file parent must fail the metadata read");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+        path
+    });
+    let reply = if metadata_error {
+        "The report is ready."
+    } else {
+        ""
+    };
     let built = thread::BuiltToolRegistry {
-        registry: Arc::new(DeleteBeforeFinal {
+        registry: Arc::new(DamageBeforeFinal {
             inner,
             pool: pool.clone(),
             owner: owner.clone(),
+            unreadable_path,
         }),
         defs: bound_defs(),
         memory: None,
@@ -7512,7 +7764,7 @@ async fn deleting_staged_file_before_final_commit_reports_the_missing_attachment
             vec![tool_call(
                 "final",
                 "send_message",
-                json!({ "text": "", "intent": "final" }),
+                json!({ "text": reply, "intent": "final" }),
             )],
             None,
         ),
@@ -7520,12 +7772,24 @@ async fn deleting_staged_file_before_final_commit_reports_the_missing_attachment
     let (outcome, _) = execute_tools_turn(&pool, &owner, &claimed, agent, None, built).await;
     assert!(outcome.settled);
     assert_eq!(steps.lock().expect("steps").len(), 2);
-    assert_eq!(status_of(&pool, claimed.id).await, "failed");
+    assert_eq!(
+        status_of(&pool, claimed.id).await,
+        if metadata_error {
+            "succeeded"
+        } else {
+            "failed"
+        }
+    );
     let (text, attachments): (String, serde_json::Value) = sqlx::query_as(
         "SELECT text, attachments FROM messages WHERE owner_id = $1 AND turn_id = $2 AND role = 'assistant'",
     )
     .bind(&owner).bind(claimed.id).fetch_one(&pool).await.expect("owner-visible failure");
-    assert_eq!(text, "An attachment is unavailable.");
+    let expected = if metadata_error {
+        format!("{reply}\n\nAn attachment is unavailable.")
+    } else {
+        "An attachment is unavailable.".to_string()
+    };
+    assert_eq!(text, expected);
     assert_eq!(attachments, json!([]));
 }
 
@@ -7752,7 +8016,8 @@ async fn owner_cancel_fences_the_turn_but_keeps_the_uncertain_write_event_and_no
             std::future::pending().await
         }
     }
-    for fence_elsewhere in [false, true] {
+    for (fence_elsewhere, clear_before_settlement) in [(false, false), (true, false), (true, true)]
+    {
         let (pool, owner) = setup("f13-fence").await;
         let (_, claimed) = submit_and_claim(&pool, &owner, "send it").await;
         let (registry, events, wake, shutdown) = harness();
@@ -7811,6 +8076,13 @@ async fn owner_cancel_fences_the_turn_but_keeps_the_uncertain_write_event_and_no
             .execute(&pool)
             .await
             .expect("move the fence externally");
+            if clear_before_settlement {
+                let mut tx = pool.begin().await.unwrap();
+                thread::clear_chat_context_on_conn(tx.as_mut(), &owner, claimed.thread_id, None)
+                    .await
+                    .expect("clear while the executor is still in dispatch");
+                tx.commit().await.unwrap();
+            }
             registry.cancel(claimed.id);
         } else {
             assert_eq!(
@@ -7847,6 +8119,25 @@ async fn owner_cancel_fences_the_turn_but_keeps_the_uncertain_write_event_and_no
                 .iter()
                 .any(|text| text == nod_runtime::tools::WRITE_OUTCOME_UNKNOWN_TEXT)
         );
+        let (_, next) = submit_and_claim(&pool, &owner, "next request").await;
+        let (ctx, loaded) = load_session_for(&pool, &owner, &next).await;
+        if clear_before_settlement {
+            assert!(
+                ctx.history.is_empty(),
+                "late warning leaked into fresh chat"
+            );
+        } else {
+            assert_eq!(
+                ctx.history
+                    .iter()
+                    .filter(|entry| entry.text == nod_runtime::tools::WRITE_OUTCOME_UNKNOWN_TEXT)
+                    .count(),
+                1
+            );
+            if !fence_elsewhere {
+                assert_stop_entry(&loaded.entries, claimed.id);
+            }
+        }
     }
 }
 
@@ -7989,23 +8280,12 @@ async fn a_late_apply_cannot_resurrect_an_append_compacted_by_the_next_turn() {
         assert_eq!(captured[1].len(), 1);
         assert_eq!(captured[1][0].text, summary);
     }
-    // The original caller may arrive late, but its append was consumed before this compaction.
-    assert!(
-        !thread::settle_turn(
-            &pool,
-            &owner,
-            &first,
-            "succeeded",
-            None,
-            Some("unapplied reply"),
-            None,
-            None,
-            &[],
-        )
+    let compacted = session_blob_text(&pool, &owner, session).await;
+    thread::apply_pending_session_appends(&pool, &owner, first.thread_id, first.session_id)
         .await
-        .expect("duplicate old settlement is fenced")
-    );
+        .expect("first caller applies late");
     assert_eq!(pending_appends(&pool, &owner, session).await, 0);
+    assert_eq!(session_blob_text(&pool, &owner, session).await, compacted);
     let (_, third) = submit_and_claim(&pool, &owner, "open after compaction").await;
     let (context, load) = load_session_for(&pool, &owner, &third).await;
     assert!(context.history.iter().any(|m| m.text == summary));
@@ -8591,4 +8871,1193 @@ async fn state_has_more_and_composite_cursor_paginates_tied_timestamps() {
     for id in expected_ids {
         assert!(collected_ids.contains(&id), "missing message {id}");
     }
+}
+
+async fn stage_visible_update(pool: &PgPool, owner: &str, claimed: &ClaimedTurn) {
+    sqlx::query(
+        "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text)
+         VALUES($1,$2,$3,$4,'assistant','already published update')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(owner)
+    .bind(claimed.thread_id)
+    .bind(claimed.id)
+    .execute(pool)
+    .await
+    .expect("publish an update before interruption");
+}
+
+async fn assert_interrupted_history(
+    pool: &PgPool,
+    owner: &str,
+    stopped: &ClaimedTurn,
+    visible_notice: Option<&str>,
+    cancelled: bool,
+) {
+    assert_eq!(pending_appends(pool, owner, stopped.session_id).await, 1);
+    let mut visible = vec!["already published update"];
+    let mut history = vec![
+        HistoryMessage::user("earlier request"),
+        HistoryMessage::assistant("earlier reply"),
+        HistoryMessage::user("interrupted request"),
+        HistoryMessage::assistant("already published update"),
+    ];
+    if let Some(notice) = visible_notice {
+        visible.push(notice);
+        history.push(HistoryMessage::assistant(notice));
+    }
+    let rows = assistant_texts(pool, owner, stopped.id).await;
+    assert!(!rows.iter().any(|text| text == STOP_NOTICE));
+    for expected in visible {
+        assert_eq!(rows.iter().filter(|text| *text == expected).count(), 1);
+    }
+    let (_, next) = submit_and_claim(pool, owner, "next request").await;
+    let (context, loaded) = load_session_for(pool, owner, &next).await;
+    if cancelled {
+        history.push(HistoryMessage::assistant(STOP_NOTICE));
+        assert_stop_entry(&loaded.entries, stopped.id);
+    }
+    assert_eq!(context.history, history);
+    assert_eq!(pending_appends(pool, owner, stopped.session_id).await, 0);
+    let (reopened, reloaded) = load_session_for(pool, owner, &next).await;
+    assert_eq!(reopened.history, context.history);
+    assert_eq!(reloaded.version, loaded.version);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn stop_appends_the_request_published_update_and_notice_to_existing_context() {
+    let (pool, owner) = setup("stop-context").await;
+    execute_text_turn(&pool, &owner, "earlier request", "earlier reply").await;
+    let (_, claimed) = submit_and_claim(&pool, &owner, "interrupted request").await;
+    stage_visible_update(&pool, &owner, &claimed).await;
+    assert_eq!(thread::stop_thread(&pool, &owner).await.unwrap(), 1);
+    assert_interrupted_history(&pool, &owner, &claimed, None, true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn startup_recovery_appends_visible_context_and_the_uncertain_write_notice() {
+    let (pool, owner) = setup("startup-context").await;
+    execute_text_turn(&pool, &owner, "earlier request", "earlier reply").await;
+    let (_, claimed) = submit_and_claim(&pool, &owner, "interrupted request").await;
+    stage_visible_update(&pool, &owner, &claimed).await;
+    sqlx::query(
+        "INSERT INTO turn_events(id,turn_id,type,summary)
+         VALUES($1,$2,'tool_write_pending','send_message')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(claimed.id)
+    .execute(&pool)
+    .await
+    .expect("leave the write in flight at startup");
+    assert_eq!(
+        thread::fail_stranded_at_startup(&pool, &owner)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        thread::fail_stranded_at_startup(&pool, &owner)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_interrupted_history(
+        &pool,
+        &owner,
+        &claimed,
+        Some(nod_runtime::tools::WRITE_OUTCOME_UNKNOWN_TEXT),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn lease_sweep_appends_visible_context_and_the_interruption_notice() {
+    let (pool, owner) = setup("lease-context").await;
+    execute_text_turn(&pool, &owner, "earlier request", "earlier reply").await;
+    let (_, claimed) = submit_and_claim(&pool, &owner, "interrupted request").await;
+    stage_visible_update(&pool, &owner, &claimed).await;
+    sqlx::query("UPDATE turns SET lease_expires_at=now()-interval '1 second' WHERE id=$1")
+        .bind(claimed.id)
+        .execute(&pool)
+        .await
+        .expect("expire the lease");
+    assert_eq!(
+        thread::sweep_expired_turns(&pool, &owner, false, &HashMap::new())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_interrupted_history(
+        &pool,
+        &owner,
+        &claimed,
+        Some(thread::interruption_text(false, false)),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn stop_and_inflight_settlement_record_the_turn_exactly_once() {
+    let (pool, owner) = setup("session-stop-race").await;
+    execute_text_turn(&pool, &owner, "earlier request", "earlier reply").await;
+    let (_, claimed) = submit_and_claim(&pool, &owner, "interrupted request").await;
+    stage_visible_update(&pool, &owner, &claimed).await;
+    let mut barrier = begin_lock_barrier(&pool).await;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(barrier.as_mut())
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM turns WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(claimed.id)
+        .fetch_one(barrier.as_mut())
+        .await
+        .unwrap();
+
+    let stop = tokio::spawn({
+        let pool = pool.clone();
+        let owner = owner.clone();
+        async move { thread::stop_thread(&pool, &owner).await.unwrap() }
+    });
+    wait_for_blocked_query(&pool, pid, "UPDATE turns SET status = 'cancelled'").await;
+    let stop_pid: i32 = sqlx::query_scalar(
+        "SELECT pid FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))
+           AND strpos(query, 'UPDATE turns SET status = ''cancelled''')>0",
+    )
+    .bind(pid)
+    .fetch_one(&pool)
+    .await
+    .expect("identify the Stop transaction");
+    let settle = tokio::spawn({
+        let pool = pool.clone();
+        let owner = owner.clone();
+        let claimed = claimed.clone();
+        async move {
+            thread::settle_turn(
+                &pool,
+                &owner,
+                &claimed,
+                "succeeded",
+                None,
+                Some("uncommitted final"),
+                None,
+                None,
+                &[],
+            )
+            .await
+            .unwrap()
+        }
+    });
+    wait_for_blocked_query(&pool, stop_pid, "nod_locks").await;
+    barrier.commit().await.unwrap();
+    assert_eq!(stop.await.unwrap(), 1);
+    assert!(!settle.await.unwrap());
+    assert_interrupted_history(&pool, &owner, &claimed, None, true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn executor_cancellation_before_stop_records_the_warning_and_stop_notice_once() {
+    let (pool, owner) = setup("session-settle-before-stop").await;
+    execute_text_turn(&pool, &owner, "earlier request", "earlier reply").await;
+    let (_, claimed) = submit_and_claim(&pool, &owner, "interrupted request").await;
+    stage_visible_update(&pool, &owner, &claimed).await;
+    let warning = nod_runtime::tools::WRITE_OUTCOME_UNKNOWN_TEXT;
+    assert!(
+        thread::settle_turn(
+            &pool,
+            &owner,
+            &claimed,
+            "cancelled",
+            None,
+            Some(warning),
+            None,
+            None,
+            &[]
+        )
+        .await
+        .expect("executor cancellation settles first")
+    );
+    assert_eq!(thread::stop_thread(&pool, &owner).await.unwrap(), 0);
+    assert_interrupted_history(&pool, &owner, &claimed, Some(warning), true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn a_withdrawn_queued_message_stays_out_when_the_session_is_seeded() {
+    let (pool, owner) = setup("withdrawn-session-seed").await;
+    let seed =
+        thread::submit_user_message(&pool, &owner, "withdraw this queued request", None, None, 0)
+            .await
+            .expect("queue request without loading any session");
+    let mut tx = pool.begin().await.unwrap();
+    let result = thread::cancel_turns_on_conn(
+        tx.as_mut(),
+        &owner,
+        seed.thread_id,
+        &CancelScope::default(),
+        "owner",
+        None,
+    )
+    .await
+    .expect("withdraw queued request");
+    assert_eq!(result.ids, [seed.turn_id]);
+    tx.commit().await.unwrap();
+    let (_, claimed) = submit_and_claim(&pool, &owner, "continue after withdrawal").await;
+    let (context, _) = load_session_for(&pool, &owner, &claimed).await;
+    assert!(
+        context.history.is_empty(),
+        "withdrawn request leaked: {:?}",
+        context.history
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn stop_after_an_acknowledged_dispatch_keeps_the_completed_write_without_a_false_warning() {
+    struct PauseAfterUpdate(Notify);
+    #[async_trait::async_trait]
+    impl Agent for PauseAfterUpdate {
+        async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+            if request.tool_exchange.is_empty() {
+                return Ok(AgentOutcome::tool_calls(
+                    vec![tool_call(
+                        "publish",
+                        "send_message",
+                        json!({ "text": "Published update" }),
+                    )],
+                    None,
+                ));
+            }
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    let (pool, owner) = setup("stop-completed-write").await;
+    let (_, claimed) = submit_and_claim(&pool, &owner, "publish the update").await;
+    let (registry, events, wake, shutdown) = harness();
+    let agent = Arc::new(PauseAfterUpdate(Notify::new()));
+    let running = tokio::spawn({
+        let pool = pool.clone();
+        let owner = owner.clone();
+        let claimed = claimed.clone();
+        let registry = registry.clone();
+        let agent = agent.clone();
+        async move {
+            let built = thread::BuiltToolRegistry {
+                registry: Arc::new(server_registry_with(&pool, &owner)),
+                defs: bound_defs(),
+                memory: None,
+                learned_skills: None,
+            };
+            thread::execute_claimed_with_tools(
+                &pool,
+                &owner,
+                &claimed,
+                Some(agent),
+                &registry,
+                &events,
+                &wake,
+                &shutdown,
+                None,
+                Some(built),
+            )
+            .await
+            .unwrap()
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), agent.0.notified())
+        .await
+        .expect("model requested another step after the update");
+    let journal: String = sqlx::query_scalar(
+        "SELECT type FROM turn_events WHERE turn_id = $1 AND detail = 'publish'
+           AND type LIKE 'tool_write_%'",
+    )
+    .bind(claimed.id)
+    .fetch_one(&pool)
+    .await
+    .expect("read the write outcome before the executor returns");
+    assert_eq!(journal, "tool_write_complete");
+    sqlx::query(
+        "INSERT INTO turn_events(id, turn_id, type, summary)
+         VALUES($1,$2,'tool_write_pending','ask_user')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(claimed.id)
+    .execute(&pool)
+    .await
+    .expect("simulate a question attempt journaled by a previous version");
+
+    assert_eq!(
+        thread::stop_thread_with_registry(&pool, &owner, Some(&registry))
+            .await
+            .unwrap(),
+        1
+    );
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), running)
+        .await
+        .expect("cancel remaining model request")
+        .unwrap();
+    assert!(!outcome.settled && !outcome.requeued);
+    assert_eq!(
+        assistant_texts(&pool, &owner, claimed.id).await,
+        ["Published update"]
+    );
+    let (_, next) = submit_and_claim(&pool, &owner, "next request").await;
+    let (ctx, loaded) = load_session_for(&pool, &owner, &next).await;
+    assert_stop_entry(&loaded.entries, claimed.id);
+    assert_eq!(
+        ctx.history,
+        [
+            HistoryMessage::user("publish the update"),
+            HistoryMessage::assistant("Published update"),
+            HistoryMessage::assistant(STOP_NOTICE),
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn owner_answer_allows_transient_retry_after_a_question_and_read() {
+    let (pool, owner) = setup("ask-retry-context").await;
+    let (session, parent) = submit_and_claim(&pool, &owner, "Look something up").await;
+    let (agent, _) = scripted_agent(vec![AgentOutcome::tool_calls(
+        vec![tool_call(
+            "question",
+            "ask_user",
+            json!({"question": "Which city?"}),
+        )],
+        None,
+    )]);
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(server_registry_with(&pool, &owner)),
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    let (waiting, _) = execute_tools_turn(&pool, &owner, &parent, agent, None, built).await;
+    assert!(waiting.settled);
+    assert_eq!(status_of(&pool, parent.id).await, "waiting");
+    let writes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM turn_events WHERE turn_id=$1 AND type LIKE 'tool_write_%'",
+    )
+    .bind(parent.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(writes, 0, "asking is separate from executing a write");
+    // A stored question from a previous version can already have a write event.
+    sqlx::query(
+        "INSERT INTO turn_events(id, turn_id, type, summary)
+         VALUES($1,$2,'tool_write_complete','ask_user')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(parent.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let answered = thread::submit_user_message(&pool, &owner, "Oslo", None, None, 0)
+        .await
+        .expect("answer the waiting question");
+    let child = thread::claim_turns(&pool, &owner, session)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(child.id, answered.turn_id);
+    let parent_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT parent_turn_id FROM turns WHERE id=$1")
+            .bind(child.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(parent_id, Some(parent.id));
+
+    let mut read = ToolDef::new("read", "Inspect current state");
+    read.read_only = true;
+    let (agent, _) = scripted_agent(vec![
+        AgentOutcome::tool_calls(vec![tool_call("lookup", "read", json!({}))], None),
+        AgentOutcome::failed(ModelFailure::simple(ModelFailureKind::Unavailable)),
+    ]);
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(CompletedRead),
+        defs: vec![read],
+        memory: None,
+        learned_skills: None,
+    };
+    let (outcome, _) = execute_tools_turn(&pool, &owner, &child, agent, None, built).await;
+    assert!(outcome.requeued && !outcome.settled);
+    assert_eq!(status_of(&pool, child.id).await, "queued");
+}
+
+struct CompletedRead;
+
+#[async_trait::async_trait]
+impl ToolRegistry for CompletedRead {
+    async fn dispatch(
+        &self,
+        call: &ToolCall,
+        _: &nod_runtime::tools::ToolDispatchContext,
+    ) -> nod_runtime::tools::ToolDispatch {
+        assert_eq!(call.name, "read");
+        nod_runtime::tools::ToolDispatch::completed("read result")
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn damaged_session_that_salvages_no_entries_recovers_visible_history() {
+    let (pool, owner) = setup("empty-session-salvage").await;
+    let (session, _) =
+        execute_text_turn(&pool, &owner, "recover my request", "recover my reply").await;
+    let damaged_version = Uuid::new_v4().to_string();
+    sqlx::query(
+        "UPDATE private_objects SET bytes=$3, version=$4 WHERE owner_id=$1 AND object_key=$2",
+    )
+    .bind(&owner)
+    .bind(thread::session_object_key(session))
+    .bind(b"invalid JSON\n".as_slice())
+    .bind(&damaged_version)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_, next) = submit_and_claim(&pool, &owner, "read the repaired session").await;
+    let (ctx, session_load) = load_session_for(&pool, &owner, &next).await;
+    assert_eq!(
+        ctx.history,
+        [
+            HistoryMessage::user("recover my request"),
+            HistoryMessage::assistant("recover my reply"),
+        ]
+    );
+    assert_ne!(
+        session_load.version.as_deref(),
+        Some(damaged_version.as_str())
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn app_read_provider_errors_keep_their_reasons_and_do_not_block_a_later_write() {
+    use nod_runtime::tools::{ToolDispatch, ToolDispatchContext};
+    use nod_server::approvals::{Approvals, ExecFailure};
+
+    struct ClassifiedApps(thread::ServerToolRegistry);
+    #[async_trait::async_trait]
+    impl ToolRegistry for ClassifiedApps {
+        async fn classify_read_only(&self, call: &ToolCall) -> Option<bool> {
+            (call.name == "apps").then_some(true)
+        }
+        async fn dispatch(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
+            self.0.dispatch(call, ctx).await
+        }
+        async fn dispatch_classified(
+            &self,
+            call: &ToolCall,
+            ctx: &ToolDispatchContext,
+            verdict: Option<bool>,
+        ) -> ToolDispatch {
+            self.0.dispatch_classified(call, ctx, verdict).await
+        }
+    }
+
+    for (status, reason) in [
+        (403, "permission denied"),
+        (429, "rate limited"),
+        (503, "provider unavailable"),
+    ] {
+        let (pool, owner) = setup("app-read-failure").await;
+        let (_, claimed) = submit_and_claim(&pool, &owner, "Read my inbox, then report").await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let provider_error = format!("Gmail returned HTTP {status}: {reason}");
+        let mut approvals = Approvals::new(pool.clone(), owner.clone());
+        approvals.executor = Some(Arc::new(RecordingActionExecutor {
+            calls: calls.clone(),
+            failure: Some(ExecFailure::Failed(provider_error.clone())),
+        }));
+        let mut server = server_registry_with(&pool, &owner);
+        server.approvals = Some(Arc::new(approvals));
+        let built = thread::BuiltToolRegistry {
+            registry: Arc::new(ClassifiedApps(server)),
+            defs: bound_defs(),
+            memory: None,
+            learned_skills: None,
+        };
+        let (agent, steps) = scripted_agent(vec![
+            AgentOutcome::tool_calls(
+                vec![
+                    tool_call(
+                        "gmail-read",
+                        "apps",
+                        json!({"action": "GMAIL_LIST_EMAILS", "args": {}}),
+                    ),
+                    tool_call("report", "send_message", json!({"text": "Checked Gmail."})),
+                ],
+                None,
+            ),
+            AgentOutcome::succeeded("Finished checking.", None),
+        ]);
+        assert!(
+            execute_tools_turn(&pool, &owner, &claimed, agent, None, built)
+                .await
+                .0
+                .settled
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(matches!(&steps.lock().unwrap()[1].0[1],
+            ToolExchange::Results(results) if results[0].is_error
+                && results[0].content.contains(&provider_error) && !results[1].is_error));
+        let writes: Vec<(String, String)> = sqlx::query_as(
+            "SELECT detail, type FROM turn_events WHERE turn_id=$1
+             AND (type LIKE 'tool_write_%' OR type='tool_outcome_unknown')",
+        )
+        .bind(claimed.id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            writes,
+            [("report".to_string(), "tool_write_complete".to_string())]
+        );
+        assert_eq!(
+            assistant_texts(&pool, &owner, claimed.id).await,
+            ["Checked Gmail.", "Finished checking."]
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn connected_http_confirmation_pins_the_resolved_request_and_fails_closed_on_change() {
+    use nod_runtime::tools::{ToolDispatch, ToolDispatchContext};
+    use nod_server::approvals::{
+        ActionExecutor, ApprovalDescription, Approvals, ConfirmationPresenter, ExecContext,
+        ExecFailure, Presentation,
+    };
+    use nod_server::integrations::{Integrations, IntegrationsActionExecutor};
+
+    struct RequestPresenter;
+    #[async_trait::async_trait]
+    impl ConfirmationPresenter for RequestPresenter {
+        async fn present(&self, description: &ApprovalDescription) -> Result<Presentation, String> {
+            let details = description
+                .details
+                .as_ref()
+                .ok_or("missing verified HTTP request")?;
+            let method = details["request"]["method"]
+                .as_str()
+                .ok_or("missing method")?;
+            let url = details["request"]["url"].as_str().ok_or("missing URL")?;
+            Ok(Presentation {
+                question: format!("Send {method} to {url}?"),
+                card_question: None,
+                action_label: None,
+                decline: None,
+            })
+        }
+    }
+
+    let (pool, owner) = setup("connected-http-confirmation").await;
+    let (_, claimed) = submit_and_claim(&pool, &owner, "Create the item").await;
+    let connection_id = Uuid::new_v4();
+    let account_id = Uuid::new_v4();
+    let path_id = Uuid::new_v4();
+    let paths = |endpoint| json!([{"id": path_id, "kind": "http", "endpoint": endpoint}]);
+    sqlx::query(
+        "INSERT INTO discovered_connections(id,owner_id,service,name,account_name,account_id,paths)
+         VALUES($1,$2,'example','Example','acct',$3,$4)",
+    )
+    .bind(connection_id)
+    .bind(&owner)
+    .bind(account_id)
+    .bind(paths("https://api.example.com/v1"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let integrations = Arc::new(
+        Integrations::new(
+            pool.clone(),
+            owner.clone(),
+            Arc::new(StubIntegrationProvider),
+            "https://nod.example.com".to_string(),
+            false,
+            EventBus::new(),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_discovered(
+            Arc::new(FakeDiscoveredTransport),
+            Arc::new(FakeDiscoveredOAuth),
+        ),
+    );
+    let executor = Arc::new(IntegrationsActionExecutor::new(integrations.clone()));
+    let mut approvals = Approvals::new(pool.clone(), owner.clone());
+    approvals.presenter = Arc::new(RequestPresenter);
+    approvals.executor = Some(executor.clone());
+    let mut server = server_registry_with(&pool, &owner);
+    server.integrations = Some(integrations);
+    server.approvals = Some(Arc::new(approvals));
+    let args = json!({
+        "connectionId": connection_id, "pathId": path_id, "method": "POST", "path": "items",
+        "body": {"name": "New item"},
+    });
+    let ctx = ToolDispatchContext {
+        turn_id: claimed.id,
+        thread_id: claimed.thread_id,
+        session_id: claimed.session_id,
+        fence_token: claimed.fence_token,
+        cancel: CancellationToken::new(),
+        is_delegate_child: false,
+    };
+    let call = |args| {
+        tool_call(
+            "create-item",
+            "apps",
+            json!({"action": "CONNECTED_HTTP", "args": args}),
+        )
+    };
+    let mut invalid = args.clone();
+    invalid["method"] = json!("TRACE");
+    let invalid = server.dispatch(&call(invalid), &ctx).await;
+    assert!(
+        matches!(invalid, ToolDispatch::Failed(message) if message.contains("supported HTTP method"))
+    );
+
+    assert_eq!(
+        server.dispatch(&call(args.clone()), &ctx).await,
+        ToolDispatch::AppConfirmation
+    );
+    let (details, question): (serde_json::Value, String) = sqlx::query_as(
+        "SELECT a.details, m.text FROM approvals a JOIN messages m ON m.id=a.confirmation_message_id
+         WHERE a.turn_id=$1 AND a.status='pending'",
+    ).bind(claimed.id).fetch_one(&pool).await.unwrap();
+    assert_eq!(question, "Send POST to https://api.example.com/v1/items?");
+    assert_eq!(details["request"]["body"]["name"], "New item");
+    sqlx::query("UPDATE discovered_connections SET paths=$2 WHERE id=$1")
+        .bind(connection_id)
+        .bind(paths("https://api.example.com/v2"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let result = executor
+        .execute(
+            "CONNECTED_HTTP",
+            &args,
+            &ExecContext {
+                thread_id: claimed.thread_id,
+                turn_id: claimed.id,
+                source_message_id: None,
+                details: Some(details),
+                expected_revision: None,
+                basis: None,
+                instruction_change: None,
+                proactive: false,
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Err(ExecFailure::NotRun(message)) if message.contains("account changed"))
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn approval_presenter_failure_keeps_its_reason_and_does_not_run_the_action() {
+    use nod_server::approvals::{
+        ApprovalDescription, Approvals, ConfirmationPresenter, Presentation,
+    };
+
+    struct RefusingPresenter;
+    #[async_trait::async_trait]
+    impl ConfirmationPresenter for RefusingPresenter {
+        async fn present(&self, _: &ApprovalDescription) -> Result<Presentation, String> {
+            Err("The destination could not be verified.".to_string())
+        }
+    }
+
+    let (pool, owner) = setup("approval-presentation-fails").await;
+    let (_, claimed) = submit_and_claim(&pool, &owner, "Send the message").await;
+    let mut service = Approvals::new(pool.clone(), owner.clone());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    service.presenter = Arc::new(RefusingPresenter);
+    service.executor = Some(Arc::new(RecordingActionExecutor {
+        calls: calls.clone(),
+        failure: None,
+    }));
+    let mut server = server_registry_with(&pool, &owner);
+    server.approvals = Some(Arc::new(service));
+    let result = server
+        .dispatch(
+            &tool_call(
+                "send",
+                "apps",
+                json!({"action": "GMAIL_SEND_EMAIL", "args": {}}),
+            ),
+            &nod_runtime::tools::ToolDispatchContext {
+                turn_id: claimed.id,
+                thread_id: claimed.thread_id,
+                session_id: claimed.session_id,
+                fence_token: claimed.fence_token,
+                cancel: CancellationToken::new(),
+                is_delegate_child: false,
+            },
+        )
+        .await;
+    assert_eq!(
+        result,
+        nod_runtime::tools::ToolDispatch::failed("The destination could not be verified.")
+    );
+    assert!(calls.lock().unwrap().is_empty());
+    assert!(assistant_texts(&pool, &owner, claimed.id).await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn audio_storage_failure_blocks_overflow_retry_after_one_synthesis() {
+    struct CountingSpeech(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl SpeechProvider for CountingSpeech {
+        fn id(&self) -> &str {
+            "speech-fixture"
+        }
+        fn configured(&self) -> bool {
+            true
+        }
+        async fn synthesize(
+            &self,
+            _: &str,
+            _: CancellationToken,
+            _: Option<SpeechUsageReporter>,
+            _: SpeechSynthesisOptions,
+        ) -> Result<GeneratedAudio, SpeechProviderError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(GeneratedAudio {
+                bytes: b"paid speech".to_vec(),
+                mime_type: "audio/mpeg".to_string(),
+                file_name: "speech.mp3".to_string(),
+            })
+        }
+        async fn transcribe(
+            &self,
+            _: SpeechAudioInput,
+            _: CancellationToken,
+            _: Option<SpeechUsageReporter>,
+        ) -> Result<String, SpeechProviderError> {
+            panic!("the audio tool must only synthesize");
+        }
+    }
+
+    let (pool, owner) = setup("audio-storage-overflow").await;
+    let (_, claimed) = submit_and_claim(&pool, &owner, "Make audio").await;
+    let temp = TestDir::new("nod-unsaved-audio");
+    std::fs::create_dir(&temp.0).unwrap();
+    let blocked_root = temp.0.join("blocked");
+    std::fs::write(
+        &blocked_root,
+        b"cannot create an artifact directory under a file",
+    )
+    .unwrap();
+    let syntheses = Arc::new(AtomicUsize::new(0));
+    let speech = Arc::new(CountingSpeech(syntheses.clone()));
+    let mut server = server_registry_with(&pool, &owner);
+    server.speech = Some(Arc::new(SpeechService::new(SpeechRouter::new(
+        speech.clone(),
+        speech.clone(),
+        speech.clone(),
+        speech,
+    ))));
+    server.data_root = Some(blocked_root);
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(server),
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    let speak = tool_call(
+        "first-synthesis",
+        "create_audio",
+        json!({"text": "Say this"}),
+    );
+    let (agent, steps) = scripted_agent(vec![
+        AgentOutcome::tool_calls(vec![speak.clone()], None),
+        AgentOutcome::failed(ModelFailure::simple(ModelFailureKind::ContextTooLarge)),
+        AgentOutcome::tool_calls(vec![speak], None),
+        AgentOutcome::succeeded("finished", None),
+    ]);
+    let summaries = Arc::new(Mutex::new(0));
+    let (registry, events, wake, shutdown) = harness();
+    let outcome = thread::execute_claimed_with_sessions(
+        &pool,
+        &owner,
+        &claimed,
+        Some(agent),
+        &registry,
+        &events,
+        &wake,
+        &shutdown,
+        None,
+        Some(built),
+        thread::SessionRuntime {
+            summarizer: Some(Arc::new(StubSummarizer {
+                result: Ok("compacted context".to_string()),
+                calls: summaries.clone(),
+            })),
+            context_window: Some(32_000),
+        },
+    )
+    .await
+    .expect("settle without replay");
+    assert!(outcome.settled && !outcome.requeued);
+    assert_eq!(status_of(&pool, claimed.id).await, "failed");
+    assert_eq!(syntheses.load(Ordering::SeqCst), 1);
+    assert_eq!(*summaries.lock().unwrap(), 0);
+    let steps = steps.lock().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert!(matches!(&steps[1].0[1], ToolExchange::Results(results)
+        if results[0].is_error && results[0].content.contains("The audio was generated but was not saved.")));
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn manage_apps_reports_refused_sign_in_and_preserves_an_unconfirmed_outcome() {
+    use nod_ports::{ConnectionPhase, ConnectionReason, IntegrationConnectionError};
+    use nod_runtime::tools::{ToolDispatch, ToolDispatchContext};
+
+    let (pool, owner) = setup("manage-apps-sign-in-errors").await;
+    let (_, claimed) = submit_and_claim(&pool, &owner, "Connect Gmail").await;
+    let ctx = ToolDispatchContext {
+        turn_id: claimed.id,
+        thread_id: claimed.thread_id,
+        session_id: claimed.session_id,
+        fence_token: claimed.fence_token,
+        cancel: CancellationToken::new(),
+        is_delegate_child: false,
+    };
+    for (reason, status) in [
+        (ConnectionReason::Permission, 403),
+        (ConnectionReason::Timeout, 504),
+    ] {
+        let mut registry = server_registry_with(&pool, &owner);
+        let provider = Slice2FakeProvider {
+            authorize_error: Some(IntegrationConnectionError::new(
+                reason,
+                ConnectionPhase::Link,
+                Some(status),
+                None,
+            )),
+            ..Default::default()
+        };
+        registry.integrations = Some(Arc::new(
+            nod_server::integrations::Integrations::new(
+                pool.clone(),
+                owner.clone(),
+                Arc::new(provider),
+                "https://nod.example.com".to_string(),
+                false,
+                EventBus::new(),
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        ));
+        let dispatch = registry
+            .dispatch(
+                &tool_call(
+                    "connect",
+                    "manage_apps",
+                    json!({"action": "connect", "service": "gmail"}),
+                ),
+                &ctx,
+            )
+            .await;
+        match (status, dispatch) {
+            (403, ToolDispatch::Failed(message)) => assert!(message.contains("HTTP 403")),
+            (504, ToolDispatch::OutcomeUnknown(message)) => assert!(message.contains("HTTP 504")),
+            (_, dispatch) => panic!("wrong classification for {status}: {dispatch:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn telegram_choice_tap_submits_the_canonical_text_and_resumes_the_question() {
+    use nod_server::channel_transports::{InboundInteraction, NormalizedUpdate};
+    let (pool, owner) = setup("telegram-choice-tap").await;
+    let thread_id = thread::active_thread(&pool, &owner).await.unwrap();
+    let selected = Uuid::new_v4();
+    let (question_turn, question_message, session) =
+        waiting_question_fixture(&pool, &owner, thread_id, selected).await;
+    let first = Uuid::new_v4();
+    sqlx::query("UPDATE messages SET answer_choices=$2 WHERE id=$1")
+        .bind(question_message)
+        .bind(json!({
+            "options": [
+                {"id": selected, "label": "Alpha", "description": "the original plan"},
+                {"id": first, "label": "Beta"},
+            ],
+            "multiple": false,
+        }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let interaction = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO card_interactions(id,owner_id,thread_id,message_id,turn_id,session_id,options)
+         VALUES($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(interaction)
+    .bind(&owner)
+    .bind(thread_id)
+    .bind(question_message)
+    .bind(question_turn)
+    .bind(session)
+    .bind(json!([{"id": first}, {"id": selected, "label": "Telegram button label"}]))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // The tap is already normalized. An empty transport config avoids an external ACK.
+    let service = Arc::new(
+        ChannelSettings::new(
+            pool.clone(),
+            owner.clone(),
+            None,
+            Arc::new(nod_providers::ChatSdkSetupVerifier::new()),
+            BTreeMap::new(),
+            Arc::new(RebuildingApplyHook::new()),
+            None,
+        )
+        .unwrap(),
+    );
+    service.initialize().await.unwrap();
+    let mut state = AppState::new(
+        Some(pool.clone()),
+        nod_shared::Configuration::default(),
+        PathBuf::from("dist/web"),
+    );
+    state.owner_id.clone_from(&owner);
+    state.channel_settings = Some(service);
+    let drain = nod_server::channels::ChannelDrain::from_state(&state).unwrap();
+    drain
+        .accept_updates(vec![NormalizedUpdate::Interaction(InboundInteraction {
+            account_id: "123".to_string(),
+            sender_id: "456".to_string(),
+            thread_id: "456".to_string(),
+            chat_id: 456,
+            bot_message_id: 789,
+            callback_id: "callback".to_string(),
+            interaction_id: interaction.to_string(),
+            option_index: 1,
+        })])
+        .await
+        .unwrap();
+    let row: (String, Uuid, Uuid, serde_json::Value) = sqlx::query_as(
+        "SELECT m.text,u.parent_turn_id,u.session_id,m.question_answer
+         FROM messages m JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id
+         WHERE m.owner_id=$1 AND m.reply_to_message_id=$2 AND m.role='user'",
+    )
+    .bind(&owner)
+    .bind(question_message)
+    .fetch_one(&pool)
+    .await
+    .expect("persist the tap answer");
+    assert_eq!(
+        row,
+        (
+            "Alpha: the original plan".to_string(),
+            question_turn,
+            session,
+            json!({"choiceIds": [selected]})
+        )
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn task_runtime_cancellation_appends_visible_turn_context() {
+    use nod_server::tasks::TaskRuntime;
+
+    let (pool, owner) = setup("task-cancel-context").await;
+    execute_text_turn(&pool, &owner, "earlier request", "earlier reply").await;
+    let (thread_id, running) = submit_and_claim(&pool, &owner, "interrupted request").await;
+    stage_visible_update(&pool, &owner, &running).await;
+    let (registry, _, wake, shutdown) = harness();
+    let runtime = ThreadTaskRuntime::new(owner.clone(), registry, wake, shutdown);
+    let mut tx = pool.begin().await.unwrap();
+    let cancelled = runtime
+        .cancel_turns(tx.as_mut(), thread_id, &CancelScope::default(), "agent")
+        .await
+        .expect("cancel the running task turn");
+    assert_eq!(cancelled.ids, [running.id]);
+    tx.commit().await.unwrap();
+    assert_interrupted_history(&pool, &owner, &running, None, true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn retiring_a_schedule_confirmation_appends_the_interrupted_turn_without_the_hidden_question()
+{
+    for already_waiting in [false, true] {
+        let (pool, owner) = setup("retire-confirmation-context").await;
+        execute_text_turn(&pool, &owner, "earlier request", "earlier reply").await;
+        let (_, running) = submit_and_claim(&pool, &owner, "interrupted request").await;
+        stage_visible_update(&pool, &owner, &running).await;
+        let task_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO tasks(id,owner_id,turn_id,title,done_when,now_text,session_id)
+             VALUES($1,$2,$3,'Scheduled task','Paused','Waiting for approval',$4)",
+        )
+        .bind(task_id)
+        .bind(&owner)
+        .bind(running.id)
+        .bind(running.session_id)
+        .execute(&pool)
+        .await
+        .expect("create the task associated with this approval");
+        sqlx::query("UPDATE turns SET task_id=$1 WHERE id=$2 AND owner_id=$3")
+            .bind(task_id)
+            .bind(running.id)
+            .bind(&owner)
+            .execute(&pool)
+            .await
+            .expect("link the interrupted turn to the task");
+        let question = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text)
+         VALUES($1,$2,$3,$4,'assistant','Pause this schedule?')",
+        )
+        .bind(question)
+        .bind(&owner)
+        .bind(running.thread_id)
+        .bind(running.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let schedule_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,confirmation_message_id) \
+             VALUES($1,$2,$3,$4,'NOD_schedule_pause',$5,'pending',$6)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(&owner)
+        .bind(running.thread_id)
+        .bind(running.id)
+        .bind(json!({"id": schedule_id}))
+        .bind(question)
+        .execute(&pool)
+        .await
+        .unwrap();
+        if already_waiting {
+            assert!(
+                thread::settle_waiting(
+                    &pool,
+                    &owner,
+                    &running,
+                    &WaitingOutcome {
+                        reason: WaitingReason::Approval,
+                        message: None,
+                        browser_handoff: false,
+                        pending_call: None,
+                        blocked_calls: Vec::new(),
+                    },
+                    None,
+                )
+                .await
+                .unwrap()
+            );
+            thread::apply_pending_session_appends(
+                &pool,
+                &owner,
+                running.thread_id,
+                running.session_id,
+            )
+            .await
+            .expect("load the confirmation into session history before retiring it");
+            assert!(
+                session_blob_text(&pool, &owner, running.session_id)
+                    .await
+                    .contains("Pause this schedule?")
+            );
+        }
+        let approvals = nod_server::approvals::Approvals::new(pool.clone(), owner.clone());
+        approvals
+            .retire_schedule_confirmations(&schedule_id.to_string(), false)
+            .await
+            .unwrap();
+        assert_eq!(status_of(&pool, running.id).await, "cancelled");
+        let notice = "The schedule has changed. This task is still open. Reply here if you want to continue it.";
+        assert_interrupted_history(&pool, &owner, &running, Some(notice), true).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn waiting_withdrawal_removes_the_request_and_keeps_the_published_question_once() {
+    let (pool, owner) = setup("withdrawn-waiting-context").await;
+    execute_text_turn(&pool, &owner, "earlier request", "earlier reply").await;
+    let (thread_id, waiting) =
+        submit_and_claim(&pool, &owner, "withdraw this waiting request").await;
+    let (agent, _) = scripted_agent(vec![AgentOutcome::tool_calls(
+        vec![tool_call(
+            "question",
+            "ask_user",
+            json!({"question": "Which city?"}),
+        )],
+        None,
+    )]);
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(server_registry_with(&pool, &owner)),
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    assert!(
+        execute_tools_turn(&pool, &owner, &waiting, agent, None, built)
+            .await
+            .0
+            .settled
+    );
+    assert_eq!(status_of(&pool, waiting.id).await, "waiting");
+    assert!(
+        session_blob_text(&pool, &owner, thread_id)
+            .await
+            .contains("withdraw this waiting request")
+    );
+    let mut tx = pool.begin().await.unwrap();
+    let cancelled = thread::cancel_turns_on_conn(
+        tx.as_mut(),
+        &owner,
+        thread_id,
+        &CancelScope::default(),
+        "owner",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cancelled.ids, [waiting.id]);
+    tx.commit().await.unwrap();
+
+    let (_, next) = submit_and_claim(&pool, &owner, "continue after Stop").await;
+    let (context, loaded) = load_session_for(&pool, &owner, &next).await;
+    assert_stop_entry(&loaded.entries, waiting.id);
+    assert_eq!(
+        assistant_texts(&pool, &owner, waiting.id).await,
+        ["Which city?"]
+    );
+    assert_eq!(
+        context.history,
+        [
+            HistoryMessage::user("earlier request"),
+            HistoryMessage::assistant("earlier reply"),
+            HistoryMessage::assistant("Which city?"),
+            HistoryMessage::assistant(STOP_NOTICE),
+        ]
+    );
 }

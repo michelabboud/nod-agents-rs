@@ -29,6 +29,14 @@ pub async fn initialize_database(pool: &PgPool, owner_id: &str) -> Result<(), sq
     initialize_locked(&mut conn, owner_id).await
 }
 
+/// A server-reported constraint or transaction abort proves commit failed.
+pub(crate) fn commit_definitely_rolled_back(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .is_some_and(|code| code.starts_with("23") || matches!(code.as_ref(), "40001" | "40P01"))
+}
+
 async fn initialize_locked(
     conn: &mut sqlx::PgConnection,
     owner_id: &str,

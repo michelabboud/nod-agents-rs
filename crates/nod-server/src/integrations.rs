@@ -1416,12 +1416,12 @@ impl Integrations {
         replacement: Option<&ConnectionRow>,
     ) -> ServiceResult<(String, Option<String>)> {
         if slug == "notion_mcp" {
-            return Err(service_error(
+            return Err(not_run_error(service_error(
                 409,
                 "This older Notion MCP connection cannot read pages. Connect Notion again, then remove this connection in Apps.",
-            ));
+            )));
         }
-        self.require_service(slug).await?;
+        self.require_service(slug).await.map_err(not_run_error)?;
         let claims: Vec<String> = self
             .state
             .active_callback_claims
@@ -1440,14 +1440,15 @@ impl Integrations {
         .bind(self.provider.configuration_id())
         .bind(&claims)
         .execute(&self.pool)
-        .await?;
-        let saved = self.connection_rows().await?;
+        .await
+        .map_err(|error| not_run_error(error.into()))?;
+        let saved = self.connection_rows().await.map_err(not_run_error)?;
         for row in saved.iter().filter(|row| row.slug == slug && !row.revoked) {
             if self.protected_callback(row).await {
-                return Err(service_error(
+                return Err(not_run_error(service_error(
                     409,
                     "This sign-in is finishing. Wait for its result before starting again.",
-                ));
+                )));
             }
         }
         let active_count = saved
@@ -1460,10 +1461,10 @@ impl Integrations {
             })
             .count();
         if active_count >= 10 {
-            return Err(service_error(
+            return Err(not_run_error(service_error(
                 409,
                 "This service supports up to ten connected accounts.",
-            ));
+            )));
         }
         let nonce = base64url_random_32();
         let hash = sha256_hex(&nonce);
@@ -1472,7 +1473,7 @@ impl Integrations {
                 "{}/api/apps/callback",
                 self.base_url.trim_end_matches('/')
             ))
-            .map_err(|_| service_error(500, "The callback URL is invalid."))?;
+            .map_err(|_| not_run_error(service_error(500, "The callback URL is invalid.")))?;
             url.query_pairs_mut().append_pair("state", &nonce);
             url.to_string()
         };
@@ -1480,19 +1481,19 @@ impl Integrations {
         self.track(slug, "started", None, None, None);
         let attempt_result = async {
             let mut session: Option<Arc<dyn nod_ports::IntegrationSession>> = None;
-            let provider = self.required_provider()?;
+            let provider = self.required_provider().map_err(not_run_error)?;
             if !provider.has_authorize() {
                 let created = provider
                     .create_session(&self.owner_id, &Default::default())
                     .await
-                    .map_err(port_error)?;
+                    .map_err(sign_in_port_error)?;
                 session = Some(created);
             }
             let attempt = match &session {
                 Some(session) => session.authorize(slug, &callback_url).await,
                 None => provider.authorize(&self.owner_id, slug, &callback_url).await,
             }
-            .map_err(port_error)?;
+            .map_err(sign_in_port_error)?;
             if let Some(session) = &session {
                 let _ = provider.delete_session(session.id()).await;
             }
@@ -1633,6 +1634,20 @@ impl Integrations {
 
 fn port_error(error: nod_ports::IntegrationError) -> IntegrationError {
     IntegrationError::new(error.status_code(), error.to_string())
+}
+
+fn sign_in_port_error(error: nod_ports::IntegrationError) -> IntegrationError {
+    // The public status of a connection error can differ from the provider's response.
+    let refused = match &error {
+        nod_ports::IntegrationError::Connection(error) => {
+            matches!(error.status, Some(400 | 401 | 403 | 404 | 422 | 429))
+        }
+        nod_ports::IntegrationError::Permission(_)
+        | nod_ports::IntegrationError::CatalogAccessDenied(_) => true,
+        _ => false,
+    };
+    let error = port_error(error);
+    if refused { not_run_error(error) } else { error }
 }
 
 fn error_status_reason(error: &IntegrationError) -> &'static str {
@@ -1784,16 +1799,17 @@ impl Integrations {
         turn_id: Option<Uuid>,
     ) -> ServiceResult<ReconnectOutcome> {
         if slug == "notion_mcp" {
-            return Err(service_error(409, RETIRED_NOTION_MESSAGE));
+            return Err(not_run_error(service_error(409, RETIRED_NOTION_MESSAGE)));
         }
         let row = self
             .select_connection(slug, Some(connection_id), true)
-            .await?;
+            .await
+            .map_err(not_run_error)?;
         if self.protected_callback(&row).await {
-            return Err(service_error(
+            return Err(not_run_error(service_error(
                 409,
                 "This sign-in is finishing. Wait for its result before starting again.",
-            ));
+            )));
         }
         if row.callback_claim_id.is_some() && row.callback_hash.is_some() {
             self.clear_reconnect(
@@ -1812,7 +1828,7 @@ impl Integrations {
                     .and_then(normalized_email)
                     .is_none()
             {
-                return Err(service_error(409, UNVERIFIED_ACCOUNT));
+                return Err(not_run_error(service_error(409, UNVERIFIED_ACCOUNT)));
             }
             let (url, attempt) = self.connect(slug, return_to, turn_id, Some(&row)).await?;
             return Ok(ReconnectOutcome {
@@ -1826,14 +1842,17 @@ impl Integrations {
                     .unwrap_or_default(),
             });
         }
-        let provider = self
-            .row_provider(&row)
-            .ok_or_else(|| service_error(503, "This connection provider is unavailable."))?;
+        let provider = self.row_provider(&row).ok_or_else(|| {
+            not_run_error(service_error(
+                503,
+                "This connection provider is unavailable.",
+            ))
+        })?;
         if row.revoked || !provider.configured() || !provider.supports_reconnect(slug) {
-            return Err(service_error(
+            return Err(not_run_error(service_error(
                 409,
                 "This account cannot be reconnected. Add an account separately.",
-            ));
+            )));
         }
         let account_id = row.account_id.clone().unwrap_or_default();
         let mut email = row.account_email.as_deref().and_then(normalized_email);
@@ -1841,13 +1860,13 @@ impl Integrations {
             let original = provider
                 .inspect_account(&account_id, &self.owner_id, false)
                 .await
-                .map_err(port_error)?;
+                .map_err(|error| not_run_error(port_error(error)))?;
             if original.active && original.service == slug {
                 email = original.account_email.as_deref().and_then(normalized_email);
             }
         }
         let Some(email) = email else {
-            return Err(service_error(409, UNVERIFIED_ACCOUNT));
+            return Err(not_run_error(service_error(409, UNVERIFIED_ACCOUNT)));
         };
         let nonce = base64url_random_32();
         let hash = sha256_hex(&nonce);
@@ -1856,7 +1875,7 @@ impl Integrations {
                 "{}/api/apps/callback",
                 self.base_url.trim_end_matches('/')
             ))
-            .map_err(|_| service_error(500, "The callback URL is invalid."))?;
+            .map_err(|_| not_run_error(service_error(500, "The callback URL is invalid.")))?;
             url.query_pairs_mut().append_pair("state", &nonce);
             url.to_string()
         };
@@ -1890,10 +1909,10 @@ impl Integrations {
         .fetch_all(&self.pool)
         .await?;
         let Some(reserved_row) = reserved.first().map(ConnectionRow::from_row) else {
-            return Err(service_error(
+            return Err(not_run_error(service_error(
                 409,
                 "This connected account changed. Try again.",
-            ));
+            )));
         };
         self.discard_reconnect(&reserved_row).await;
         self.track(slug, "started", None, None, None);
@@ -1902,7 +1921,7 @@ impl Integrations {
             let attempt = provider
                 .reconnect_account(&self.owner_id, slug, &account_id, &callback_url)
                 .await
-                .map_err(port_error)?;
+                .map_err(sign_in_port_error)?;
             if attempt.account_id.is_empty() || utf16_len(&attempt.account_id) > 200 {
                 return Err(service_error(500, "Invalid reconnect attempt."));
             }
@@ -4117,7 +4136,7 @@ impl Integrations {
             .and_then(Value::as_str)
             .and_then(|value| value.parse::<Uuid>().ok());
         let known = match observed {
-            Some(id) => match self.row_by_id(None, id).await? {
+            Some(id) => match self.row_by_id(None, id).await.map_err(not_run_error)? {
                 Some(row) => row,
                 None => self
                     .selected_connection(action, args)
@@ -4807,6 +4826,46 @@ impl Integrations {
         Ok(())
     }
 
+    /// Pin the exact request shown to the owner to the access path's binding.
+    pub(crate) async fn http_confirmation_details(&self, args: &Value) -> ServiceResult<Value> {
+        if self.discovered_transport.is_none() {
+            return Err(service_error(
+                503,
+                "Discovered connections are unavailable.",
+            ));
+        }
+        let (row, path, call) = self.discovered_selected("CONNECTED_HTTP", args).await?;
+        if row.reconnect_required {
+            return Err(service_error(
+                409,
+                "This connected account needs to be reconnected.",
+            ));
+        }
+        if path.get("local").and_then(Value::as_bool) == Some(true) {
+            return Err(service_error(
+                503,
+                "Connections to local addresses are unavailable.",
+            ));
+        }
+        let DiscoveredCall::Http { method, url } = call else {
+            return Err(service_error(400, "Choose an HTTP access path."));
+        };
+        let mut request = json!({ "method": method, "url": url });
+        if method != "GET"
+            && let Some(body) = args.get("body")
+        {
+            request["body"] = body.clone();
+        }
+        let secrets = crate::redaction::environment_secrets_from_process();
+        Ok(json!({
+            "request": crate::redaction::redact_value(
+                &crate::redaction::without_secret_keys(&request),
+                &secrets,
+            ),
+            "verifiedBinding": discovered_binding_string(&row),
+        }))
+    }
+
     /// Upstream `selected(action, args)`: connectionId +
     /// pathId resolution and per-kind arg validation.
     /// Errors are plain here; `discovered_execute` marks
@@ -5206,17 +5265,26 @@ impl Integrations {
             )));
         }
         if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
-            return Err(service_error(500, "The action was cancelled."));
+            return Err(not_run_error(service_error(
+                500,
+                "The action was cancelled.",
+            )));
         }
         self.discovered_assert_binding(&row, expected_binding)
-            .await?;
+            .await
+            .map_err(not_run_error)?;
         let token = self
             .discovered_token_for(&row, &path, cancel.clone())
-            .await?;
+            .await
+            .map_err(not_run_error)?;
         self.discovered_assert_binding(&row, expected_binding)
-            .await?;
+            .await
+            .map_err(not_run_error)?;
         if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
-            return Err(service_error(502, "The connected request was cancelled."));
+            return Err(not_run_error(service_error(
+                502,
+                "The connected request was cancelled.",
+            )));
         }
         let variants = credential_variants(&token);
         let headers = app_request_headers(&path, &token);
@@ -5274,8 +5342,9 @@ impl Integrations {
                 else {
                     return Err(unavailable());
                 };
-                let cli = connected_cli_from_path(&path)?;
-                let environment = connected_cli_environment(&path, &token)?;
+                let cli = connected_cli_from_path(&path).map_err(not_run_error)?;
+                let environment =
+                    connected_cli_environment(&path, &token).map_err(not_run_error)?;
                 let mut secret_variants = variants.clone();
                 for value in environment.values() {
                     secret_variants.extend(credential_variants(value));

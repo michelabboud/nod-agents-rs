@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use nod_ports::agent::{
     SessionEntry, SessionEntryKind, SessionMessage, SummarizeRequest, Summarizer,
@@ -648,7 +649,9 @@ pub fn validate_question_answer(
     }
 }
 
-fn parse_answer_choices(value: &Value) -> Result<(Vec<AnswerChoiceOption>, bool), IntakeError> {
+pub(crate) fn parse_answer_choices(
+    value: &Value,
+) -> Result<(Vec<AnswerChoiceOption>, bool), IntakeError> {
     let invalid =
         || IntakeError::BadRequest("Choose an available answer or write your own.".to_string());
     let object = value.as_object().ok_or_else(invalid)?;
@@ -2426,7 +2429,6 @@ async fn cancel_turns_core(
     .fetch_all(&mut *conn)
     .await?;
     let cancelled_ids: Vec<Uuid> = cancelled.iter().map(|(id, _)| *id).collect();
-    warn_cancelled_tool_writes(conn, owner_id, thread_id, &cancelled_ids).await?;
     if withdraw {
         let stopped: std::collections::HashSet<Uuid> =
             cancelled.iter().map(|(id, _)| *id).collect();
@@ -2437,6 +2439,7 @@ async fn cancel_turns_core(
             .collect();
         withdraw_on_conn(conn, owner_id, &live_stopped).await?;
     }
+    record_cancelled_turns(conn, owner_id, &cancelled_ids).await?;
     let task_rows: Vec<(Uuid,)> = sqlx::query_as(
         "SELECT DISTINCT task_id FROM turns WHERE thread_id=$1 AND owner_id=$2 \
            AND ($3::uuid IS NULL OR session_id=$3) AND (NOT $4 OR session_id<>$1) \
@@ -3710,29 +3713,48 @@ struct SessionBlob {
     rejected: bool,
 }
 
+fn complete_session_tail(tail_with_preceding_byte: &[u8]) -> &[u8] {
+    tail_with_preceding_byte
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map_or(&[], |index| &tail_with_preceding_byte[index + 1..])
+}
+
 async fn read_session_blob(
     conn: &mut PgConnection,
     owner_id: &str,
     session_id: Uuid,
 ) -> Result<SessionBlob, ObjectStoreError> {
+    read_session_blob_bounded(
+        conn,
+        owner_id,
+        session_id,
+        crate::objects::FILE_BYTES,
+        nod_runtime::session::REBASE_AT_BYTES,
+    )
+    .await
+}
+
+async fn read_session_blob_bounded(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    session_id: Uuid,
+    max_bytes: usize,
+    tail_bytes: usize,
+) -> Result<SessionBlob, ObjectStoreError> {
     let object = crate::objects::read_object_bounded(
         conn,
         owner_id,
         &session_object_key(session_id),
-        crate::objects::FILE_BYTES,
-        nod_runtime::session::REBASE_AT_BYTES,
+        max_bytes,
+        tail_bytes,
     )
     .await?;
     let (bytes, version, truncated) = match &object {
         None => return Ok(SessionBlob::default()),
         Some(BoundedObject::Loaded { bytes, version }) => (bytes.as_slice(), version, false),
         Some(BoundedObject::Oversized { tail, version }) => {
-            // The first line may have started before the slice.
-            let complete = tail
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(&[][..], |index| &tail[index + 1..]);
-            (complete, version, true)
+            (complete_session_tail(tail), version, true)
         }
     };
     let (entries, dropped) = parse_session_entries(bytes);
@@ -3754,6 +3776,7 @@ pub struct SessionLoad {
     pub entries: Vec<SessionEntry>,
     pub version: Option<String>,
     pub resumed: bool,
+    context_restarted_at: Option<OffsetDateTime>,
 }
 
 fn expected_version(version: &Option<String>) -> ExpectedVersion {
@@ -3789,10 +3812,11 @@ async fn fetch_seed_rows(
     seed: SessionSeed,
     restarted_at: Option<OffsetDateTime>,
 ) -> Result<Vec<SeedMessageRow>, sqlx::Error> {
-    let rows: Vec<SeedMessageRow> = sqlx::query_as(
+    let withdrawn = crate::approvals::withdrawn_sql("m");
+    let rows: Vec<SeedMessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT m.id, m.turn_id, m.role, m.text FROM messages m \
          WHERE m.owner_id = $1 AND m.thread_id = $2 AND m.hidden_at IS NULL \
-           AND m.role IN ('user', 'assistant') \
+           AND m.role IN ('user', 'assistant') AND (m.role <> 'user' OR NOT {withdrawn}) \
            AND (m.turn_id IS NULL OR m.turn_id <> $3) \
            AND ($4::uuid IS NULL OR m.id <> $4) \
            AND ($5::timestamptz IS NULL OR m.created_at < $5 \
@@ -3804,7 +3828,7 @@ async fn fetch_seed_rows(
            AND NOT EXISTS (SELECT 1 FROM session_appends a WHERE a.owner_id = m.owner_id \
                            AND a.session_id = $7 AND a.turn_id = m.turn_id) \
          ORDER BY m.created_at DESC, m.id DESC LIMIT $8",
-    )
+    )))
     .bind(owner_id)
     .bind(thread_id)
     .bind(seed.turn_id)
@@ -3818,6 +3842,43 @@ async fn fetch_seed_rows(
     // Rows come back newest-first (bounded LIMIT); reverse once
     // into chronological order.
     Ok(rows.into_iter().rev().collect())
+}
+
+async fn drop_withdrawn_session_inputs(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    session_id: Uuid,
+    entries: &mut Vec<SessionEntry>,
+) -> Result<bool, sqlx::Error> {
+    let withdrawn: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT id, message_id FROM turns WHERE owner_id=$1 AND session_id=$2 AND withdrawn",
+    )
+    .bind(owner_id)
+    .bind(session_id)
+    .fetch_all(conn)
+    .await?;
+    if withdrawn.is_empty() {
+        return Ok(false);
+    }
+    let turns: std::collections::HashSet<_> = withdrawn.iter().map(|(id, _)| *id).collect();
+    let message_entries: std::collections::HashSet<_> = withdrawn
+        .iter()
+        .filter_map(|(_, id)| id.map(|id| format!("msg:{id}")))
+        .collect();
+    let edits: Vec<_> = nod_runtime::session::project(entries)
+        .into_iter()
+        .filter(|entry| {
+            entry.message.role == "user"
+                && (entry.turn_id.is_some_and(|id| turns.contains(&id))
+                    || message_entries.contains(&entry.entry_id))
+        })
+        .map(|entry| {
+            SessionEntry::drop_edit(format!("withdrawn:{}", entry.entry_id), entry.entry_id)
+        })
+        .collect();
+    let changed = !edits.is_empty();
+    entries.extend(edits);
+    Ok(changed)
 }
 
 /// Bound repair of a rejected blob before adding any new entries.
@@ -3922,6 +3983,7 @@ async fn load_session_in_tx(
             entries,
             version,
             resumed: false,
+            context_restarted_at: restarted_at,
         });
     }
 
@@ -3929,7 +3991,9 @@ async fn load_session_in_tx(
     if rejected && !restarted {
         entries = salvage_session(entries);
     }
-    if !had_blob && let Some(seed) = seed {
+    if (!had_blob || (rejected && entries.is_empty() && restarted_at.is_none()))
+        && let Some(seed) = seed
+    {
         entries.extend(
             fetch_seed_rows(
                 tx.as_mut(),
@@ -3985,6 +4049,8 @@ async fn load_session_in_tx(
             }
         }
     }
+    changed |=
+        drop_withdrawn_session_inputs(tx.as_mut(), owner_id, session_id, &mut entries).await?;
     if needs_rebase(serialized_len(&entries)) {
         entries = rebase(&entries);
         changed = true;
@@ -4031,6 +4097,7 @@ async fn load_session_in_tx(
         entries,
         version,
         resumed,
+        context_restarted_at: restarted_at,
     })
 }
 
@@ -4045,7 +4112,6 @@ async fn queue_session_append(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: &str,
     claimed: &ClaimedTurn,
-    session_id: Uuid,
     status: SettleStatus,
     append: &SessionAppend<'_>,
 ) -> Result<(), sqlx::Error> {
@@ -4058,22 +4124,21 @@ async fn queue_session_append(
     .fetch_all(tx.as_mut())
     .await?;
     let stream_id = match status {
-        SettleStatus::Succeeded => Some(format!("assistant:{}", claimed.id)),
-        SettleStatus::Waiting => Some(format!("waiting:{}", claimed.id)),
-        SettleStatus::Failed | SettleStatus::Interrupted | SettleStatus::Retry => {
-            Some(format!("failure:{}", claimed.id))
-        }
-        SettleStatus::Cancelled => None,
+        SettleStatus::Succeeded => format!("assistant:{}", claimed.id),
+        SettleStatus::Waiting => format!("waiting:{}", claimed.id),
+        _ => format!("failure:{}", claimed.id),
     };
-    let assistant_text: Option<String> = if let Some(stream_id) = stream_id {
-        sqlx::query_scalar("SELECT text FROM messages WHERE owner_id = $1 AND stream_id = $2")
-            .bind(owner_id)
-            .bind(stream_id)
-            .fetch_optional(tx.as_mut())
-            .await?
-    } else {
-        None
-    };
+    let assistant_rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, text FROM messages WHERE owner_id=$1 AND turn_id=$2
+         AND role='assistant' AND hidden_at IS NULL AND ($3 OR stream_id=$4)
+         ORDER BY created_at, id",
+    )
+    .bind(owner_id)
+    .bind(claimed.id)
+    .bind(status == SettleStatus::Waiting)
+    .bind(stream_id)
+    .fetch_all(tx.as_mut())
+    .await?;
 
     let turn_id = claimed.id;
     let at_ms = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
@@ -4120,48 +4185,133 @@ async fn queue_session_append(
             }
         }
     }
-    let assistant_entry = match status {
-        SettleStatus::Succeeded => {
-            assistant_text.map(|text| SessionMessage::assistant(text, Some("stop")))
-        }
-        SettleStatus::Waiting => {
-            assistant_text.map(|text| SessionMessage::assistant(text, Some("toolUse")))
-        }
-        SettleStatus::Failed | SettleStatus::Interrupted | SettleStatus::Retry => {
-            Some(SessionMessage::assistant(
-                assistant_text.unwrap_or_else(|| MODEL_FAILURE_TEXT.to_string()),
-                Some("error"),
-            ))
-        }
-        SettleStatus::Cancelled => Some(SessionMessage::assistant(String::new(), Some("aborted"))),
-    };
-    // Executor-appended entries (compaction, when the executor's
-    // own compaction entry point is used) ride in log order before
-    // the final assistant entry; empty on the server-compaction
-    // path, where compact_session already persisted them.
+    // Executor-side compaction entries precede the final assistant entry.
     new_entries.extend(append.extra_entries.iter().cloned());
-    if let Some(message) = assistant_entry {
+    let stop_reason = match status {
+        SettleStatus::Succeeded => "stop",
+        SettleStatus::Waiting => "toolUse",
+        _ => "error",
+    };
+    if assistant_rows.is_empty() && stop_reason == "error" {
         new_entries.push(SessionEntry::message(
             format!("assistant:{turn_id}"),
             Some(turn_id),
-            message,
+            SessionMessage::assistant(MODEL_FAILURE_TEXT, Some(stop_reason)),
         ));
     }
+    new_entries.extend(assistant_rows.into_iter().map(|(id, text)| {
+        SessionEntry::message(
+            format!("msg:{id}"),
+            Some(turn_id),
+            SessionMessage::assistant(text, Some(stop_reason)),
+        )
+    }));
 
-    let bytes = serialize_session_entries(&new_entries)
-        .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
-    sqlx::query(
-        "INSERT INTO session_appends(owner_id, session_id, turn_id, context_restarted_at, entries) \
-         VALUES($1,$2,$3,(SELECT chat_restarted_at FROM threads WHERE owner_id=$1 AND id=$5),$4)",
+    queue_session_entries(
+        tx.as_mut(),
+        owner_id,
+        turn_id,
+        &new_entries,
+        SessionAppendContext::Current,
+    )
+    .await
+}
+
+enum SessionAppendContext {
+    Current,
+    Loaded(Option<OffsetDateTime>),
+}
+
+async fn queue_session_entries(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    turn_id: Uuid,
+    entries: &[SessionEntry],
+    context: SessionAppendContext,
+) -> Result<(), sqlx::Error> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let bytes =
+        serialize_session_entries(entries).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+    let (use_loaded_context, restarted_at) = match context {
+        SessionAppendContext::Current => (false, None),
+        SessionAppendContext::Loaded(restarted_at) => (true, restarted_at),
+    };
+    let inserted = sqlx::query(
+        "INSERT INTO session_appends(owner_id, session_id, turn_id, context_restarted_at, entries)
+         SELECT u.owner_id, u.session_id, u.id, CASE WHEN $4 THEN $5 ELSE th.chat_restarted_at END, $3
+         FROM turns u JOIN threads th ON th.id=u.thread_id AND th.owner_id=u.owner_id
+         WHERE u.owner_id=$1 AND u.id=$2",
     )
     .bind(owner_id)
-    .bind(session_id)
-    .bind(claimed.id)
+    .bind(turn_id)
     .bind(bytes)
-    .bind(claimed.thread_id)
-    .execute(tx.as_mut())
+    .bind(use_loaded_context)
+    .bind(restarted_at)
+    .execute(conn)
     .await?;
+    if inserted.rows_affected() != 1 {
+        return Err(sqlx::Error::RowNotFound);
+    }
     Ok(())
+}
+
+/// Snapshot published messages when a terminal path has no executor exchange.
+async fn queue_interrupted_turn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    turn_id: Uuid,
+    include_stop_notice: bool,
+) -> Result<(), sqlx::Error> {
+    let withdrawn = crate::approvals::withdrawn_sql("m");
+    let rows: Vec<(Uuid, Option<Uuid>, String, String, bool)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT m.id, m.turn_id, m.role,
+                    CASE WHEN m.hidden_at IS NULL THEN m.text ELSE '' END, m.hidden_at IS NOT NULL
+             FROM messages m JOIN turns u ON u.owner_id=m.owner_id AND u.thread_id=m.thread_id
+               AND (u.id=m.turn_id OR (m.turn_id IS NULL AND u.message_id=m.id))
+             WHERE u.id=$1 AND u.owner_id=$2 AND (
+               (m.hidden_at IS NULL AND m.text <> ''
+                 AND (m.role='assistant' OR (m.role='user' AND NOT {withdrawn}))
+                 AND (NOT ($3 AND u.waiting_reason IS NOT NULL)
+                     OR m.stream_id IN ('tool-uncertain:' || u.id, 'schedule-changed:' || u.id)))
+               OR ($3 AND u.waiting_reason IS NOT NULL AND m.hidden_at IS NOT NULL AND m.role='assistant'))
+             ORDER BY COALESCE(m.stream_id IN ('tool-uncertain:' || u.id,
+                       'schedule-changed:' || u.id, 'failure:' || u.id), false),
+                      m.created_at, m.id",
+        )))
+        .bind(turn_id)
+        .bind(owner_id)
+        .bind(include_stop_notice)
+        .fetch_all(&mut *conn)
+        .await?;
+    // Waiting settlement recorded the prior messages, including any confirmation now hidden.
+    let mut entries: Vec<_> = rows
+        .into_iter()
+        .map(|(id, turn_id, role, text, hidden)| {
+            if hidden {
+                SessionEntry::drop_edit(format!("hidden:{id}"), format!("msg:{id}"))
+            } else {
+                entry_from_seed_row((id, turn_id, role, text))
+            }
+        })
+        .collect();
+    if include_stop_notice {
+        entries.push(SessionEntry::message(
+            format!("turn-stopped:{turn_id}"),
+            Some(turn_id),
+            SessionMessage::assistant("This turn was stopped.", Some("aborted")),
+        ));
+    }
+    queue_session_entries(
+        conn,
+        owner_id,
+        turn_id,
+        &entries,
+        SessionAppendContext::Current,
+    )
+    .await
 }
 
 /// Run one compaction attempt over the loaded log and persist the
@@ -8970,6 +9120,7 @@ impl ServerToolRegistry {
             Ok(parsed) => parsed,
             Err(message) => return ToolDispatch::Failed(message),
         };
+        let read_only = action == "list";
         if let Some(object) = args.as_object_mut() {
             object.remove("request");
             object.insert("action".to_string(), Value::String(action));
@@ -8981,7 +9132,7 @@ impl ServerToolRegistry {
             .await
         {
             Ok(value) => ToolDispatch::Completed(value.to_string()),
-            Err(error) if error.not_run => ToolDispatch::Failed(error.message),
+            Err(error) if read_only || error.not_run => ToolDispatch::Failed(error.message),
             Err(error) => write_service_error("Changing the task", error.status, error.message),
         }
     }
@@ -9888,7 +10039,9 @@ impl ServerToolRegistry {
                         .await
                     {
                         Ok(outcome) => outcome.url,
-                        Err(error) if error.not_run => return ToolDispatch::Failed(error.message),
+                        Err(error) if error.not_run => {
+                            return ToolDispatch::Failed(safe_tool_error(&error.message));
+                        }
                         Err(error) => return unknown_write("Starting app sign-in", error),
                     }
                 } else {
@@ -9897,7 +10050,9 @@ impl ServerToolRegistry {
                         .await
                     {
                         Ok((link, _attempt)) => link,
-                        Err(error) if error.not_run => return ToolDispatch::Failed(error.message),
+                        Err(error) if error.not_run => {
+                            return ToolDispatch::Failed(safe_tool_error(&error.message));
+                        }
                         Err(error) => return unknown_write("Starting app sign-in", error),
                     }
                 };
@@ -10280,11 +10435,35 @@ impl ServerToolRegistry {
         }
     }
 
+    async fn approval_read_only(&self, action: &str, args: &Value) -> bool {
+        if action == "SEARCH_TOOLS" {
+            return true;
+        }
+        if let Some(trust) = &self.trust {
+            return trust
+                .read_only(action, args, &serde_json::json!({}))
+                .await
+                .unwrap_or(false);
+        }
+        false
+    }
+
     async fn dispatch_through_approvals(
         &self,
         action: &str,
         args: Value,
         ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        self.dispatch_approval_with_verdict(action, args, ctx, None)
+            .await
+    }
+
+    async fn dispatch_approval_with_verdict(
+        &self,
+        action: &str,
+        args: Value,
+        ctx: &ToolDispatchContext,
+        read_only: Option<bool>,
     ) -> ToolDispatch {
         let Some(approvals) = &self.approvals else {
             return ToolDispatch::Failed(format!(
@@ -10296,18 +10475,20 @@ impl ServerToolRegistry {
                 "{action} arguments must be a JSON object. The action did not run."
             ));
         }
-        let allowed = if action == "SEARCH_TOOLS" {
-            true
-        } else if let Some(trust) = &self.trust {
-            // Read-only verdict over the action + arguments. The
-            // schema slot stays empty: no public schema surface
-            // exists yet, and any doubt fails closed to a confirm.
-            trust
-                .read_only(action, &args, &serde_json::json!({}))
-                .await
-                .unwrap_or(false)
+        let allowed = match read_only {
+            Some(allowed) => allowed,
+            None => self.approval_read_only(action, &args).await,
+        };
+        let details = if action == "CONNECTED_HTTP" {
+            let Some(integrations) = &self.integrations else {
+                return ToolDispatch::failed("Discovered connections are unavailable.");
+            };
+            match integrations.http_confirmation_details(&args).await {
+                Ok(details) => Some(details),
+                Err(error) => return ToolDispatch::Failed(safe_tool_error(&error.message)),
+            }
         } else {
-            false
+            None
         };
         let request = crate::approvals::ApprovalRequest {
             turn_id: ctx.turn_id,
@@ -10315,7 +10496,7 @@ impl ServerToolRegistry {
             action: action.to_string(),
             args,
             allowed,
-            details: None,
+            details,
             expected_revision: None,
             basis: None,
             instruction_change: None,
@@ -10323,8 +10504,8 @@ impl ServerToolRegistry {
         };
         match approvals.request(&request).await {
             Ok(outcome) => tool_dispatch_from_request_outcome(outcome),
-            Err(error) if error.not_run || action == "SEARCH_TOOLS" => {
-                ToolDispatch::Failed(error.message)
+            Err(error) if allowed || error.not_run => {
+                ToolDispatch::Failed(safe_tool_error(&error.message))
             }
             Err(error) => unknown_write(action, error),
         }
@@ -12300,9 +12481,7 @@ impl ServerToolRegistry {
         let mut tx = match pool.begin().await {
             Ok(tx) => tx,
             Err(error) => {
-                return fail(format!(
-                    "Audio generation failed: {error}. The action did not run."
-                ));
+                return audio_save_failed(&error.to_string());
             }
         };
         let view = match Self::store_artifact_on_tx(
@@ -12319,9 +12498,7 @@ impl ServerToolRegistry {
         {
             Ok(view) => view,
             Err(error) => {
-                return fail(format!(
-                    "Audio generation failed: {error}. The action did not run."
-                ));
+                return audio_save_failed(&error.to_string());
             }
         };
         let reply_to: Option<(Option<Uuid>,)> = match sqlx::query_as(
@@ -12337,15 +12514,15 @@ impl ServerToolRegistry {
         {
             Ok(row) => row,
             Err(error) => {
-                return fail(format!(
-                    "Audio generation failed: {error}. The action did not run."
-                ));
+                remove_unsaved_audio(data_root, owner_id, view.id).await;
+                return audio_save_failed(&error.to_string());
             }
         };
         let Some((reply_to,)) = reply_to else {
-            return fail("This turn is no longer active.".to_string());
+            remove_unsaved_audio(data_root, owner_id, view.id).await;
+            return audio_save_failed("This turn is no longer active.");
         };
-        let view_value = serde_json::to_value(&view).unwrap_or(Value::Null);
+        let view_value = serde_json::to_value(&view).expect("artifact view is JSON-serializable");
         let message_id = Uuid::new_v4();
         if let Err(error) = sqlx::query(
             "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,reply_to_message_id,attachments) \
@@ -12356,18 +12533,21 @@ impl ServerToolRegistry {
         .bind(ctx.thread_id)
         .bind(ctx.turn_id)
         .bind(reply_to)
-        .bind(Value::Array(vec![view_value]))
+        .bind(Value::Array(vec![view_value.clone()]))
         .execute(tx.as_mut())
         .await
         {
-            return fail(format!(
-                "Audio generation failed: {error}. The action did not run."
-            ));
+            remove_unsaved_audio(data_root, owner_id, view.id).await;
+            return audio_save_failed(&error.to_string());
         }
         if let Err(error) = tx.commit().await {
+            if crate::db::commit_definitely_rolled_back(&error) {
+                remove_unsaved_audio(data_root, owner_id, view.id).await;
+                return audio_save_failed(&error.to_string());
+            }
             return unknown_write("Publishing the audio", error);
         }
-        ToolDispatch::Completed(serde_json::to_string(&view).unwrap_or_default())
+        ToolDispatch::Completed(view_value.to_string())
     }
 
     /// `flights` (Gap §1): provider search plus upstream
@@ -12765,7 +12945,12 @@ impl ServerToolRegistry {
     /// service does not exist yet, so the executor answers
     /// fail-closed today; delegate children refuse whenever
     /// the action would need the owner's yes (upstream text).
-    async fn dispatch_files(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
+    async fn dispatch_files(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolDispatchContext,
+        read_only: Option<bool>,
+    ) -> ToolDispatch {
         let (action, args) = match Self::action_args(call) {
             Ok(parsed) => parsed,
             Err(message) => return ToolDispatch::Failed(message),
@@ -12788,24 +12973,19 @@ impl ServerToolRegistry {
             ));
         }
         let upstream_action = format!("LOCAL_FILES_{}", action.to_uppercase());
-        if ctx.is_delegate_child {
-            let allowed = match &self.trust {
-                Some(trust) => trust
-                    .read_only(&upstream_action, &args, &serde_json::json!({}))
-                    .await
-                    .unwrap_or(false),
-                None => false,
-            };
-            if !allowed {
-                return ToolDispatch::Failed(
-                    "This file action needs the owner's yes, and a subagent cannot ask. \
-                     Stop and return it to the parent agent with the paths and what \
-                     it would change."
-                        .to_string(),
-                );
-            }
+        let allowed = match read_only {
+            Some(allowed) => allowed,
+            None => self.approval_read_only(&upstream_action, &args).await,
+        };
+        if ctx.is_delegate_child && !allowed {
+            return ToolDispatch::Failed(
+                "This file action needs the owner's yes, and a subagent cannot ask. \
+                 Stop and return it to the parent agent with the paths and what \
+                 it would change."
+                    .to_string(),
+            );
         }
-        self.dispatch_through_approvals(&upstream_action, args, ctx)
+        self.dispatch_approval_with_verdict(&upstream_action, args, ctx, Some(allowed))
             .await
     }
 
@@ -12936,9 +13116,6 @@ impl ServerToolRegistry {
             None => ctx.session_id.to_string(),
         };
         let input = Value::Object(raw);
-        if let Err(error) = crate::payments::parse_payment_input(&input) {
-            return ToolDispatch::Failed(error.to_string());
-        }
         let turn = crate::payments::TurnRef {
             thread_id: ctx.thread_id,
             turn_id: ctx.turn_id,
@@ -12950,7 +13127,12 @@ impl ServerToolRegistry {
                 message: Some(outcome.question),
                 browser_handoff: false,
             },
-            Err(error) => unknown_write("Opening the payment request", error),
+            Err(crate::payments::PaymentRequestError::NotRun(error)) => {
+                ToolDispatch::Failed(safe_tool_error(&error.0))
+            }
+            Err(crate::payments::PaymentRequestError::OutcomeUnknown(error)) => {
+                unknown_write("Opening the payment request", error)
+            }
         }
     }
 
@@ -13067,10 +13249,80 @@ async fn read_share_file(path: &std::path::Path) -> Result<Vec<u8>, ShareFileRea
 
 #[async_trait::async_trait]
 impl ToolRegistry for ServerToolRegistry {
+    async fn classify_read_only(&self, call: &ToolCall) -> Option<bool> {
+        let name = call.name.as_str();
+        let action = call
+            .arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match name {
+            "apps" => {
+                let Ok((action, args)) = parse_apps_call(&call.arguments) else {
+                    return Some(false);
+                };
+                Some(self.approval_read_only(&action, &args).await)
+            }
+            "nod_tool_search" => Some(true),
+            name if parse_mcp_tool_name(name).is_some() => {
+                let target = self.mcp_targets.get(name)?;
+                let (action, args) = expand_mcp_call(target, &call.arguments);
+                Some(self.approval_read_only(&action, &args).await)
+            }
+            "files" if matches!(action, "list" | "read") => {
+                let (action, args) = Self::action_args(call).ok()?;
+                Some(
+                    self.approval_read_only(
+                        &format!("LOCAL_FILES_{}", action.to_uppercase()),
+                        &args,
+                    )
+                    .await,
+                )
+            }
+            "task" => Some(action == "list"),
+            "proactive_issue" => Some(matches!(
+                call.arguments
+                    .get("input")
+                    .and_then(|input| input.get("action"))
+                    .and_then(Value::as_str),
+                Some("list" | "read")
+            )),
+            "manage_apps" => Some(matches!(action, "list" | "discover")),
+            "skills" => Some(matches!(action, "list" | "read")),
+            "memory" => Some(matches!(
+                action,
+                "memory_find" | "memory_read" | "history_search" | "notification_preferences_get"
+            )),
+            "nod" => Some(matches!(
+                action,
+                "models_get"
+                    | "schedule_list"
+                    | "usage_get"
+                    | "docs_search"
+                    | "docs_read"
+                    | "channels_get"
+                    | "prepared_list"
+            )),
+            _ => None,
+        }
+    }
+
     async fn dispatch(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
+        self.dispatch_classified(call, ctx, None).await
+    }
+
+    async fn dispatch_classified(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolDispatchContext,
+        read_only: Option<bool>,
+    ) -> ToolDispatch {
         match call.name.as_str() {
             "apps" => match parse_apps_call(&call.arguments) {
-                Ok((action, args)) => self.dispatch_through_approvals(&action, args, ctx).await,
+                Ok((action, args)) => {
+                    self.dispatch_approval_with_verdict(&action, args, ctx, read_only)
+                        .await
+                }
                 Err(message) => ToolDispatch::Failed(message),
             },
             "nod_tool_search" => {
@@ -13080,10 +13332,11 @@ impl ToolRegistry for ServerToolRegistry {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                self.dispatch_through_approvals(
+                self.dispatch_approval_with_verdict(
                     "SEARCH_TOOLS",
                     serde_json::json!({ "query": query }),
                     ctx,
+                    Some(true),
                 )
                 .await
             }
@@ -13096,7 +13349,8 @@ impl ToolRegistry for ServerToolRegistry {
             name if parse_mcp_tool_name(name).is_some() => match self.mcp_targets.get(name) {
                 Some(target) => {
                     let (action, args) = expand_mcp_call(target, &call.arguments);
-                    self.dispatch_through_approvals(&action, args, ctx).await
+                    self.dispatch_approval_with_verdict(&action, args, ctx, read_only)
+                        .await
                 }
                 None => ToolDispatch::Failed(format!(
                     "Unknown tool {name}. Load it with nod_tool_search first."
@@ -13116,7 +13370,7 @@ impl ToolRegistry for ServerToolRegistry {
             "flights" => self.dispatch_flights(call, ctx).await,
             "read_source" => self.dispatch_read_source(call, ctx).await,
             "proactive_issue" => self.dispatch_proactive_issue(call, ctx).await,
-            "files" => self.dispatch_files(call, ctx).await,
+            "files" => self.dispatch_files(call, ctx, read_only).await,
             // Gap §6 SEAM-EXTERNAL: upstream binds `computer`
             // only with a desktop accessibility helper, which
             // this runtime does not have (the `computer` slot
@@ -13178,13 +13432,25 @@ struct JournaledToolRegistry<'a> {
     inner: &'a dyn ToolRegistry,
     pool: &'a PgPool,
     owner_id: &'a str,
-    outcomes: Mutex<Vec<(Uuid, ToolWriteOutcome)>>,
 }
 
 #[async_trait::async_trait]
 impl ToolRegistry for JournaledToolRegistry<'_> {
     async fn dispatch(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
         self.inner.dispatch(call, ctx).await
+    }
+
+    async fn classify_read_only(&self, call: &ToolCall) -> Option<bool> {
+        self.inner.classify_read_only(call).await
+    }
+
+    async fn dispatch_classified(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolDispatchContext,
+        read_only: Option<bool>,
+    ) -> ToolDispatch {
+        self.inner.dispatch_classified(call, ctx, read_only).await
     }
 
     async fn begin_write(
@@ -13217,32 +13483,31 @@ impl ToolRegistry for JournaledToolRegistry<'_> {
         }
     }
 
-    fn finish_write(&self, attempt_id: Uuid, outcome: ToolWriteOutcome) {
-        self.outcomes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push((attempt_id, outcome));
-    }
-}
-
-async fn flush_tool_writes(pool: &PgPool, outcomes: Vec<(Uuid, ToolWriteOutcome)>) {
-    for (id, outcome) in outcomes {
+    async fn finish_write(
+        &self,
+        attempt_id: Uuid,
+        outcome: ToolWriteOutcome,
+    ) -> Result<(), String> {
         let event = match outcome {
             ToolWriteOutcome::NoEffect => "tool_write_no_effect",
             ToolWriteOutcome::Completed => "tool_write_complete",
             ToolWriteOutcome::Unknown => "tool_outcome_unknown",
         };
-        if let Err(error) = sqlx::query(
+        const JOURNAL_FINISH_TIMEOUT: Duration = Duration::from_secs(5);
+        let update = sqlx::query(
             "UPDATE turn_events SET type = $2 WHERE id = $1 AND type = 'tool_write_pending'",
         )
-        .bind(id)
+        .bind(attempt_id)
         .bind(event)
-        .execute(pool)
-        .await
-        {
-            // The durable pending event still records the unresolved outcome.
-            tracing::error!(event = "tool_write_journal_finish_failed", attempt_id = %id, %error);
-        }
+        .execute(self.pool);
+        let reason = match tokio::time::timeout(JOURNAL_FINISH_TIMEOUT, update).await {
+            Ok(Ok(done)) if done.rows_affected() == 1 => return Ok(()),
+            Ok(Ok(_)) => "the pending attempt is missing".to_string(),
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => error.to_string(),
+        };
+        tracing::error!(event = "tool_write_journal_finish_failed", %attempt_id, %reason);
+        Err("Could not confirm the recorded tool outcome.".to_string())
     }
 }
 
@@ -13252,11 +13517,36 @@ async fn has_unknown_tool_write(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM turn_events WHERE turn_id = $1 \
-         AND type IN ('tool_write_pending', 'tool_outcome_unknown'))",
+         AND type IN ('tool_write_pending', 'tool_outcome_unknown') AND summary IS DISTINCT FROM 'ask_user')",
     )
     .bind(turn_id)
     .fetch_one(conn)
     .await
+}
+
+fn audio_save_failed(reason: &str) -> ToolDispatch {
+    ToolDispatch::FailedAfterWrite(format!(
+        "The audio was generated but was not saved. {}",
+        safe_tool_error(reason)
+    ))
+}
+
+async fn remove_unsaved_audio(data_root: &std::path::Path, owner_id: &str, id: Uuid) {
+    let path = crate::artifacts::owner_directory(data_root, owner_id).join(id.to_string());
+    if let Err(error) = tokio::fs::remove_file(path).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(event = "unsaved_audio_cleanup_failed", artifact_id = %id, %error);
+    }
+}
+
+fn safe_tool_error(error: &str) -> String {
+    let secrets = crate::redaction::environment_secrets_from_process();
+    crate::redaction::redact_error_text(error, &secrets)
+        .replace('\0', "\u{FFFD}")
+        .chars()
+        .take(4_000)
+        .collect()
 }
 
 fn unknown_write(action: &str, error: impl std::fmt::Display) -> ToolDispatch {
@@ -13265,8 +13555,9 @@ fn unknown_write(action: &str, error: impl std::fmt::Display) -> ToolDispatch {
         action,
         error_type = std::any::type_name_of_val(&error)
     );
+    let reason = safe_tool_error(&error.to_string());
     ToolDispatch::OutcomeUnknown(format!(
-        "{action} may have completed. Check its result before repeating it."
+        "{action} may have completed. Check its result before taking further action. Reported error: {reason}"
     ))
 }
 
@@ -13662,8 +13953,8 @@ async fn settle_turn_with_append(
     }
     let mut tx = pool.begin().await?;
     lock_thread(&mut tx, owner_id).await?;
-    let session_id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT session_id FROM turns WHERE id=$1 AND owner_id=$2 AND status='running' \
+    let owned_turn: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM turns WHERE id=$1 AND owner_id=$2 AND status='running' \
          AND fence_token=$3 FOR NO KEY UPDATE",
     )
     .bind(claimed.id)
@@ -13671,10 +13962,10 @@ async fn settle_turn_with_append(
     .bind(claimed.fence_token)
     .fetch_optional(tx.as_mut())
     .await?;
-    let Some(session_id) = session_id else {
+    if owned_turn.is_none() {
         tx.commit().await?;
         return Ok(false);
-    };
+    }
     let available = crate::artifacts::lock_publishable_attachments(
         tx.as_mut(),
         owner_id,
@@ -13760,15 +14051,15 @@ async fn settle_turn_with_append(
             }
         }
     }
-    queue_session_append(
-        &mut tx,
-        owner_id,
-        claimed,
-        session_id,
-        settle_status,
-        append,
-    )
-    .await?;
+    if settle_status == SettleStatus::Cancelled {
+        record_cancelled_turns(tx.as_mut(), owner_id, &[claimed.id]).await?;
+    } else if error_text == Some(INTERRUPTED_TEXT)
+        || assistant_text == Some(WRITE_OUTCOME_UNKNOWN_TEXT)
+    {
+        queue_interrupted_turn(tx.as_mut(), owner_id, claimed.id, false).await?;
+    } else {
+        queue_session_append(&mut tx, owner_id, claimed, settle_status, append).await?;
+    }
     tx.commit().await?;
     Ok(true)
 }
@@ -13864,12 +14155,12 @@ async fn settle_waiting_with_append(
     } else {
         None
     };
-    let session_id: Option<Uuid> = sqlx::query_scalar(
+    let settled_turn: Option<Uuid> = sqlx::query_scalar(
         "UPDATE turns SET status = 'waiting', waiting_reason = $1, \
          handoff_browser_id = $5, finished_at = NULL, \
          lease_expires_at = NULL, fence_token = fence_token + 1 \
          WHERE id = $2 AND owner_id = $3 AND status = 'running' AND fence_token = $4 \
-         RETURNING session_id",
+         RETURNING id",
     )
     .bind(waiting.reason.as_str())
     .bind(claimed.id)
@@ -13878,10 +14169,10 @@ async fn settle_waiting_with_append(
     .bind(handoff_browser_id.as_deref())
     .fetch_optional(tx.as_mut())
     .await?;
-    let Some(session_id) = session_id else {
+    if settled_turn.is_none() {
         tx.commit().await?;
         return Ok(false);
-    };
+    }
     sqlx::query("INSERT INTO turn_events(id, turn_id, type, summary) VALUES($1, $2, $3, $4)")
         .bind(Uuid::new_v4())
         .bind(claimed.id)
@@ -13913,15 +14204,7 @@ async fn settle_waiting_with_append(
             .await?;
         }
     }
-    queue_session_append(
-        &mut tx,
-        owner_id,
-        claimed,
-        session_id,
-        SettleStatus::Waiting,
-        append,
-    )
-    .await?;
+    queue_session_append(&mut tx, owner_id, claimed, SettleStatus::Waiting, append).await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -14369,7 +14652,6 @@ async fn execute_claimed_registered(
         inner: built.registry.as_ref(),
         pool,
         owner_id,
-        outcomes: Mutex::new(Vec::new()),
     });
     let mut tool_events: Arc<Mutex<Vec<ToolLoopEvent>>>;
     let mut plan;
@@ -14444,13 +14726,6 @@ async fn execute_claimed_registered(
     heartbeat.abort();
     let _ = heartbeat.await;
 
-    if let Some(journal) = journal {
-        let outcomes = journal
-            .outcomes
-            .into_inner()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        flush_tool_writes(pool, outcomes).await;
-    }
     let mut conn = pool.acquire().await?;
     let uncertain_write =
         plan.write_outcome_unknown || has_unknown_tool_write(&mut conn, claimed.id).await?;
@@ -14680,9 +14955,14 @@ async fn execute_claimed_registered(
         // A separate cancellation path may have moved the fence during dispatch.
         let mut tx = pool.begin().await?;
         lock_thread(&mut tx, owner_id).await?;
-        let inserted =
-            warn_cancelled_tool_writes(tx.as_mut(), owner_id, claimed.thread_id, &[claimed.id])
-                .await?;
+        let inserted = warn_cancelled_tool_writes(
+            tx.as_mut(),
+            owner_id,
+            claimed.thread_id,
+            &[claimed.id],
+            session_load.context_restarted_at,
+        )
+        .await?;
         tx.commit().await?;
         inserted != 0
     } else {
@@ -14694,9 +14974,20 @@ async fn execute_claimed_registered(
     Ok(outcome)
 }
 
+/// Apply durable settlement entries when the session already has a log.
+pub async fn apply_pending_session_appends(
+    pool: &PgPool,
+    owner_id: &str,
+    thread_id: Uuid,
+    session_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    load_session(pool, owner_id, thread_id, session_id, None, None).await?;
+    Ok(())
+}
+
 async fn apply_settled_session(pool: &PgPool, owner_id: &str, ctx: &TurnContext) {
     if let Err(error) =
-        load_session(pool, owner_id, ctx.thread_id, ctx.session_id, None, None).await
+        apply_pending_session_appends(pool, owner_id, ctx.thread_id, ctx.session_id).await
     {
         // Settlement is already durable; its queued entries remain for the next load.
         tracing::warn!(event = "session_append_deferred", turn_id = %ctx.turn_id, %error);
@@ -14732,7 +15023,7 @@ pub async fn stop_thread_with_registry(
     .bind(thread_id)
     .fetch_all(tx.as_mut())
     .await?;
-    warn_cancelled_tool_writes(tx.as_mut(), owner_id, thread_id, &cancelled).await?;
+    record_cancelled_turns(tx.as_mut(), owner_id, &cancelled).await?;
     tx.commit().await?;
     if let Some(registry) = registry {
         registry.cancel_thread(thread_id);
@@ -14753,31 +15044,89 @@ pub fn interruption_text(paused_in_process: bool, desktop: bool) -> &'static str
     }
 }
 
+pub(crate) async fn record_cancelled_turns(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    cancelled: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    if cancelled.is_empty() {
+        return Ok(());
+    }
+    let turns: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
+        "SELECT id, thread_id,
+                started_at IS NOT NULL OR waiting_reason IS NOT NULL OR (NOT withdrawn AND message_id IS NOT NULL)
+         FROM turns WHERE owner_id=$1 AND id=ANY($2) AND status='cancelled'
+         ORDER BY started_at NULLS LAST, created_at, id",
+    )
+    .bind(owner_id)
+    .bind(cancelled)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (id, thread_id, has_request) in turns {
+        if has_unknown_tool_write(conn, id).await? {
+            sqlx::query(
+                "INSERT INTO messages(id, owner_id, role, text, thread_id, turn_id, stream_id)
+                 SELECT $1, $2, 'assistant', $3, $4, $5, 'tool-uncertain:' || $5::uuid
+                 WHERE NOT EXISTS (SELECT 1 FROM messages
+                     WHERE owner_id=$2 AND stream_id='tool-uncertain:' || $5::uuid)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(owner_id)
+            .bind(WRITE_OUTCOME_UNKNOWN_TEXT)
+            .bind(thread_id)
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        }
+        queue_interrupted_turn(conn, owner_id, id, has_request).await?;
+    }
+    Ok(())
+}
+
 async fn warn_cancelled_tool_writes(
     conn: &mut PgConnection,
     owner_id: &str,
     thread_id: Uuid,
     cancelled: &[Uuid],
+    context_restarted_at: Option<OffsetDateTime>,
 ) -> Result<u64, sqlx::Error> {
     if cancelled.is_empty() {
         return Ok(0);
     }
-    let inserted = sqlx::query(
+    let inserted: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "INSERT INTO messages(id, owner_id, role, text, thread_id, turn_id, stream_id) \
          SELECT gen_random_uuid(), $1, 'assistant', $4, $2, u.id, 'tool-uncertain:' || u.id \
          FROM turns u WHERE u.id = ANY($3) AND u.owner_id = $1 AND u.thread_id = $2 \
          AND u.status = 'cancelled' \
          AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.owner_id=$1 AND m.stream_id='tool-uncertain:' || u.id) \
          AND EXISTS (SELECT 1 FROM turn_events e WHERE e.turn_id = u.id \
-                     AND e.type IN ('tool_write_pending', 'tool_outcome_unknown'))",
+                     AND e.type IN ('tool_write_pending', 'tool_outcome_unknown') \
+                     AND e.summary IS DISTINCT FROM 'ask_user') RETURNING id, turn_id",
     )
     .bind(owner_id)
     .bind(thread_id)
     .bind(cancelled)
     .bind(WRITE_OUTCOME_UNKNOWN_TEXT)
-    .execute(conn)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(inserted.rows_affected())
+    for (message_id, turn_id) in &inserted {
+        let entry = entry_from_seed_row((
+            *message_id,
+            Some(*turn_id),
+            "assistant".to_string(),
+            WRITE_OUTCOME_UNKNOWN_TEXT.to_string(),
+        ));
+        // A warning persisted after /clear belongs to the context the executor loaded.
+        queue_session_entries(
+            conn,
+            owner_id,
+            *turn_id,
+            &[entry],
+            SessionAppendContext::Loaded(context_restarted_at),
+        )
+        .await?;
+    }
+    Ok(inserted.len() as u64)
 }
 
 /// Fail a running turn exactly once (upstream `failTurn` DB half):
@@ -14858,6 +15207,7 @@ pub async fn fail_turn(
         .execute(tx.as_mut())
         .await?;
     }
+    queue_interrupted_turn(tx.as_mut(), owner_id, settled_id, false).await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -15038,7 +15388,8 @@ pub async fn requeue_read_only_retry(
            AND u.outside_action_at IS NULL \
            AND NOT EXISTS (SELECT 1 FROM turns x JOIN chain c ON c.id = x.id WHERE x.outside_action_at IS NOT NULL) \
            AND NOT EXISTS (SELECT 1 FROM turn_events e JOIN chain c ON c.id = e.turn_id \
-             WHERE e.type IN ('tool_write_pending', 'tool_outcome_unknown', 'tool_write_complete')) \
+             WHERE e.type IN ('tool_write_pending', 'tool_outcome_unknown', 'tool_write_complete') \
+               AND e.summary IS DISTINCT FROM 'ask_user') \
            AND NOT EXISTS (SELECT 1 FROM approvals a JOIN chain c ON c.id IN (a.turn_id, a.execution_turn_id) \
              WHERE a.owner_id = u.owner_id AND a.status IN ('confirmed','executing','uncertain','completed')) \
            AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.owner_id = u.owner_id AND t.turn_id = u.id) \
@@ -16753,6 +17104,118 @@ mod tests {
                 .get("memoryForThisRequest")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn oversized_session_tail_preserves_the_first_complete_record() {
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+        let pool = PgPool::connect(&url)
+            .await
+            .expect("connect to disposable Postgres");
+        let owner = format!("session-tail-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner)
+            .await
+            .expect("initialize schema");
+        let session = Uuid::new_v4();
+        let key = session_object_key(session);
+        let expected = [
+            SessionEntry::message(
+                "first-tail-entry",
+                None,
+                SessionMessage::user("keep the first record"),
+            ),
+            SessionEntry::message(
+                "last-tail-entry",
+                None,
+                SessionMessage::assistant("keep the last record", Some("stop")),
+            ),
+        ];
+        let tail = serialize_session_entries(&expected).expect("serialize tail");
+        let max_bytes = tail.len() + 16;
+        let mut blob = vec![b'x'; max_bytes];
+        blob.push(b'\n');
+        blob.extend(&tail);
+        let mut tx = pool.begin().await.unwrap();
+        crate::objects::write_object_in_tx(
+            &mut tx,
+            &owner,
+            &key,
+            &blob,
+            &ExpectedVersion::Absent,
+            None,
+        )
+        .await
+        .expect("store test object above the test size limit");
+
+        let aligned =
+            read_session_blob_bounded(tx.as_mut(), &owner, session, max_bytes, tail.len())
+                .await
+                .expect("read a bounded tail starting at a line boundary");
+        assert!(aligned.rejected);
+        assert_eq!(
+            aligned
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first-tail-entry", "last-tail-entry"]
+        );
+        let partial =
+            read_session_blob_bounded(tx.as_mut(), &owner, session, max_bytes, tail.len() - 1)
+                .await
+                .expect("read a bounded tail starting inside a line");
+        assert!(partial.rejected);
+        assert_eq!(
+            partial
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["last-tail-entry"]
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn payment_tool_reports_a_missing_browser_as_a_refusal() {
+        use crate::payments::{
+            ComputerPaymentBrowser, DeterministicPaymentPresenter, NoopAnalytics,
+            PaymentResumeAdapter, Payments,
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nod:invalid@127.0.0.1:1/nod")
+            .unwrap();
+        let mut tool = bare_registry();
+        tool.payments = Some(Arc::new(Payments::new(
+            pool,
+            "payment-test".to_string(),
+            None,
+            Arc::new(ComputerPaymentBrowser::new(None)),
+            Arc::new(DeterministicPaymentPresenter),
+            Arc::new(PaymentResumeAdapter::new("payment-test".to_string())),
+            Arc::new(NoopAnalytics),
+        )));
+        let result = tool.dispatch(
+            &tool_call("pay", serde_json::json!({
+                "amount": "43.20",
+                "currency": "EUR",
+                "fields": { "number": "#cc-number", "expiryMonth": "#exp-m", "expiryYear": "#exp-y", "securityCode": "#cvv" }
+            })),
+            &dispatch_ctx(),
+        ).await;
+        assert_eq!(result, ToolDispatch::failed("Payments are unavailable."));
+    }
+
+    #[test]
+    fn unknown_tool_write_keeps_the_reason_and_hides_credentials() {
+        let result = unknown_write(
+            "Connecting Gmail",
+            "HTTP 503. Authorization: Bearer private-fixture-token",
+        );
+        assert!(matches!(result, ToolDispatch::OutcomeUnknown(text)
+            if text.contains("may have completed") && text.contains("HTTP 503")
+                && !text.contains("private-fixture-token")));
     }
 
     #[test]

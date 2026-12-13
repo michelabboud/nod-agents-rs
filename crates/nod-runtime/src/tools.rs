@@ -21,7 +21,10 @@ use uuid::Uuid;
 
 /// Owner-facing text for a write whose result could not be confirmed.
 pub const WRITE_OUTCOME_UNKNOWN_TEXT: &str =
-    "An action may have completed. Check its result before repeating it.";
+    "An action may have completed. Check its result before taking further action.";
+
+/// Guidance for requests blocked after an unresolved write.
+pub const WRITE_OUTCOME_BLOCKED_TEXT: &str = "An action may have completed. You can check its result, ask the owner, or give an update. Do not repeat the action or attempt another write during this turn.";
 
 /// Fixed tool-result text for an `appConfirmation` sentinel
 /// (upstream `confirmationNotice`).
@@ -82,6 +85,8 @@ pub enum ToolDispatch {
     Failed(String),
     /// A write may have taken effect before its result could be confirmed.
     OutcomeUnknown(String),
+    /// The requested result failed after a confirmed side effect.
+    FailedAfterWrite(String),
 }
 
 impl ToolDispatch {
@@ -157,6 +162,21 @@ pub enum ToolWriteOutcome {
 pub trait ToolRegistry: Send + Sync {
     async fn dispatch(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch;
 
+    /// Classify a specific call when a tool definition covers multiple actions.
+    async fn classify_read_only(&self, _call: &ToolCall) -> Option<bool> {
+        None
+    }
+
+    /// Use the same verdict for admission, journaling and execution.
+    async fn dispatch_classified(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolDispatchContext,
+        _read_only: Option<bool>,
+    ) -> ToolDispatch {
+        self.dispatch(call, ctx).await
+    }
+
     /// Record the attempt before polling a potentially mutating dispatch.
     async fn begin_write(
         &self,
@@ -167,7 +187,13 @@ pub trait ToolRegistry: Send + Sync {
     }
 
     /// Accept the outcome even if the dispatch lost its claim.
-    fn finish_write(&self, _attempt_id: Uuid, _outcome: ToolWriteOutcome) {}
+    async fn finish_write(
+        &self,
+        _attempt_id: Uuid,
+        _outcome: ToolWriteOutcome,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Release turn-scoped staged artifacts after a terminal
     /// settlement commits (no-op for registries without staging).

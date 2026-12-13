@@ -777,6 +777,7 @@ impl TurnExecutor {
         let mut exchange: Vec<ToolExchange> = Vec::new();
         let mut total_usage: Option<Usage> = None;
         let mut ran_non_read_tool = false;
+        let mut uncertain_calls: Vec<nod_ports::ToolCall> = Vec::new();
         let mut dispatch_rounds = 0usize;
         // Steered messages drained after the previous tool round;
         // taken into the next step's request, then cleared.
@@ -948,7 +949,6 @@ impl TurnExecutor {
                     });
                 }
                 let def = tool_defs.iter().find(|tool| tool.name == call.name);
-                let read_only = def.is_some_and(|tool| tool.read_only);
 
                 // Argument validation against the bound schema
                 // runs before admission and dispatch (upstream
@@ -972,25 +972,6 @@ impl TurnExecutor {
                     }
                     outcomes.push((call.name.clone(), Some(message.clone())));
                     results.push(ToolResult::error(call, bound_output(&message)));
-                    continue;
-                }
-
-                let gated =
-                    def.is_some_and(|tool| tool.is_deferred()) || is_ordered_tool(&call.name);
-
-                // Admission gate: behind an earlier owner-ask in this
-                // step, gated non-read calls do not run.
-                if gated && gate.admit(read_only).is_err() {
-                    let message = crate::guard::ADMISSION_BLOCKED_MESSAGE;
-                    if let Some(on_event) = on_event {
-                        on_event(ToolLoopEvent::ToolFailed {
-                            call_id: call.id.clone(),
-                            name: call.name.clone(),
-                            error: message.to_string(),
-                        });
-                    }
-                    outcomes.push((call.name.clone(), Some(message.to_string())));
-                    results.push(ToolResult::error(call, message));
                     continue;
                 }
 
@@ -1032,8 +1013,56 @@ impl TurnExecutor {
                     continue;
                 }
 
-                if *write_outcome_unknown && !read_only {
-                    let message = crate::tools::WRITE_OUTCOME_UNKNOWN_TEXT;
+                let wait_for_lease_loss = || async {
+                    match &lease_lost {
+                        Some(token) => token.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let classified = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return SettlePlan::cancelled(ran_non_read_tool),
+                    _ = wait_for_lease_loss() => return SettlePlan::interrupted(ran_non_read_tool),
+                    _ = tokio::time::sleep_until(deadline) => return SettlePlan::failed(
+                        ModelFailure::simple(ModelFailureKind::Timeout),
+                        total_usage,
+                        ran_non_read_tool,
+                    ),
+                    verdict = tools.classify_read_only(call) => verdict,
+                };
+                let read_only =
+                    classified.unwrap_or_else(|| def.is_some_and(|tool| tool.read_only));
+                let asks_owner = call.name == "ask_user";
+                let sends_message = call.name == "send_message";
+                let can_write = !asks_owner && (sends_message || !read_only);
+
+                let gated =
+                    def.is_some_and(|tool| tool.is_deferred()) || is_ordered_tool(&call.name);
+
+                // Admission gate: behind an earlier owner-ask in this
+                // step, gated non-read calls do not run.
+                if gated && gate.admit(read_only).is_err() {
+                    let message = crate::guard::ADMISSION_BLOCKED_MESSAGE;
+                    if let Some(on_event) = on_event {
+                        on_event(ToolLoopEvent::ToolFailed {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            error: message.to_string(),
+                        });
+                    }
+                    outcomes.push((call.name.clone(), Some(message.to_string())));
+                    results.push(ToolResult::error(call, message));
+                    continue;
+                }
+
+                let repeats_uncertain_action = uncertain_calls.iter().any(|earlier| {
+                    earlier.name == call.name
+                        && (sends_message || earlier.arguments == call.arguments)
+                });
+                if *write_outcome_unknown
+                    && (repeats_uncertain_action || (can_write && !sends_message))
+                {
+                    let message = crate::tools::WRITE_OUTCOME_BLOCKED_TEXT;
                     if let Some(on_event) = on_event {
                         on_event(ToolLoopEvent::ToolFailed {
                             call_id: call.id.clone(),
@@ -1055,21 +1084,15 @@ impl TurnExecutor {
                     is_delegate_child: delegate_child,
                 };
                 use crate::tools::ToolWriteOutcome;
-                let tool_lease_wait = async {
-                    match &lease_lost {
-                        Some(token) => token.cancelled().await,
-                        None => std::future::pending().await,
-                    }
-                };
                 let mut attempt_id = None;
                 let mut entered_dispatch = false;
                 let dispatched = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(DispatchStop::Cancelled),
-                    _ = tool_lease_wait => Err(DispatchStop::LeaseLost),
+                    _ = wait_for_lease_loss() => Err(DispatchStop::LeaseLost),
                     _ = tokio::time::sleep_until(deadline) => Err(DispatchStop::Deadline),
                     result = async {
-                        if !read_only {
+                        if can_write {
                             attempt_id = tools.begin_write(call, &dispatch_ctx).await
                                 .map_err(DispatchStop::Journal)?;
                         }
@@ -1084,24 +1107,35 @@ impl TurnExecutor {
                             return Err(DispatchStop::Deadline);
                         }
                         entered_dispatch = true;
-                        Ok(tools.dispatch(call, &dispatch_ctx).await)
+                        Ok(tools.dispatch_classified(call, &dispatch_ctx, classified).await)
                     } => result,
                 };
-                let write_outcome = match &dispatched {
+                let mut write_outcome = match &dispatched {
                     Ok(ToolDispatch::OutcomeUnknown(_)) => ToolWriteOutcome::Unknown,
-                    Err(_) if entered_dispatch && !read_only => ToolWriteOutcome::Unknown,
+                    Err(_) if entered_dispatch && can_write => ToolWriteOutcome::Unknown,
+                    Ok(ToolDispatch::FailedAfterWrite(_)) => ToolWriteOutcome::Completed,
                     Ok(
                         ToolDispatch::Completed(_)
                         | ToolDispatch::Waiting { .. }
                         | ToolDispatch::AppConfirmation,
-                    ) if !read_only => ToolWriteOutcome::Completed,
+                    ) if can_write => ToolWriteOutcome::Completed,
                     _ => ToolWriteOutcome::NoEffect,
                 };
-                if let Some(attempt_id) = attempt_id {
-                    tools.finish_write(attempt_id, write_outcome);
+                if let Some(attempt_id) = attempt_id
+                    && let Err(message) = tools.finish_write(attempt_id, write_outcome).await
+                {
+                    write_outcome = ToolWriteOutcome::Unknown;
+                    if let Some(on_event) = on_event {
+                        on_event(ToolLoopEvent::ToolFailed {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            error: command_output(&message),
+                        });
+                    }
                 }
                 if write_outcome == ToolWriteOutcome::Unknown {
                     *write_outcome_unknown = true;
+                    uncertain_calls.push(call.clone());
                     ran_non_read_tool = true;
                     if let Some(on_event) = on_event {
                         let error = match &dispatched {
@@ -1158,9 +1192,6 @@ impl TurnExecutor {
 
                 match dispatched {
                     ToolDispatch::Completed(text) => {
-                        if !read_only {
-                            ran_non_read_tool = true;
-                        }
                         let note: Option<String> = if is_time_annotated_tool(&call.name) {
                             time_annotator.map(|format| format(&text))
                         } else {
@@ -1180,7 +1211,7 @@ impl TurnExecutor {
                         outcomes.push((call.name.clone(), Some(error.clone())));
                         results.push(ToolResult::error(call, bound_output(&error)));
                     }
-                    ToolDispatch::Failed(error) => {
+                    ToolDispatch::Failed(error) | ToolDispatch::FailedAfterWrite(error) => {
                         if let Some(on_event) = on_event {
                             on_event(ToolLoopEvent::ToolFailed {
                                 call_id: call.id.clone(),
@@ -1265,7 +1296,7 @@ impl TurnExecutor {
                             results.push(ToolResult::error(call, bound_output(message)));
                             continue;
                         }
-                        if !read_only {
+                        if can_write {
                             ran_non_read_tool = true;
                         }
                         if let Some(on_event) = on_event {
@@ -1528,6 +1559,29 @@ impl ToolRegistry for BrowserToolRegistry {
         call: &nod_ports::ToolCall,
         ctx: &ToolDispatchContext,
     ) -> ToolDispatch {
+        self.dispatch_classified(call, ctx, None).await
+    }
+
+    async fn classify_read_only(&self, call: &nod_ports::ToolCall) -> Option<bool> {
+        if call.name == "browser" {
+            let action = call
+                .arguments
+                .get("action")
+                .and_then(serde_json::Value::as_str);
+            return Some(matches!(
+                action,
+                Some("snapshot" | "tab_list" | "screenshot")
+            ));
+        }
+        self.inner.classify_read_only(call).await
+    }
+
+    async fn dispatch_classified(
+        &self,
+        call: &nod_ports::ToolCall,
+        ctx: &ToolDispatchContext,
+        read_only: Option<bool>,
+    ) -> ToolDispatch {
         match call.name.as_str() {
             "browser" => self.dispatch_browser_action(call, ctx).await,
             // The `Computer` port carries no snippet surface and
@@ -1555,10 +1609,7 @@ impl ToolRegistry for BrowserToolRegistry {
                 },
                 None => browser_engine_unavailable("sign_in"),
             },
-            // Private payment approval lives server-side with the
-            // payments ports; the inner registry owns it.
-            "pay" => self.inner.dispatch(call, ctx).await,
-            _ => self.inner.dispatch(call, ctx).await,
+            _ => self.inner.dispatch_classified(call, ctx, read_only).await,
         }
     }
 
@@ -1781,6 +1832,19 @@ impl ToolRegistry for WorkspaceToolRegistry {
         call: &nod_ports::ToolCall,
         ctx: &ToolDispatchContext,
     ) -> ToolDispatch {
+        self.dispatch_classified(call, ctx, None).await
+    }
+
+    async fn classify_read_only(&self, call: &nod_ports::ToolCall) -> Option<bool> {
+        self.inner.classify_read_only(call).await
+    }
+
+    async fn dispatch_classified(
+        &self,
+        call: &nod_ports::ToolCall,
+        ctx: &ToolDispatchContext,
+        read_only: Option<bool>,
+    ) -> ToolDispatch {
         match call.name.as_str() {
             "read" => self.dispatch_read(call, ctx).await,
             // Committing sandbox tools route through the inner
@@ -1788,10 +1852,12 @@ impl ToolRegistry for WorkspaceToolRegistry {
             // snapshot (trust + owner confirmation) before any
             // workspace mutation; the confirmed replay runs in
             // the server approvals `personal` slot.
-            name if sandbox_is_committing_tool(name) => self.inner.dispatch(call, ctx).await,
+            name if sandbox_is_committing_tool(name) => {
+                self.inner.dispatch_classified(call, ctx, read_only).await
+            }
             // `share_file` publishes through server-side
             // artifact storage, not workspace exec.
-            _ => self.inner.dispatch(call, ctx).await,
+            _ => self.inner.dispatch_classified(call, ctx, read_only).await,
         }
     }
 
@@ -1853,6 +1919,24 @@ pub enum DelegateError {
     NeedsConfirmation,
     /// The parent turn was cancelled while the child ran.
     Cancelled,
+    /// A child action finished before the child hit an error.
+    AfterWrite(String),
+}
+
+impl DelegateError {
+    fn message(&self) -> String {
+        match self {
+            Self::OutcomeUnknown => crate::tools::WRITE_OUTCOME_UNKNOWN_TEXT.to_string(),
+            Self::Failed(kind) => format!("The subagent model request failed: {kind}"),
+            Self::NeedsConfirmation => {
+                "The subagent needed the owner's yes, and a subagent cannot ask. The action did not run.".to_string()
+            }
+            Self::Cancelled => {
+                "The subagent was cancelled because the parent turn was cancelled. The action did not run.".to_string()
+            }
+            Self::AfterWrite(message) => message.clone(),
+        }
+    }
 }
 
 /// Runs one delegate child to completion and returns its final
@@ -1968,17 +2052,32 @@ impl DelegateSpawner for ExecutorDelegateSpawner {
                 format_delegate_timeout(self.timeout)
             ));
         }
-        match plan.status {
-            SettleStatus::Succeeded => Ok(plan.assistant_text.unwrap_or_default()),
-            SettleStatus::Waiting => Err(DelegateError::NeedsConfirmation),
-            SettleStatus::Cancelled => Err(DelegateError::Cancelled),
+        let error = match plan.status {
+            SettleStatus::Succeeded => return Ok(plan.assistant_text.unwrap_or_default()),
+            SettleStatus::Waiting => DelegateError::NeedsConfirmation,
+            SettleStatus::Cancelled => DelegateError::Cancelled,
             SettleStatus::Failed | SettleStatus::Interrupted | SettleStatus::Retry => {
-                Err(DelegateError::Failed(
+                DelegateError::Failed(
                     plan.failure
                         .map(|failure| failure.kind.as_str().to_string())
                         .unwrap_or_else(|| "unknown".to_string()),
-                ))
+                )
             }
+        };
+        if plan.ran_non_read_tool {
+            let context = match &error {
+                DelegateError::NeedsConfirmation => {
+                    "The subagent stopped because another action needs owner confirmation."
+                        .to_string()
+                }
+                DelegateError::Cancelled => "The subagent was cancelled.".to_string(),
+                _ => error.message(),
+            };
+            Err(DelegateError::AfterWrite(format!(
+                "{context} A subagent action already ran."
+            )))
+        } else {
+            Err(error)
         }
     }
 }
@@ -2019,8 +2118,21 @@ impl ToolRegistry for DelegateToolRegistry {
         call: &nod_ports::ToolCall,
         ctx: &ToolDispatchContext,
     ) -> ToolDispatch {
+        self.dispatch_classified(call, ctx, None).await
+    }
+
+    async fn classify_read_only(&self, call: &nod_ports::ToolCall) -> Option<bool> {
+        self.inner.classify_read_only(call).await
+    }
+
+    async fn dispatch_classified(
+        &self,
+        call: &nod_ports::ToolCall,
+        ctx: &ToolDispatchContext,
+        read_only: Option<bool>,
+    ) -> ToolDispatch {
         if call.name != "delegate" {
-            return self.inner.dispatch(call, ctx).await;
+            return self.inner.dispatch_classified(call, ctx, read_only).await;
         }
         if ctx.is_delegate_child {
             return ToolDispatch::failed(DELEGATE_REFUSED_MESSAGE);
@@ -2048,20 +2160,11 @@ impl ToolRegistry for DelegateToolRegistry {
         match spawner.spawn(title, instruction, ctx).await {
             Ok(text) if text.trim().is_empty() => ToolDispatch::completed(DELEGATE_EMPTY_ANSWER),
             Ok(text) => ToolDispatch::completed(text),
-            Err(DelegateError::OutcomeUnknown) => {
-                ToolDispatch::OutcomeUnknown(crate::tools::WRITE_OUTCOME_UNKNOWN_TEXT.to_string())
+            Err(error @ DelegateError::OutcomeUnknown) => {
+                ToolDispatch::OutcomeUnknown(error.message())
             }
-            Err(DelegateError::Failed(failure)) => {
-                ToolDispatch::failed(format!("The subagent model request failed: {failure}"))
-            }
-            Err(DelegateError::NeedsConfirmation) => ToolDispatch::failed(
-                "The subagent needed the owner's yes, and a subagent cannot ask. \
-                 The action did not run.",
-            ),
-            Err(DelegateError::Cancelled) => ToolDispatch::failed(
-                "The subagent was cancelled because the parent turn was cancelled. \
-                 The action did not run.",
-            ),
+            Err(DelegateError::AfterWrite(message)) => ToolDispatch::FailedAfterWrite(message),
+            Err(error) => ToolDispatch::Failed(error.message()),
         }
     }
 
@@ -3090,6 +3193,41 @@ mod tests {
             ToolExchange::Results(results)
                 if results[0].is_error
                     && results[0].content == "The subagent model request failed: rate_limited"
+        ));
+    }
+
+    #[tokio::test]
+    async fn transient_parent_failure_cannot_retry_a_delegate_that_wrote_then_failed() {
+        let child_tools = Arc::new(registry_with(
+            "edit",
+            ToolDispatch::completed("file changed"),
+        ));
+        let child = Arc::new(ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(vec![tool_call("edit-file", "edit")], None),
+            AgentOutcome::failed(ModelFailure::simple(ModelFailureKind::Unavailable)),
+        ]));
+        let spawner = Arc::new(ExecutorDelegateSpawner::new(
+            child,
+            child_tools.clone(),
+            vec![test_def("edit", false)],
+        ));
+        let registry = DelegateToolRegistry::with_spawner(
+            Arc::new(FakeRegistry::new(HashMap::new())),
+            spawner,
+        );
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(vec![delegate_call("edit", "Change one file")], None),
+            AgentOutcome::failed(ModelFailure::simple(ModelFailureKind::Unavailable)),
+        ]);
+        let plan = execute_with(&agent, &registry, &[test_def("delegate", false)], false).await;
+        assert_eq!(plan.status, SettleStatus::Failed);
+        assert!(plan.ran_non_read_tool);
+        assert!(!plan.write_outcome_unknown);
+        assert_eq!(*child_tools.calls.lock().unwrap(), ["edit"]);
+        assert!(matches!(
+            &agent.seen.lock().unwrap()[1][1],
+            ToolExchange::Results(results)
+                if results[0].is_error && results[0].content.contains("A subagent action already ran")
         ));
     }
 
@@ -4339,5 +4477,89 @@ mod tests {
         assert!(plan.write_outcome_unknown);
         assert!(plan.ran_non_read_tool);
         assert_eq!(*registry.calls.lock().unwrap(), ["bash"]);
+    }
+
+    #[tokio::test]
+    async fn unknown_write_allows_checks_an_update_and_a_question_but_blocks_writes() {
+        let registry = FakeRegistry::new(HashMap::from([
+            (
+                "bash".to_string(),
+                ToolDispatch::OutcomeUnknown("Lost acknowledgement".into()),
+            ),
+            ("read".to_string(), ToolDispatch::completed("current state")),
+            (
+                "send_message".to_string(),
+                ToolDispatch::completed("update delivered"),
+            ),
+            (
+                "ask_user".to_string(),
+                ToolDispatch::Waiting {
+                    reason: WaitingReason::Question,
+                    message: Some("Should I stop here?".to_string()),
+                    browser_handoff: false,
+                },
+            ),
+        ]));
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(
+                vec![
+                    tool_call("write", "bash"),
+                    tool_call("retry", "bash"),
+                    tool_call("unrelated-write", "edit"),
+                    tool_call("check", "read"),
+                    tool_call("update", "send_message"),
+                ],
+                None,
+            ),
+            AgentOutcome::tool_calls(vec![tool_call("question", "ask_user")], None),
+        ]);
+        let defs = [
+            test_def("bash", false),
+            test_def("edit", false),
+            test_def("read", true),
+            test_def("send_message", false),
+            test_def("ask_user", false),
+        ];
+        let plan = execute_with(&agent, &registry, &defs, false).await;
+        assert_eq!(plan.status, SettleStatus::Waiting);
+        assert!(plan.write_outcome_unknown);
+        assert_eq!(
+            *registry.calls.lock().unwrap(),
+            ["bash", "read", "send_message", "ask_user"]
+        );
+        assert!(matches!(
+            &agent.seen.lock().unwrap()[1][1],
+            ToolExchange::Results(results)
+                if results[1].is_error && results[2].is_error
+                    && results[1].content.contains("You can check its result")
+                    && !results[3].is_error && !results[4].is_error
+        ));
+    }
+
+    #[tokio::test]
+    async fn send_message_exemption_cannot_repeat_an_unconfirmed_message() {
+        let registry = registry_with(
+            "send_message",
+            ToolDispatch::OutcomeUnknown("Delivery unconfirmed".into()),
+        );
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(
+                vec![
+                    tool_call("update", "send_message"),
+                    tool_call("repeat-update", "send_message"),
+                ],
+                None,
+            ),
+            AgentOutcome::succeeded("I could not confirm delivery.", None),
+        ]);
+        let plan = execute_with(&agent, &registry, &[test_def("send_message", false)], false).await;
+        assert!(plan.write_outcome_unknown);
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert_eq!(*registry.calls.lock().unwrap(), ["send_message"]);
+        assert!(matches!(
+            &agent.seen.lock().unwrap()[1][1],
+            ToolExchange::Results(results) if results[1].is_error
+                && results[1].content.contains("Do not repeat the action")
+        ));
     }
 }
