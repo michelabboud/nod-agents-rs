@@ -1995,7 +1995,7 @@ impl ChatClient {
 
     fn parse_google_models(parsed: &Value) -> Result<Vec<DiscoveredModel>, ProviderError> {
         let entries = model_catalog_entries(parsed, "models")?;
-        let mut has_generation_methods = false;
+        let mut missing_generation_methods = false;
         let mut models = Vec::new();
         for item in entries {
             let name = model_catalog_identifier(item, "name")?;
@@ -2004,13 +2004,13 @@ impl ChatClient {
                 return Err(invalid_catalog_field("name"));
             }
             if item.get("supportedGenerationMethods").is_none() {
+                missing_generation_methods = true;
                 continue;
             }
             let methods = model_catalog_entries(item, "supportedGenerationMethods")?;
             if methods.iter().any(|method| !method.is_string()) {
                 return Err(invalid_catalog_field("supportedGenerationMethods"));
             }
-            has_generation_methods = true;
             if !methods
                 .iter()
                 .any(|method| method.as_str() == Some("generateContent"))
@@ -2030,7 +2030,7 @@ impl ChatClient {
                 reasoning: false,
             });
         }
-        if !entries.is_empty() && !has_generation_methods {
+        if models.is_empty() && missing_generation_methods {
             return Err(invalid_catalog_field("supportedGenerationMethods"));
         }
         Ok(models)
@@ -2200,7 +2200,6 @@ impl ChatClient {
     fn parse_mistral_models(parsed: &Value) -> Result<Vec<DiscoveredModel>, ProviderError> {
         let mut models = Vec::new();
         let mut missing_capabilities = BTreeSet::new();
-        let mut explicitly_ineligible = false;
         for item in model_catalog_entries(parsed, "data")? {
             let id = model_catalog_identifier(item, "id")?;
             let archived = optional_catalog_flag(item, "archived")?.unwrap_or(false);
@@ -2213,7 +2212,6 @@ impl ChatClient {
             let vision = optional_catalog_flag(capabilities, "vision")?.unwrap_or(false);
             let reasoning = optional_catalog_flag(capabilities, "reasoning")?.unwrap_or(false);
             if archived || chat == Some(false) || functions == Some(false) {
-                explicitly_ineligible = true;
                 continue;
             }
             if capabilities.is_null() {
@@ -2246,7 +2244,7 @@ impl ChatClient {
                 reasoning,
             });
         }
-        if models.is_empty() && !explicitly_ineligible && !missing_capabilities.is_empty() {
+        if models.is_empty() && !missing_capabilities.is_empty() {
             return Err(ProviderError::Decode {
                 message: format!(
                     "model catalog entries are missing capability fields: {}",
@@ -3835,15 +3833,24 @@ mod tests {
     }
 
     #[test]
-    fn google_catalog_rejects_list_when_all_entries_lack_generation_methods_field() {
-        let listing = json!({"models": [
-            {"name": "models/first"},
-            {"name": "models/second"}
-        ]});
-        assert!(matches!(
-            ChatClient::parse_google_models(&listing),
-            Err(ProviderError::Decode { message }) if message.contains("supportedGenerationMethods")
-        ));
+    fn google_catalog_rejects_undecidable_entries_when_no_model_is_eligible() {
+        for listing in [
+            json!({"models": [
+                {"name": "models/first"},
+                {"name": "models/second"}
+            ]}),
+            json!({"models": [
+                {"name": "models/unknown"},
+                {"name": "models/embedding", "supportedGenerationMethods": ["embedContent"]}
+            ]}),
+        ] {
+            let result = ChatClient::parse_google_models(&listing);
+            assert!(
+                matches!(&result, Err(ProviderError::Decode { message })
+                    if message.contains("supportedGenerationMethods")),
+                "{listing}: {result:?}"
+            );
+        }
     }
 
     #[test]
@@ -3853,10 +3860,6 @@ mod tests {
             json!({"models": [
                 {"name": "models/embedding", "supportedGenerationMethods": ["embedContent"]},
                 {"name": "models/retired", "supportedGenerationMethods": []}
-            ]}),
-            json!({"models": [
-                {"name": "models/unknown"},
-                {"name": "models/embedding", "supportedGenerationMethods": ["embedContent"]}
             ]}),
         ] {
             assert!(
@@ -3869,7 +3872,7 @@ mod tests {
     }
 
     #[test]
-    fn mistral_catalog_rejects_entries_without_deciding_capabilities() {
+    fn mistral_catalog_rejects_undecidable_entries_when_no_model_is_eligible() {
         for (entries, fields) in [
             (
                 json!([{"id": "a"}, {"id": "b", "capabilities": null}]),
@@ -3888,6 +3891,13 @@ mod tests {
                     "id": "b", "capabilities": {"completion_chat": true}
                 }]),
                 &["completion_chat", "function_calling"][..],
+            ),
+            (
+                json!([
+                    {"id": "unknown"},
+                    {"id": "no-tools", "capabilities": {"function_calling": false}}
+                ]),
+                &["capabilities"][..],
             ),
         ] {
             let listing = json!({"data": entries});
@@ -3908,10 +3918,6 @@ mod tests {
                 {"id": "embedding", "capabilities": {"completion_chat": false}},
                 {"id": "no-tools", "capabilities": {"completion_chat": true, "function_calling": false}},
                 {"id": "archived", "archived": true}
-            ]),
-            json!([
-                {"id": "unknown"},
-                {"id": "no-tools", "capabilities": {"function_calling": false}}
             ]),
         ] {
             let listing = json!({"data": entries});

@@ -1088,17 +1088,14 @@ impl RelayCleanup {
         } else {
             false
         };
-        let cleanup = PendingRelayCleanup {
+        let mut cleanup = PendingRelayCleanup {
             child,
             dir: Some(dir),
             kill_failed,
         };
         match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => Some(runtime.spawn_blocking(move || cleanup.run())),
-            Err(_) => {
-                cleanup.run();
-                None
-            }
+            Ok(runtime) => Some(runtime.spawn_blocking(move || cleanup.wait_and_remove(None))),
+            Err(_) => None,
         }
     }
 }
@@ -1116,28 +1113,37 @@ struct PendingRelayCleanup {
     kill_failed: bool,
 }
 
-impl PendingRelayCleanup {
-    fn run(mut self) {
-        if let Some(dir) = self.dir.take() {
-            Self::wait_and_remove(self.child.take(), &dir, self.kill_failed);
-        }
-    }
+const RELAY_FALLBACK_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
-    fn wait_and_remove(child: Option<tokio::process::Child>, dir: &Path, kill_failed: bool) {
+impl PendingRelayCleanup {
+    fn wait_and_remove(&mut self, deadline: Option<Instant>) {
+        let Some(dir) = self.dir.take() else {
+            return;
+        };
         // try_wait can reap the child even after its original runtime shuts down.
         const REAP_INTERVAL: Duration = Duration::from_millis(10);
-        if let Some(mut child) = child {
+        if let Some(mut child) = self.child.take() {
             loop {
                 match child.try_wait() {
                     Ok(Some(_)) => break,
-                    Ok(None) if !kill_failed => std::thread::sleep(REAP_INTERVAL),
-                    Ok(None) => return,
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(None) if self.kill_failed => return,
+                    Ok(None) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(error) => {
                         eprintln!("could not reap Claude relay child: {error}");
                         return;
                     }
                 }
+                let wait = deadline.map_or(REAP_INTERVAL, |deadline| {
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(REAP_INTERVAL)
+                });
+                if wait.is_zero() {
+                    eprintln!("could not reap Claude relay child: cleanup timed out");
+                    return;
+                }
+                std::thread::sleep(wait);
             }
         }
         if let Err(error) = std::fs::remove_dir_all(dir)
@@ -1150,18 +1156,22 @@ impl PendingRelayCleanup {
 
 impl Drop for PendingRelayCleanup {
     fn drop(&mut self) {
-        let Some(dir) = self.dir.take() else {
-            return;
-        };
-        let child = self.child.take();
-        let kill_failed = self.kill_failed;
-        // A shutting-down runtime can discard a queued blocking task.
-        if let Err(error) = std::thread::Builder::new()
-            .name("claude-relay-cleanup".to_string())
-            .spawn(move || Self::wait_and_remove(child, &dir, kill_failed))
-        {
-            eprintln!("could not start Claude relay temporary directory cleanup: {error}");
-        }
+        // Shutdown can discard queued cleanup, so finish before returning.
+        self.wait_and_remove(Some(Instant::now() + RELAY_FALLBACK_REAP_TIMEOUT));
+    }
+}
+
+fn create_relay_directory(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+
+        // The directory holds the system prompt.
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(dir)
     }
 }
 
@@ -1204,7 +1214,7 @@ pub async fn claude_relay_complete(
     };
     let _permit = queue.acquire(cancel).await?;
     let dir = std::env::temp_dir().join(format!("nod-claude-turn-{}", random_hex(8)));
-    std::fs::create_dir(&dir).map_err(|error| ProviderError::Network {
+    create_relay_directory(&dir).map_err(|error| ProviderError::Network {
         message: format!("Claude relay temp dir failed: {error}"),
     })?;
     let mut guard = RelayCleanup {
@@ -2152,6 +2162,79 @@ exec /bin/sleep 120
 
             expect_relay_directory_removed(&process, &fixture.0).await;
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runtime_shutdown_removes_the_prompt_when_queued_cleanup_is_cancelled() {
+        let fixture = TestDirectory::new();
+        let prompt = fixture.0.join("system.md");
+        std::fs::write(&prompt, "test system prompt").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (process, task) = runtime.block_on(async {
+            let (release, wait_for_release) = oneshot::channel::<()>();
+            let (worker_ready, wait_for_worker) = oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                if worker_ready.send(()).is_ok() {
+                    // The runtime drops the sender when it shuts down.
+                    wait_for_release
+                        .blocking_recv()
+                        .expect_err("shutdown drops the release sender");
+                }
+            });
+            wait_for_worker.await.unwrap();
+
+            let child = sleeping_child(&fixture.0);
+            let process = PathBuf::from(format!("/proc/{}", child.id().unwrap()));
+            let mut cleanup = RelayCleanup {
+                child: Some(child),
+                relay: None,
+                dir: Some(fixture.0.clone()),
+            };
+            let task = cleanup.start_cleanup().unwrap();
+            // Tokio may run queued work during shutdown. Guarantee it discards
+            // this closure while the only blocking worker is still occupied.
+            task.abort();
+            tokio::spawn(async move {
+                let _release = release;
+                std::future::pending::<()>().await;
+            });
+            assert!(!task.is_finished());
+            assert!(prompt.try_exists().unwrap());
+            (process, task)
+        });
+
+        drop(runtime);
+
+        assert!(
+            !prompt.try_exists().unwrap(),
+            "system prompt survived shutdown"
+        );
+        assert!(
+            !fixture.0.try_exists().unwrap(),
+            "turn directory survived shutdown"
+        );
+        assert!(!process.try_exists().unwrap(), "child was not reaped");
+        let mut task = std::pin::pin!(task);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(task.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Err(error)) if error.is_cancelled()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relay_turn_directory_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = TestDirectory::new();
+        let dir = fixture.0.join("turn");
+        create_relay_directory(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[cfg(target_os = "linux")]

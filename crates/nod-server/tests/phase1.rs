@@ -5963,6 +5963,101 @@ async fn oauth_refresh_persists_rotated_token_after_in_flight_caller_is_dropped(
 
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn resubmitting_endpoint_without_a_key_reuses_it_and_refreshes_selected_models() {
+    use axum::http::{HeaderMap, StatusCode, header};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    const KEY: &str = "saved-endpoint-test-key";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let context = Arc::new(AtomicU64::new(8192));
+    let router = axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get({
+            let context = context.clone();
+            move |headers: HeaderMap| async move {
+                if headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.strip_prefix("Bearer "))
+                    != Some(KEY)
+                {
+                    return (StatusCode::UNAUTHORIZED, axum::Json(json!({})));
+                }
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({"data": [
+                        {"id": "chat", "context_length": context.load(Ordering::SeqCst)}
+                    ]})),
+                )
+            }
+        }),
+    );
+    let (models, pool, owner, keys) = models_for_credential_test(
+        nod_providers::ModelOAuth::new(),
+        nod_server::events::EventBus::new(),
+    )
+    .await;
+    let test = async {
+        let id = models
+            .add_endpoint(&json!({"url": url, "key": KEY}))
+            .await
+            .unwrap();
+        // Reopen a catalog persisted before endpoint effort names matched the API.
+        models
+            .change(async |state| {
+                let row = state
+                    .connections
+                    .iter_mut()
+                    .find(|row| row.id == id)
+                    .unwrap();
+                row.models[0].choice["efforts"] = json!(["none"]);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        models.reload().await.unwrap();
+        let selection = json!({"connectionId": id, "modelId": "chat", "effort": "off"});
+        models.select(&selection).await.unwrap();
+        let view = models.view().await.unwrap();
+        assert_eq!(view["connections"][0]["models"][0]["contextWindow"], 8192);
+
+        let id_string = id.to_string();
+        let read_grant =
+            || nod_server::vault::grant_read_versioned(&pool, &keys, &owner, &id_string);
+        let original_grant = read_grant().await.unwrap().unwrap();
+        let original: Value = serde_json::from_str(&original_grant.0).unwrap();
+        assert_eq!(original["key"], KEY);
+        for (body, new_context) in [
+            (json!({"url": url, "key": "  "}), 16384),
+            (json!({"url": url}), 32768),
+        ] {
+            context.store(new_context, Ordering::SeqCst);
+            assert_eq!(models.add_endpoint(&body).await.unwrap(), id);
+            assert_eq!(read_grant().await.unwrap().unwrap(), original_grant);
+            models.reload().await.unwrap();
+            let view = models.view().await.unwrap();
+            assert_eq!(view["connections"].as_array().unwrap().len(), 1);
+            assert_eq!(view["connections"][0]["id"], id_string);
+            assert_eq!(view["connections"][0]["models"][0]["id"], "chat");
+            assert_eq!(
+                view["connections"][0]["models"][0]["contextWindow"],
+                new_context
+            );
+            assert_eq!(view["selection"], selection);
+        }
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(30), test) => result.expect("endpoint rediscovery must settle"),
+        result = axum::serve(listener, router) => panic!("mock endpoint stopped: {result:?}"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
 async fn endpoint_key_replacement_keeps_choices_and_rejects_discovery_from_an_older_version() {
     use axum::http::{HeaderMap, StatusCode, header};
     use serde_json::json;
@@ -6011,8 +6106,14 @@ async fn endpoint_key_replacement_keeps_choices_and_rejects_discovery_from_an_ol
         let endpoint = |key: &str| json!({"url": url, "key": key});
         let original = endpoint("original-test-key");
         let id = models.add_endpoint(&original).await.unwrap();
-        let selection = json!({"connectionId": id, "modelId": "primary", "effort": "none"});
-        let backups = json!([{"connectionId": id, "modelId": "backup", "effort": "none"}]);
+        let view = models.view().await.unwrap();
+        let choices = view["connections"][0]["models"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+        for choice in choices {
+            assert_eq!(choice["efforts"], json!(["off"]));
+        }
+        let selection = json!({"connectionId": id, "modelId": "primary", "effort": "off"});
+        let backups = json!([{"connectionId": id, "modelId": "backup", "effort": "off"}]);
         models.select(&selection).await.unwrap();
         models.set_backups(&backups).await.unwrap();
 
@@ -6048,7 +6149,9 @@ async fn endpoint_key_replacement_keeps_choices_and_rejects_discovery_from_an_ol
         );
         let view = models.view().await.unwrap();
         assert_eq!(view["connections"].as_array().unwrap().len(), 1);
+        assert_eq!(view["connections"][0]["id"], id.to_string());
         assert_eq!(view["connections"][0]["models"][0]["contextWindow"], 8192);
+        assert_eq!(view["connections"][0]["models"][1]["contextWindow"], 8192);
         assert_eq!(view["selection"], selection);
         assert_eq!(view["backups"], backups);
     };
