@@ -48,7 +48,8 @@ themselves, and what those reviews found was fixed too
 
 - **Nothing is sent to the upstream vendor.** Analytics, trace sharing,
   feedback and onboarding email are off, whatever older saved settings or
-  environment variables say.
+  environment variables say. Usage metrics go out only if you set
+  `OTEL_EXPORTER_OTLP_ENDPOINT`, and only to the collector you name.
 - **Conversations and actions survive crashes.** An answer and its session
   history are saved together. An action whose result is unknown is reported,
   not repeated.
