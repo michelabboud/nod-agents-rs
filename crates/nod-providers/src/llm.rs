@@ -28,7 +28,7 @@
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default)]
@@ -1990,12 +1990,19 @@ impl ChatClient {
                     .header("x-goog-api-key", &self.api_key),
             )
             .await?;
+        Self::parse_google_models(&parsed)
+    }
+
+    fn parse_google_models(parsed: &Value) -> Result<Vec<DiscoveredModel>, ProviderError> {
         let mut models = Vec::new();
-        for item in model_catalog_entries(&parsed, "models")? {
+        for item in model_catalog_entries(parsed, "models")? {
             let name = model_catalog_identifier(item, "name")?;
             let id = name.strip_prefix("models/").unwrap_or(name);
             if id.is_empty() {
                 return Err(invalid_catalog_field("name"));
+            }
+            if item.get("supportedGenerationMethods").is_none() {
+                continue;
             }
             let methods = model_catalog_entries(item, "supportedGenerationMethods")?;
             if methods.iter().any(|method| !method.is_string()) {
@@ -2041,43 +2048,43 @@ impl ChatClient {
     /// the array by login method and keeps subscription entries
     /// whose visibility is absent or `list`; this parser accepts
     /// both shapes so the one OpenAI catalog arm serves API-key
-    /// and subscription connections. Ids are trimmed and deduped in
-    /// order; malformed envelopes without a `data` or `models` array
-    /// return `ProviderError::Decode` instead of wiping catalogs.
+    /// and subscription connections. `data` takes precedence because
+    /// servers such as llama.cpp also include their own `models` array.
+    /// Ids are trimmed and deduped in order, and a malformed catalog
+    /// returns `ProviderError::Decode` instead of wiping saved models.
     fn parse_openai_models(
         parsed: &Value,
         per_million: f64,
     ) -> Result<Vec<DiscoveredModel>, ProviderError> {
-        if parsed.get("data").is_none() && parsed.get("models").is_none() {
+        let field = if parsed.get("data").is_some() {
+            "data"
+        } else if parsed.get("models").is_some() {
+            "models"
+        } else {
             return Err(ProviderError::Decode {
                 message: "model catalog response is missing a 'data' or 'models' array".to_string(),
             });
-        }
+        };
         let mut models = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for field in ["data", "models"] {
-            if parsed.get(field).is_none() {
+        for item in model_catalog_entries(parsed, field)? {
+            let id_field = if field == "models" && item.get("slug").is_some() {
+                "slug"
+            } else {
+                "id"
+            };
+            let id = model_catalog_identifier(item, id_field)?;
+            if field == "models"
+                && let Some(visibility) = item.get("visibility")
+                && visibility
+                    .as_str()
+                    .ok_or_else(|| invalid_catalog_field("visibility"))?
+                    != "list"
+            {
                 continue;
             }
-            for item in model_catalog_entries(parsed, field)? {
-                let id_field = if field == "models" && item.get("slug").is_some() {
-                    "slug"
-                } else {
-                    "id"
-                };
-                let id = model_catalog_identifier(item, id_field)?;
-                if field == "models"
-                    && let Some(visibility) = item.get("visibility")
-                    && visibility
-                        .as_str()
-                        .ok_or_else(|| invalid_catalog_field("visibility"))?
-                        != "list"
-                {
-                    continue;
-                }
-                if seen.insert(id) {
-                    models.push(Self::discovered_openai_model(item, id, per_million));
-                }
+            if seen.insert(id) {
+                models.push(Self::discovered_openai_model(item, id, per_million));
             }
         }
         Ok(models)
@@ -3504,22 +3511,38 @@ pub async fn enrich_endpoint_models(
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const MODELS_DEV_TTL: Duration = Duration::from_secs(3600);
 
-fn models_dev_cache() -> &'static Mutex<Option<(Instant, Value)>> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, Value)>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
-}
-
 /// Fetches (and caches for one hour) the public models.dev catalog.
 /// Returns the raw snapshot: `{ providerId: { models: { id: entry } } }`.
 pub async fn fetch_models_dev() -> Result<Value, ProviderError> {
+    static CACHE: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
+    cached_models_dev(&CACHE, download_models_dev()).await
+}
+
+async fn cached_models_dev(
+    cache: &Mutex<Option<(Instant, Value)>>,
+    download: impl Future<Output = Result<String, ProviderError>>,
+) -> Result<Value, ProviderError> {
     {
-        let cache = models_dev_cache().lock().expect("models.dev cache lock");
+        let cache = cache.lock().expect("models.dev cache lock");
         if let Some((fetched_at, snapshot)) = &*cache
             && fetched_at.elapsed() < MODELS_DEV_TTL
         {
             return Ok(snapshot.clone());
         }
     }
+    let body = download.await?;
+    // Require the provider map envelope, then validate each provider when requested.
+    let snapshot = serde_json::from_str(&body)
+        .map(Value::Object)
+        .map_err(|error| ProviderError::Decode {
+            message: error.to_string(),
+        })?;
+    let mut cache = cache.lock().expect("models.dev cache lock");
+    *cache = Some((Instant::now(), snapshot.clone()));
+    Ok(snapshot)
+}
+
+async fn download_models_dev() -> Result<String, ProviderError> {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
@@ -3540,13 +3563,7 @@ pub async fn fetch_models_dev() -> Result<Value, ProviderError> {
             error_detail(&body, MODELS_DEV_URL),
         ));
     }
-    let snapshot: Value = serde_json::from_str(&body).map_err(|error| ProviderError::Decode {
-        message: error.to_string(),
-    })?;
-    validate_models_dev_snapshot(&snapshot)?;
-    let mut cache = models_dev_cache().lock().expect("models.dev cache lock");
-    *cache = Some((Instant::now(), snapshot.clone()));
-    Ok(snapshot)
+    Ok(body)
 }
 
 pub fn models_dev_provider_models<'a>(
@@ -3567,16 +3584,6 @@ pub fn models_dev_provider_models<'a>(
         });
     }
     Ok(models)
-}
-
-fn validate_models_dev_snapshot(snapshot: &Value) -> Result<(), ProviderError> {
-    let providers = snapshot
-        .as_object()
-        .ok_or_else(|| invalid_catalog_field("providers"))?;
-    for provider in providers.keys() {
-        models_dev_provider_models(Some(snapshot), provider)?;
-    }
-    Ok(())
 }
 
 /// Looks up one model entry in a models.dev snapshot.
@@ -3727,6 +3734,18 @@ mod tests {
     }
 
     #[test]
+    fn llama_cpp_listing_uses_openai_data_and_ignores_native_models() {
+        let listing = json!({
+            "object": "list",
+            "data": [{"id": "local.gguf", "object": "model"}],
+            "models": [{"name": "local.gguf", "model": "local.gguf"}]
+        });
+        let models = ChatClient::parse_openai_models(&listing, 1.0).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "local.gguf");
+    }
+
+    #[test]
     fn openai_catalog_rejects_malformed_entries_but_accepts_empty_and_deduplicates() {
         for malformed in [
             json!({"error": "bad"}),
@@ -3734,7 +3753,7 @@ mod tests {
             json!({"data": [{"id": 42}]}),
             json!({"data": [{"id": "  "}]}),
             json!({"data": [{"id": "valid"}, {"id": null}]}),
-            json!({"data": [], "models": {"slug": "wrong-container"}}),
+            json!({"data": null, "models": [{"slug": "usable"}]}),
             json!({"models": [{"slug": "bad", "visibility": 42}]}),
             json!({"models": [{"slug": 42, "visibility": "hide"}]}),
         ] {
@@ -3745,6 +3764,7 @@ mod tests {
         }
         for empty in [
             json!({"data": []}),
+            json!({"data": [], "models": {"slug": "wrong-container"}}),
             json!({"models": []}),
             json!({"models": [{"slug": "private-model", "visibility": "hide"}]}),
         ] {
@@ -3754,16 +3774,30 @@ mod tests {
                     .is_empty()
             );
         }
-        let mixed = json!({
-            "data": [{ "id": " a " }, { "id": "a" }],
-            "models": [
-                { "slug": " c ", "visibility": "list" },
-                { "slug": "a" }
-            ]
-        });
+        let mixed = json!({"data": [{"id": " a "}, {"id": "a"}, {"id": "b"}]});
         let models = ChatClient::parse_openai_models(&mixed, 1.0).unwrap();
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["a", "c"]);
+        assert_eq!(ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn google_catalog_skips_missing_generation_methods_and_rejects_malformed_methods() {
+        let listing = json!({"models": [
+            {"name": "models/missing-methods"},
+            {"name": "models/embedding", "supportedGenerationMethods": ["embedContent"]},
+            {"name": "models/chat", "supportedGenerationMethods": ["generateContent"]}
+        ]});
+        let models = ChatClient::parse_google_models(&listing).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "chat");
+        for methods in [json!(null), json!([42])] {
+            let mut malformed = listing.clone();
+            malformed["models"][0]["supportedGenerationMethods"] = methods;
+            assert!(matches!(
+                ChatClient::parse_google_models(&malformed),
+                Err(ProviderError::Decode { .. })
+            ));
+        }
     }
 
     #[tokio::test]
@@ -3822,21 +3856,37 @@ mod tests {
         );
     }
 
-    #[test]
-    fn models_dev_snapshot_rejects_invalid_definitions_but_preserves_empty_provider_lists() {
-        let empty = json!({"openai": {"models": {}}});
-        validate_models_dev_snapshot(&empty).unwrap();
+    #[tokio::test]
+    async fn models_dev_fetch_keeps_valid_providers_when_another_provider_is_malformed() {
+        let listing = json!({
+            "openai": {"models": {"gpt-test": {}}},
+            "empty": {"models": {}},
+            "broken-list": {"models": []},
+            "broken-entry": {"models": {"ok": {}, "bad": 42}},
+        });
+        let cache = Mutex::new(None);
+        assert!(matches!(
+            cached_models_dev(&cache, async { Ok("[]".to_string()) }).await,
+            Err(ProviderError::Decode { .. })
+        ));
+        let snapshot = cached_models_dev(&cache, async { Ok(listing.to_string()) })
+            .await
+            .unwrap();
         assert!(
-            models_dev_provider_models(Some(&empty), "openai")
+            models_dev_provider_models(Some(&snapshot), "openai")
+                .unwrap()
+                .contains_key("gpt-test")
+        );
+        assert!(
+            models_dev_provider_models(Some(&snapshot), "empty")
                 .unwrap()
                 .is_empty()
         );
-        for malformed in [
-            json!([]),
-            json!({"openai": {"models": []}}),
-            json!({"openai": {"models": {"ok": {}, "bad": 42}}}),
-        ] {
-            assert!(validate_models_dev_snapshot(&malformed).is_err());
+        for provider in ["broken-list", "broken-entry"] {
+            assert!(matches!(
+                models_dev_provider_models(Some(&snapshot), provider),
+                Err(ProviderError::Decode { .. })
+            ));
         }
     }
 

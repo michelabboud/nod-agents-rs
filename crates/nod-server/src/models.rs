@@ -512,20 +512,21 @@ struct PendingOAuthRefresh {
     replacement: Value,
 }
 
+#[derive(Clone)]
 pub struct Models {
     pool: PgPool,
     owner_id: String,
     keys: Option<Arc<CheckedKeyStore>>,
     events: EventBus,
-    cache: RwLock<Cached>,
-    next_generation: std::sync::atomic::AtomicU64,
-    pending_oauth_refreshes: Mutex<HashMap<Uuid, Arc<PendingOAuthRefresh>>>,
+    cache: Arc<RwLock<Cached>>,
+    next_generation: Arc<std::sync::atomic::AtomicU64>,
+    pending_oauth_refreshes: Arc<Mutex<HashMap<Uuid, Arc<PendingOAuthRefresh>>>>,
     oauth_attempts: Arc<OAuthAttempts>,
     oauth_start_lock: Arc<tokio::sync::Mutex<()>>,
     oauth: nod_providers::ModelOAuth,
     desktop: bool,
     origin: String,
-    closed: std::sync::atomic::AtomicBool,
+    closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Models {
@@ -564,19 +565,22 @@ impl Models {
             owner_id,
             keys,
             events,
-            cache: RwLock::new(Cached::default()),
-            next_generation: std::sync::atomic::AtomicU64::new(1),
-            pending_oauth_refreshes: Mutex::new(HashMap::new()),
+            cache: Arc::new(RwLock::new(Cached::default())),
+            next_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            pending_oauth_refreshes: Arc::new(Mutex::new(HashMap::new())),
             oauth_attempts: Arc::new(OAuthAttempts::new()),
             oauth_start_lock: Arc::new(tokio::sync::Mutex::new(())),
             oauth,
             desktop,
             origin,
-            closed: std::sync::atomic::AtomicBool::new(false),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
-    async fn read_state(&self, conn: &mut PgConnection) -> ServiceResult<ModelStateRaw> {
+    async fn read_state(
+        &self,
+        conn: &mut PgConnection,
+    ) -> ServiceResult<(ModelStateRaw, HashMap<Uuid, i32>)> {
         type ConnectionRow = (Uuid, String, String, String, String, Value, bool, Value);
         let rows: Vec<ConnectionRow> = sqlx::query_as(
             "SELECT id,provider,method,label,status,models,managed,request_failures \
@@ -586,6 +590,7 @@ impl Models {
         .fetch_all(&mut *conn)
         .await?;
         let mut connections: Vec<ModelRecord> = Vec::new();
+        let mut credential_versions = HashMap::new();
         for (id, provider, method, label, status, models, managed, failures) in rows {
             let mut credential: Option<Value> = None;
             if !managed {
@@ -600,9 +605,14 @@ impl Models {
                         "The credential store is not configured.",
                     ));
                 };
-                match vault::grant_read_on(conn, keys, &self.owner_id, &id.to_string()).await {
-                    Ok(Some(text)) => match serde_json::from_str::<Value>(&text) {
-                        Ok(parsed) => credential = Some(parsed),
+                match vault::grant_read_versioned_on(conn, keys, &self.owner_id, &id.to_string())
+                    .await
+                {
+                    Ok(Some((text, version))) => match serde_json::from_str::<Value>(&text) {
+                        Ok(parsed) => {
+                            credential = Some(parsed);
+                            credential_versions.insert(id, version);
+                        }
                         Err(error) => {
                             tracing::error!(
                                 connection_id = %id,
@@ -650,17 +660,20 @@ impl Models {
         .await?;
         let (selection_json, selection_set, routes, backups_json, host_id) =
             settings.unwrap_or((None, false, json!({}), json!([]), Uuid::nil()));
-        Ok(ModelStateRaw {
-            connections,
-            selection: selection_json.as_ref().and_then(Selection::from_value),
-            selection_set,
-            routes,
-            backups: backups_json
-                .as_array()
-                .map(|items| items.iter().filter_map(Selection::from_value).collect())
-                .unwrap_or_default(),
-            host_id,
-        })
+        Ok((
+            ModelStateRaw {
+                connections,
+                selection: selection_json.as_ref().and_then(Selection::from_value),
+                selection_set,
+                routes,
+                backups: backups_json
+                    .as_array()
+                    .map(|items| items.iter().filter_map(Selection::from_value).collect())
+                    .unwrap_or_default(),
+                host_id,
+            },
+            credential_versions,
+        ))
     }
 
     async fn begin_model_transaction(
@@ -677,10 +690,18 @@ impl Models {
     where
         F: std::ops::AsyncFnOnce(&mut ModelStateRaw) -> ServiceResult<T>,
     {
+        self.change_versioned(async move |state, _| operation(state).await)
+            .await
+    }
+
+    async fn change_versioned<F, T>(&self, operation: F) -> ServiceResult<T>
+    where
+        F: std::ops::AsyncFnOnce(&mut ModelStateRaw, &HashMap<Uuid, i32>) -> ServiceResult<T>,
+    {
         let mut tx = self.begin_model_transaction().await?;
-        let mut state = self.read_state(tx.as_mut()).await?;
+        let (mut state, credential_versions) = self.read_state(tx.as_mut()).await?;
         let previous = state.clone();
-        let result = operation(&mut state).await?;
+        let result = operation(&mut state, &credential_versions).await?;
         let previous_values: HashMap<Uuid, Value> = previous
             .connections
             .iter()
@@ -890,7 +911,7 @@ impl Models {
     pub async fn reload(&self) -> ServiceResult<()> {
         // Snapshot contents and generation must follow the writer's commit order.
         let mut tx = self.begin_model_transaction().await?;
-        let state = self.read_state(tx.as_mut()).await?;
+        let (state, _) = self.read_state(tx.as_mut()).await?;
         let generation = self
             .next_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1808,6 +1829,18 @@ fn same_account(row: &ModelRecord, provider: &str, method: &str, value: &Value) 
         }
         _ => saved == value,
     }
+}
+
+enum CatalogWrite {
+    SameCredential,
+    SubmittedEndpoint { previous: Option<(Uuid, i32)> },
+}
+
+fn connection_version(
+    row: Option<&ModelRecord>,
+    versions: &HashMap<Uuid, i32>,
+) -> Option<(Uuid, i32)> {
+    row.and_then(|row| versions.get(&row.id).map(|&version| (row.id, version)))
 }
 
 const KEY_FORMATS: &[(&str, &[&str], Option<&str>)] = &[
@@ -3207,22 +3240,48 @@ impl Models {
         credential: Value,
         definitions: Vec<ModelDefinition>,
     ) -> ServiceResult<Uuid> {
+        self.save_connection_catalog(
+            provider,
+            method,
+            credential,
+            definitions,
+            CatalogWrite::SameCredential,
+        )
+        .await
+    }
+
+    async fn save_connection_catalog(
+        &self,
+        provider: &str,
+        method: &str,
+        credential: Value,
+        definitions: Vec<ModelDefinition>,
+        write: CatalogWrite,
+    ) -> ServiceResult<Uuid> {
         let label = connection_label(provider, method, &credential);
         let provider = provider.to_string();
         let method = method.to_string();
-        self.change(async move |state| {
-            if let Some(row) = state
+        self.change_versioned(async move |state, versions| {
+            let existing = state
                 .connections
                 .iter_mut()
-                .find(|row| same_account(row, &provider, &method, &credential))
-            {
-                if row.credential.as_ref() != Some(&credential)
-                    || self
-                        .pending_oauth_refresh(row.id, Some(&credential))
-                        .is_some()
-                {
-                    return Err(catalog_credential_changed());
+                .find(|row| same_account(row, &provider, &method, &credential));
+            let changed = match write {
+                CatalogWrite::SameCredential => existing.as_deref().is_some_and(|row| {
+                    row.credential.as_ref() != Some(&credential)
+                        || self
+                            .pending_oauth_refresh(row.id, Some(&credential))
+                            .is_some()
+                }),
+                CatalogWrite::SubmittedEndpoint { previous } => {
+                    connection_version(existing.as_deref(), versions) != previous
                 }
+            };
+            if changed {
+                return Err(catalog_credential_changed());
+            }
+            if let Some(row) = existing {
+                row.credential = Some(credential);
                 row.models = definitions;
                 row.status = "connected".to_string();
                 row.request_failures = json!({});
@@ -3329,6 +3388,16 @@ impl Models {
             credential["key"] = json!(key);
             secrets.push(key.to_string());
         }
+        // Capture the vault version before discovery so even a change back to
+        // the original key invalidates an older result.
+        let mut tx = self.begin_model_transaction().await?;
+        let (state, versions) = self.read_state(tx.as_mut()).await?;
+        let existing = state
+            .connections
+            .iter()
+            .find(|row| same_account(row, provider, "api_key", &credential));
+        let previous = connection_version(existing, &versions);
+        tx.commit().await?;
         let (_, definitions) = self
             .acquire_catalog(provider, Some(&credential))
             .await
@@ -3338,8 +3407,14 @@ impl Models {
                 "This server has no models Nod can use. Nod needs models with tool support.",
             ));
         }
-        self.save_connection(provider, "api_key", credential, definitions)
-            .await
+        self.save_connection_catalog(
+            provider,
+            "api_key",
+            credential,
+            definitions,
+            CatalogWrite::SubmittedEndpoint { previous },
+        )
+        .await
     }
 
     pub async fn refresh_catalog(&self, id: Uuid) -> ServiceResult<()> {
@@ -4475,17 +4550,33 @@ impl Models {
             .map(|()| existing.map(|attempt| attempt.provider.clone()))
     }
 
-    /// Lazy credential refresh (§4, upstream `ModelAccess.read()`).
-    /// The whole decision runs inside one `change()` closure; the
-    /// reconnect flip commits (row write, no vault write when the
-    /// credential JSON is unchanged) before the attention error is
-    /// thrown to the caller.
+    /// The exchange and its write run in an owned task so stopping a turn
+    /// cannot strand a refresh token that the provider already consumed.
     pub async fn read(&self, id: Uuid) -> ServiceResult<Option<Value>> {
+        let models = self.clone();
+        tokio::spawn(async move {
+            let result = models.read_and_refresh(id).await;
+            if let Err(error) = &result
+                && error.status >= 500
+            {
+                tracing::warn!(connection_id = %id, status = error.status, "model credential read failed");
+            }
+            result
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(connection_id = %id, panicked = error.is_panic(), "model credential read task failed");
+            ServiceError::internal("The model credential could not be read.")
+        })?
+    }
+
+    async fn read_and_refresh(&self, id: Uuid) -> ServiceResult<Option<Value>> {
         enum ReadOutcome {
             Value(Option<Value>),
             Reconnect(Box<ModelRecord>),
         }
-        let oauth = self.oauth.clone();
+        // The model transaction serializes exchanges and commits reconnect
+        // status before returning an attention error to the caller.
         let outcome = self
             .change(async move |state| {
                 let now = now_ms();
@@ -4526,16 +4617,15 @@ impl Models {
                     return Ok(ReadOutcome::Value(Some(current)));
                 }
                 let refreshed = if kind == "oauth" {
-                    oauth.openai_refresh(&current).await
+                    self.oauth.openai_refresh(&current).await
                 } else {
                     nod_providers::claude_cli::claude_refresh(&current).await
                 };
                 match refreshed {
                     Ok(next) => {
                         if kind == "oauth" && next.get("refresh") != current.get("refresh") {
-                            // The provider may already have consumed the original token.
-                            // Retain its replacement through write errors and cancellation;
-                            // a process crash before commit still needs reconnect.
+                            // Keep a rotated token available for the next read if this write
+                            // fails. A process crash before commit can still require reconnect.
                             self.pending_oauth_refreshes.lock().unwrap().insert(
                                 id,
                                 Arc::new(PendingOAuthRefresh {

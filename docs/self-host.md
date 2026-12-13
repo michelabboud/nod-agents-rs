@@ -73,9 +73,18 @@ Compose namespaces the database, app and sidecar volumes with the
 the application's named volumes with the PostgreSQL backup.
 
 From `deployment/self-host`, run `sh backup.sh /absolute/backup-path`
-to capture the database and persistent application data. Restore into a
-fresh Compose project using `sh restore.sh /absolute/backup-path <new-project>`
+to capture the database and persistent application data. The backup stops
+the app, browser, and workspace while it runs. The backup directory includes
+a copy of `.env` with every installation secret. Store it with the same
+access restrictions as `.env`.
+
+Restore into a new Compose project from a fresh checkout of the commit
+listed in the backup's `source-commit` file. Leave `deployment/self-host/.env` absent. From
+`deployment/self-host`, run `sh restore.sh /absolute/backup-path <new-project>`
 and follow the script's install instructions.
+
+`down --volumes` deletes all data stored in the Compose project's volumes.
+Use `down` to stop the project and retain its data.
 
 ## Web and browser artifacts
 

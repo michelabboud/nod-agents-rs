@@ -83,5 +83,5 @@ copies). Base tooling + the network guardian are ported.
   slice: buildx amd64+arm64 push on VERSION tag with the OCI
   labels the Dockerfile already carries, plus a
   bundle.mjs-equivalent private-bundle export as the offline
-  path. No push-to-nowhere workflow is fabricated before the
-  registry exists; `ci-docker.yml` stays build-only.
+  path. `ci-docker.yml` builds the app image and smoke-tests authenticated
+  chat persistence in an isolated Compose project.
