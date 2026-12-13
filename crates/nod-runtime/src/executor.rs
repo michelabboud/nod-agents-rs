@@ -1144,9 +1144,10 @@ impl TurnExecutor {
                     Ok(ToolDispatch::AppConfirmation) if can_write => {
                         ToolWriteOutcome::AwaitingConfirmation
                     }
-                    Ok(ToolDispatch::Completed(_) | ToolDispatch::Waiting { .. }) if can_write => {
-                        ToolWriteOutcome::Completed
+                    Ok(ToolDispatch::Waiting { .. }) if can_write => {
+                        ToolWriteOutcome::AwaitingOwner
                     }
+                    Ok(ToolDispatch::Completed(_)) if can_write => ToolWriteOutcome::Completed,
                     _ => ToolWriteOutcome::NoEffect,
                 };
                 if let Some(attempt_id) = attempt_id
@@ -1221,6 +1222,7 @@ impl TurnExecutor {
                     ToolWriteOutcome::Completed
                         | ToolWriteOutcome::FailedAfterWrite
                         | ToolWriteOutcome::AwaitingConfirmation
+                        | ToolWriteOutcome::AwaitingOwner
                 );
 
                 match dispatched {
@@ -2735,6 +2737,58 @@ mod tests {
         // The second call never dispatched.
         assert_eq!(*registry.calls.lock().unwrap(), vec!["apps".to_string()]);
         assert_eq!(agent.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_payment_pausing_for_the_owner_journals_an_unfinished_write() {
+        use crate::tools::ToolWriteOutcome;
+
+        #[derive(Default)]
+        struct PaymentJournal(Mutex<Option<ToolWriteOutcome>>);
+
+        #[async_trait::async_trait]
+        impl ToolRegistry for PaymentJournal {
+            async fn dispatch(&self, call: &ToolCall, _: &ToolDispatchContext) -> ToolDispatch {
+                assert_eq!(call.name, "pay");
+                ToolDispatch::Waiting {
+                    reason: WaitingReason::Credentials,
+                    message: Some("Review the payment.".to_string()),
+                    browser_handoff: false,
+                }
+            }
+
+            async fn begin_write(
+                &self,
+                _: &ToolCall,
+                _: &ToolDispatchContext,
+            ) -> Result<Option<Uuid>, String> {
+                Ok(Some(Uuid::nil()))
+            }
+
+            async fn finish_write(
+                &self,
+                attempt: Uuid,
+                outcome: ToolWriteOutcome,
+            ) -> Result<(), String> {
+                assert_eq!(attempt, Uuid::nil());
+                *self.0.lock().unwrap() = Some(outcome);
+                Ok(())
+            }
+        }
+
+        let agent = ScriptedAgent::new(vec![AgentOutcome::tool_calls(
+            vec![tool_call("pay-invoice", "pay")],
+            None,
+        )]);
+        let registry = PaymentJournal::default();
+        let plan = execute_with(&agent, &registry, &[test_def("pay", false)], false).await;
+        assert_eq!(plan.status, SettleStatus::Waiting);
+        assert!(plan.ran_non_read_tool);
+        assert!(!plan.retryable);
+        assert_eq!(
+            *registry.0.lock().unwrap(),
+            Some(ToolWriteOutcome::AwaitingOwner)
+        );
     }
 
     #[tokio::test]

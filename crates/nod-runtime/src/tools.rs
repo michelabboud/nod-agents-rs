@@ -152,6 +152,8 @@ pub enum ToolWriteOutcome {
     NoEffect,
     /// A confirmation was published, but the requested action has not run.
     AwaitingConfirmation,
+    /// The tool paused for the owner before reporting a result.
+    AwaitingOwner,
     Completed,
     FailedAfterWrite,
     Unknown,

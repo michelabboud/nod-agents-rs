@@ -3644,6 +3644,184 @@ async fn stopping_a_waiting_approval_records_it_as_not_run_and_keeps_the_update_
 
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn stopping_a_paused_payment_records_waiting_in_model_history_and_blocks_retry() {
+    check_stopped_payment(false).await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn stopping_a_legacy_payment_pause_does_not_report_a_completed_write() {
+    check_stopped_payment(true).await;
+}
+
+async fn check_stopped_payment(legacy: bool) {
+    use nod_server::payments::{
+        CardFill, DeterministicPaymentPresenter, FillFailure, NoopAnalytics, PaymentBrowser,
+        PaymentResumeAdapter, Payments,
+    };
+    use nod_server::vault::{CheckedKeyStore, EnvKeyStore, save_card};
+
+    struct Checkout;
+    #[async_trait::async_trait]
+    impl PaymentBrowser for Checkout {
+        async fn page_origin(&self, _: &str) -> Result<String, String> {
+            Ok("https://shop.example.test".to_string())
+        }
+
+        async fn destinations(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> Result<(String, serde_json::Value), String> {
+            Ok((
+                "checkout".to_string(),
+                json!({"payButton": "https://shop.example.test"}),
+            ))
+        }
+
+        async fn capture(&self, _: &str) -> Result<Vec<u8>, String> {
+            Ok(vec![1, 2, 3])
+        }
+
+        async fn fill(
+            &self,
+            _: &CardFill,
+            _: &(dyn Fn() -> bool + Send + Sync),
+        ) -> Result<(), FillFailure> {
+            panic!("opening a payment request must never fill or submit the checkout")
+        }
+    }
+
+    let (pool, owner) = setup("stop-paused-payment").await;
+    let keys = Arc::new(CheckedKeyStore::new(
+        Arc::new(EnvKeyStore {
+            value: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_string()),
+        }),
+        pool.clone(),
+        owner.clone(),
+    ));
+    save_card(&pool, &keys, &owner, &json!({
+        "label": "Visa", "cardholder": "Fixture Owner", "expiryMonth": 12,
+        "expiryYear": time::OffsetDateTime::now_utc().year() + 2, "cardNumber": "4111111111111111",
+    })).await.unwrap();
+    let mut server = server_registry_with(&pool, &owner);
+    server.payments = Some(Arc::new(Payments::new(
+        pool.clone(),
+        owner.clone(),
+        Some(keys),
+        Arc::new(Checkout),
+        Arc::new(DeterministicPaymentPresenter),
+        Arc::new(PaymentResumeAdapter::new(owner.clone())),
+        Arc::new(NoopAnalytics),
+    )));
+
+    let request = "Pay the invoice";
+    let (_, claimed) = submit_and_claim(&pool, &owner, request).await;
+    let (agent, _) = scripted_agent(vec![AgentOutcome::tool_calls(
+        vec![tool_call(
+            "pay-invoice",
+            "pay",
+            json!({
+                "amount": "43.20",
+                "currency": "EUR",
+                "fields": { "number": "#number", "expiryMonth": "#month", "expiryYear": "#year", "securityCode": "#cvv" }
+            }),
+        )],
+        None,
+    )]);
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(server),
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    let (outcome, registry) = execute_tools_turn(&pool, &owner, &claimed, agent, None, built).await;
+    assert!(outcome.settled);
+    assert_eq!(status_of(&pool, claimed.id).await, "waiting");
+    let before = assistant_texts(&pool, &owner, claimed.id).await;
+    let journal: (Uuid, String) = sqlx::query_as(
+        "SELECT id, type FROM turn_events
+         WHERE turn_id=$1 AND detail='pay-invoice' AND type LIKE 'tool_w%'",
+    )
+    .bind(claimed.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(journal.1, "tool_waiting_for_owner");
+    if legacy {
+        sqlx::query("UPDATE turn_events SET type='tool_write_complete' WHERE id=$1")
+            .bind(journal.0)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(before.len(), 1);
+    assert!(before[0].contains("Nod has not submitted the payment."));
+    assert_eq!(
+        thread::stop_thread_with_registry(&pool, &owner, Some(&registry))
+            .await
+            .unwrap(),
+        1
+    );
+
+    let (_, next) = submit_and_claim(&pool, &owner, "Continue after Stop").await;
+    let (ctx, loaded) = load_session_for(&pool, &owner, &next).await;
+    assert_stop_entry(&loaded.entries, claimed.id);
+    assert_eq!(
+        ctx.history,
+        [
+            HistoryMessage::user(request),
+            HistoryMessage {
+                role: "toolResult".to_string(),
+                text: "This turn was stopped while waiting for the owner.".to_string(),
+            },
+            HistoryMessage::assistant(&before[0]),
+            HistoryMessage::assistant(STOP_NOTICE),
+        ]
+    );
+
+    sqlx::query("UPDATE turns SET parent_turn_id=$2 WHERE id=$1")
+        .bind(next.id)
+        .bind(claimed.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        thread::requeue_read_only_retry(
+            &pool,
+            &owner,
+            next.thread_id,
+            next.id,
+            Some(next.fence_token),
+            "try again"
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    sqlx::query("UPDATE turn_events SET type='tool_write_no_effect' WHERE id=$1")
+        .bind(journal.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        thread::requeue_read_only_retry(
+            &pool,
+            &owner,
+            next.thread_id,
+            next.id,
+            Some(next.fence_token),
+            "try again"
+        )
+        .await
+        .unwrap()
+        .is_some(),
+        "the pending payment journal was the only retry blocker"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
 async fn context_restart_drops_model_context_but_keeps_thread() {
     let (pool, owner) = setup("slice5-restart").await;
     let (thread_id, _first) =
@@ -9750,10 +9928,14 @@ async fn connected_http_confirmation_pins_the_resolved_request_and_fails_closed_
     #[async_trait::async_trait]
     impl ConfirmationPresenter for RequestPresenter {
         async fn present(&self, description: &ApprovalDescription) -> Result<Presentation, String> {
+            assert_eq!(description.channel.as_deref(), Some("web"));
             let details = description
                 .details
                 .as_ref()
                 .ok_or("missing verified HTTP request")?;
+            if details["request"]["body"]["refuse"] == json!(true) {
+                return Err("The request cannot be shown on this channel.".to_string());
+            }
             let method = details["request"]["method"]
                 .as_str()
                 .ok_or("missing method")?;
@@ -9810,8 +9992,9 @@ async fn connected_http_confirmation_pins_the_resolved_request_and_fails_closed_
     server.integrations = Some(integrations);
     server.approvals = Some(Arc::new(approvals));
     let args = json!({
-        "connectionId": connection_id, "pathId": path_id, "method": "POST", "path": "items",
-        "body": {"name": "New item"},
+        "connectionId": connection_id, "pathId": path_id, "method": "POST",
+        "path": "approvals/expense-9/approve?state=closed",
+        "body": {"name": "New item [10:30]", "values": (0..101).collect::<Vec<_>>()},
     });
     let ctx = ToolDispatchContext {
         turn_id: claimed.id,
@@ -9835,6 +10018,14 @@ async fn connected_http_confirmation_pins_the_resolved_request_and_fails_closed_
         matches!(invalid, ToolDispatch::Failed(message) if message.contains("supported HTTP method"))
     );
 
+    let mut refused = args.clone();
+    refused["body"]["refuse"] = json!(true);
+    assert_eq!(
+        server.dispatch(&call(refused), &ctx).await,
+        ToolDispatch::failed("The request cannot be shown on this channel.")
+    );
+    assert!(assistant_texts(&pool, &owner, claimed.id).await.is_empty());
+
     assert_eq!(
         server.dispatch(&call(args.clone()), &ctx).await,
         ToolDispatch::AppConfirmation
@@ -9843,8 +10034,11 @@ async fn connected_http_confirmation_pins_the_resolved_request_and_fails_closed_
         "SELECT a.details, m.text FROM approvals a JOIN messages m ON m.id=a.confirmation_message_id
          WHERE a.turn_id=$1 AND a.status='pending'",
     ).bind(claimed.id).fetch_one(&pool).await.unwrap();
-    assert_eq!(question, "Send POST to https://api.example.com/v1/items?");
-    assert_eq!(details["request"]["body"]["name"], "New item");
+    assert_eq!(
+        question,
+        "Send POST to https://api.example.com/v1/approvals/expense-9/approve?state=closed?"
+    );
+    assert_eq!(details["request"]["body"], args["body"]);
     assert_eq!(details["request"]["account"], "acct (example)");
     assert_eq!(details["requestComplete"], true);
     sqlx::query("UPDATE discovered_connections SET paths=$2 WHERE id=$1")

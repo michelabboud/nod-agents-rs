@@ -2093,8 +2093,7 @@ impl Approvals {
             // Re-inspect after admit-equivalent (no admit hook in this
             // port) to catch changes while describing.
             let work = inspected_fresh.work.clone();
-            // Upstream: channel and the schedule definition ride
-            // along only for instruction-replacing schedule actions.
+            // The schedule definition applies to instruction-replacing actions.
             let has_instruction_change = req.instruction_change.is_some();
             let description_details = {
                 let mut details = req.details.clone();
@@ -2119,11 +2118,7 @@ impl Approvals {
             let description = ApprovalDescription {
                 turn_id: req.turn_id,
                 thread_id: req.thread_id,
-                channel: if replaces_instruction && has_instruction_change {
-                    Some(inspected_fresh.channel.clone())
-                } else {
-                    None
-                },
+                channel: Some(inspected_fresh.channel),
                 action: req.action.clone(),
                 args: req.args.clone(),
                 details: description_details,
@@ -2133,7 +2128,10 @@ impl Approvals {
                 .presenter
                 .present(&description)
                 .await
-                .map_err(|m| ApprovalError::plain(&m))?;
+                .map_err(|message| ApprovalError {
+                    not_run: true,
+                    ..ApprovalError::plain(&message)
+                })?;
             if presentation.question.trim().is_empty() {
                 return Err(ApprovalError::plain(
                     "The confirmation formatter did not produce a valid question.",
