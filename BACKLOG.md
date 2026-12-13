@@ -19,6 +19,10 @@ Work that was found or postponed and is not done. One line per item: date, sourc
 - 2026-12-13 · round 3 review · open — **A turn that waits for the owner records its messages twice in the session log**, as chat rows and inside the tool calls.
 - 2026-12-13 · round 3 review · open — **A notice about an uncertain action can appear in a chat just after it was cleared.** The model does not see it.
 - 2026-12-13 · round 3 review · open — **A connected service can redirect a confirmed request, body included, to another host.** Credentials are removed first.
+- 2026-12-13 · round 3 review · open — **The notice about completed and uncertain actions names only the tool.** Two connected-app actions in one turn both read "apps".
+- 2026-12-13 · round 3 review · open — **The saved key of a custom server can only be removed by removing the connection.** A blank key means "keep the saved one".
+- 2026-12-13 · round 3 review · open — **A full disk while a local file is saved can leave a hidden `.nod-*.tmp` file** beside it.
+- 2026-12-13 · round 3 review · open — **A connected request whose text contains `/payments`, `/approvals`, `/vault`, `/credentials`, `/browser` or `localhost` is refused in chat apps.** It can be approved from the desktop, but the message does not say so.
 
 ## Verification gaps
 

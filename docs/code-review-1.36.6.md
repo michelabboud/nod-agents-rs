@@ -31,7 +31,7 @@ A first set of fixes was written right after this review. An earlier version of 
 |---|---|---|
 | 1 | First fixes. Reviewed: not ready | [reviews/2026-12-13-f1-f26-fixes-review.md](reviews/2026-12-13-f1-f26-fixes-review.md) |
 | 2 | All confirmed findings fixed in four lanes. Reviewed: three blockers left | [reviews/2026-12-13-f1-f26-round-2-review.md](reviews/2026-12-13-f1-f26-round-2-review.md) |
-| 3 | Blockers and the remaining confirmed findings fixed in three lanes. Released as 1.36.8 | [CHANGELOG](../CHANGELOG.md) |
+| 3 | Blockers and the remaining confirmed findings fixed. Three more reviews found blockers or side effects in the fixes themselves; all confirmed ones were fixed. Released as 1.36.8 | [reviews/2026-12-13-f1-f26-round-3-review.md](reviews/2026-12-13-f1-f26-round-3-review.md) |
 
 How conversation history is now saved is described in [ADR 0001](adr/0001-durable-session-append.md). What is still open is in [BACKLOG.md](../BACKLOG.md).
 

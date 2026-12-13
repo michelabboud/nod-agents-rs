@@ -2,16 +2,17 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
-## 1.36.8 — unreleased
+## 1.36.8 — 2026-12-13
 
 Fixes for the findings of the 1.36.6 review, done in three rounds. The evidence is in [docs/reviews](docs/reviews/).
 
 ### Fixed
 - **Conversations survive crashes.** Session entries are saved in the same transaction as the answer, so a crash can no longer lose a turn or bring a compacted one back. A session log that grew too large is archived and repaired, not replaced.
-- **Actions are not repeated.** When an action was sent but its result is unknown, the assistant says so and does not send it again.
+- **Actions are not repeated.** When an action was sent but its result is unknown, the assistant says so and does not send it again. After Stop, a failure or a restart it also knows which actions completed.
+- **Approvals show the whole request.** The confirmation of a request to a connected service names the account and shows the full body. Approvals of such requests that were waiting before this version expire and must be asked again.
 - **Attachments arrive.** Messages sent through the API keep their attachments, files sent with a final answer stay available, and a message keeps its text when its attachment is deleted.
 - **Background jobs stop when they lose their claim**, so a second worker cannot repeat their work.
-- **Models:** a refreshed sign-in is kept, an incomplete model list no longer replaces a good one, and a configured backup model counts as ready.
+- **Models:** a refreshed sign-in is kept, an incomplete model list no longer replaces a good one, and a configured backup model counts as ready. Models of custom servers can be selected, and adding a server again without a key keeps the saved one.
 - **Settings** changed at the same moment in two places no longer overwrite each other.
 - **Desktop:** sent messages are not duplicated or lost during a refresh, older history can always be reached, cards show their content, and an existing database is never given new credentials.
 
