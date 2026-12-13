@@ -12,7 +12,7 @@
 //! non-streaming, so [`claude_relay_complete`] reassembles the
 //! relay's SSE into one anthropic `message` value and returns
 //! it. The relay still streams chunked SSE to the spawned CLI;
-//! only the caller side is buffered. Child cleanup kills the
+//! only the caller side is buffered. Child cleanup kills and reaps the
 //! CLI leader (`kill_on_drop` + explicit kill); upstream's
 //! process-group tree kill has no equivalent here and is noted
 //! as an adaptation. Zero new dependencies: the relay is a
@@ -1061,36 +1061,106 @@ fn inert_mcp_command() -> String {
 struct RelayCleanup {
     child: Option<tokio::process::Child>,
     relay: Option<RelayHandle>,
-    dir: PathBuf,
+    dir: Option<PathBuf>,
 }
 
 impl RelayCleanup {
     async fn cleanup(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        if let Some(task) = self.start_cleanup()
+            && let Err(error) = task.await
+        {
+            eprintln!("could not await Claude relay cleanup: {error}");
         }
+    }
+
+    fn start_cleanup(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         if let Some(mut relay) = self.relay.take() {
             relay.close();
+        }
+        let dir = self.dir.take()?;
+        let mut child = self.child.take();
+        // Stop the child even when blocking workers are busy.
+        let kill_failed = if let Some(child) = child.as_mut()
+            && let Err(error) = child.start_kill()
+        {
+            eprintln!("could not stop Claude relay child: {error}");
+            true
+        } else {
+            false
+        };
+        let cleanup = PendingRelayCleanup {
+            child,
+            dir: Some(dir),
+            kill_failed,
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => Some(runtime.spawn_blocking(move || cleanup.run())),
+            Err(_) => {
+                cleanup.run();
+                None
+            }
         }
     }
 }
 
 impl Drop for RelayCleanup {
     fn drop(&mut self) {
-        if let Some(mut relay) = self.relay.take() {
-            relay.close();
+        // Dropping the join handle detaches cleanup when the turn is cancelled.
+        drop(self.start_cleanup());
+    }
+}
+
+struct PendingRelayCleanup {
+    child: Option<tokio::process::Child>,
+    dir: Option<PathBuf>,
+    kill_failed: bool,
+}
+
+impl PendingRelayCleanup {
+    fn run(mut self) {
+        if let Some(dir) = self.dir.take() {
+            Self::wait_and_remove(self.child.take(), &dir, self.kill_failed);
         }
-        // The child also has kill_on_drop for cancellation during cleanup.
-        if let Some(mut child) = self.child.take()
-            && let Err(error) = child.start_kill()
-        {
-            eprintln!("could not stop Claude relay child: {error}");
+    }
+
+    fn wait_and_remove(child: Option<tokio::process::Child>, dir: &Path, kill_failed: bool) {
+        // try_wait can reap the child even after its original runtime shuts down.
+        const REAP_INTERVAL: Duration = Duration::from_millis(10);
+        if let Some(mut child) = child {
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if !kill_failed => std::thread::sleep(REAP_INTERVAL),
+                    Ok(None) => return,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        eprintln!("could not reap Claude relay child: {error}");
+                        return;
+                    }
+                }
+            }
         }
-        if let Err(error) = std::fs::remove_dir_all(&self.dir)
+        if let Err(error) = std::fs::remove_dir_all(dir)
             && error.kind() != std::io::ErrorKind::NotFound
         {
             eprintln!("could not remove Claude relay temporary directory: {error}");
+        }
+    }
+}
+
+impl Drop for PendingRelayCleanup {
+    fn drop(&mut self) {
+        let Some(dir) = self.dir.take() else {
+            return;
+        };
+        let child = self.child.take();
+        let kill_failed = self.kill_failed;
+        // A shutting-down runtime can discard a queued blocking task.
+        if let Err(error) = std::thread::Builder::new()
+            .name("claude-relay-cleanup".to_string())
+            .spawn(move || Self::wait_and_remove(child, &dir, kill_failed))
+        {
+            eprintln!("could not start Claude relay temporary directory cleanup: {error}");
         }
     }
 }
@@ -1140,7 +1210,7 @@ pub async fn claude_relay_complete(
     let mut guard = RelayCleanup {
         child: None,
         relay: None,
-        dir: dir.clone(),
+        dir: Some(dir.clone()),
     };
     let result = relay_round_trip(body, cancel, options, &command, &dir, &mut guard).await;
     guard.cleanup().await;
@@ -1611,6 +1681,30 @@ async fn relay_round_trip(
 mod tests {
     use super::*;
 
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "nod-relay-test-{}-{}",
+                std::process::id(),
+                random_hex(8)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.0)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("could not remove Claude relay test directory: {error}");
+            }
+        }
+    }
+
     #[test]
     fn wire_tool_name_truncates_with_hash() {
         assert_eq!(wire_tool_name("get_weather"), "get_weather");
@@ -1862,17 +1956,8 @@ mod tests {
     async fn relay_round_trip_over_fake_claude() {
         use std::os::unix::fs::PermissionsExt;
         let (upstream, upstream_handle) = serve_http_responses(vec![sse_bytes(TOOL_SSE)]).await;
-        let dir = std::env::temp_dir().join(format!(
-            "nod-relay-test-{}-{}",
-            std::process::id(),
-            random_hex(4)
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        let _fixture = RelayCleanup {
-            child: None,
-            relay: None,
-            dir: dir.clone(),
-        };
+        let fixture = TestDirectory::new();
+        let dir = &fixture.0;
         let capture = dir.join("capture.json");
         let script_path = dir.join("claude");
         let script = format!(
@@ -1944,6 +2029,155 @@ mod tests {
         assert!(
             !cwd.try_exists().unwrap(),
             "Claude working directory still exists"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn expect_relay_directory_removed(process: &Path, dir: &Path) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while dir.try_exists().unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!process.try_exists().unwrap(), "child was not reaped");
+        })
+        .await
+        .expect("cancelled turn's directory was not removed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelling_turn_reaps_child_and_removes_temp_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = TestDirectory::new();
+        let script = fixture.0.join("claude");
+        let started = fixture.0.join("started");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+printf '%s\n%s\n' "$$" "$PWD" > "${0%/*}/started"
+exec /bin/sleep 120
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let options = ClaudeRelayOptions {
+            command: Some(script),
+            upstream: "http://127.0.0.1:9".to_string(),
+            start_timeout: Duration::from_secs(30),
+            ..ClaudeRelayOptions::default()
+        };
+        let body = json!({
+            "model": "claude-sonnet",
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let cancel = CancellationToken::new();
+        let mut turn = Box::pin(claude_relay_complete(&body, &cancel, &options));
+        let (process, dir) = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    result = &mut turn => panic!("turn completed before cancellation: {result:?}"),
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+                match std::fs::read_to_string(&started) {
+                    Ok(marker) => {
+                        if let Some((pid, cwd)) =
+                            marker.strip_suffix('\n').and_then(|s| s.split_once('\n'))
+                        {
+                            let pid: u32 = pid.parse().unwrap();
+                            let process = PathBuf::from(format!("/proc/{pid}"));
+                            let dir = Path::new(cwd).parent().unwrap().to_path_buf();
+                            break (process, TestDirectory(dir));
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("could not read fake Claude marker: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("fake Claude did not start");
+        let stat = std::fs::read_to_string(process.join("stat")).unwrap();
+        let (_, status) = stat.rsplit_once(") ").unwrap();
+        assert!(!status.starts_with('Z'), "fake Claude already exited");
+        assert!(dir.0.try_exists().unwrap());
+
+        drop(turn);
+        expect_relay_directory_removed(&process, &dir.0).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sleeping_child(dir: &Path) -> tokio::process::Child {
+        tokio::process::Command::new("/bin/sleep")
+            .arg("120")
+            .current_dir(dir)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relay_cleanup_drop_leaves_removal_to_the_blocking_worker() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let fixture = TestDirectory::new();
+            let child = sleeping_child(&fixture.0);
+            let process = PathBuf::from(format!("/proc/{}", child.id().unwrap()));
+            let cleanup = RelayCleanup {
+                child: Some(child),
+                relay: None,
+                dir: Some(fixture.0.clone()),
+            };
+            let (release, wait_for_release) = std::sync::mpsc::channel::<()>();
+            let (worker_ready, wait_for_worker) = oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                if worker_ready.send(()).is_ok() {
+                    let _ = wait_for_release.recv();
+                }
+            });
+            wait_for_worker.await.unwrap();
+
+            drop(cleanup);
+            assert!(
+                fixture.0.try_exists().unwrap(),
+                "cancelling removed the directory before the cleanup worker could reap the child"
+            );
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+
+            expect_relay_directory_removed(&process, &fixture.0).await;
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relay_cleanup_without_a_runtime_reaps_child_and_removes_temp_dir() {
+        let fixture = TestDirectory::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let child = runtime.block_on(async { sleeping_child(&fixture.0) });
+        let process = PathBuf::from(format!("/proc/{}", child.id().unwrap()));
+        let cleanup = RelayCleanup {
+            child: Some(child),
+            relay: None,
+            dir: Some(fixture.0.clone()),
+        };
+        drop(runtime);
+        assert!(process.try_exists().unwrap());
+
+        drop(cleanup);
+
+        assert!(!process.try_exists().unwrap(), "child was not reaped");
+        assert!(
+            !fixture.0.try_exists().unwrap(),
+            "temporary directory survived"
         );
     }
 
