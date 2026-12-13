@@ -19,9 +19,12 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+/// Owner-facing text for a write whose result could not be confirmed.
+pub const WRITE_OUTCOME_UNKNOWN_TEXT: &str =
+    "An action may have completed. Check its result before repeating it.";
+
 /// Fixed tool-result text for an `appConfirmation` sentinel
-/// (upstream `confirmationNotice`). The segment still ends as a
-/// waiting/approval settle; the notice is what the model saw.
+/// (upstream `confirmationNotice`).
 pub const CONFIRMATION_NOTICE: &str = "The confirmation question is in chat. Wait for the reply.";
 
 /// Context handed to the registry for one dispatch.
@@ -77,6 +80,8 @@ pub enum ToolDispatch {
     /// Tool failed or has no wired substrate. The text is
     /// model-visible and the loop continues to the next step.
     Failed(String),
+    /// A write may have taken effect before its result could be confirmed.
+    OutcomeUnknown(String),
 }
 
 impl ToolDispatch {
@@ -136,6 +141,14 @@ impl ToolDispatch {
     }
 }
 
+/// What the executor could confirm about a recorded write attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolWriteOutcome {
+    NoEffect,
+    Completed,
+    Unknown,
+}
+
 /// Dispatch port between the executor loop (runtime) and the
 /// server-side tool executors (approvals → integrations/discovered,
 /// reply, memory, tasks, …). Implementations must be fail-closed:
@@ -143,6 +156,18 @@ impl ToolDispatch {
 #[async_trait]
 pub trait ToolRegistry: Send + Sync {
     async fn dispatch(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch;
+
+    /// Record the attempt before polling a potentially mutating dispatch.
+    async fn begin_write(
+        &self,
+        _call: &ToolCall,
+        _ctx: &ToolDispatchContext,
+    ) -> Result<Option<Uuid>, String> {
+        Ok(None)
+    }
+
+    /// Accept the outcome even if the dispatch lost its claim.
+    fn finish_write(&self, _attempt_id: Uuid, _outcome: ToolWriteOutcome) {}
 
     /// Release turn-scoped staged artifacts after a terminal
     /// settlement commits (no-op for registries without staging).
