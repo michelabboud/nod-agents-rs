@@ -3645,23 +3645,47 @@ async fn stopping_a_waiting_approval_records_it_as_not_run_and_keeps_the_update_
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
 async fn stopping_a_paused_payment_records_waiting_in_model_history_and_blocks_retry() {
-    check_stopped_payment(false).await;
+    check_stopped_payment(PaymentStop::Waiting).await;
 }
 
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
 async fn stopping_a_legacy_payment_pause_does_not_report_a_completed_write() {
-    check_stopped_payment(true).await;
+    check_stopped_payment(PaymentStop::LegacyWaiting).await;
 }
 
-async fn check_stopped_payment(legacy: bool) {
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn stopping_a_submitted_payment_with_resume_queued_preserves_the_retry_warning() {
+    check_stopped_payment(PaymentStop::ResumeQueued).await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn stopping_a_claimed_payment_before_resume_exists_preserves_the_retry_warning() {
+    check_stopped_payment(PaymentStop::Entering).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaymentStop {
+    Waiting,
+    LegacyWaiting,
+    ResumeQueued,
+    Entering,
+}
+
+async fn check_stopped_payment(stop: PaymentStop) {
     use nod_server::payments::{
         CardFill, DeterministicPaymentPresenter, FillFailure, NoopAnalytics, PaymentBrowser,
         PaymentResumeAdapter, Payments,
     };
     use nod_server::vault::{CheckedKeyStore, EnvKeyStore, save_card};
 
-    struct Checkout;
+    struct Checkout {
+        stop: PaymentStop,
+        entered: Notify,
+        finish: Notify,
+    }
     #[async_trait::async_trait]
     impl PaymentBrowser for Checkout {
         async fn page_origin(&self, _: &str) -> Result<String, String> {
@@ -3688,7 +3712,17 @@ async fn check_stopped_payment(legacy: bool) {
             _: &CardFill,
             _: &(dyn Fn() -> bool + Send + Sync),
         ) -> Result<(), FillFailure> {
-            panic!("opening a payment request must never fill or submit the checkout")
+            match self.stop {
+                PaymentStop::Waiting | PaymentStop::LegacyWaiting => {
+                    panic!("opening a payment request must never fill or submit the checkout");
+                }
+                PaymentStop::Entering => {
+                    self.entered.notify_one();
+                    self.finish.notified().await;
+                }
+                PaymentStop::ResumeQueued => {}
+            }
+            Ok(())
         }
     }
 
@@ -3701,19 +3735,25 @@ async fn check_stopped_payment(legacy: bool) {
         owner.clone(),
     ));
     save_card(&pool, &keys, &owner, &json!({
-        "label": "Visa", "cardholder": "Fixture Owner", "expiryMonth": 12,
+        "kind": "card", "label": "Visa", "cardholder": "Fixture Owner", "expiryMonth": 12,
         "expiryYear": time::OffsetDateTime::now_utc().year() + 2, "cardNumber": "4111111111111111",
     })).await.unwrap();
-    let mut server = server_registry_with(&pool, &owner);
-    server.payments = Some(Arc::new(Payments::new(
+    let checkout = Arc::new(Checkout {
+        stop,
+        entered: Notify::new(),
+        finish: Notify::new(),
+    });
+    let payments = Arc::new(Payments::new(
         pool.clone(),
         owner.clone(),
         Some(keys),
-        Arc::new(Checkout),
+        checkout.clone(),
         Arc::new(DeterministicPaymentPresenter),
         Arc::new(PaymentResumeAdapter::new(owner.clone())),
         Arc::new(NoopAnalytics),
-    )));
+    ));
+    let mut server = server_registry_with(&pool, &owner);
+    server.payments = Some(payments.clone());
 
     let request = "Pay the invoice";
     let (_, claimed) = submit_and_claim(&pool, &owner, request).await;
@@ -3748,7 +3788,7 @@ async fn check_stopped_payment(legacy: bool) {
     .await
     .unwrap();
     assert_eq!(journal.1, "tool_waiting_for_owner");
-    if legacy {
+    if stop == PaymentStop::LegacyWaiting {
         sqlx::query("UPDATE turn_events SET type='tool_write_complete' WHERE id=$1")
             .bind(journal.0)
             .execute(&pool)
@@ -3757,16 +3797,84 @@ async fn check_stopped_payment(legacy: bool) {
     }
     assert_eq!(before.len(), 1);
     assert!(before[0].contains("Nod has not submitted the payment."));
+    let acted = matches!(stop, PaymentStop::ResumeQueued | PaymentStop::Entering);
+    let payment_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM vault_payments WHERE owner_id=$1 AND turn_id=$2")
+            .bind(&owner)
+            .bind(claimed.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let temp = TestDir::new("nod-stop-payment");
+    let mut state = AppState::new(
+        Some(pool.clone()),
+        nod_shared::Configuration::default(),
+        temp.0.clone(),
+    );
+    state.data_root.clone_from(&temp.0);
+    state.owner_id.clone_from(&owner);
+    state.payments = Some(payments);
+    let app = nod_server::payments::routes().with_state(state);
+    let uri = format!("/api/payment-requests/{payment_id}");
+    let submission = post_json(
+        &app,
+        &uri,
+        &[("content-type", "application/json")],
+        br#"{"code":"123"}"#.to_vec(),
+    );
+    tokio::pin!(submission);
+    if stop == PaymentStop::Entering {
+        let entered = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            checkout.entered.notified(),
+        );
+        tokio::select! {
+            result = entered => result.expect("payment reaches checkout before Stop"),
+            response = submission.as_mut() => panic!("submission ended before Stop: {response:?}"),
+        }
+    } else if stop == PaymentStop::ResumeQueued {
+        assert_eq!(
+            submission.as_mut().await,
+            (StatusCode::OK, json!({"ok": true}))
+        );
+    }
+    let (status, resume): (String, Option<String>) = sqlx::query_as(
+        "SELECT p.status, (SELECT r.status FROM turns r WHERE r.owner_id=p.owner_id
+           AND r.parent_turn_id=p.turn_id AND r.source='resume')
+         FROM vault_payments p WHERE p.id=$1",
+    )
+    .bind(payment_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, if acted { "consumed" } else { "pending" });
+    assert_eq!(
+        resume.as_deref(),
+        (stop == PaymentStop::ResumeQueued).then_some("queued")
+    );
+    assert_eq!(status_of(&pool, claimed.id).await, "waiting");
     assert_eq!(
         thread::stop_thread_with_registry(&pool, &owner, Some(&registry))
             .await
             .unwrap(),
-        1
+        if stop == PaymentStop::ResumeQueued {
+            2
+        } else {
+            1
+        }
     );
 
     let (_, next) = submit_and_claim(&pool, &owner, "Continue after Stop").await;
     let (ctx, loaded) = load_session_for(&pool, &owner, &next).await;
     assert_stop_entry(&loaded.entries, claimed.id);
+    if acted {
+        assert_waiting_retry_warning(&ctx.history, "pay");
+        if stop == PaymentStop::Entering {
+            checkout.finish.notify_one();
+            assert_eq!(submission.await, (StatusCode::OK, json!({"ok": true})));
+        }
+        return;
+    }
     assert_eq!(
         ctx.history,
         [
@@ -3818,6 +3926,128 @@ async fn check_stopped_payment(legacy: bool) {
         .is_some(),
         "the pending payment journal was the only retry blocker"
     );
+}
+
+fn assert_waiting_retry_warning(history: &[HistoryMessage], tool: &str) {
+    let warning = format!("{tool}: {}", nod_runtime::session::UNKNOWN_OUTCOME_TEXT);
+    let results: Vec<_> = history
+        .iter()
+        .filter(|message| message.role == "toolResult")
+        .map(|message| message.text.as_str())
+        .collect();
+    assert_eq!(results, [warning.as_str()]);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn stopping_an_exposed_browser_handoff_before_done_preserves_the_retry_warning() {
+    check_stopped_sign_in(false).await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn stopping_a_pause_with_only_a_resume_child_preserves_the_retry_warning() {
+    check_stopped_sign_in(true).await;
+}
+
+async fn check_stopped_sign_in(resume_queued: bool) {
+    let (pool, owner) = setup("stop-sign-in").await;
+    let (_, claimed) = submit_and_claim(&pool, &owner, "Sign in to the site").await;
+    let browser_id = claimed.session_id.to_string();
+    let mut args = json!({"origin": "https://example.com", "message": "Sign in to continue."});
+    if !resume_queued {
+        args["browserId"] = json!(browser_id);
+    }
+    let (agent, _) = scripted_agent(vec![AgentOutcome::tool_calls(
+        vec![tool_call("sign-in", "sign_in", args)],
+        None,
+    )]);
+    let acts = Arc::new(Mutex::new(Vec::new()));
+    let browser = Arc::new(FakeBrowserComputer {
+        page: tier2_browser_page(),
+        unavailable: false,
+        acts: acts.clone(),
+    });
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(nod_runtime::executor::BrowserToolRegistry::new(
+            Arc::new(server_registry_with(&pool, &owner)),
+            Some(browser.clone()),
+        )),
+        defs: bind_tool_defs(
+            &ToolBindOptions {
+                include_computer: true,
+                ..ToolBindOptions::default()
+            },
+            &[],
+        ),
+        memory: None,
+        learned_skills: None,
+    };
+    let (outcome, registry) = execute_tools_turn(&pool, &owner, &claimed, agent, None, built).await;
+    assert!(outcome.settled);
+    let row: (String, Option<String>) =
+        sqlx::query_as("SELECT status, handoff_browser_id FROM turns WHERE id=$1")
+            .bind(claimed.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row.0, "waiting");
+    assert_eq!(
+        row.1.as_deref(),
+        (!resume_queued).then_some(browser_id.as_str())
+    );
+
+    if resume_queued {
+        let mut tx = pool.begin().await.unwrap();
+        assert!(
+            thread::resume_turn_on_conn(
+                &mut tx,
+                &owner,
+                claimed.id,
+                &format!("handoff:{}", claimed.id),
+                "Check whether sign-in finished.",
+                false,
+            )
+            .await
+            .unwrap()
+        );
+        tx.commit().await.unwrap();
+    } else {
+        let temp = TestDir::new("nod-stop-handoff");
+        let mut state = AppState::new(
+            Some(pool.clone()),
+            nod_shared::Configuration::default(),
+            temp.0.clone(),
+        );
+        state.data_root.clone_from(&temp.0);
+        state.owner_id.clone_from(&owner);
+        state.browser = Some(browser);
+        let app = nod_server::browser_handoff::routes().with_state(state);
+        let (status, body) = post_json(
+            &app,
+            "/api/browser-handoff/navigate",
+            &[("content-type", "application/json")],
+            json!({"turnId": claimed.id, "action": "reload"})
+                .to_string()
+                .into_bytes(),
+        )
+        .await;
+        assert_eq!((status, body), (StatusCode::OK, json!({"ok": true})));
+        let acts = acts.lock().unwrap();
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].0, browser_id);
+        assert_eq!(acts[0].1.action, nod_ports::BrowserActionKind::Reload);
+    }
+    assert_eq!(
+        thread::stop_thread_with_registry(&pool, &owner, Some(&registry))
+            .await
+            .unwrap(),
+        if resume_queued { 2 } else { 1 }
+    );
+    let (_, next) = submit_and_claim(&pool, &owner, "Continue after Stop").await;
+    let (ctx, loaded) = load_session_for(&pool, &owner, &next).await;
+    assert_stop_entry(&loaded.entries, claimed.id);
+    assert_waiting_retry_warning(&ctx.history, "sign_in");
 }
 
 #[tokio::test]

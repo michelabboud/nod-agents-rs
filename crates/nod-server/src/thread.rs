@@ -4439,12 +4439,20 @@ async fn queue_interrupted_turn(
         ));
     }
     if include_stop_notice {
+        // Payment entry claims the row before touching the checkout. Browser controls can
+        // reach the site before Done queues a resume, so a handoff alone leaves doubt.
         let waiting_at_stop: Option<String> = sqlx::query_scalar(
             "SELECT waiting_reason FROM turns u
              WHERE u.id=$1 AND u.owner_id=$2 AND u.waiting_reason IS NOT NULL
-               AND (u.waiting_reason<>'approval' OR NOT EXISTS (SELECT 1 FROM approvals a
-                 WHERE a.turn_id=u.id AND a.owner_id=u.owner_id
-                   AND a.status IN ('executing','completed','uncertain')))",
+               AND CASE WHEN u.waiting_reason='approval' THEN
+                 NOT EXISTS (SELECT 1 FROM approvals a WHERE a.turn_id=u.id
+                   AND a.owner_id=u.owner_id AND a.status IN ('executing','completed','uncertain'))
+               ELSE u.handoff_browser_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM turns r WHERE r.parent_turn_id=u.id
+                   AND r.owner_id=u.owner_id AND r.source='resume')
+                 AND NOT EXISTS (SELECT 1 FROM vault_payments p WHERE p.turn_id=u.id
+                   AND p.owner_id=u.owner_id AND p.status='consumed')
+               END",
         )
         .bind(turn_id)
         .bind(owner_id)
