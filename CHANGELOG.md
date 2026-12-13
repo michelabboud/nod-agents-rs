@@ -15,6 +15,7 @@ Fixes for the findings of the 1.36.6 review, done in three rounds. The evidence 
 - **Models:** a refreshed sign-in is kept, an incomplete model list no longer replaces a good one, and a configured backup model counts as ready. Models of custom servers can be selected, and adding a server again without a key keeps the saved one.
 - **Settings** changed at the same moment in two places no longer overwrite each other.
 - **Desktop:** sent messages are not duplicated or lost during a refresh, older history can always be reached, cards show their content, and an existing database is never given new credentials.
+- **Vault:** the correct key is accepted when saved sign-ins are the only stored secrets and the key check is missing.
 
 ### Changed
 - Nothing is sent to the upstream vendor: analytics, trace sharing, feedback and onboarding email are off, whatever the saved settings say.

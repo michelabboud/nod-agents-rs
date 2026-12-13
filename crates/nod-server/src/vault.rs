@@ -493,6 +493,33 @@ fn credential_json(username: &str, password: &str, authenticator: Option<&str>) 
     out
 }
 
+/// The binding a stored row was sealed under. A column that cannot be read is
+/// an error: an empty value would make the right key look wrong.
+fn sealed_row_binding(
+    table: &str,
+    row: &sqlx::postgres::PgRow,
+) -> Result<Vec<String>, sqlx::Error> {
+    let owner: String = row.try_get("owner_id")?;
+    Ok(match table {
+        "vault_cards" => card_binding(&owner, row.try_get("id")?),
+        // Unlike the other tables, grants have a UUID key.
+        "vault_app_grants" => grant_binding(&owner, &row.try_get::<Uuid, _>("id")?.to_string()),
+        "channel_settings" => vec![
+            "nod-channel-settings-v1".into(),
+            owner,
+            row.try_get("provider")?,
+        ],
+        "channel_session_keys" => vec![
+            "nod".into(),
+            "channel-session".into(),
+            owner,
+            "whatsapp".into(),
+            row.try_get("slot")?,
+        ],
+        _ => login_binding(&owner, row.try_get("origin")?, row.try_get("id")?),
+    })
+}
+
 /// Verify a candidate master key against stored data, mirroring
 /// upstream `verifyKey` including silent rotation when no sealed data
 /// exists yet.
@@ -533,36 +560,11 @@ pub async fn verify_key(pool: &PgPool, owner_id: &str, key: &[u8; 32]) -> Result
                         .await
                         .unwrap_or_default();
                     for entry in &rows {
-                        let row_owner: String = entry.try_get("owner_id").unwrap_or_default();
-                        let row_id: String = entry.try_get("id").unwrap_or_default();
-                        let ciphertext: String = entry.try_get("ciphertext").unwrap_or_default();
-                        let associated: Vec<String> = match table {
-                            "vault_cards" => {
-                                vec!["nod-vault-card-v1".into(), row_owner, row_id]
-                            }
-                            "vault_app_grants" => {
-                                vec!["nod-app-grant-v1".into(), row_owner, row_id]
-                            }
-                            "channel_settings" => {
-                                let provider: String =
-                                    entry.try_get("provider").unwrap_or_default();
-                                vec!["nod-channel-settings-v1".into(), row_owner, provider]
-                            }
-                            "channel_session_keys" => {
-                                let slot: String = entry.try_get("slot").unwrap_or_default();
-                                vec![
-                                    "nod".into(),
-                                    "channel-session".into(),
-                                    row_owner,
-                                    "whatsapp".into(),
-                                    slot,
-                                ]
-                            }
-                            _ => {
-                                let origin: String = entry.try_get("origin").unwrap_or_default();
-                                vec!["nod-vault-v1".into(), row_owner, origin, row_id]
-                            }
-                        };
+                        let associated =
+                            sealed_row_binding(table, entry).map_err(|error| error.to_string())?;
+                        let ciphertext: String = entry
+                            .try_get("ciphertext")
+                            .map_err(|error| error.to_string())?;
                         if open_bytes(key, &associated, &ciphertext).is_ok() {
                             verified = true;
                         }
@@ -2710,6 +2712,26 @@ mod tests {
             .fetch_one(pool)
             .await
             .expect("grant row")
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn a_saved_grant_verifies_the_key_when_the_key_check_is_missing() {
+        let (pool, keys, owner) = grant_test_setup().await;
+        let id = Uuid::new_v4().to_string();
+        grant_put(&pool, &keys, &owner, &id, "sealed value")
+            .await
+            .expect("save a grant");
+        let row = sqlx::query("SELECT * FROM vault_app_grants WHERE id=$1::uuid")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .expect("grant row");
+        // Other tests leave rows of every kind, so check this row itself.
+        let binding = sealed_row_binding("vault_app_grants", &row).expect("grant binding");
+        let key = keys.get_key().await.expect("test key");
+        let ciphertext: String = row.get("ciphertext");
+        assert!(open_bytes(&key, &binding, &ciphertext).is_ok());
     }
 
     #[tokio::test]

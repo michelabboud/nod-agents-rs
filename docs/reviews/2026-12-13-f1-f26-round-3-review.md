@@ -40,6 +40,8 @@
 
 **Found by the PostgreSQL tests, not by a reviewer:** a held confirmation was never closed in the session log, and models of custom servers offered the effort `none`, which selection refuses. Both fixed.
 
+**Found by hosted CI on an empty database:** the Vault key check read the UUID of a saved grant as text, got an empty value and refused the correct key. Older than this work. Fixed by the coordinator, not independently reviewed.
+
 **Found by the coordinator:** the effort setting of a model is never sent to a provider. Older than this work, recorded in [BACKLOG.md](../../BACKLOG.md).
 
 **Mechanical reviewer compared.** Luna, part B: 3 reported, 2 confirmed (one of them not found by the deep reviewer), 1 refuted.
