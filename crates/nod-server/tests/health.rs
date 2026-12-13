@@ -60,6 +60,23 @@ async fn configuration_matches_upstream_unconfigured_default() {
 }
 
 #[tokio::test]
+async fn configuration_requires_live_model_access_even_with_a_ready_boot_snapshot() {
+    let configured = nod_shared::Configuration {
+        provider: "openai".into(),
+        model: "previous-model".into(),
+        llm_ready: true,
+        integrations_ready: true,
+        ..Default::default()
+    };
+    let app = router(AppState::new(None, configured, PathBuf::from("dist/web")));
+    let (status, body) = get(app, "/api/configuration").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["llmReady"], false);
+    assert_eq!(body["provider"], "unconfigured");
+    assert_eq!(body["integrationsReady"], true);
+}
+
+#[tokio::test]
 async fn unknown_api_route_is_json_404() {
     let (status, body) = get(app_without_database(), "/api/does-not-exist").await;
     assert_eq!(status, StatusCode::NOT_FOUND);

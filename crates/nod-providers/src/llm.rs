@@ -1964,24 +1964,20 @@ impl ChatClient {
         }
         let parsed = self.send_json(builder).await?;
         let mut models = Vec::new();
-        if let Some(items) = parsed.get("data").and_then(Value::as_array) {
-            for item in items {
-                let Some(id) = item.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                models.push(DiscoveredModel {
-                    id: id.to_string(),
-                    name: item
-                        .get("display_name")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    context_window: u64_field(item, "max_input_tokens"),
-                    max_tokens: u64_field(item, "max_tokens"),
-                    cost: None,
-                    input_modalities: Vec::new(),
-                    reasoning: false,
-                });
-            }
+        for item in model_catalog_entries(&parsed, "data")? {
+            let id = model_catalog_identifier(item, "id")?;
+            models.push(DiscoveredModel {
+                id: id.to_string(),
+                name: item
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                context_window: u64_field(item, "max_input_tokens"),
+                max_tokens: u64_field(item, "max_tokens"),
+                cost: None,
+                input_modalities: Vec::new(),
+                reasoning: false,
+            });
         }
         Ok(models)
     }
@@ -1995,29 +1991,34 @@ impl ChatClient {
             )
             .await?;
         let mut models = Vec::new();
-        if let Some(items) = parsed.get("models").and_then(Value::as_array) {
-            for item in items {
-                let methods = string_list(item.get("supportedGenerationMethods"));
-                if !methods.iter().any(|method| method == "generateContent") {
-                    continue;
-                }
-                let Some(full_name) = item.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                let id = full_name.strip_prefix("models/").unwrap_or(full_name);
-                models.push(DiscoveredModel {
-                    id: id.to_string(),
-                    name: item
-                        .get("displayName")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    context_window: u64_field(item, "inputTokenLimit"),
-                    max_tokens: u64_field(item, "outputTokenLimit"),
-                    cost: None,
-                    input_modalities: Vec::new(),
-                    reasoning: false,
-                });
+        for item in model_catalog_entries(&parsed, "models")? {
+            let name = model_catalog_identifier(item, "name")?;
+            let id = name.strip_prefix("models/").unwrap_or(name);
+            if id.is_empty() {
+                return Err(invalid_catalog_field("name"));
             }
+            let methods = model_catalog_entries(item, "supportedGenerationMethods")?;
+            if methods.iter().any(|method| !method.is_string()) {
+                return Err(invalid_catalog_field("supportedGenerationMethods"));
+            }
+            if !methods
+                .iter()
+                .any(|method| method.as_str() == Some("generateContent"))
+            {
+                continue;
+            }
+            models.push(DiscoveredModel {
+                id: id.to_string(),
+                name: item
+                    .get("displayName")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                context_window: u64_field(item, "inputTokenLimit"),
+                max_tokens: u64_field(item, "outputTokenLimit"),
+                cost: None,
+                input_modalities: Vec::new(),
+                reasoning: false,
+            });
         }
         Ok(models)
     }
@@ -2047,47 +2048,34 @@ impl ChatClient {
         parsed: &Value,
         per_million: f64,
     ) -> Result<Vec<DiscoveredModel>, ProviderError> {
-        let data_items = parsed.get("data").and_then(Value::as_array);
-        let model_items = parsed.get("models").and_then(Value::as_array);
-        if data_items.is_none() && model_items.is_none() {
+        if parsed.get("data").is_none() && parsed.get("models").is_none() {
             return Err(ProviderError::Decode {
                 message: "model catalog response is missing a 'data' or 'models' array".to_string(),
             });
         }
         let mut models = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        if let Some(items) = data_items {
-            for item in items {
-                let Some(id) = item
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                else {
-                    continue;
-                };
-                if seen.insert(id.to_string()) {
-                    models.push(Self::discovered_openai_model(item, id, per_million));
-                }
+        for field in ["data", "models"] {
+            if parsed.get(field).is_none() {
+                continue;
             }
-        }
-        if let Some(items) = model_items {
-            for item in items {
-                if let Some(visibility) = item.get("visibility")
-                    && visibility.as_str() != Some("list")
+            for item in model_catalog_entries(parsed, field)? {
+                let id_field = if field == "models" && item.get("slug").is_some() {
+                    "slug"
+                } else {
+                    "id"
+                };
+                let id = model_catalog_identifier(item, id_field)?;
+                if field == "models"
+                    && let Some(visibility) = item.get("visibility")
+                    && visibility
+                        .as_str()
+                        .ok_or_else(|| invalid_catalog_field("visibility"))?
+                        != "list"
                 {
                     continue;
                 }
-                let Some(id) = item
-                    .get("slug")
-                    .and_then(Value::as_str)
-                    .or_else(|| item.get("id").and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                else {
-                    continue;
-                };
-                if seen.insert(id.to_string()) {
+                if seen.insert(id) {
                     models.push(Self::discovered_openai_model(item, id, per_million));
                 }
             }
@@ -2164,23 +2152,19 @@ impl ChatClient {
             )
             .await?;
         let mut models = Vec::new();
-        if let Some(items) = parsed.get("data").and_then(Value::as_array) {
-            for item in items {
-                let Some(id) = item.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                models.push(DiscoveredModel {
-                    id: id.to_string(),
-                    name: item.get("name").and_then(Value::as_str).map(str::to_string),
-                    context_window: u64_field(item, "context_length")
-                        .or_else(|| u64_field(item, "context_window"))
-                        .or_else(|| u64_field(item, "max_model_len")),
-                    max_tokens: None,
-                    cost: None,
-                    input_modalities: Vec::new(),
-                    reasoning: false,
-                });
-            }
+        for item in model_catalog_entries(&parsed, "data")? {
+            let id = model_catalog_identifier(item, "id")?;
+            models.push(DiscoveredModel {
+                id: id.to_string(),
+                name: item.get("name").and_then(Value::as_str).map(str::to_string),
+                context_window: u64_field(item, "context_length")
+                    .or_else(|| u64_field(item, "context_window"))
+                    .or_else(|| u64_field(item, "max_model_len")),
+                max_tokens: None,
+                cost: None,
+                input_modalities: Vec::new(),
+                reasoning: false,
+            });
         }
         Ok(models)
     }
@@ -2198,43 +2182,36 @@ impl ChatClient {
             )
             .await?;
         let mut models = Vec::new();
-        if let Some(items) = parsed.get("data").and_then(Value::as_array) {
-            for item in items {
-                let Some(id) = item.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                if item.get("archived").and_then(Value::as_bool) == Some(true) {
-                    continue;
-                }
-                let capabilities = item.get("capabilities").cloned().unwrap_or(Value::Null);
-                if capabilities.get("completion_chat").and_then(Value::as_bool) != Some(true)
-                    || capabilities
-                        .get("function_calling")
-                        .and_then(Value::as_bool)
-                        != Some(true)
-                {
-                    continue;
-                }
-                let modalities = match capabilities.get("vision").and_then(Value::as_bool) {
-                    Some(true) => vec!["text".to_string(), "image".to_string()],
-                    _ => vec!["text".to_string()],
-                };
-                models.push(DiscoveredModel {
-                    id: id.to_string(),
-                    name: item.get("name").and_then(Value::as_str).map(str::to_string),
-                    context_window: u64_field(item, "context_length")
-                        .or_else(|| u64_field(item, "context_window"))
-                        .or_else(|| u64_field(item, "max_model_len")),
-                    max_tokens: u64_field(item, "max_tokens"),
-                    cost: None,
-                    input_modalities: modalities,
-                    reasoning: item
-                        .get("capabilities")
-                        .and_then(|caps| caps.get("reasoning"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                });
+        for item in model_catalog_entries(&parsed, "data")? {
+            let id = model_catalog_identifier(item, "id")?;
+            let archived = optional_catalog_flag(item, "archived")?;
+            let capabilities = item.get("capabilities").unwrap_or(&Value::Null);
+            if !capabilities.is_null() && !capabilities.is_object() {
+                return Err(invalid_catalog_field("capabilities"));
             }
+            let chat = optional_catalog_flag(capabilities, "completion_chat")?;
+            let functions = optional_catalog_flag(capabilities, "function_calling")?;
+            let vision = optional_catalog_flag(capabilities, "vision")?;
+            let reasoning = optional_catalog_flag(capabilities, "reasoning")?;
+            if archived || !chat || !functions {
+                continue;
+            }
+            let modalities = if vision {
+                vec!["text".to_string(), "image".to_string()]
+            } else {
+                vec!["text".to_string()]
+            };
+            models.push(DiscoveredModel {
+                id: id.to_string(),
+                name: item.get("name").and_then(Value::as_str).map(str::to_string),
+                context_window: u64_field(item, "context_length")
+                    .or_else(|| u64_field(item, "context_window"))
+                    .or_else(|| u64_field(item, "max_model_len")),
+                max_tokens: u64_field(item, "max_tokens"),
+                cost: None,
+                input_modalities: modalities,
+                reasoning,
+            });
         }
         Ok(models)
     }
@@ -2301,6 +2278,56 @@ pub async fn get_json(
     serde_json::from_str(&body).map_err(|error| ProviderError::Decode {
         message: error.to_string(),
     })
+}
+
+pub fn model_catalog_entries<'a>(
+    response: &'a Value,
+    field: &str,
+) -> Result<&'a [Value], ProviderError> {
+    response
+        .get(field)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or_else(|| invalid_catalog_field(field))
+}
+
+pub fn model_catalog_identifier<'a>(
+    item: &'a Value,
+    field: &str,
+) -> Result<&'a str, ProviderError> {
+    item.get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| invalid_catalog_field(field))
+}
+
+fn invalid_catalog_field(field: &str) -> ProviderError {
+    ProviderError::Decode {
+        message: format!("model catalog has a missing or invalid '{field}' field"),
+    }
+}
+
+fn optional_catalog_flag(item: &Value, field: &str) -> Result<bool, ProviderError> {
+    item.get(field)
+        .map(|value| value.as_bool().ok_or_else(|| invalid_catalog_field(field)))
+        .transpose()
+        .map(|flag| flag.unwrap_or(false))
+}
+
+/// Wire APIs that can run a chat model step with tools.
+pub fn supports_chat_wire_api(api: &str) -> bool {
+    matches!(
+        api,
+        "openai-completions"
+            | "openai-responses"
+            | "anthropic-messages"
+            | "google-generative-ai"
+            | "google-vertex"
+            | "bedrock-converse-stream"
+            | "azure-openai-responses"
+            | "mistral-conversations"
+    )
 }
 
 /// Fail-closed seam error for wire APIs whose exact shape is not
@@ -2461,9 +2488,12 @@ pub fn models_dev_provider_id(provider: &str) -> Option<&'static str> {
 /// single upstream-hardcoded model (`model-catalog.ts:113-141`)
 /// is returned directly; the others resolve through the snapshot
 /// under their (possibly renamed) models.dev id.
-pub fn bundled_long_tail_models(provider: &str, snapshot: Option<&Value>) -> Vec<DiscoveredModel> {
+pub fn bundled_long_tail_models(
+    provider: &str,
+    snapshot: Option<&Value>,
+) -> Result<Vec<DiscoveredModel>, ProviderError> {
     if provider == "ant-ling" {
-        return vec![DiscoveredModel {
+        return Ok(vec![DiscoveredModel {
             id: "Ling-3.1-flash".to_string(),
             name: Some("Ling 3.1 Flash".to_string()),
             context_window: Some(262_144),
@@ -2476,20 +2506,10 @@ pub fn bundled_long_tail_models(provider: &str, snapshot: Option<&Value>) -> Vec
             }),
             input_modalities: vec!["text".to_string()],
             reasoning: true,
-        }];
+        }]);
     }
     let dev_id = models_dev_provider_id(provider).unwrap_or(provider);
-    let Some(snapshot) = snapshot else {
-        return Vec::new();
-    };
-    let Some(models) = snapshot
-        .get(dev_id)
-        .and_then(|entry| entry.get("models"))
-        .and_then(Value::as_object)
-    else {
-        return Vec::new();
-    };
-    models
+    Ok(models_dev_provider_models(snapshot, dev_id)?
         .iter()
         .map(|(id, entry)| DiscoveredModel {
             id: id.clone(),
@@ -2500,7 +2520,7 @@ pub fn bundled_long_tail_models(provider: &str, snapshot: Option<&Value>) -> Vec
             input_modalities: models_dev_input_modalities(entry),
             reasoning: models_dev_reasoning(entry),
         })
-        .collect()
+        .collect())
 }
 
 /// Bedrock region shape (upstream `bedrockRegionPattern`:
@@ -2584,12 +2604,8 @@ pub async fn bedrock_catalog(
         api_key,
     )
     .await?;
-    if let Some(items) = foundations.get("modelSummaries").and_then(Value::as_array) {
-        for item in items {
-            if let Some(id) = item.get("modelId").and_then(Value::as_str) {
-                available.push(id.to_string());
-            }
-        }
+    for item in model_catalog_entries(&foundations, "modelSummaries")? {
+        available.push(model_catalog_identifier(item, "modelId")?.to_string());
     }
     let mut page: Option<String> = None;
     loop {
@@ -2601,17 +2617,10 @@ pub async fn bedrock_catalog(
             None => format!("{root}/inference-profiles?type=SYSTEM_DEFINED&maxResults=1000"),
         };
         let profiles = catalog_get_json(&http, &path, api_key).await?;
-        if let Some(items) = profiles
-            .get("inferenceProfileSummaries")
-            .and_then(Value::as_array)
-        {
-            for item in items {
-                if item.get("status").and_then(Value::as_str) != Some("ACTIVE") {
-                    continue;
-                }
-                if let Some(id) = item.get("inferenceProfileId").and_then(Value::as_str) {
-                    available.push(id.to_string());
-                }
+        for item in model_catalog_entries(&profiles, "inferenceProfileSummaries")? {
+            let id = model_catalog_identifier(item, "inferenceProfileId")?;
+            if model_catalog_identifier(item, "status")? == "ACTIVE" {
+                available.push(id.to_string());
             }
         }
         let next = profiles
@@ -2765,64 +2774,75 @@ pub async fn radius_catalog(
             ),
         });
     }
+    parse_radius_models(&config)
+}
+
+fn parse_radius_models(config: &Value) -> Result<Vec<DiscoveredModel>, ProviderError> {
     let mut models: Vec<DiscoveredModel> = Vec::new();
-    if let Some(items) = config.get("models").and_then(Value::as_array) {
-        for item in items {
-            let Some(id) = item.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            if id.is_empty() || id.len() > 200 || specialist_model_id(id) {
-                continue;
+    for item in model_catalog_entries(config, "models")? {
+        let id = model_catalog_identifier(item, "id")?;
+        if id.len() > 200 {
+            return Err(invalid_catalog_field("id"));
+        }
+        if specialist_model_id(id) {
+            continue;
+        }
+        let name = model_catalog_identifier(item, "name")?;
+        if name.chars().count() > 200 {
+            return Err(invalid_catalog_field("name"));
+        }
+        let reasoning = item
+            .get("reasoning")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| invalid_catalog_field("reasoning"))?;
+        let input = model_catalog_entries(item, "input")?
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| invalid_catalog_field("input"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if input.is_empty()
+            || input.len() > 2
+            || !input.iter().all(|m| m == "text" || m == "image")
+            || !input.iter().any(|m| m == "text")
+        {
+            continue;
+        }
+        let limit = |field| {
+            u64_field(item, field)
+                .filter(|n| *n > 0 && *n <= 100_000_000)
+                .ok_or_else(|| invalid_catalog_field(field))
+        };
+        let context_window = limit("contextWindow")?;
+        let max_tokens = limit("maxTokens")?;
+        let cost = item.get("cost").and_then(|cost| {
+            let positive =
+                |key: &str| number_field(cost, key).filter(|n| n.is_finite() && *n >= 0.0);
+            match (positive("input"), positive("output")) {
+                (Some(input_cost), Some(output_cost)) => Some(ModelCost {
+                    input: input_cost,
+                    output: output_cost,
+                    cache_read: positive("cacheRead").unwrap_or(0.0),
+                    cache_write: positive("cacheWrite").unwrap_or(0.0),
+                }),
+                _ => None,
             }
-            let Some(name) = item.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            if name.is_empty() || name.chars().count() > 200 {
-                continue;
-            }
-            let Some(reasoning) = item.get("reasoning").and_then(Value::as_bool) else {
-                continue;
-            };
-            let input = string_list(item.get("input"));
-            if input.is_empty()
-                || input.len() > 2
-                || !input.iter().all(|m| m == "text" || m == "image")
-                || !input.iter().any(|m| m == "text")
-            {
-                continue;
-            }
-            let context_window =
-                u64_field(item, "contextWindow").filter(|n| *n > 0 && *n <= 100_000_000);
-            let max_tokens = u64_field(item, "maxTokens").filter(|n| *n > 0 && *n <= 100_000_000);
-            let (Some(context_window), Some(max_tokens)) = (context_window, max_tokens) else {
-                continue;
-            };
-            let cost = item.get("cost").and_then(|cost| {
-                let positive =
-                    |key: &str| number_field(cost, key).filter(|n| n.is_finite() && *n >= 0.0);
-                match (positive("input"), positive("output")) {
-                    (Some(input_cost), Some(output_cost)) => Some(ModelCost {
-                        input: input_cost,
-                        output: output_cost,
-                        cache_read: positive("cacheRead").unwrap_or(0.0),
-                        cache_write: positive("cacheWrite").unwrap_or(0.0),
-                    }),
-                    _ => None,
-                }
-            });
-            let model = DiscoveredModel {
-                id: id.to_string(),
-                name: Some(name.to_string()),
-                context_window: Some(context_window),
-                max_tokens: Some(max_tokens),
-                cost,
-                input_modalities: input,
-                reasoning,
-            };
-            match models.iter_mut().find(|existing| existing.id == model.id) {
-                Some(existing) => *existing = model,
-                None => models.push(model),
-            }
+        });
+        let model = DiscoveredModel {
+            id: id.to_string(),
+            name: Some(name.to_string()),
+            context_window: Some(context_window),
+            max_tokens: Some(max_tokens),
+            cost,
+            input_modalities: input,
+            reasoning,
+        };
+        match models.iter_mut().find(|existing| existing.id == model.id) {
+            Some(existing) => *existing = model,
+            None => models.push(model),
         }
     }
     Ok(models)
@@ -2925,14 +2945,31 @@ pub async fn list_endpoint_models(
             });
             continue;
         };
-        let mut models = Vec::new();
-        for item in items {
-            let Some(id) = item.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            if id.is_empty() || id.chars().count() > 200 {
-                continue;
+        let ids = items
+            .iter()
+            .map(|item| {
+                model_catalog_identifier(item, "id").and_then(|id| {
+                    if id.chars().count() <= 200 {
+                        Ok(id)
+                    } else {
+                        Err(invalid_catalog_field("id"))
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>, _>>();
+        let ids = match ids {
+            Ok(ids) => ids,
+            Err(error) => {
+                failures.push(EndpointListFailure {
+                    path: path_label.to_string(),
+                    status,
+                    detail: error.to_string(),
+                });
+                return Err(EndpointCatalogError { failures });
             }
+        };
+        let mut models = Vec::new();
+        for (item, id) in items.iter().zip(ids) {
             let context_window = u64_field(item, "context_length")
                 .filter(|n| *n > 0)
                 .or_else(|| u64_field(item, "context_window").filter(|n| *n > 0))
@@ -3506,9 +3543,40 @@ pub async fn fetch_models_dev() -> Result<Value, ProviderError> {
     let snapshot: Value = serde_json::from_str(&body).map_err(|error| ProviderError::Decode {
         message: error.to_string(),
     })?;
+    validate_models_dev_snapshot(&snapshot)?;
     let mut cache = models_dev_cache().lock().expect("models.dev cache lock");
     *cache = Some((Instant::now(), snapshot.clone()));
     Ok(snapshot)
+}
+
+pub fn models_dev_provider_models<'a>(
+    snapshot: Option<&'a Value>,
+    provider: &str,
+) -> Result<&'a serde_json::Map<String, Value>, ProviderError> {
+    let models = snapshot
+        .and_then(|snapshot| snapshot.get(provider))
+        .and_then(|entry| entry.get("models"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid_catalog_field("models"))?;
+    if models
+        .iter()
+        .any(|(id, entry)| id.trim().is_empty() || !entry.is_object())
+    {
+        return Err(ProviderError::Decode {
+            message: "models.dev catalog contains an invalid model definition".to_string(),
+        });
+    }
+    Ok(models)
+}
+
+fn validate_models_dev_snapshot(snapshot: &Value) -> Result<(), ProviderError> {
+    let providers = snapshot
+        .as_object()
+        .ok_or_else(|| invalid_catalog_field("providers"))?;
+    for provider in providers.keys() {
+        models_dev_provider_models(Some(snapshot), provider)?;
+    }
+    Ok(())
 }
 
 /// Looks up one model entry in a models.dev snapshot.
@@ -3656,30 +3724,120 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "m1");
         assert_eq!(models[0].context_window, Some(128_000));
+    }
 
-        // F10: malformed envelopes error; explicitly empty arrays succeed;
-        // whitespace/duplicate ids and non-string visibilities are handled cleanly.
-        assert!(ChatClient::parse_openai_models(&json!({"error": "bad"}), 1.0).is_err());
-        assert!(ChatClient::parse_openai_models(&json!(null), 1.0).is_err());
-        assert!(
-            ChatClient::parse_openai_models(&json!({"data": []}), 1.0)
-                .unwrap()
-                .is_empty()
-        );
-        let messy = json!({
-            "data": [{ "id": "  " }, { "id": " a " }, { "id": "a" }],
+    #[test]
+    fn openai_catalog_rejects_malformed_entries_but_accepts_empty_and_deduplicates() {
+        for malformed in [
+            json!({"error": "bad"}),
+            json!(null),
+            json!({"data": [{"id": 42}]}),
+            json!({"data": [{"id": "  "}]}),
+            json!({"data": [{"id": "valid"}, {"id": null}]}),
+            json!({"data": [], "models": {"slug": "wrong-container"}}),
+            json!({"models": [{"slug": "bad", "visibility": 42}]}),
+            json!({"models": [{"slug": 42, "visibility": "hide"}]}),
+        ] {
+            assert!(
+                ChatClient::parse_openai_models(&malformed, 1.0).is_err(),
+                "{malformed}"
+            );
+        }
+        for empty in [
+            json!({"data": []}),
+            json!({"models": []}),
+            json!({"models": [{"slug": "private-model", "visibility": "hide"}]}),
+        ] {
+            assert!(
+                ChatClient::parse_openai_models(&empty, 1.0)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let mixed = json!({
+            "data": [{ "id": " a " }, { "id": "a" }],
             "models": [
-                { "slug": "b", "visibility": 42 },
                 { "slug": " c ", "visibility": "list" },
                 { "slug": "a" }
             ]
         });
-        let messy_ids: Vec<String> = ChatClient::parse_openai_models(&messy, 1.0)
-            .unwrap()
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        assert_eq!(messy_ids, vec!["a".to_string(), "c".to_string()]);
+        let models = ChatClient::parse_openai_models(&mixed, 1.0).unwrap();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["a", "c"]);
+    }
+
+    #[tokio::test]
+    async fn provider_catalogs_reject_malformed_entries_and_accept_explicit_empty_arrays() {
+        for (api, field, malformed) in [
+            ("anthropic-messages", "data", json!({"id": 42})),
+            ("azure-openai-responses", "data", json!({"id": " "})),
+            (
+                "mistral-conversations",
+                "data",
+                json!({
+                    "id": "m", "capabilities": {"completion_chat": "yes"}
+                }),
+            ),
+            (
+                "google-generative-ai",
+                "models",
+                json!({
+                    "name": "models/m", "supportedGenerationMethods": [42]
+                }),
+            ),
+        ] {
+            let bad_listing = json!({(field): [malformed]});
+            let empty_listing = json!({(field): []});
+            let (base, _, handle) = serve_captured(vec![
+                http_response(&bad_listing.to_string()),
+                http_response(&empty_listing.to_string()),
+            ])
+            .await;
+            let client = ChatClient::new(api, &base, "test-key", None);
+            let bad = client.list_models(1.0).await;
+            let empty = client.list_models(1.0).await;
+            handle.await.unwrap();
+            assert!(
+                matches!(bad, Err(ProviderError::Decode { .. })),
+                "{api}: {bad:?}"
+            );
+            assert!(empty.unwrap().is_empty(), "{api}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bedrock_catalog_rejects_a_malformed_profile_page() {
+        let (base, _, handle) = serve_captured(vec![
+            http_response(r#"{"modelSummaries":[{"modelId":"m"}]}"#),
+            http_response(
+                r#"{"inferenceProfileSummaries":[{"inferenceProfileId":42,"status":"ACTIVE"}]}"#,
+            ),
+        ])
+        .await;
+        let result = bedrock_catalog("test-key", "us-east-1", &["m".into()], Some(&base)).await;
+        handle.await.unwrap();
+        assert!(
+            matches!(result, Err(ProviderError::Decode { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn models_dev_snapshot_rejects_invalid_definitions_but_preserves_empty_provider_lists() {
+        let empty = json!({"openai": {"models": {}}});
+        validate_models_dev_snapshot(&empty).unwrap();
+        assert!(
+            models_dev_provider_models(Some(&empty), "openai")
+                .unwrap()
+                .is_empty()
+        );
+        for malformed in [
+            json!([]),
+            json!({"openai": {"models": []}}),
+            json!({"openai": {"models": {"ok": {}, "bad": 42}}}),
+        ] {
+            assert!(validate_models_dev_snapshot(&malformed).is_err());
+        }
     }
 
     #[test]
@@ -4107,7 +4265,7 @@ mod tests {
             long_tail_wire("ant-ling").unwrap().base_url,
             "https://api.ant-ling.com/v1"
         );
-        let ant = bundled_long_tail_models("ant-ling", None);
+        let ant = bundled_long_tail_models("ant-ling", None).unwrap();
         assert_eq!(ant.len(), 1);
         assert_eq!(ant[0].id, "Ling-3.1-flash");
         assert_eq!(ant[0].context_window, Some(262_144));
@@ -4116,7 +4274,7 @@ mod tests {
                 "k-test": { "name": "K Test", "limit": { "context": 128000, "output": 8192 } },
             }},
         });
-        let kimi = bundled_long_tail_models("kimi-coding", Some(&snapshot));
+        let kimi = bundled_long_tail_models("kimi-coding", Some(&snapshot)).unwrap();
         assert_eq!(kimi.len(), 1);
         assert_eq!(kimi[0].id, "k-test");
         assert_eq!(kimi[0].context_window, Some(128_000));
@@ -4470,6 +4628,23 @@ mod tests {
         handle.abort();
     }
 
+    #[test]
+    fn radius_catalog_rejects_malformed_models_and_accepts_an_explicit_empty_list() {
+        assert!(
+            parse_radius_models(&json!({"models": []}))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_radius_models(&json!({"models": [{"id": 42}]})).is_err());
+        assert!(
+            parse_radius_models(&json!({"models": [{
+                "id": "chat", "name": "Chat", "reasoning": true,
+                "input": ["text", 42], "contextWindow": 128_000, "maxTokens": 8192
+            }]}))
+            .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn radius_catalog_pins_literal_base_and_filters() {
         // The declared literal base must equal the override root;
@@ -4512,6 +4687,19 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ProviderError::Decode { .. }), "{err:?}");
         handle4.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn endpoint_catalog_rejects_a_mixed_valid_and_malformed_list() {
+        let (base, _, handle) = serve_captured(vec![http_response(
+            r#"{"data":[{"id":"valid"},{"id":42}]}"#,
+        )])
+        .await;
+        let result = list_endpoint_models(&format!("{base}/v1"), "test-key").await;
+        handle.await.unwrap();
+        let failure = result.unwrap_err();
+        assert_eq!(failure.failures.len(), 1);
+        assert!(failure.failures[0].detail.contains("invalid 'id'"));
     }
 
     #[tokio::test]

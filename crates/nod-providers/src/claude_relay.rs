@@ -1048,16 +1048,6 @@ fn relay_failure_error(
     ProviderError::Http { status, detail }
 }
 
-fn shared_turn_cwd() -> PathBuf {
-    static CWD: OnceLock<PathBuf> = OnceLock::new();
-    CWD.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("nod-claude-{}", random_hex(8)));
-        let _ = std::fs::create_dir_all(&dir);
-        dir
-    })
-    .clone()
-}
-
 /// Node runtime for the inert MCP script. Upstream uses its own
 /// `process.execPath` (Electron-as-node); the Rust port resolves
 /// `NOD_NODE_PATH`, else `node` on PATH (adaptation).
@@ -1083,7 +1073,6 @@ impl RelayCleanup {
         if let Some(mut relay) = self.relay.take() {
             relay.close();
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -1092,8 +1081,17 @@ impl Drop for RelayCleanup {
         if let Some(mut relay) = self.relay.take() {
             relay.close();
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
-        // The child carries kill_on_drop, so dropping it kills.
+        // The child also has kill_on_drop for cancellation during cleanup.
+        if let Some(mut child) = self.child.take()
+            && let Err(error) = child.start_kill()
+        {
+            eprintln!("could not stop Claude relay child: {error}");
+        }
+        if let Err(error) = std::fs::remove_dir_all(&self.dir)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("could not remove Claude relay temporary directory: {error}");
+        }
     }
 }
 
@@ -1136,7 +1134,7 @@ pub async fn claude_relay_complete(
     };
     let _permit = queue.acquire(cancel).await?;
     let dir = std::env::temp_dir().join(format!("nod-claude-turn-{}", random_hex(8)));
-    std::fs::create_dir_all(&dir).map_err(|error| ProviderError::Network {
+    std::fs::create_dir(&dir).map_err(|error| ProviderError::Network {
         message: format!("Claude relay temp dir failed: {error}"),
     })?;
     let mut guard = RelayCleanup {
@@ -1394,9 +1392,14 @@ async fn relay_round_trip(
         args.push("--effort".to_string());
         args.push(effort.to_string());
     }
+    // Give the CLI an empty project directory with the same lifetime as the relay.
+    let cwd = dir.join("cwd");
+    std::fs::create_dir(&cwd).map_err(|error| ProviderError::Network {
+        message: format!("Claude relay working directory failed: {error}"),
+    })?;
     let mut cmd = tokio_invocation_command(command);
     cmd.args(&args)
-        .current_dir(shared_turn_cwd())
+        .current_dir(cwd)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1864,11 +1867,16 @@ mod tests {
             std::process::id(),
             random_hex(4)
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let _fixture = RelayCleanup {
+            child: None,
+            relay: None,
+            dir: dir.clone(),
+        };
         let capture = dir.join("capture.json");
         let script_path = dir.join("claude");
         let script = format!(
-            "#!/usr/bin/env python3\nimport sys, json, os, urllib.request\ncapture = {capture:?}\nwhile True:\n    line = sys.stdin.readline()\n    if not line:\n        break\n    row = json.loads(line)\n    if row.get('text_not_typed'):\n        data = json.dumps({{'messages': []}}).encode()\n        req = urllib.request.Request(os.environ['ANTHROPIC_BASE_URL'] + '/v1/messages', data=data, headers={{'content-type': 'application/json'}}, method='POST')\n        with urllib.request.urlopen(req, timeout=10) as resp:\n            resp.read()\n        with open(capture, 'w') as fh:\n            json.dump({{'argv': sys.argv, 'base': os.environ.get('ANTHROPIC_BASE_URL')}}, fh)\n        print(json.dumps({{'type': 'stream_event', 'event': {{'type': 'message_stop'}}}}), flush=True)\n        print(json.dumps({{'type': 'result', 'num_turns': 1}}), flush=True)\n        break\n    print(json.dumps({{'type': 'result', 'num_turns': 0}}), flush=True)\n",
+            "#!/usr/bin/env python3\nimport sys, json, os, urllib.request\ncapture = {capture:?}\nwhile True:\n    line = sys.stdin.readline()\n    if not line:\n        break\n    row = json.loads(line)\n    if row.get('text_not_typed'):\n        data = json.dumps({{'messages': []}}).encode()\n        req = urllib.request.Request(os.environ['ANTHROPIC_BASE_URL'] + '/v1/messages', data=data, headers={{'content-type': 'application/json'}}, method='POST')\n        with urllib.request.urlopen(req, timeout=10) as resp:\n            resp.read()\n        with open(capture, 'w') as fh:\n            json.dump({{'argv': sys.argv, 'base': os.environ.get('ANTHROPIC_BASE_URL'), 'cwd': os.getcwd()}}, fh)\n        print(json.dumps({{'type': 'stream_event', 'event': {{'type': 'message_stop'}}}}), flush=True)\n        print(json.dumps({{'type': 'result', 'num_turns': 1}}), flush=True)\n        break\n    print(json.dumps({{'type': 'result', 'num_turns': 0}}), flush=True)\n",
             capture = capture.to_string_lossy().to_string()
         );
         std::fs::write(&script_path, script).unwrap();
@@ -1925,7 +1933,18 @@ mod tests {
         let seen = upstream_handle.await.unwrap();
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert!(seen[0].contains("/v1/messages"), "{}", seen[0]);
-        let _ = std::fs::remove_dir_all(&dir);
+        let cwd = Path::new(captured["cwd"].as_str().unwrap());
+        let settings = argv.iter().position(|arg| arg == "--settings").unwrap() + 1;
+        assert_eq!(
+            cwd.parent().and_then(Path::file_name),
+            Path::new(&argv[settings])
+                .parent()
+                .and_then(Path::file_name),
+        );
+        assert!(
+            !cwd.try_exists().unwrap(),
+            "Claude working directory still exists"
+        );
     }
 
     #[tokio::test]

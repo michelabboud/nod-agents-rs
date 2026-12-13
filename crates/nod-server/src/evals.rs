@@ -369,19 +369,39 @@ pub struct Expectation {
 
 impl Expectation {
     pub fn is_empty(&self) -> bool {
+        let has_substrings = |needles: &[String]| needles.iter().any(|needle| !needle.is_empty());
         self.settle.is_none()
-            && self.assistant_text.is_none()
+            && !self.assistant_text.as_ref().is_some_and(|text| match text {
+                TextExpectation::Exact { .. } => true,
+                TextExpectation::Contains { text } => !text.is_empty(),
+                TextExpectation::Regex { pattern } => !pattern.is_empty(),
+            })
             && self.failure_kind.is_none()
             && self.waiting_reason.is_none()
             && self.tool_calls.is_none()
             && self.model_steps.is_none()
             && self.steered_seen.is_none()
-            && self.usage.is_none()
+            && !self
+                .usage
+                .as_ref()
+                .is_some_and(|usage| usage.input_tokens.is_some() || usage.output_tokens.is_some())
             && self.ran_non_read_tool.is_none()
-            && self.compaction.is_none()
-            && self.history_contains.is_none()
-            && self.history_not_contains.is_none()
-            && self.tool_results_seen.is_none()
+            && !self.compaction.as_ref().is_some_and(|compaction| {
+                compaction.entries_appended.is_some()
+                    || compaction
+                        .summary_contains
+                        .as_deref()
+                        .is_some_and(|text| !text.is_empty())
+            })
+            && !self.history_contains.as_deref().is_some_and(has_substrings)
+            && !self
+                .history_not_contains
+                .as_deref()
+                .is_some_and(has_substrings)
+            && !self
+                .tool_results_seen
+                .as_deref()
+                .is_some_and(has_substrings)
             && self.summarizer_calls.is_none()
     }
 }
@@ -1606,7 +1626,7 @@ mod tests {
     fn schema_validation_names_the_scenario() {
         let ok = parse_scenario(
             "fixture",
-            r#"{"version":1,"id":"ok","steps":[{"outcome":{"kind":"text","text":"hi"}}]}"#,
+            r#"{"version":1,"id":"ok","steps":[{"outcome":{"kind":"text","text":"hi"}}],"expect":{"settle":"succeeded"}}"#,
         )
         .expect("valid scenario parses");
         assert_eq!(ok.id, "ok");
@@ -1665,12 +1685,11 @@ mod tests {
     async fn scorer_text_modes_and_mismatch_detail() {
         let mut scenario = base_scenario("text-answer");
         scenario.steps = vec![text_step("Answer is 42.")];
-        let observation = run_scenario(&scenario).await.expect("replay runs");
-
         scenario.expect.assistant_text = Some(TextExpectation::Contains {
             text: "42".to_string(),
         });
-        assert!(score_scenario(&scenario, &observation).passed);
+        let observation = run_scenario(&scenario).await.expect("replay runs");
+        assert!(check_named(&score_scenario(&scenario, &observation), "assistant_text").passed);
 
         scenario.expect.assistant_text = Some(TextExpectation::Regex {
             pattern: r"^Answer is [0-9]+\.$".to_string(),

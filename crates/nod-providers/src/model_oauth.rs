@@ -217,19 +217,23 @@ fn capped_str<'a>(obj: &'a Value, key: &str, max: usize) -> Option<&'a str> {
     bounded(s, 1, max).then_some(s)
 }
 
-/// Validating parser for stored `oauth` credentials (§8 caps). Failure
-/// is Message(`RECONNECT_CHATGPT`) — callers map to reconnect on the
-/// refresh path. Invalid/absent email is dropped, never an error.
-pub fn parse_chatgpt_credential(value: &Value) -> Result<ChatGptCredential, OAuthError> {
+/// Parse an OAuth expiry without copying credential strings for the cache's freshness check.
+pub fn parse_chatgpt_expiry(value: &Value) -> Result<f64, OAuthError> {
     let reconnect = || OAuthError::Message(RECONNECT_CHATGPT.to_string());
     if value.get("type").and_then(Value::as_str) != Some("oauth") {
         return Err(reconnect());
     }
-    let expires = value
+    value
         .get("expires")
         .and_then(Value::as_f64)
         .filter(|n| n.is_finite() && *n > 0.0)
-        .ok_or_else(reconnect)?;
+        .ok_or_else(reconnect)
+}
+
+/// Validate stored OAuth credentials before using them on the provider wire.
+pub fn parse_chatgpt_credential(value: &Value) -> Result<ChatGptCredential, OAuthError> {
+    let reconnect = || OAuthError::Message(RECONNECT_CHATGPT.to_string());
+    let expires = parse_chatgpt_expiry(value)?;
     Ok(ChatGptCredential {
         access: capped_str(value, "access", 32_000)
             .ok_or_else(reconnect)?
@@ -512,6 +516,12 @@ impl ModelOAuth {
             jwks_cache: Arc::new(RwLock::new(None)),
             now_ms: Arc::new(system_now_ms),
         }
+    }
+
+    /// Test seam: override the OpenAI token endpoint.
+    pub fn with_openai_token_url(mut self, url: String) -> Self {
+        self.openai_token_url = url;
+        self
     }
 
     /// Test seam: override the OpenRouter keys endpoint.

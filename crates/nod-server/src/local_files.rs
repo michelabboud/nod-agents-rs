@@ -1090,6 +1090,10 @@ impl LocalFilesService {
         let real = resolved_as_far_as_exists(&lexical_resolve(Path::new(&input)))
             .to_string_lossy()
             .into_owned();
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        crate::account::lock_account_tx(&mut tx, &self.owner_id)
+            .await
+            .map_err(internal)?;
         let row: Option<(Vec<String>,)> = sqlx::query_as(
             "INSERT INTO preferences(owner_id,local_keep_out) VALUES($1,ARRAY[$2::text]) \
              ON CONFLICT(owner_id) DO UPDATE SET local_keep_out=CASE \
@@ -1102,9 +1106,10 @@ impl LocalFilesService {
         .bind(&self.owner_id)
         .bind(&real)
         .bind(KEEP_OUT_LIMIT as i32)
-        .fetch_optional(&self.pool)
+        .fetch_optional(tx.as_mut())
         .await
         .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         row.map(|(list,)| list).ok_or_else(|| {
             IntegrationError::new(
                 409,
@@ -1122,15 +1127,20 @@ impl LocalFilesService {
         if !self.available {
             return Err(unavailable());
         }
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        crate::account::lock_account_tx(&mut tx, &self.owner_id)
+            .await
+            .map_err(internal)?;
         let row: Option<(Vec<String>,)> = sqlx::query_as(
             "UPDATE preferences SET local_keep_out=array_remove(local_keep_out,$2) \
              WHERE owner_id=$1 RETURNING local_keep_out AS list",
         )
         .bind(&self.owner_id)
         .bind(path)
-        .fetch_optional(&self.pool)
+        .fetch_optional(tx.as_mut())
         .await
         .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         Ok(row.map(|(list,)| list).unwrap_or_default())
     }
 }

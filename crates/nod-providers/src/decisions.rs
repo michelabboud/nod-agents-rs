@@ -437,33 +437,24 @@ impl OpenRouterDecisionCatalog {
             return Err(unavailable());
         }
         let body: Value = response.json().await.map_err(|_| unavailable())?;
-        let data = body
-            .get("data")
-            .and_then(Value::as_array)
-            .ok_or_else(unavailable)?;
+        use crate::llm::{model_catalog_entries, model_catalog_identifier};
+
+        let entries = model_catalog_entries(&body, "data").map_err(|_| unavailable())?;
         let mut models = HashSet::new();
-        for entry in data {
-            let architecture = entry.get("architecture");
-            let inputs: Vec<&str> = architecture
-                .and_then(|a| a.get("input_modalities"))
-                .and_then(Value::as_array)
-                .map(|items| items.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            let outputs: Vec<&str> = architecture
-                .and_then(|a| a.get("output_modalities"))
-                .and_then(Value::as_array)
-                .map(|items| items.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            let endpoints: Vec<&str> = entry
-                .get("endpoints")
-                .and_then(Value::as_array)
-                .map(|items| items.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            if inputs.contains(&"text")
-                && outputs.contains(&"decisions")
-                && endpoints.contains(&"/api/alpha/decisions")
-                && let Some(id) = entry.get("id").and_then(Value::as_str)
-            {
+        for entry in entries {
+            let id = model_catalog_identifier(entry, "id").map_err(|_| unavailable())?;
+            let architecture = entry.get("architecture").ok_or_else(unavailable)?;
+            let has = |item, field, wanted| {
+                let values = model_catalog_entries(item, field).map_err(|_| unavailable())?;
+                if values.iter().any(|value| !value.is_string()) {
+                    return Err(unavailable());
+                }
+                Ok(values.iter().any(|value| value.as_str() == Some(wanted)))
+            };
+            let text = has(architecture, "input_modalities", "text")?;
+            let decisions = has(architecture, "output_modalities", "decisions")?;
+            let endpoint = has(entry, "endpoints", "/api/alpha/decisions")?;
+            if text && decisions && endpoint {
                 models.insert(id.to_string());
             }
         }
@@ -1280,6 +1271,45 @@ mod tests {
         assert!(second.contains("keep"));
         // Second call served from the 300 s cache: one request total.
         assert_eq!(captured.lock().unwrap().len(), 1);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_openrouter_decision_catalog_keeps_previous_cache() {
+        let valid = json!({"data": [{
+            "id": "known",
+            "architecture": {"input_modalities": ["text"], "output_modalities": ["decisions"]},
+            "endpoints": ["/api/alpha/decisions"]
+        }]});
+        let malformed = json!({"data": [{"id": 42}]});
+        let (base, _, handle) = serve_once(vec![
+            http_response(200, &valid.to_string()),
+            http_response(200, &malformed.to_string()),
+            http_response(200, r#"{"data":[]}"#),
+        ])
+        .await;
+        let catalog = OpenRouterDecisionCatalog::with_url(base);
+        let http = reqwest::Client::new();
+        assert!(
+            catalog
+                .models(&http, "key")
+                .await
+                .unwrap()
+                .contains("known")
+        );
+        catalog.cached.lock().unwrap().as_mut().unwrap().1 = Instant::now();
+        assert!(catalog.models(&http, "key").await.is_err());
+        assert!(
+            catalog
+                .cached
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .2
+                .contains("known")
+        );
+        assert!(catalog.models(&http, "key").await.unwrap().is_empty());
         handle.await.unwrap();
     }
 

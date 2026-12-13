@@ -2612,7 +2612,7 @@ fn heartbeat_minute_for(owner_id: &str) -> u8 {
 /// `Schedules::create`/`update`/`set_model`,
 /// `Tasks::set_model_on`, `ledger::set_limits`,
 /// `MemoryService::forget`/`control`, preferences
-/// read-patch-upsert, `FeedbackService::send_draft`).
+/// update, `FeedbackService::send_draft`).
 /// Service/validation failures map to `Failed` (the action
 /// ran far enough to refuse); only an unwired service or
 /// an unknown action maps to `NotRun`, preserving the
@@ -3016,15 +3016,11 @@ impl nod_server::approvals::ActionExecutor for PersonalApprovalExecutor {
                     .map_err(|error| failed(error.message))
             }
             "NOD_notification_preferences_update" => {
-                let current = nod_server::account::read_preferences(&self.pool, &self.owner_id)
-                    .await
-                    .map_err(|error| failed(error.to_string()))?;
                 let next =
-                    nod_server::account::apply_preferences_patch(&current, args).map_err(failed)?;
-                nod_server::account::upsert_preferences(&self.pool, &self.owner_id, &next)
-                    .await
-                    .map_err(|error| failed(error.to_string()))?;
-                Ok(serde_json::to_value(&next).unwrap_or(serde_json::Value::Null))
+                    nod_server::account::update_preferences(&self.pool, &self.owner_id, args)
+                        .await
+                        .map_err(|error| failed(error.message().to_owned()))?;
+                serde_json::to_value(next).map_err(|error| failed(error.to_string()))
             }
             "NOD_bug_report_send" => {
                 let Some(feedback) = &self.feedback else {
@@ -3078,5 +3074,128 @@ impl nod_server::approvals::ActionExecutor for PersonalApprovalExecutor {
             }
             other => Err(personal_not_wired(other)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nod_server::approvals::{ActionExecutor, ExecContext};
+    use serde_json::json;
+    use std::{path::PathBuf, sync::Arc, time::Duration};
+    use uuid::Uuid;
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn preferences_patch_tool_and_keep_out_share_the_owner_lock() {
+        use nod_server::account::{patch_preferences, read_preferences};
+
+        let pool = sqlx::PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("preferences-test-{}", Uuid::new_v4());
+        nod_server::db::initialize_database(&pool, &owner)
+            .await
+            .unwrap();
+        let mut app = nod_server::AppState::new(
+            Some(pool.clone()),
+            nod_shared::Configuration::default(),
+            PathBuf::from("dist/web"),
+        );
+        app.owner_id.clone_from(&owner);
+        let executor = PersonalApprovalExecutor::new(pool.clone(), owner.clone(), None, None, None);
+        let files = nod_server::local_files::LocalFilesService::new(
+            pool.clone(),
+            owner.clone(),
+            Arc::new(nod_providers::XdgTrash::with_root(PathBuf::from(
+                "unused-by-keep-out",
+            ))),
+        );
+        let context = ExecContext {
+            thread_id: Uuid::nil(),
+            turn_id: Uuid::nil(),
+            source_message_id: None,
+            details: None,
+            expected_revision: None,
+            basis: None,
+            instruction_change: None,
+            proactive: false,
+        };
+        let keep = std::env::temp_dir().join(format!("private-{}", Uuid::new_v4()));
+        let keep_path = keep.to_str().unwrap();
+        let old_keep = files.keep_out_add(keep_path).await.unwrap().pop().unwrap();
+        let add = std::env::temp_dir().join(format!("private-{}", Uuid::new_v4()));
+        let add_path = add.to_str().unwrap();
+
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('account:' || $1))")
+            .bind(&owner)
+            .execute(blocker.as_mut())
+            .await
+            .unwrap();
+        let notification = json!({"notificationRule": "Only urgent updates"});
+        let tool = executor.execute(
+            "NOD_notification_preferences_update",
+            &notification,
+            &context,
+        );
+        let patch = patch_preferences(
+            axum::extract::State(app),
+            axum::Json(json!({"locale": "fr"})),
+        );
+        let add = files.keep_out_add(add_path);
+        let remove = files.keep_out_remove(&old_keep);
+        tokio::pin!(tool, patch, add, remove);
+        for (completed_early, name) in [
+            (
+                tokio::time::timeout(Duration::from_millis(250), tool.as_mut())
+                    .await
+                    .is_ok(),
+                "notification tool",
+            ),
+            (
+                tokio::time::timeout(Duration::from_millis(250), patch.as_mut())
+                    .await
+                    .is_ok(),
+                "locale PATCH",
+            ),
+            (
+                tokio::time::timeout(Duration::from_millis(250), add.as_mut())
+                    .await
+                    .is_ok(),
+                "keep-out addition",
+            ),
+            (
+                tokio::time::timeout(Duration::from_millis(250), remove.as_mut())
+                    .await
+                    .is_ok(),
+                "keep-out removal",
+            ),
+        ] {
+            assert!(!completed_early, "{name} bypassed the owner lock");
+        }
+        blocker.commit().await.unwrap();
+
+        let (tool, patch, add, remove) = tokio::join!(tool, patch, add, remove);
+        tool.unwrap();
+        assert!(patch.is_ok());
+        let addition = add
+            .unwrap()
+            .into_iter()
+            .find(|path| {
+                path.ends_with(
+                    std::path::Path::new(add_path)
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                )
+            })
+            .unwrap();
+        assert!(!remove.unwrap().contains(&old_keep));
+        let saved = read_preferences(&pool, &owner).await.unwrap();
+        assert_eq!(saved.locale.as_deref(), Some("fr"));
+        assert_eq!(saved.notification_rule, "Only urgent updates");
+        assert_eq!(saved.local_keep_out, vec![addition]);
     }
 }
