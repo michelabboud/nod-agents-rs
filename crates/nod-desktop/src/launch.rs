@@ -247,18 +247,23 @@ pub fn pick_free_port() -> Result<u16, LaunchError> {
 /// surfaces as [`LaunchError::EarlyExit`] and can be retried by
 /// the caller with a fresh spec.
 pub fn pick_free_port_with_preferred(preferred: u16) -> Result<u16, LaunchError> {
+    choose_free_port(preferred, |port| {
+        TcpListener::bind(("127.0.0.1", port))?
+            .local_addr()
+            .map(|addr| addr.port())
+    })
+}
+
+fn choose_free_port(
+    preferred: u16,
+    bind: impl Fn(u16) -> io::Result<u16>,
+) -> Result<u16, LaunchError> {
     if preferred != 0
-        && let Ok(listener) = TcpListener::bind(("127.0.0.1", preferred))
-        && let Ok(addr) = listener.local_addr()
+        && let Ok(port) = bind(preferred)
     {
-        return Ok(addr.port());
+        return Ok(port);
     }
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .map_err(|source| LaunchError::PortUnavailable { source })?;
-    listener
-        .local_addr()
-        .map(|addr| addr.port())
-        .map_err(|source| LaunchError::PortUnavailable { source })
+    bind(0).map_err(|source| LaunchError::PortUnavailable { source })
 }
 
 /// Generates a per-launch desktop auth token: 32 bytes of entropy
@@ -327,31 +332,44 @@ fn parse_owner_id(raw: &str) -> Option<Uuid> {
     Uuid::parse_str(owner).ok()
 }
 
+#[derive(Clone, Copy)]
+enum StateFileWrite {
+    Create,
+    Replace,
+}
+
 /// Atomically writes `body` to `path`: temp file in the same
-/// directory (mode `0600` on Unix), `sync_all`, rename, then
+/// directory (mode `0600` on Unix), `sync_all`, publish, then
 /// directory sync. Shared by the owner identity and the embedded
 /// Postgres state (both hold secrets in dedicated profile dirs).
-fn write_bytes_atomic_0600(path: &Path, body: &[u8]) -> io::Result<()> {
+fn write_bytes_atomic_0600(path: &Path, body: &[u8], mode: StateFileWrite) -> io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!(".write-{}", Uuid::new_v4()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
     let write_result = (|| -> io::Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
         file.write_all(body)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, path)?;
-        #[cfg(unix)]
-        {
-            if let Ok(dir_file) = File::open(dir) {
-                let _ = dir_file.sync_all();
+        match mode {
+            StateFileWrite::Create => {
+                // Publish complete bytes without replacing a concurrent creator's state.
+                fs::hard_link(&tmp, path)?;
+                fs::remove_file(&tmp)?;
             }
+            StateFileWrite::Replace => fs::rename(&tmp, path)?,
+        }
+        #[cfg(unix)]
+        if matches!(mode, StateFileWrite::Create) {
+            File::open(dir)?.sync_all()?;
+        } else if let Ok(dir_file) = File::open(dir) {
+            let _ = dir_file.sync_all();
         }
         Ok(())
     })();
@@ -366,9 +384,11 @@ fn write_bytes_atomic_0600(path: &Path, body: &[u8]) -> io::Result<()> {
 fn write_owner_atomic(profile_root: &Path, owner: Uuid) -> Result<(), LaunchError> {
     let path = profile_root.join("profile.json");
     let body = serde_json::json!({ "ownerId": owner }).to_string();
-    write_bytes_atomic_0600(&path, body.as_bytes()).map_err(|source| LaunchError::ProfileIo {
-        path: path.clone(),
-        source,
+    write_bytes_atomic_0600(&path, body.as_bytes(), StateFileWrite::Replace).map_err(|source| {
+        LaunchError::ProfileIo {
+            path: path.clone(),
+            source,
+        }
     })
 }
 
@@ -1165,50 +1185,69 @@ fn parse_pg_state(raw: &str) -> Option<PgState> {
     password_ok.then_some(state)
 }
 
-fn write_pg_state(db_root: &Path, state: &PgState) -> Result<(), LaunchError> {
+fn write_pg_state(
+    db_root: &Path,
+    state: &PgState,
+    mode: StateFileWrite,
+) -> Result<(), LaunchError> {
     let path = db_root.join("state.json");
     let body = serde_json::to_string_pretty(state).map_err(|e| LaunchError::PgSetup {
         step: "database state",
         message: format!("could not encode {}: {e}", path.display()),
     })?;
-    write_bytes_atomic_0600(&path, body.as_bytes()).map_err(|source| LaunchError::PgSetup {
+    write_bytes_atomic_0600(&path, body.as_bytes(), mode).map_err(|source| LaunchError::PgSetup {
         step: "database state",
-        message: format!("{}: {source}", path.display()),
+        message: format!("Could not save {}: {source}. Check the state file and its directory permissions before retrying.", path.display()),
     })
 }
 
-/// Loads the persisted Postgres state, creating it (fresh
-/// password, `ready: false`) ONLY when neither `state.json` nor an
-/// initialized `data/PG_VERSION` directory exists. Refuses to
-/// overwrite a corrupt `state.json` or mint fresh credentials against
-/// an existing Postgres data directory (F20).
+/// Creates credentials only for an empty database directory. An existing
+/// cluster, interrupted initialization, or inaccessible profile needs recovery.
 fn load_or_create_pg_state(db_root: &Path) -> Result<PgState, LaunchError> {
     let path = db_root.join("state.json");
-    if path.exists() {
-        let raw = fs::read_to_string(&path).map_err(|source| LaunchError::PgSetup {
-            step: "database state",
-            message: format!(
-                "Could not read {}: {source}. Restore it or remove {} before retrying.",
-                path.display(),
-                db_root.display()
-            ),
-        })?;
-        return parse_pg_state(&raw).ok_or_else(|| LaunchError::PgSetup {
-            step: "database state",
-            message: format!(
-                "Refusing to regenerate corrupt {}: restore it or remove {} before retrying.",
-                path.display(),
-                db_root.display()
-            ),
-        });
+    let inspect_error = |source: io::Error| LaunchError::PgSetup {
+        step: "database state",
+        message: format!(
+            "Could not verify database state at {}: {source}. Restore the original state file or fix its permissions and the permissions on {} before retrying.",
+            path.display(),
+            db_root.display()
+        ),
+    };
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if !metadata.is_file() {
+                return Err(LaunchError::PgSetup {
+                    step: "database state",
+                    message: format!(
+                        "{} must be a regular file. Restore the original state file before retrying.",
+                        path.display()
+                    ),
+                });
+            }
+            let raw = fs::read_to_string(&path).map_err(inspect_error)?;
+            return parse_pg_state(&raw).ok_or_else(|| LaunchError::PgSetup {
+                step: "database state",
+                message: format!(
+                    "Could not parse {}. Restore the original state file before retrying.",
+                    path.display()
+                ),
+            });
+        }
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => return Err(inspect_error(source)),
     }
-    let data_version = db_root.join("data").join("PG_VERSION");
-    if data_version.exists() {
+
+    if let Some(entry) = fs::read_dir(db_root)
+        .map_err(inspect_error)?
+        .next()
+        .transpose()
+        .map_err(inspect_error)?
+    {
         return Err(LaunchError::PgSetup {
             step: "database state",
             message: format!(
-                "Database directory {} exists without {}; refusing to regenerate credentials.",
-                db_root.join("data").display(),
+                "Database profile contains {} but its state could not be loaded. Restore the original {} or fix its permissions before retrying.",
+                entry.path().display(),
                 path.display()
             ),
         });
@@ -1218,7 +1257,7 @@ fn load_or_create_pg_state(db_root: &Path) -> Result<PgState, LaunchError> {
         password: pg_password(),
         ready: false,
     };
-    write_pg_state(db_root, &state)?;
+    write_pg_state(db_root, &state, StateFileWrite::Create)?;
     Ok(state)
 }
 
@@ -1512,7 +1551,7 @@ pub fn open_embedded_postgres_with_bin(
     let data_dir = ensure_pg_data(bin_dir, &db_root, &state.password)?;
     if !state.ready {
         state.ready = true;
-        write_pg_state(&db_root, &state)?;
+        write_pg_state(&db_root, &state, StateFileWrite::Replace)?;
     }
 
     let port = pick_free_port()?;
@@ -1737,18 +1776,27 @@ mod tests {
     }
 
     #[test]
-    fn pick_free_port_is_nonzero_and_rebindable() {
-        let port = pick_free_port().unwrap();
-        assert_ne!(port, 0);
-        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
-        assert_eq!(listener.local_addr().unwrap().port(), port);
+    fn pick_free_port_falls_back_when_preferred_is_taken() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let preferred = listener.local_addr().unwrap().port();
+        let picked = pick_free_port_with_preferred(preferred).unwrap();
+        assert_ne!(picked, 0);
+        assert_ne!(picked, preferred);
     }
 
     #[test]
     fn pick_free_port_respects_available_preferred() {
-        let free = pick_free_port().unwrap();
-        let picked = pick_free_port_with_preferred(free).unwrap();
-        assert_eq!(picked, free);
+        // Put availability under the test's control instead of releasing a port and racing to bind it again.
+        let preferred = 4310;
+        let picked = choose_free_port(preferred, |port| {
+            assert_eq!(
+                port, preferred,
+                "the first bind must try the requested port"
+            );
+            Ok(preferred)
+        })
+        .unwrap();
+        assert_eq!(picked, preferred);
     }
 
     #[test]
@@ -1998,7 +2046,7 @@ mod tests {
     }
 
     #[test]
-    fn pg_state_persists_regenerates_when_corrupt_and_redacts() {
+    fn pg_state_persists_refuses_corrupt_state_and_redacts() {
         let dir = TestDir::new("pg-state");
         let db_root = dir.path().join("database");
         fs::create_dir_all(&db_root).unwrap();
@@ -2026,6 +2074,11 @@ mod tests {
 
         fs::write(db_root.join("state.json"), "{corrupt").unwrap();
         let corrupt_err = load_or_create_pg_state(&db_root).unwrap_err();
+        assert!(
+            corrupt_err
+                .to_string()
+                .contains("Restore the original state file")
+        );
         assert!(
             matches!(
                 corrupt_err,
@@ -2056,6 +2109,52 @@ mod tests {
             ),
             "existing PG_VERSION without state.json must refuse fresh state creation: {existing_data_err:?}"
         );
+        assert!(!db_root.join("state.json").exists());
+    }
+
+    #[test]
+    fn pg_state_refuses_creation_when_cluster_path_is_obstructed() {
+        let dir = TestDir::new("pg-state-obstructed");
+        fs::write(dir.path().join("data"), "existing data entry").unwrap();
+
+        let error = load_or_create_pg_state(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("Restore the original"), "{error}");
+        assert!(error.contains("state.json"), "{error}");
+        assert!(!dir.path().join("state.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pg_state_preserves_dangling_state_link_and_reports_metadata_errors() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TestDir::new("pg-state-links");
+        let state = dir.path().join("state.json");
+        symlink("backup.json", &state).unwrap();
+        assert!(load_or_create_pg_state(dir.path()).is_err());
+        assert_eq!(fs::read_link(&state).unwrap(), Path::new("backup.json"));
+
+        let looping_root = dir.path().join("looping-root");
+        symlink("looping-root", &looping_root).unwrap();
+        let error = load_or_create_pg_state(&looping_root)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Could not verify database state"), "{error}");
+        assert!(error.contains("permissions"), "{error}");
+    }
+
+    #[test]
+    fn pg_state_initial_write_is_exclusive() {
+        let dir = TestDir::new("pg-state-exclusive");
+        let state = load_or_create_pg_state(dir.path()).unwrap();
+        let conflicting = PgState {
+            version: 1,
+            password: pg_password(),
+            ready: true,
+        };
+        assert!(write_pg_state(dir.path(), &conflicting, StateFileWrite::Create).is_err());
+        assert_eq!(load_or_create_pg_state(dir.path()).unwrap(), state);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// Stub `postgres` binary: binds the `-p` port and sleeps, so

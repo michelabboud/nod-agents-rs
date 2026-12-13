@@ -37,9 +37,8 @@ else
     printf 'NOD_AUTH_TOKEN=%s\n' "$(openssl rand -hex 32)"
     printf 'NOD_VAULT_KEY=%s\n' "$(openssl rand -base64 32)"
     printf 'NOD_POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)"
-    printf 'NOD_VERSION=%s\n' "$(cat ../../VERSION)"
   ) > .env
 fi
 chmod 600 .env
-docker compose --file ../../docker-compose.yml --env-file .env config --quiet
-printf '%s\n' 'Ready. Run: docker compose --file ../../docker-compose.yml --env-file .env up -d --build --wait' 'Open the configured NOD_PUBLIC_URL and enter NOD_AUTH_TOKEN from .env. For a remote server, open an SSH tunnel first.' 'For HTTPS on port 443, set NOD_PUBLIC_URL and run: docker compose --file ../../docker-compose.yml --env-file .env --profile https up -d --build --wait'
+sh compose.sh --env-file .env config --quiet
+printf '%s\n' 'Ready. Set the pinned artifact URLs and checksums in .env, then run sh install.sh.' 'Open the configured NOD_PUBLIC_URL and enter NOD_AUTH_TOKEN from .env. For a remote server, open an SSH tunnel first.' 'For HTTPS on port 443, set NOD_PUBLIC_URL and run sh install.sh --https.'
