@@ -6432,6 +6432,87 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn blank_key_at_a_new_endpoint_never_sends_or_saves_the_other_endpoints_key() {
+        type Requests = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+        fn catalog_stub(requests: Requests) -> axum::Router {
+            axum::Router::new().fallback(
+                move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                    let requests = requests.clone();
+                    async move {
+                        let authorization = headers
+                            .get("authorization")
+                            .map(|header| header.to_str().unwrap().to_string());
+                        requests
+                            .lock()
+                            .unwrap()
+                            .push((uri.path().to_string(), authorization));
+                        axum::Json(if uri.path() == "/v1/models" {
+                            json!({"data": [{"id": "fixture-model"}]})
+                        } else {
+                            Value::Null
+                        })
+                    }
+                },
+            )
+        }
+
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_url = format!("http://{}/v1", first.local_addr().unwrap());
+        let second_url = format!("http://{}/v1", second.local_addr().unwrap());
+        let first_requests = Requests::default();
+        let second_requests = Requests::default();
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let models = postgres_models(pool, nod_providers::ModelOAuth::new()).await;
+
+        let test = async {
+            let key = "first-endpoint-fixture-key";
+            let first_id = models
+                .add_endpoint(&json!({"url": &first_url, "key": key}))
+                .await
+                .unwrap();
+            let second_id = models
+                .add_endpoint(&json!({"url": &second_url, "key": "  "}))
+                .await
+                .unwrap();
+            assert_ne!(first_id, second_id);
+            let original = models.read(first_id).await.unwrap().unwrap();
+            let added = models.read(second_id).await.unwrap().unwrap();
+            assert_eq!(original["url"], first_url);
+            assert_eq!(original["key"], key);
+            assert_eq!(added["url"], second_url);
+            assert!(added.get("key").is_none());
+
+            let expected = format!("Bearer {key}");
+            assert!(
+                first_requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(path, authorization)| {
+                        path == "/v1/models" && authorization.as_deref() == Some(expected.as_str())
+                    })
+            );
+            let requests = second_requests.lock().unwrap();
+            assert!(requests.iter().any(|(path, _)| path == "/v1/models"));
+            assert!(requests.iter().all(|(_, authorization)| {
+                authorization
+                    .as_deref()
+                    .is_none_or(|value| matches!(value.trim(), "" | "Bearer"))
+            }));
+        };
+        tokio::select! {
+            _ = test => {}
+            result = axum::serve(first, catalog_stub(first_requests.clone())) => panic!("first mock endpoint stopped: {result:?}"),
+            result = axum::serve(second, catalog_stub(second_requests.clone())) => panic!("second mock endpoint stopped: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn malformed_catalog_refresh_preserves_saved_models() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let root = format!("http://{}/v1", listener.local_addr().unwrap());

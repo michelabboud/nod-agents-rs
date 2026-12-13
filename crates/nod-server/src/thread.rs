@@ -4343,13 +4343,22 @@ async fn interrupted_tool_notice(
     conn: &mut PgConnection,
     turn_id: Uuid,
 ) -> Result<String, sqlx::Error> {
-    let (completed, partial, uncertain): (Vec<String>, Vec<String>, Vec<String>) = sqlx::query_as(
+    let (completed, waiting, partial, uncertain): (
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+    ) = sqlx::query_as(
         "SELECT ARRAY(SELECT DISTINCT e.summary FROM turn_events e
                       WHERE e.turn_id=$1 AND e.type='tool_write_complete' AND e.summary<>'ask_user'
                         AND NOT EXISTS (SELECT 1 FROM turn_events w
                           WHERE w.turn_id=e.turn_id AND w.type='agent_waiting'
-                            AND w.summary='approval' AND w.detail=e.detail)
+                            AND w.detail=e.detail)
                       ORDER BY e.summary),
+                ARRAY(SELECT DISTINCT e.summary FROM turn_events e
+                      JOIN turns u ON u.id=e.turn_id
+                      WHERE e.turn_id=$1 AND e.type='tool_waiting_for_owner'
+                        AND u.waiting_reason IS NULL ORDER BY e.summary),
                 ARRAY(SELECT DISTINCT summary FROM turn_events
                       WHERE turn_id=$1 AND type='tool_write_failed_after_effect' ORDER BY summary),
                 ARRAY(SELECT DISTINCT summary FROM turn_events
@@ -4362,6 +4371,12 @@ async fn interrupted_tool_notice(
     let mut notices = Vec::new();
     if !completed.is_empty() {
         notices.push(format!("Already completed: {}.", completed.join(", ")));
+    }
+    if !waiting.is_empty() {
+        notices.push(format!(
+            "Was waiting for the owner: {}.",
+            waiting.join(", ")
+        ));
     }
     if !partial.is_empty() {
         notices.push(format!(
@@ -4424,21 +4439,27 @@ async fn queue_interrupted_turn(
         ));
     }
     if include_stop_notice {
-        let approval_did_not_run: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM turns u
-             WHERE u.id=$1 AND u.owner_id=$2 AND u.waiting_reason='approval'
-               AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.turn_id=u.id AND a.owner_id=u.owner_id
-                               AND a.status IN ('executing','completed','uncertain')))",
+        let waiting_at_stop: Option<String> = sqlx::query_scalar(
+            "SELECT waiting_reason FROM turns u
+             WHERE u.id=$1 AND u.owner_id=$2 AND u.waiting_reason IS NOT NULL
+               AND (u.waiting_reason<>'approval' OR NOT EXISTS (SELECT 1 FROM approvals a
+                 WHERE a.turn_id=u.id AND a.owner_id=u.owner_id
+                   AND a.status IN ('executing','completed','uncertain')))",
         )
         .bind(turn_id)
         .bind(owner_id)
-        .fetch_one(&mut *conn)
+        .fetch_optional(&mut *conn)
         .await?;
-        if approval_did_not_run {
+        if let Some(reason) = waiting_at_stop {
+            let text = if reason == "approval" {
+                "The action did not run. This turn was stopped while waiting for confirmation."
+            } else {
+                "This turn was stopped while waiting for the owner."
+            };
             entries.push(SessionEntry::replace_edit(
                 format!("turn:{turn_id}:waiting-stopped"),
                 waiting_result_id(turn_id),
-                "The action did not run. This turn was stopped while waiting for confirmation.",
+                text,
             ));
         }
         entries.push(stopped_session_entry(turn_id));
@@ -13630,6 +13651,7 @@ impl ToolRegistry for JournaledToolRegistry<'_> {
         let event = match outcome {
             ToolWriteOutcome::NoEffect => "tool_write_no_effect",
             ToolWriteOutcome::AwaitingConfirmation => "tool_confirmation_pending",
+            ToolWriteOutcome::AwaitingOwner => "tool_waiting_for_owner",
             ToolWriteOutcome::Completed => "tool_write_complete",
             ToolWriteOutcome::FailedAfterWrite => "tool_write_failed_after_effect",
             ToolWriteOutcome::Unknown => "tool_outcome_unknown",
@@ -15539,7 +15561,7 @@ pub async fn requeue_read_only_retry(
            AND NOT EXISTS (SELECT 1 FROM turns x JOIN chain c ON c.id = x.id WHERE x.outside_action_at IS NOT NULL) \
            AND NOT EXISTS (SELECT 1 FROM turn_events e JOIN chain c ON c.id = e.turn_id \
              WHERE e.type IN ('tool_write_pending', 'tool_outcome_unknown', 'tool_write_complete', \
-                         'tool_confirmation_pending', 'tool_write_failed_after_effect') \
+                         'tool_confirmation_pending', 'tool_waiting_for_owner', 'tool_write_failed_after_effect') \
                AND e.summary IS DISTINCT FROM 'ask_user') \
            AND NOT EXISTS (SELECT 1 FROM approvals a JOIN chain c ON c.id IN (a.turn_id, a.execution_turn_id) \
              WHERE a.owner_id = u.owner_id AND a.status IN ('confirmed','executing','uncertain','completed')) \

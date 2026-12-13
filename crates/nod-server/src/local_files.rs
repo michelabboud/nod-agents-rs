@@ -2153,13 +2153,7 @@ impl LocalFilesService {
                 let path =
                     destination_checked(&rules, action, keep, requested, None).map_err(not_run)?;
                 let shown = text_of(&path);
-                std::fs::create_dir(&path).map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::AlreadyExists {
-                        not_run(taken_error(&shown))
-                    } else {
-                        io_plain(&error)
-                    }
-                })?;
+                std::fs::create_dir(&path).map_err(|error| not_run(place_fail(&error, &shown)))?;
                 Ok(json!({ "created": shown }))
             }
             "LOCAL_FILES_WRITE" | "LOCAL_FILES_EXPORT" => {
@@ -2244,10 +2238,10 @@ impl LocalFilesService {
                 let path = target_checked(&rules, action, keep, requested).map_err(not_run)?;
                 let shown = text_of(&path);
                 let Some(info) = regular_file_checked(&rules, &path).map_err(not_run)? else {
-                    return Err(IntegrationError::new(
+                    return Err(not_run(IntegrationError::new(
                         404,
                         format!("{shown} does not exist."),
-                    ));
+                    )));
                 };
                 if info.len() > WRITE_BYTES as u64 {
                     return Err(not_run(plain("Only files up to 1 MB can be edited.")));
@@ -2466,8 +2460,18 @@ mod tests {
         }
     }
 
+    struct FixtureDir(PathBuf);
+
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                eprintln!("could not remove fixture {}: {error}", self.0.display());
+            }
+        }
+    }
+
     struct Fixture {
-        root: PathBuf,
+        root: FixtureDir,
         home: PathBuf,
         data: PathBuf,
         xdg: PathBuf,
@@ -2480,12 +2484,14 @@ mod tests {
             "nod-local-files-{tag}-{}-{serial}",
             std::process::id()
         ));
-        std::fs::create_dir_all(raw_root.join("home/docs")).expect("mkdir home");
-        std::fs::create_dir_all(raw_root.join("data")).expect("mkdir data");
-        let root = std::fs::canonicalize(&raw_root).expect("canonical root");
-        let home = root.join("home");
-        let data = root.join("data");
-        let xdg = root.join("xdg");
+        std::fs::create_dir(&raw_root).expect("mkdir fixture");
+        let root = FixtureDir(raw_root);
+        std::fs::create_dir_all(root.0.join("home/docs")).expect("mkdir home");
+        std::fs::create_dir(root.0.join("data")).expect("mkdir data");
+        let canonical = std::fs::canonicalize(&root.0).expect("canonical root");
+        let home = canonical.join("home");
+        let data = canonical.join("data");
+        let xdg = canonical.join("xdg");
         let pool =
             sqlx::PgPool::connect_lazy("postgres://nod:nod@127.0.0.1:1/nod").expect("lazy pool");
         let trash = Arc::new(nod_providers::XdgTrash::with_root(xdg.clone()));
@@ -2510,10 +2516,6 @@ mod tests {
 
     fn write(path: &Path, contents: impl AsRef<[u8]>) {
         std::fs::write(path, contents).expect("write fixture file");
-    }
-
-    fn cleanup(fixture: &Fixture) {
-        let _ = std::fs::remove_dir_all(&fixture.root);
     }
 
     #[test]
@@ -2706,9 +2708,58 @@ mod tests {
             .expect("binary read");
         assert_eq!(binary["binary"], json!(true));
         assert!(binary.get("text").is_none(), "{binary}");
-
-        cleanup(&fixture);
     }
+    #[tokio::test]
+    async fn editing_a_missing_file_is_not_run() {
+        let fixture = make_fixture("missing-edit", None);
+        let path = fixture.home.join("docs/missing.txt");
+        let error = fixture
+            .service
+            .execute_with(
+                "LOCAL_FILES_EDIT",
+                &json!({
+                    "path": text(&path),
+                    "edits": [{ "oldText": "before", "newText": "after" }],
+                }),
+                &[],
+                &None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.status_code, 404);
+        assert_eq!(error.message, format!("{} does not exist.", path.display()));
+        assert!(error.not_run);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn create_dir_os_failure_is_not_run() {
+        let fixture = make_fixture("create-dir-error", None);
+        let parent = fixture.home.join("docs/file.txt");
+        write(&parent, "still a file");
+        let path = parent.join("child");
+        let prepared = fixture
+            .service
+            .prepare_with(
+                "LOCAL_FILES_CREATE_FOLDER",
+                &json!({ "path": text(&path) }),
+                &[],
+            )
+            .await
+            .expect("parent resolves before the mkdir system call");
+        let expected = std::fs::create_dir(&path).unwrap_err();
+
+        let error = fixture
+            .service
+            .execute_with("LOCAL_FILES_CREATE_FOLDER", &prepared, &[], &None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, expected.to_string());
+        assert!(error.not_run);
+        assert_eq!(std::fs::read_to_string(parent).unwrap(), "still a file");
+    }
+
     #[tokio::test]
     async fn write_edit_create_folder_and_move() {
         let fixture = make_fixture("write", None);
@@ -2914,8 +2965,6 @@ mod tests {
             .expect_err("write program name");
         assert!(program.message.contains("would be a program"), "{program}");
         assert!(!docs.join("run.sh").exists());
-
-        cleanup(&fixture);
     }
     #[tokio::test]
     async fn trash_round_trip_and_confinement_rejections() {
@@ -2995,7 +3044,7 @@ mod tests {
             .expect_err("dotfile");
         assert_eq!(hidden.status_code, 403, "{hidden}");
 
-        let outside_file = fixture.root.join("outside.txt");
+        let outside_file = fixture.root.0.join("outside.txt");
         write(&outside_file, "outside");
         symlink_create(&outside_file, &docs.join("escape.txt")).expect("escape link");
         let escaped = fixture
@@ -3135,8 +3184,6 @@ mod tests {
             .filter_map(|entry| entry["name"].as_str())
             .collect();
         assert!(!names.contains(&"private"), "{names:?}");
-
-        cleanup(&fixture);
     }
 
     #[tokio::test]
@@ -3220,8 +3267,5 @@ mod tests {
             .expect_err("export without reader");
         assert_eq!(unavailable.status_code, 503, "{unavailable}");
         assert_eq!(unavailable.message, "Workspace files are unavailable.");
-
-        cleanup(&fixture);
-        cleanup(&bare);
     }
 }

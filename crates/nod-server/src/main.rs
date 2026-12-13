@@ -2506,8 +2506,11 @@ impl nod_server::approvals::ConfirmationPresenter for DeterministicPresenter {
     ) -> Result<nod_server::approvals::Presentation, String> {
         use nod_server::approvals::{approval_content, approval_title};
         if description.action == "CONNECTED_HTTP" {
-            use nod_providers::format::telegram_text;
+            use nod_ports::ChannelProvider;
+            use nod_providers::format::{telegram_text, whatsapp_text};
             use nod_providers::telegram::TELEGRAM_TEXT_LIMIT;
+            use nod_providers::whatsapp::WHATSAPP_TEXT_LIMIT;
+            use nod_server::channel_transports::contains_private_link;
 
             let details = description
                 .details
@@ -2553,11 +2556,29 @@ impl nod_server::approvals::ConfirmationPresenter for DeterministicPresenter {
                     presentation_markdown_value(&rendered)
                 ));
             }
-            // Keep the whole question and approval buttons in one Telegram message.
-            if question.encode_utf16().count() > TELEGRAM_TEXT_LIMIT
-                || telegram_text(&question).encode_utf16().count() > TELEGRAM_TEXT_LIMIT
-            {
-                return Err("The HTTP request is too long to show in one confirmation message. The request was not sent.".to_string());
+            let provider = description.channel.as_deref().and_then(|channel| {
+                let provider = channel
+                    .split_once(':')
+                    .map_or(channel, |(provider, _)| provider);
+                ChannelProvider::parse(provider)
+            });
+            let chat_message = match provider {
+                Some(ChannelProvider::Telegram) => {
+                    Some((TELEGRAM_TEXT_LIMIT, telegram_text(&question)))
+                }
+                Some(ChannelProvider::Whatsapp) => {
+                    Some((WHATSAPP_TEXT_LIMIT, whatsapp_text(&question)))
+                }
+                None => None,
+            };
+            if let Some((limit, formatted)) = chat_message {
+                // Refuse before saving a question the transport cannot deliver whole.
+                if contains_private_link(&question) {
+                    return Err("The HTTP request contains a link that cannot be shown on this channel. The request was not sent.".to_string());
+                }
+                if formatted.encode_utf16().count() > limit {
+                    return Err("The HTTP request is too long to show in one confirmation message. The request was not sent.".to_string());
+                }
             }
             return Ok(nod_server::approvals::Presentation {
                 question,
@@ -3147,14 +3168,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_confirmation_shows_the_full_body_or_refuses_before_approval() {
+    async fn http_confirmation_limits_chat_messages_and_shows_the_full_desktop_body() {
+        use nod_ports::ChannelProvider;
         use nod_providers::{format::telegram_text, telegram::TELEGRAM_TEXT_LIMIT};
         use nod_server::approvals::{ApprovalDescription, ConfirmationPresenter};
+        use nod_server::channel_transports::conversation_channel;
 
         let mut description = ApprovalDescription {
             turn_id: Uuid::new_v4(),
             thread_id: Uuid::new_v4(),
-            channel: Some("telegram".to_string()),
+            channel: Some(conversation_channel(
+                ChannelProvider::Telegram,
+                "bot",
+                "owner",
+            )),
             action: "CONNECTED_HTTP".to_string(),
             args: json!({}),
             details: Some(json!({
@@ -3175,14 +3202,28 @@ mod tests {
         assert!(telegram.contains("end-of-body"), "{telegram}");
         assert!(telegram.encode_utf16().count() <= TELEGRAM_TEXT_LIMIT);
 
-        description.details.as_mut().unwrap()["request"]["body"] =
-            json!({"message": "🐈".repeat(TELEGRAM_TEXT_LIMIT / 2)});
-        let error = DeterministicPresenter
-            .present(&description)
-            .await
-            .unwrap_err();
-        assert!(error.contains("too long to show in one confirmation message"));
-        assert!(error.contains("request was not sent"));
+        let long_body = format!("{}end-of-body", "🐈".repeat(TELEGRAM_TEXT_LIMIT));
+        description.details.as_mut().unwrap()["request"]["body"] = json!({"message": &long_body});
+        for provider in [ChannelProvider::Telegram, ChannelProvider::Whatsapp] {
+            description.channel = Some(conversation_channel(provider, "bot", "owner"));
+            let error = DeterministicPresenter
+                .present(&description)
+                .await
+                .unwrap_err();
+            assert!(error.contains("too long to show in one confirmation message"));
+            assert!(error.contains("request was not sent"));
+        }
+
+        let url = "https://example.test/approvals/expense-9/approve?state=closed";
+        description.channel = Some("web".to_string());
+        description.details.as_mut().unwrap()["request"]["url"] = json!(url);
+        let desktop = DeterministicPresenter.present(&description).await.unwrap();
+        assert_eq!(
+            desktop.question,
+            format!(
+                "Can Nod call PATCH ` {url} ` using ` \"Work account\" `?\nBody: ` {{\"message\":\"{long_body}\"}} `"
+            ),
+        );
 
         description.details.as_mut().unwrap()["requestComplete"] = json!(false);
         let error = DeterministicPresenter
@@ -3190,6 +3231,38 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("cannot show the complete HTTP request"));
+    }
+
+    #[tokio::test]
+    async fn http_confirmation_refuses_questions_blocked_by_the_chat_transport() {
+        use nod_ports::ChannelProvider;
+        use nod_server::approvals::{ApprovalDescription, ConfirmationPresenter};
+        use nod_server::channel_transports::conversation_channel;
+
+        let mut description = ApprovalDescription {
+            turn_id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            channel: None,
+            action: "CONNECTED_HTTP".to_string(),
+            args: json!({}),
+            details: Some(json!({
+                "requestComplete": true,
+                "request": {
+                    "method": "POST",
+                    "url": "https://example.test/approvals/expense-9/approve",
+                    "account": "Work account"
+                }
+            })),
+            work: None,
+        };
+        for provider in [ChannelProvider::Telegram, ChannelProvider::Whatsapp] {
+            description.channel = Some(conversation_channel(provider, "bot", "owner"));
+            let error = DeterministicPresenter
+                .present(&description)
+                .await
+                .unwrap_err();
+            assert!(error.contains("a link that cannot be shown on this channel"));
+        }
     }
 
     #[tokio::test]

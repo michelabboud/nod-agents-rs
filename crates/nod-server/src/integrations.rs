@@ -4858,9 +4858,14 @@ impl Integrations {
             format!("{} ({})", row.account_name, row.service)
         });
         let secrets = crate::redaction::environment_secrets_from_process();
-        let shown = crate::redaction::redact_value(&request, &secrets);
+        let shown = crate::redaction::redact_http_preview(&request, &secrets).map_err(|reason| {
+            not_run_error(service_error(
+                400,
+                &format!("Nod cannot show the complete HTTP request with secrets redacted. {reason} The request was not sent."),
+            ))
+        })?;
         Ok(json!({
-            "requestComplete": http_redaction_preserves_request(&request, &shown),
+            "requestComplete": true,
             "request": shown,
             "verifiedBinding": discovered_binding_string(&row),
         }))
@@ -5385,60 +5390,6 @@ impl Integrations {
             }
         };
         Ok(redact_value_secret(result, &variants))
-    }
-}
-
-/// Reject partial previews from the general-purpose redactor. Whole
-/// secret values may be masked, but non-secret fields must still be present.
-fn http_redaction_preserves_request(original: &Value, shown: &Value) -> bool {
-    let hidden = |value: &Value| value.as_str() == Some("[redacted]");
-    match (original, shown) {
-        (Value::Object(original), Value::Object(shown)) => {
-            let named_secret = original
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(crate::redaction::secret_field);
-            original.len() == shown.len()
-                && original.iter().all(|(key, value)| {
-                    shown.get(key).is_some_and(|shown| {
-                        if crate::redaction::secret_field(key) || (named_secret && key == "value") {
-                            hidden(shown)
-                        } else {
-                            http_redaction_preserves_request(value, shown)
-                        }
-                    })
-                })
-        }
-        (Value::Array(original), Value::Array(shown)) => {
-            original.len() == shown.len()
-                && original
-                    .iter()
-                    .zip(shown)
-                    .enumerate()
-                    .all(|(index, (value, shown))| {
-                        if index == 1
-                            && original[0]
-                                .as_str()
-                                .is_some_and(crate::redaction::secret_field)
-                        {
-                            hidden(shown)
-                        } else {
-                            http_redaction_preserves_request(value, shown)
-                        }
-                    })
-        }
-        (Value::String(original), Value::String(shown)) => {
-            original == shown
-                || ![
-                    "[truncated]",
-                    "data omitted]",
-                    "payload omitted]",
-                    "[binary omitted]",
-                ]
-                .iter()
-                .any(|marker| shown.contains(marker))
-        }
-        _ => original == shown,
     }
 }
 
@@ -8838,37 +8789,6 @@ mod execution_surface_tests {
         assert!(!value.to_string().contains("s3cr3t"));
         assert!(contains_secret(b"xx s3cr3t value yy", &variants));
         assert!(!contains_secret(b"nothing here", &variants));
-    }
-
-    #[test]
-    fn http_confirmation_allows_secret_masks_and_rejects_omitted_body_values() {
-        let request = json!({
-            "method": "POST",
-            "url": "https://example.test/items",
-            "account": "Work account",
-            "body": {
-                "apiToken": "fake-fixture-token",
-                "items": ["x".repeat(650), "end-of-body"],
-            }
-        });
-        let shown = crate::redaction::redact_value(&request, &[]);
-        assert!(http_redaction_preserves_request(&request, &shown));
-        assert_eq!(shown["body"]["apiToken"], "[redacted]");
-        assert_eq!(shown["body"]["items"][1], "end-of-body");
-        assert!(!shown.to_string().contains("fake-fixture-token"));
-
-        let binary = json!({"body": {"base64": "Y29udGVudA==" }});
-        let shown = crate::redaction::redact_value(&binary, &[]);
-        assert!(!http_redaction_preserves_request(&binary, &shown));
-
-        let request = json!({"body": Vec::from_iter(0..101)});
-        let shown = crate::redaction::redact_value(&request, &[]);
-        // The redactor keeps 100 values plus an omission marker.
-        assert_eq!(
-            request["body"].as_array().unwrap().len(),
-            shown["body"].as_array().unwrap().len()
-        );
-        assert!(!http_redaction_preserves_request(&request, &shown));
     }
 
     #[test]
