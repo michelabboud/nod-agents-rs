@@ -1699,21 +1699,6 @@ impl WorkspaceToolRegistry {
         }
     }
 
-    async fn open_session(
-        &self,
-        ctx: &ToolDispatchContext,
-    ) -> Result<Arc<dyn nod_ports::WorkspaceSession>, ToolDispatch> {
-        let Some(workspace) = &self.workspace else {
-            return Err(workspace_engine_unavailable("read"));
-        };
-        let thread_id = ctx.thread_id.to_string();
-        let workspace_path = self.workspace_root.join(&thread_id);
-        workspace
-            .open(&thread_id, &workspace_path, ctx.cancel.clone())
-            .await
-            .map_err(|error| workspace_engine_failed(&error))
-    }
-
     async fn dispatch_read(
         &self,
         call: &nod_ports::ToolCall,
@@ -1729,9 +1714,17 @@ impl WorkspaceToolRegistry {
                 "read requires a path string. The action did not run.".to_string(),
             );
         };
-        let session = match self.open_session(ctx).await {
+        let Some(workspace) = &self.workspace else {
+            return workspace_engine_unavailable("read");
+        };
+        let thread_id = ctx.thread_id.to_string();
+        let workspace_path = self.workspace_root.join(&thread_id);
+        let session = match workspace
+            .open(&thread_id, &workspace_path, ctx.cancel.clone())
+            .await
+        {
             Ok(session) => session,
-            Err(dispatch) => return dispatch,
+            Err(error) => return workspace_engine_failed(&error),
         };
         let confined = match confine_workspace_path(session.path(), path) {
             Ok(confined) => confined,

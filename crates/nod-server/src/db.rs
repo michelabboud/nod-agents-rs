@@ -11,6 +11,9 @@
 
 use sqlx::PgPool;
 
+/// Shared with tests that need to observe a row lock without concurrent schema changes.
+pub const SCHEMA_INITIALIZATION_LOCK: i64 = 727272727;
+
 /// Apply the full schema and startup recoveries for `owner_id`.
 /// Idempotent: safe on fresh databases, upgrades, and restarts.
 pub async fn initialize_database(pool: &PgPool, owner_id: &str) -> Result<(), sqlx::Error> {
@@ -20,7 +23,7 @@ pub async fn initialize_database(pool: &PgPool, owner_id: &str) -> Result<(), sq
     let mut conn = pool.acquire().await?;
     conn.close_on_drop();
     sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(727272727i64)
+        .bind(SCHEMA_INITIALIZATION_LOCK)
         .execute(&mut *conn)
         .await?;
     initialize_locked(&mut conn, owner_id).await

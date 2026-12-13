@@ -126,6 +126,18 @@ async fn setup(owner_prefix: &str) -> (PgPool, String) {
     (pool, owner)
 }
 
+// An initializer waiting on an exclusive table lock can queue ahead of the
+// probe, making pg_blocking_pids report the initializer instead of our row lock.
+async fn begin_lock_barrier(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.expect("barrier transaction");
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(nod_server::db::SCHEMA_INITIALIZATION_LOCK)
+        .execute(tx.as_mut())
+        .await
+        .expect("keep schema initialization out of the lock barrier");
+    tx
+}
+
 async fn wait_for_blocked_query(pool: &PgPool, blocker: i32, query_fragment: &str) {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
@@ -1638,14 +1650,6 @@ async fn schedules_tasks_execute_on_real_runtime() {
         events.clone(),
     ));
     schedules.initialize().await.expect("initialize schedules");
-    // The job store is global to the disposable database; clear
-    // stale due rows so dispatch below claims only this run's job.
-    sqlx::query("DELETE FROM nod_jobs WHERE queue = $1")
-        .bind(SCHEDULE_QUEUE)
-        .execute(&pool)
-        .await
-        .expect("clear stale schedule jobs");
-
     // Schedule dispatch on the real runtime completes its job (it
     // never takes the 60 s `runtime_unavailable` defer) and the
     // worker executes the enqueued turn to a fenced settle.
@@ -1673,12 +1677,13 @@ async fn schedules_tasks_execute_on_real_runtime() {
             .fetch_one(&pool)
             .await
             .expect("read schedule job");
-    sqlx::query("UPDATE nod_jobs SET start_after = now() - interval '1 second' WHERE id = $1")
+    sqlx::query("UPDATE nod_jobs SET name=$2,start_after=now()-interval '1 second' WHERE id=$1")
         .bind(job_id)
+        .bind(&owner)
         .execute(&pool)
         .await
         .expect("force job due");
-    let ran = jobs::process_one(&pool, SCHEDULE_QUEUE, None, schedules.as_ref())
+    let ran = jobs::process_one(&pool, SCHEDULE_QUEUE, Some(&owner), schedules.as_ref())
         .await
         .expect("dispatch job");
     assert!(ran, "dispatch claimed the due schedule job");
@@ -7310,7 +7315,7 @@ async fn artifact_sweep_rechecks_an_upload_claimed_while_it_waits() {
         .await
         .expect("expire the upload");
 
-    let mut claim = pool.begin().await.expect("claim transaction");
+    let mut claim = begin_lock_barrier(&pool).await;
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(claim.as_mut())
         .await
@@ -7326,6 +7331,12 @@ async fn artifact_sweep_rechecks_an_upload_claimed_while_it_waits() {
         .bind(json!([{ "id": artifact.id }]))
         .execute(claim.as_mut()).await.expect("attach it in the claim transaction");
 
+    let initializer = tokio::spawn({
+        let pool = pool.clone();
+        let owner = format!("{owner}-concurrent-initializer");
+        async move { nod_server::db::initialize_database(&pool, &owner).await }
+    });
+    wait_for_blocked_query(&pool, pid, "pg_advisory_lock").await;
     let sweep = tokio::spawn({
         let pool = pool.clone();
         let owner = owner.clone();
@@ -7337,6 +7348,10 @@ async fn artifact_sweep_rechecks_an_upload_claimed_while_it_waits() {
         .await
         .expect("commit claim before sweep continues");
     assert_eq!(sweep.await.expect("join sweep").expect("run sweep"), 0);
+    initializer
+        .await
+        .expect("join initializer")
+        .expect("initialize after releasing the lock barrier");
     let (_, bytes) =
         nod_server::artifacts::read_artifact_bytes(&pool, &temp.0, &owner, artifact.id)
             .await
@@ -8154,7 +8169,7 @@ async fn recovery_cannot_overwrite_a_newer_healthy_session_version() {
     .expect("plant oversized object");
 
     let (_, next) = submit_and_claim(&pool, &owner, "concurrent repair").await;
-    let mut writer = pool.begin().await.expect("write transaction");
+    let mut writer = begin_lock_barrier(&pool).await;
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(writer.as_mut())
         .await

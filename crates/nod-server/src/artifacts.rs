@@ -8,7 +8,9 @@
 //! (wx flag) so a row never points at a missing file. Uploads expire
 //! after 24 hours until retained by a submitted message.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -487,6 +489,62 @@ pub async fn read_versions(
         .collect())
 }
 
+// The label survives in the text, but only content outside a removed
+// reference can keep an otherwise empty message visible.
+fn scrub_artifact_links<'a>(text: &'a str, deleted: &[Uuid]) -> (Cow<'a, str>, bool) {
+    static TOKENS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"\\[[:punct:]]|!?\[|\](?:\([ \t]*(?:/api/artifacts/([0-9a-fA-F-]+)|</api/artifacts/([0-9a-fA-F-]+)>)(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^\r\n)]*\)))?[ \t]*\))?"#,
+        )
+        .expect("artifact link token pattern")
+    });
+    let mut brackets = Vec::new();
+    let mut links = Vec::new();
+    for captures in TOKENS.captures_iter(text) {
+        let token = captures.get(0).expect("whole token");
+        match token.as_str().as_bytes()[0] {
+            b'[' | b'!' => brackets.push((token.start(), token.end())),
+            b']' => {
+                if let Some((start, label_start)) = brackets.pop()
+                    && let Some(id) = captures.get(1).or_else(|| captures.get(2))
+                    && let Ok(id) = Uuid::parse_str(id.as_str())
+                    && deleted.contains(&id)
+                {
+                    links.push((start, label_start, token.start(), token.end()));
+                }
+            }
+            _ => {}
+        }
+    }
+    if links.is_empty() {
+        return (Cow::Borrowed(text), !text.trim().is_empty());
+    }
+
+    links.sort_unstable();
+    let mut delimiters = Vec::with_capacity(2 * links.len());
+    let mut covered = 0;
+    let mut has_body = false;
+    for (start, label_start, label_end, end) in links {
+        if start >= covered {
+            has_body |= !text[covered..start].trim().is_empty();
+        }
+        covered = covered.max(end);
+        delimiters.extend([(start, label_start), (label_end, end)]);
+    }
+    has_body |= !text[covered..].trim().is_empty();
+
+    // Removing just the delimiters also preserves labels in nested images.
+    delimiters.sort_unstable();
+    let mut scrubbed = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in delimiters {
+        scrubbed.push_str(&text[cursor..start]);
+        cursor = end;
+    }
+    scrubbed.push_str(&text[cursor..]);
+    (Cow::Owned(scrubbed), has_body)
+}
+
 /// Mark a whole version group deleting, scrub message references, and
 /// hide messages emptied by the scrub (upstream `deleteArtifact` DB
 /// half; file unlinking happens in the sweep).
@@ -520,8 +578,8 @@ pub async fn delete_artifact(
         return Ok(false);
     }
     let deleted_ids: Vec<_> = deleted.iter().map(Uuid::to_string).collect();
-    let candidates: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
-        "SELECT id, text, attachments FROM messages m WHERE owner_id=$1 \
+    let candidates: Vec<(Uuid, String, Option<String>, serde_json::Value)> = sqlx::query_as(
+        "SELECT id, text, display_text, attachments FROM messages m WHERE owner_id=$1 \
          AND EXISTS(SELECT 1 FROM unnest($2::text[]) AS gone(id) \
                     WHERE m.attachments @> jsonb_build_array(jsonb_build_object('id', gone.id))) \
          ORDER BY id FOR UPDATE",
@@ -530,7 +588,7 @@ pub async fn delete_artifact(
     .bind(&deleted_ids)
     .fetch_all(tx.as_mut())
     .await?;
-    for (message_id, mut text, attachments) in candidates {
+    for (message_id, text, display_text, attachments) in candidates {
         let Some(items) = attachments.as_array() else {
             continue;
         };
@@ -543,13 +601,15 @@ pub async fn delete_artifact(
             })
             .cloned()
             .collect();
-        for gone in &deleted_ids {
-            text = text.replace(&format!("](/api/artifacts/{gone})"), ")");
-        }
+        let (text, has_text) = scrub_artifact_links(&text, &deleted);
+        let display = display_text
+            .as_deref()
+            .map(|text| scrub_artifact_links(text, &deleted));
+        let has_visible_text = has_text || display.as_ref().is_some_and(|(_, has_body)| *has_body);
         sqlx::query(
-            "UPDATE messages SET attachments=$3, text=$4, \
+            "UPDATE messages SET attachments=$3, text=$4, display_text=$5, \
                hidden_at=CASE WHEN hidden_at IS NULL AND jsonb_array_length($3::jsonb)=0 \
-                 AND $4 !~ '[^[:space:]]' AND COALESCE(display_text,'') !~ '[^[:space:]]' \
+                 AND NOT $6 \
                  AND COALESCE(audio_caption,'') !~ '[^[:space:]]' AND COALESCE(reply_quote,'') !~ '[^[:space:]]' \
                  AND COALESCE(presentation,'null'::jsonb) = 'null'::jsonb \
                  AND COALESCE(answer_choices,'null'::jsonb) IN ('null'::jsonb,'[]'::jsonb) \
@@ -565,7 +625,9 @@ pub async fn delete_artifact(
         .bind(message_id)
         .bind(owner_id)
         .bind(serde_json::Value::Array(kept))
-        .bind(text)
+        .bind(text.as_ref())
+        .bind(display.as_ref().map(|(text, _)| text.as_ref()))
+        .bind(has_visible_text)
         .execute(tx.as_mut())
         .await?;
     }
@@ -1122,6 +1184,39 @@ fn parse_single_range(range: &str, size: i64) -> Option<(i64, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_scrub_keeps_labels_and_detects_independent_text() {
+        let removed = Uuid::new_v4();
+        let remaining = Uuid::new_v4();
+        let bare = format!("/api/artifacts/{removed}");
+        let kept = format!("[keep](/api/artifacts/{remaining})");
+        let text =
+            format!(r#"See ![report [draft]]({bare}) and [notes](<{bare}> "title") with {kept}."#);
+        assert_eq!(
+            scrub_artifact_links(&text, &[removed]),
+            (
+                Cow::Owned(format!("See report [draft] and notes with {kept}.")),
+                true
+            ),
+        );
+
+        let labels_only = format!(" ![image]({bare})\n[download]({bare}) ");
+        assert_eq!(
+            scrub_artifact_links(&labels_only, &[removed]),
+            (Cow::Borrowed(" image\ndownload "), false),
+        );
+        let nested = format!("[![image]({bare})]({bare})");
+        assert_eq!(
+            scrub_artifact_links(&nested, &[removed]),
+            (Cow::Borrowed("image"), false),
+        );
+        let escaped = format!(r"\[literal]({bare})");
+        assert_eq!(
+            scrub_artifact_links(&escaped, &[removed]),
+            (Cow::Borrowed(escaped.as_str()), true)
+        );
+    }
 
     #[test]
     fn file_name_truncates_by_utf8_bytes_keeping_short_extension() {

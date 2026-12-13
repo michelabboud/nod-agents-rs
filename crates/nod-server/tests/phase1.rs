@@ -649,20 +649,46 @@ async fn http_artifacts_flow() {
     let (status, _, _) = call_raw(&app, request).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // A referencing message is scrubbed and hidden when the artifact is
-    // deleted; the sweep then removes the row (polled, handler spawns it).
-    let message_id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO messages (id, owner_id, role, text, attachments) \
-         VALUES ($1,$2,'user',$3,$4)",
-    )
-    .bind(message_id)
-    .bind(&owner)
-    .bind(format!("see ![x](/api/artifacts/{id})"))
-    .bind(serde_json::json!([{ "id": id, "name": "notes.txt" }]))
-    .execute(&pool)
-    .await
-    .expect("insert referencing message");
+    // Only independent message content keeps a scrubbed message visible.
+    let thread_id = thread::active_thread(&pool, &owner).await.unwrap();
+    let messages = [
+        (
+            Uuid::new_v4(),
+            format!("see ![x](/api/artifacts/{id})"),
+            None,
+            "see x",
+            false,
+        ),
+        (
+            Uuid::new_v4(),
+            format!("![image](/api/artifacts/{id})"),
+            None,
+            "image",
+            true,
+        ),
+        (
+            Uuid::new_v4(),
+            format!("[link](/api/artifacts/{id})"),
+            Some(format!("[display](/api/artifacts/{id})")),
+            "link",
+            true,
+        ),
+    ];
+    for (message_id, text, display, _, _) in &messages {
+        sqlx::query(
+            "INSERT INTO messages (id, owner_id, thread_id, role, text, display_text, attachments) \
+             VALUES ($1,$2,$3,'user',$4,$5,$6)",
+        )
+        .bind(message_id)
+        .bind(&owner)
+        .bind(thread_id)
+        .bind(text)
+        .bind(display)
+        .bind(serde_json::json!([{ "id": id, "name": "notes.txt" }]))
+        .execute(&pool)
+        .await
+        .expect("insert referencing message");
+    }
 
     let request = Request::builder()
         .method(Method::DELETE)
@@ -677,19 +703,28 @@ async fn http_artifacts_flow() {
         String::from_utf8_lossy(&bytes)
     );
 
-    let row = sqlx::query("SELECT attachments, hidden_at, text FROM messages WHERE id=$1")
+    for (message_id, _, display, expected_text, hidden) in &messages {
+        let row = sqlx::query(
+            "SELECT attachments, hidden_at, text, display_text FROM messages WHERE id=$1",
+        )
         .bind(message_id)
         .fetch_one(&pool)
         .await
         .expect("read scrubbed message");
-    assert_eq!(
-        row.get::<serde_json::Value, _>("attachments"),
-        serde_json::json!([])
-    );
-    assert!(
-        row.get::<Option<time::OffsetDateTime>, _>("hidden_at")
-            .is_some()
-    );
+        assert_eq!(
+            row.get::<serde_json::Value, _>("attachments"),
+            serde_json::json!([])
+        );
+        assert_eq!(row.get::<String, _>("text"), *expected_text);
+        if display.is_some() {
+            assert_eq!(row.get::<String, _>("display_text"), "display");
+        }
+        assert_eq!(
+            row.get::<Option<time::OffsetDateTime>, _>("hidden_at")
+                .is_some(),
+            *hidden
+        );
+    }
 
     let request = Request::builder()
         .method(Method::GET)
@@ -2741,12 +2776,17 @@ async fn schedules_tasks_flow() {
         EventBus::new(),
     ));
     schedules.initialize().await.expect("initialize schedules");
-    // The job store has no owner column (pg-boss queues are global);
-    // clear rows left by earlier runs of this disposable database.
-    sqlx::query("DELETE FROM nod_jobs WHERE queue='scheduled-task'")
+    // Claim only fixtures from this test even when other tests share the queue.
+    let make_due = async |job_id| {
+        sqlx::query(
+            "UPDATE nod_jobs SET name=$2,start_after=now()-interval '1 second' WHERE id=$1",
+        )
+        .bind(job_id)
+        .bind(&owner)
         .execute(&pool)
         .await
-        .expect("clear stale schedule jobs");
+        .expect("force test job due");
+    };
 
     let parse_ts = |text: &str| -> OffsetDateTime {
         OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
@@ -2842,12 +2882,8 @@ async fn schedules_tasks_flow() {
         .expect("new job id");
 
     // Force the job due and dispatch it.
-    sqlx::query("UPDATE nod_jobs SET start_after=now()-interval '1 second' WHERE id=$1")
-        .bind(new_job_id)
-        .execute(&pool)
-        .await
-        .expect("force due");
-    let ran = jobs::process_one(&pool, SCHEDULE_QUEUE, None, schedules.as_ref())
+    make_due(new_job_id).await;
+    let ran = jobs::process_one(&pool, SCHEDULE_QUEUE, Some(&owner), schedules.as_ref())
         .await
         .expect("dispatch job");
     assert!(ran, "dispatch claimed the due schedule job");
@@ -2968,13 +3004,9 @@ async fn schedules_tasks_flow() {
         .fetch_one(&pool)
         .await
         .expect("once job");
-    sqlx::query("UPDATE nod_jobs SET start_after=now()-interval '1 second' WHERE id=$1")
-        .bind(once_job)
-        .execute(&pool)
-        .await
-        .expect("force once due");
+    make_due(once_job).await;
     assert!(
-        jobs::process_one(&pool, SCHEDULE_QUEUE, None, schedules.as_ref())
+        jobs::process_one(&pool, SCHEDULE_QUEUE, Some(&owner), schedules.as_ref())
             .await
             .expect("dispatch once"),
         "once dispatch ran"
@@ -3006,13 +3038,9 @@ async fn schedules_tasks_flow() {
         .fetch_one(&pool)
         .await
         .expect("deferred job");
-    sqlx::query("UPDATE nod_jobs SET start_after=now()-interval '1 second' WHERE id=$1")
-        .bind(deferred_job)
-        .execute(&pool)
-        .await
-        .expect("force deferred due");
+    make_due(deferred_job).await;
     assert!(
-        jobs::process_one(&pool, SCHEDULE_QUEUE, None, &unavailable)
+        jobs::process_one(&pool, SCHEDULE_QUEUE, Some(&owner), &unavailable)
             .await
             .expect("deferred dispatch"),
         "deferred dispatch claimed"
@@ -5172,6 +5200,15 @@ async fn models_service_model_setup_and_live_configuration() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
+    let (malformed_status, malformed_body) = call(
+        &app,
+        Method::POST,
+        "/api/interactions/not-a-uuid/select",
+        Some(r#"{"optionIds":["option"]}"#),
+    )
+    .await;
+    assert_eq!((malformed_status, malformed_body), (status, body));
+
     nod_server::vault::grant_remove(&pool, &owner, &legacy_id.to_string())
         .await
         .unwrap();
@@ -5188,6 +5225,199 @@ async fn models_service_model_setup_and_live_configuration() {
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["code"], "model_required");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn http_card_selection_persists_choice_and_queues_one_answer() {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use nod_server::{AppState, events::EventBus, models::Models, vault};
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let owner = format!("card-selection-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .unwrap();
+    let keys = Arc::new(vault::CheckedKeyStore::new(
+        Arc::new(vault::EnvKeyStore {
+            value: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".into()),
+        }),
+        pool.clone(),
+        owner.clone(),
+    ));
+    let connection_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO model_connections(id,owner_id,provider,method,label,models,status) \
+         VALUES($1,$2,'openai','api_key','Test',$3,'connected')",
+    )
+    .bind(connection_id)
+    .bind(&owner)
+    .bind(
+        json!([{"id": "chat", "api": "openai-completions", "baseUrl": "https://example.invalid"}]),
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    vault::grant_put(
+        &pool,
+        &keys,
+        &owner,
+        &connection_id.to_string(),
+        &json!({"type": "api_key", "key": "test-key"}).to_string(),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE model_settings SET selection=$2,selection_set=true WHERE owner_id=$1")
+        .bind(&owner)
+        .bind(json!({"connectionId": connection_id, "modelId": "chat", "effort": "medium"}))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let models = Arc::new(Models::new(
+        pool.clone(),
+        owner.clone(),
+        Some(keys),
+        EventBus::new(),
+        false,
+        "http://127.0.0.1:8080".into(),
+    ));
+    models.initialize().await.unwrap();
+    let mut state = AppState::new(
+        Some(pool.clone()),
+        nod_shared::Configuration::default(),
+        "dist/web".into(),
+    );
+    state.owner_id.clone_from(&owner);
+    state.models = Some(models);
+    let app = nod_server::router(state);
+    let post = async |path: String, body: Value| {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+
+    let thread_id = thread::active_thread(&pool, &owner).await.unwrap();
+    let question_turn = Uuid::new_v4();
+    let question_message = Uuid::new_v4();
+    let session_id = Uuid::new_v4();
+    let card = Uuid::new_v4();
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let options = json!([
+        {"id": first, "label": "Alpha", "description": "First choice"},
+        {"id": second, "label": "Beta"},
+    ]);
+    sqlx::query(
+        "INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,channel,status,waiting_reason) \
+         VALUES($1,$2,$3,$4,'user','Pick options','web','waiting','question')",
+    )
+    .bind(question_turn).bind(&owner).bind(thread_id).bind(session_id)
+    .execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,answer_choices) \
+         VALUES($1,$2,$3,$4,'assistant','Which options?',$5)",
+    )
+    .bind(question_message)
+    .bind(&owner)
+    .bind(thread_id)
+    .bind(question_turn)
+    .bind(json!({"options": options, "multiple": true}))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let dismiss_card = Uuid::new_v4();
+    for interaction in [card, dismiss_card] {
+        sqlx::query(
+            "INSERT INTO card_interactions(id,owner_id,thread_id,message_id,turn_id,session_id,options,multiple) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,true)",
+        )
+        .bind(interaction).bind(&owner).bind(thread_id).bind(question_message).bind(question_turn)
+        .bind(session_id).bind(&options).execute(&pool).await.unwrap();
+    }
+
+    let dismiss_path = format!("/api/interactions/{dismiss_card}/dismiss");
+    let (status, response) = post(dismiss_path, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["status"], "cancelled");
+    let dismissed: String = sqlx::query_scalar("SELECT status FROM card_interactions WHERE id=$1")
+        .bind(dismiss_card)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(dismissed, "cancelled");
+    let (status, _) = post("/api/interactions/not-a-uuid/dismiss".into(), json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let select_path = format!("/api/interactions/{card}/select");
+    let choice_ids = json!([second, first]);
+    let payload = json!({"optionIds": choice_ids});
+    let (status, response) = post(select_path.clone(), payload.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["status"], "selected");
+    assert_eq!(response["selectedOptionIds"], choice_ids);
+    let answer_turn: Uuid =
+        serde_json::from_value(response["submitted"]["turnId"].clone()).unwrap();
+    let answer_message: Uuid =
+        serde_json::from_value(response["submitted"]["messageId"].clone()).unwrap();
+    let selected: (String, Value) =
+        sqlx::query_as("SELECT status, selected_option_ids FROM card_interactions WHERE id=$1")
+            .bind(card)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(selected, ("selected".into(), choice_ids.clone()));
+    let stored: (String, String, Uuid, Uuid, Value) = sqlx::query_as(
+        "SELECT u.status, u.prompt, u.session_id, m.reply_to_message_id, m.question_answer \
+         FROM turns u JOIN messages m ON m.id=u.message_id AND m.turn_id=u.id \
+         WHERE u.owner_id=$1 AND u.id=$2 AND u.parent_turn_id=$3 AND m.id=$4",
+    )
+    .bind(&owner)
+    .bind(answer_turn)
+    .bind(question_turn)
+    .bind(answer_message)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        (
+            "queued".into(),
+            "Alpha: First choice\nBeta".into(),
+            session_id,
+            question_message,
+            json!({"choiceIds": choice_ids}),
+        )
+    );
+
+    let (status, replay) = post(select_path, payload).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["alreadySelected"], true);
+    let answers: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM turns WHERE owner_id=$1 AND parent_turn_id=$2")
+            .bind(&owner)
+            .bind(question_turn)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(answers, 1);
 }
 
 #[tokio::test]
@@ -5309,12 +5539,10 @@ async fn jobs_claim_token_rejects_stale_claim() {
     .execute(&pool)
     .await
     .expect("backdate job1");
-    let reclaimed = jobs::reclaim_expired(&pool, Some(&queue), now)
+    jobs::reclaim_expired(&pool, Some(&queue), now)
         .await
         .expect("reclaim expired");
-    assert_eq!(reclaimed, 1);
-
-    let job2 = jobs::claim_next(&pool, &queue, None, now)
+    let job2 = jobs::claim_next(&pool, &queue, None, time::OffsetDateTime::now_utc())
         .await
         .expect("claim 2")
         .expect("claimed job2");
@@ -5554,13 +5782,17 @@ async fn handler_panic_stops_renewal_and_job_can_be_reclaimed() {
     )
     .await;
     let now = time::OffsetDateTime::now_utc();
-    assert_eq!(
-        jobs::reclaim_expired(&pool, Some(&queue), now)
-            .await
-            .unwrap(),
-        1
-    );
-    let job = jobs::claim_next(&pool, &queue, None, now)
+    jobs::reclaim_expired(&pool, Some(&queue), now)
+        .await
+        .unwrap();
+    let reclaimed = jobs::get_job_by_id(&pool, &queue, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reclaimed.state, "created");
+    assert_eq!(reclaimed.retry_count, 1);
+    assert!(reclaimed.claim_id.is_none());
+    let job = jobs::claim_next(&pool, &queue, None, time::OffsetDateTime::now_utc())
         .await
         .unwrap()
         .unwrap();

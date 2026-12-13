@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::cron;
 use crate::events::EventBus;
 use crate::jobs::{self, Job, JobFailure, JobHandler, SendOptions};
-use crate::tasks::{EnqueueOptions, TaskRuntime};
+use crate::tasks::{CancelScope, CancelledTurns, EnqueueOptions, TaskRuntime};
 use crate::thread::MODEL_UNCONFIGURED_TEXT;
 use crate::trust;
 
@@ -1932,70 +1932,85 @@ impl Schedules {
         let cancelled = {
             let _guard = cancellation_lock().lock().await;
             let mut tx = self.pool.begin().await?;
-            let thread_id = self.lock_thread(tx.as_mut()).await?;
-            let run = self.active_run(tx.as_mut(), id).await?;
-            let session = match &run {
-                Some(value) if value.get("status").and_then(Value::as_str) == Some("waiting") => {
-                    let turn_id = value
-                        .get("turnId")
-                        .and_then(Value::as_str)
-                        .and_then(|text| Uuid::parse_str(text).ok());
-                    match turn_id {
-                        Some(turn_id) => {
-                            let row: Option<(Uuid,)> = sqlx::query_as(
-                                "SELECT r.turn_id AS \"sessionId\" FROM schedule_runs r \
-                                 JOIN turns u ON u.session_id=r.turn_id AND u.owner_id=r.owner_id \
-                                 WHERE r.owner_id=$1 AND r.schedule_id=$2 AND u.id=$3 AND u.thread_id=$4",
-                            )
-                            .bind(&self.owner_id)
-                            .bind(id)
-                            .bind(turn_id)
-                            .bind(thread_id)
-                            .fetch_optional(tx.as_mut())
-                            .await?;
-                            row.map(|(session,)| session)
-                        }
-                        None => None,
-                    }
-                }
-                _ => None,
-            };
-            let Some(session_id) = session else {
-                tx.rollback().await.ok();
-                return Ok(());
-            };
-            sqlx::query(
-                "UPDATE approvals a SET status='expired' FROM turns u \
-                 WHERE u.id=a.turn_id AND u.owner_id=a.owner_id AND a.owner_id=$1 \
-                   AND u.session_id=$2 AND a.status='pending'",
-            )
-            .bind(&self.owner_id)
-            .bind(session_id)
-            .execute(tx.as_mut())
-            .await?;
-            let cancelled = self
-                .runtime
-                .cancel_turns(
-                    tx.as_mut(),
-                    thread_id,
-                    &crate::tasks::CancelScope {
-                        session_id: Some(session_id),
-                        background: false,
-                    },
-                    "agent",
-                )
-                .await?;
-            tx.commit().await?;
+            let cancelled = self.cancel_waiting_run_on(tx.as_mut(), id).await?;
+            if cancelled.is_some() {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
             cancelled
         };
-        self.runtime.abort_turns(&cancelled.ids);
-        for session in &cancelled.browsers {
-            let _ = self.runtime.clear_browser(*session).await;
-        }
-        if !cancelled.ids.is_empty() {
-            self.refresh();
+        if let Some(cancelled) = cancelled {
+            let refresh = !cancelled.ids.is_empty();
+            self.finish_waiting_run_cancellation(cancelled).await;
+            if refresh {
+                self.refresh();
+            }
         }
         Ok(())
+    }
+
+    async fn cancel_waiting_run_on(
+        &self,
+        conn: &mut PgConnection,
+        id: Uuid,
+    ) -> ServiceResult<Option<CancelledTurns>> {
+        self.lock_key(conn, &format!("thread:{}", self.owner_id))
+            .await?;
+        let run = self.active_run(conn, id).await?;
+        let Some(turn_id) = run
+            .as_ref()
+            .filter(|value| value["status"] == "waiting")
+            .and_then(|value| value["turnId"].as_str())
+            .and_then(|text| Uuid::parse_str(text).ok())
+        else {
+            return Ok(None);
+        };
+        let session: Option<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT r.turn_id,u.thread_id FROM schedule_runs r \
+             JOIN turns u ON u.session_id=r.turn_id AND u.owner_id=r.owner_id \
+             JOIN threads th ON th.id=u.thread_id AND th.owner_id=u.owner_id \
+             WHERE r.owner_id=$1 AND r.schedule_id=$2 AND u.id=$3 AND th.archived_at IS NULL",
+        )
+        .bind(&self.owner_id)
+        .bind(id)
+        .bind(turn_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((session_id, thread_id)) = session else {
+            return Ok(None);
+        };
+        sqlx::query(
+            "UPDATE approvals a SET status='expired' FROM turns u \
+             WHERE u.id=a.turn_id AND u.owner_id=a.owner_id AND a.owner_id=$1 \
+               AND u.session_id=$2 AND a.status='pending'",
+        )
+        .bind(&self.owner_id)
+        .bind(session_id)
+        .execute(&mut *conn)
+        .await?;
+        let cancelled = self
+            .runtime
+            .cancel_turns(
+                conn,
+                thread_id,
+                &CancelScope {
+                    session_id: Some(session_id),
+                    background: false,
+                },
+                "agent",
+            )
+            .await?;
+        Ok(Some(cancelled))
+    }
+
+    async fn finish_waiting_run_cancellation(&self, cancelled: CancelledTurns) {
+        self.runtime.abort_turns(&cancelled.ids);
+        for session in &cancelled.browsers {
+            if let Err(error) = self.runtime.clear_browser(*session).await {
+                tracing::warn!(%session, %error, "could not clear browser for cancelled schedule run");
+            }
+        }
     }
 
     fn current(&self, row: &ScheduleRow, job: &Job) -> bool {
@@ -2041,17 +2056,10 @@ impl Schedules {
                 .begin()
                 .await
                 .map_err(|e| map_err(ServiceError::db(e)))?;
-            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id=$1 AND owner_id=$2 FOR UPDATE"
-            )))
-            .bind(schedule_id)
-            .bind(&self.owner_id)
-            .fetch_optional(tx.as_mut())
-            .await
-            .map_err(|e| map_err(ServiceError::db(e)))?
-            .map(|row| ScheduleRow::from_row(&row));
-            if let Some(row) = row
-                && self.current(&row, job)
+            if let Some(row) = self
+                .lock_current_job(tx.as_mut(), schedule_id, job)
+                .await
+                .map_err(map_err)?
             {
                 self.enqueue(
                     tx.as_mut(),
@@ -2067,83 +2075,61 @@ impl Schedules {
                 .map_err(|e| map_err(ServiceError::db(e)))?;
             return Ok(());
         }
-        let mut conn = self
-            .pool
-            .acquire()
-            .await
-            .map_err(|e| map_err(ServiceError::db(e)))?;
-        let watched: Option<(Option<Vec<Uuid>>, String)> = sqlx::query_as(
-            "SELECT watch,kind FROM schedules WHERE id=$1 AND owner_id=$2 AND enabled \
-             AND job_id=$3 AND revision=$4 AND next_run_at=$5",
-        )
-        .bind(schedule_id)
-        .bind(&self.owner_id)
-        .bind(job.id)
-        .bind(
-            job.data
-                .get("revision")
-                .and_then(Value::as_i64)
-                .unwrap_or(-1) as i32,
-        )
-        .bind(
-            job.data
-                .get("scheduledFor")
-                .and_then(Value::as_str)
-                .and_then(|text| {
-                    OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()
-                }),
-        )
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(ServiceError::db)
-        .map_err(map_err)?;
-        let marker = match &watched {
-            Some((Some(watch), kind)) if kind == "recurring" && !watch.is_empty() => {
-                match &self.ports.watch {
-                    Some(port) => port.watch_state(watch).await,
-                    None => None,
-                }
+        self.dispatch_due(schedule_id, job).await.map_err(map_err)
+    }
+
+    async fn dispatch_due(&self, schedule_id: Uuid, job: &Job) -> ServiceResult<()> {
+        let marker = if let Some(port) = &self.ports.watch {
+            let watched = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id=$1 AND owner_id=$2 \
+                 AND kind='recurring' AND watch IS NOT NULL"
+            )))
+            .bind(schedule_id)
+            .bind(&self.owner_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|row| ScheduleRow::from_row(&row))
+            .filter(|row| self.current(row, job))
+            .and_then(|row| row.watch);
+            match watched {
+                Some(watch) if !watch.is_empty() => port.watch_state(&watch).await,
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
-        if watched
-            .as_ref()
-            .is_some_and(|(_, kind)| kind == "recurring")
-        {
-            self.cancel_waiting_run(schedule_id)
-                .await
-                .map_err(map_err)?;
+        let cancelled = {
+            let _guard = cancellation_lock().lock().await;
+            let mut tx = self.pool.begin().await?;
+            let Some(row) = self.lock_current_job(tx.as_mut(), schedule_id, job).await? else {
+                tx.rollback().await?;
+                return Ok(());
+            };
+            let cancelled = if row.kind == "recurring" {
+                self.cancel_waiting_run_on(tx.as_mut(), row.id).await?
+            } else {
+                None
+            };
+            self.dispatch_accept(tx.as_mut(), &row, job.id, marker)
+                .await?;
+            tx.commit().await?;
+            cancelled
+        };
+        if let Some(cancelled) = cancelled {
+            self.finish_waiting_run_cancellation(cancelled).await;
         }
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| map_err(ServiceError::db(e)))?;
-        let accepted = self
-            .dispatch_accept(tx.as_mut(), job, marker)
-            .await
-            .map_err(map_err)?;
-        tx.commit()
-            .await
-            .map_err(|e| map_err(ServiceError::db(e)))?;
-        if accepted {
-            self.refresh();
-        }
+        self.refresh();
         Ok(())
     }
 
-    async fn dispatch_accept(
+    async fn lock_current_job(
         &self,
         conn: &mut PgConnection,
+        schedule_id: Uuid,
         job: &Job,
-        marker: Option<String>,
-    ) -> ServiceResult<bool> {
-        let schedule_id = job
-            .data
-            .get("scheduleId")
-            .and_then(Value::as_str)
-            .and_then(|text| Uuid::parse_str(text).ok())
-            .ok_or_else(|| ServiceError::internal("schedule job missing scheduleId"))?;
+    ) -> ServiceResult<Option<ScheduleRow>> {
+        // Schedule edits lock schedule then job, and start_run takes the
+        // thread lock under the schedule lock. Keep that order for cancellation.
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id=$1 AND owner_id=$2 FOR UPDATE"
         )))
@@ -2152,17 +2138,33 @@ impl Schedules {
         .fetch_optional(&mut *conn)
         .await?
         .map(|row| ScheduleRow::from_row(&row));
-        let Some(row) = row else {
-            return Ok(false);
+        let Some(row) = row.filter(|row| self.current(row, job)) else {
+            return Ok(None);
         };
-        if !self.current(&row, job) {
-            return Ok(false);
-        }
+        let claim: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM nod_jobs WHERE id=$1 AND queue=$2 AND state='active' \
+             AND claim_id=$3 FOR UPDATE",
+        )
+        .bind(job.id)
+        .bind(SCHEDULE_QUEUE)
+        .bind(job.claim_id)
+        .fetch_optional(conn)
+        .await?;
+        Ok(claim.map(|_| row))
+    }
+
+    async fn dispatch_accept(
+        &self,
+        conn: &mut PgConnection,
+        row: &ScheduleRow,
+        job_id: Uuid,
+        marker: Option<String>,
+    ) -> ServiceResult<()> {
         let busy = self.active_run(conn, row.id).await?;
         if row.kind == "once" && busy.is_some() {
-            self.enqueue(conn, &row, Some(Self::now() + Duration::seconds(60)), None)
+            self.enqueue(conn, row, Some(Self::now() + Duration::seconds(60)), None)
                 .await?;
-            return Ok(true);
+            return Ok(());
         }
         if row.kind == "once" {
             sqlx::query("UPDATE schedules SET enabled=false WHERE id=$1 AND owner_id=$2")
@@ -2175,11 +2177,11 @@ impl Schedules {
             self.enqueue(conn, &disabled, None, None).await?;
         } else {
             let after = std::cmp::max(Self::now(), row.next_run.unwrap_or_else(Self::now));
-            let next = self.next_occurrence(&row, after)?;
-            self.enqueue(conn, &row, next, None).await?;
+            let next = self.next_occurrence(row, after)?;
+            self.enqueue(conn, row, next, None).await?;
         }
         if busy.is_some() {
-            return Ok(true);
+            return Ok(());
         }
         let model_paused = self
             .ports
@@ -2208,7 +2210,7 @@ impl Schedules {
                 .bind(SKIPPED_COUNT_LIMIT as i32)
                 .execute(&mut *conn)
                 .await?;
-                return Ok(true);
+                return Ok(());
             }
         }
         if let Some(marker) = &marker {
@@ -2224,7 +2226,7 @@ impl Schedules {
                 .fetch_optional(&mut *conn)
                 .await?;
                 if status.is_some_and(|(status,)| status == "succeeded") {
-                    return Ok(true);
+                    return Ok(());
                 }
             }
             sqlx::query("UPDATE schedules SET watch_marker=$3 WHERE id=$1 AND owner_id=$2")
@@ -2240,11 +2242,11 @@ impl Schedules {
             row.next_run.unwrap_or_else(Self::now)
         };
         let started = Self::now();
-        let missed = self.missed_fires(&row, due, started)?;
-        let note = self.late_note(&row, due, started, missed.len());
-        self.start_run(conn, &row, job.id, due, &note, &missed)
+        let missed = self.missed_fires(row, due, started)?;
+        let note = self.late_note(row, due, started, missed.len());
+        self.start_run(conn, row, job_id, due, &note, &missed)
             .await?;
-        Ok(true)
+        Ok(())
     }
 
     /// Schema statements live in `db.rs` (canonical initializer);
@@ -4029,4 +4031,191 @@ fn host_time_zone() -> String {
         }
     }
     "UTC".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tasks::ThreadTaskRuntime;
+    use nod_runtime::registry::TurnRegistry;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct StalledWatch {
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl WatchPort for StalledWatch {
+        async fn watchable(&self, _connection_ids: &[Uuid]) -> bool {
+            true
+        }
+
+        async fn watch_state(&self, _connection_ids: &[Uuid]) -> Option<String> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Some("stale watch marker".into())
+        }
+    }
+
+    async fn mark_run_waiting(pool: &PgPool, turn_id: Uuid) {
+        sqlx::query(
+            "UPDATE turns SET status='waiting',waiting_reason='question',started_at=now() WHERE id=$1",
+        )
+        .bind(turn_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn stale_dispatch_cannot_cancel_waiting_runs_after_reclaim() {
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+        let pool = PgPool::connect(&url).await.unwrap();
+
+        // Exercise both the changed claim on the same job and the changed
+        // schedule after that replacement claim has dispatched a run.
+        for successor_dispatched in [false, true] {
+            let owner = format!("stale-schedule-{}", Uuid::new_v4());
+            crate::db::initialize_database(&pool, &owner).await.unwrap();
+            let runtime = Arc::new(ThreadTaskRuntime::new(
+                owner.clone(),
+                Arc::new(TurnRegistry::new()),
+                Arc::new(Notify::new()),
+                Arc::new(AtomicBool::new(false)),
+            ));
+            let successor = Schedules::new(
+                pool.clone(),
+                owner.clone(),
+                runtime.clone(),
+                EventBus::new(),
+            );
+            let watch = Arc::new(StalledWatch::default());
+            let stale = Schedules::with_ports(
+                pool.clone(),
+                owner.clone(),
+                runtime,
+                EventBus::new(),
+                SchedulePorts {
+                    watch: Some(watch.clone()),
+                    ..Default::default()
+                },
+            );
+            stale.initialize().await.unwrap();
+            let watched_account = Uuid::new_v4();
+            let schedule = stale
+                .create(
+                    &json!({
+                        "title":"Check", "prompt":"Check the inbox", "cron":"0 9 * * *",
+                        "timeZone":"UTC", "watch":[watched_account]
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            let schedule_id: Uuid = serde_json::from_value(schedule["id"].clone()).unwrap();
+            let job_id: Uuid = sqlx::query_scalar("SELECT job_id FROM schedules WHERE id=$1")
+                .bind(schedule_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE nod_jobs SET name=$2,start_after=now()-interval '1 second',retry_delay_secs=0 WHERE id=$1",
+            )
+            .bind(job_id)
+            .bind(&owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let run = successor
+                .run_now(
+                    schedule_id,
+                    &json!({"requestId": Uuid::new_v4(), "expectedRevision": schedule["revision"]}),
+                )
+                .await
+                .unwrap();
+            let original_turn: Uuid = serde_json::from_value(run["turnId"].clone()).unwrap();
+            mark_run_waiting(&pool, original_turn).await;
+
+            let first = jobs::claim_next(
+                &pool,
+                SCHEDULE_QUEUE,
+                Some(&owner),
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(first.id, job_id);
+            let replace_claim = async {
+                watch.entered.notified().await;
+                sqlx::query("UPDATE nod_jobs SET heartbeat_at=now()-interval '1 hour' WHERE id=$1")
+                    .bind(job_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                jobs::reclaim_expired(&pool, Some(SCHEDULE_QUEUE), OffsetDateTime::now_utc())
+                    .await
+                    .unwrap();
+                let second = jobs::claim_next(
+                    &pool,
+                    SCHEDULE_QUEUE,
+                    Some(&owner),
+                    OffsetDateTime::now_utc(),
+                )
+                .await
+                .unwrap()
+                .expect("replacement claim");
+                assert_eq!(second.id, first.id);
+                assert_ne!(second.claim_id, first.claim_id);
+
+                let waiting_turn = if successor_dispatched {
+                    successor.dispatch_due(schedule_id, &second).await.unwrap();
+                    jobs::complete(&pool, &second).await.unwrap();
+                    let next_turn: Uuid = sqlx::query_scalar(
+                        "SELECT turn_id FROM schedule_runs WHERE owner_id=$1 AND schedule_id=$2 AND job_id=$3",
+                    )
+                    .bind(&owner)
+                    .bind(schedule_id)
+                    .bind(job_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("successor publishes a replacement run");
+                    mark_run_waiting(&pool, next_turn).await;
+                    next_turn
+                } else {
+                    original_turn
+                };
+                watch.release.notify_one();
+                waiting_turn
+            };
+
+            let (stale_result, waiting_turn) =
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    tokio::join!(stale.dispatch_due(schedule_id, &first), replace_claim)
+                })
+                .await
+                .expect("both dispatches reach the barrier and return");
+            stale_result.unwrap();
+            let active = successor.get(schedule_id).await.unwrap();
+            assert_eq!(active["activeRun"]["turnId"], waiting_turn.to_string());
+            assert_eq!(active["activeRun"]["status"], "waiting");
+            let current_job: Uuid = sqlx::query_scalar("SELECT job_id FROM schedules WHERE id=$1")
+                .bind(schedule_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(current_job != job_id, successor_dispatched);
+            successor.cancel_waiting_run(schedule_id).await.unwrap();
+            let status: String = sqlx::query_scalar("SELECT status FROM turns WHERE id=$1")
+                .bind(waiting_turn)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(status, "cancelled", "owner can still cancel a waiting run");
+        }
+    }
 }

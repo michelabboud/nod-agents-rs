@@ -369,13 +369,8 @@ pub struct Expectation {
 
 impl Expectation {
     pub fn is_empty(&self) -> bool {
-        let has_substrings = |needles: &[String]| needles.iter().any(|needle| !needle.is_empty());
         self.settle.is_none()
-            && !self.assistant_text.as_ref().is_some_and(|text| match text {
-                TextExpectation::Exact { .. } => true,
-                TextExpectation::Contains { text } => !text.is_empty(),
-                TextExpectation::Regex { pattern } => !pattern.is_empty(),
-            })
+            && self.assistant_text.is_none()
             && self.failure_kind.is_none()
             && self.waiting_reason.is_none()
             && self.tool_calls.is_none()
@@ -387,22 +382,78 @@ impl Expectation {
                 .is_some_and(|usage| usage.input_tokens.is_some() || usage.output_tokens.is_some())
             && self.ran_non_read_tool.is_none()
             && !self.compaction.as_ref().is_some_and(|compaction| {
-                compaction.entries_appended.is_some()
-                    || compaction
-                        .summary_contains
-                        .as_deref()
-                        .is_some_and(|text| !text.is_empty())
+                compaction.entries_appended.is_some() || compaction.summary_contains.is_some()
             })
-            && !self.history_contains.as_deref().is_some_and(has_substrings)
-            && !self
-                .history_not_contains
-                .as_deref()
-                .is_some_and(has_substrings)
-            && !self
-                .tool_results_seen
-                .as_deref()
-                .is_some_and(has_substrings)
+            && self.history_contains.is_none()
+            && self.history_not_contains.is_none()
+            && self.tool_results_seen.is_none()
             && self.summarizer_calls.is_none()
+    }
+
+    fn validate_text_checks(&self, scenario: &str) -> Result<(), ScenarioError> {
+        for (field, needles) in [
+            ("history_contains", &self.history_contains),
+            ("history_not_contains", &self.history_not_contains),
+            ("tool_results_seen", &self.tool_results_seen),
+        ] {
+            if needles
+                .as_ref()
+                .is_some_and(|items| items.is_empty() || items.iter().any(String::is_empty))
+            {
+                return Err(ScenarioError::invalid(
+                    scenario,
+                    format!("{field} must contain one or more non-empty strings"),
+                ));
+            }
+        }
+        // An empty exact list asserts that no tools ran or no steered text arrived.
+        for (field, expected) in [
+            ("tool_calls", &self.tool_calls),
+            ("steered_seen", &self.steered_seen),
+        ] {
+            if expected
+                .as_ref()
+                .is_some_and(|items| items.iter().any(String::is_empty))
+            {
+                return Err(ScenarioError::invalid(
+                    scenario,
+                    format!("{field} must not contain empty strings"),
+                ));
+            }
+        }
+        if matches!(&self.assistant_text, Some(TextExpectation::Contains { text }) if text.is_empty())
+        {
+            return Err(ScenarioError::invalid(
+                scenario,
+                "assistant_text.text must be a non-empty substring",
+            ));
+        }
+        if let Some(TextExpectation::Regex { pattern }) = &self.assistant_text {
+            if pattern.is_empty() {
+                return Err(ScenarioError::invalid(
+                    scenario,
+                    "assistant_text.pattern must be non-empty",
+                ));
+            }
+            if let Err(error) = regex::Regex::new(pattern) {
+                return Err(ScenarioError::invalid(
+                    scenario,
+                    format!("assistant_text regex does not compile: {error}"),
+                ));
+            }
+        }
+        if self
+            .compaction
+            .as_ref()
+            .and_then(|compaction| compaction.summary_contains.as_ref())
+            .is_some_and(String::is_empty)
+        {
+            return Err(ScenarioError::invalid(
+                scenario,
+                "compaction.summary_contains must be a non-empty substring",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -463,14 +514,7 @@ impl Scenario {
                 ));
             }
         }
-        if let Some(TextExpectation::Regex { pattern }) = &self.expect.assistant_text
-            && let Err(error) = regex::Regex::new(pattern)
-        {
-            return Err(ScenarioError::invalid(
-                &self.id,
-                format!("assistant_text regex does not compile: {error}"),
-            ));
-        }
+        self.expect.validate_text_checks(&self.id)?;
         if self.expect.is_empty() {
             return Err(ScenarioError::invalid(
                 &self.id,
