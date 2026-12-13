@@ -88,15 +88,16 @@ automatically; without it, use `cargo +1.100.0 ...`.
 
 ```sh
 docker compose up -d postgres   # dev database on 127.0.0.1:54329
-DATABASE_URL=postgresql://nod:nod-local@127.0.0.1:54329/nod cargo run -p nod-server --bin nod-server
+DATABASE_URL=postgresql://nod:nod-local@127.0.0.1:54329/nod cargo run --locked -p nod-server --bin nod-server
 cargo test --workspace
 ```
 
-The server then listens on `127.0.0.1:4310` (`PORT`, `NOD_HOST`). For a
-self-hosted deployment (app + Postgres + optional Caddy HTTPS), see
-[docs/self-host.md](docs/self-host.md). The desktop app builds with
-`cargo build -p nod-desktop` and needs the system X11/Wayland libraries
-on Linux.
+The server then listens on `127.0.0.1:4310` (`PORT`, `NOD_HOST`). The
+self-host installer builds the Compose stack using the checkout's `VERSION`
+for the image tag and OCI version. [Self-host setup and artifact inputs](docs/self-host.md)
+
+The desktop app builds with `cargo build --locked -p nod-desktop` and
+needs the system X11/Wayland libraries on Linux.
 
 ## Documentation
 

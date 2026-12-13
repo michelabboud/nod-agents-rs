@@ -6,9 +6,9 @@
 # nod-agents-rs-local, publishes 127.0.0.1:54329). NOTE: Compose
 # precedence picks docker-compose.yaml over this file, so run
 # this stack explicitly with
-#   docker compose -f docker-compose.yml --env-file deployment/self-host/.env up -d --build
-# Generate that env file with deployment/self-host/setup.sh
-# (secrets are `:?`-required below; there is no plaintext default).
+#   sh deployment/self-host/install.sh
+# Generate the required environment with deployment/self-host/setup.sh and
+# pin its web and browser artifact inputs before installing.
 #
 # Host-port trap: with no NOD_PUBLIC_URL the server allow-lists
 # only the Host authorities matching the published port, so the
@@ -46,7 +46,7 @@ services:
     mem_limit: ${NOD_POSTGRES_MEMORY:-1g}
     networks: [backend]
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U nod -d nod']
+      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U nod -d nod']
       interval: 5s
       timeout: 3s
       retries: 30
@@ -81,7 +81,7 @@ services:
       args:
         NOD_BROWSER_BUNDLE_URL: ${NOD_BROWSER_BUNDLE_URL:-}
         NOD_BROWSER_BUNDLE_SHA256: ${NOD_BROWSER_BUNDLE_SHA256:-}
-    image: nod-browser:${NOD_VERSION:-1.35.5}
+    image: nod-browser:${NOD_VERSION:-1.36.7}
     container_name: nod-browser-${COMPOSE_PROJECT_NAME:-nod-agents-rs}
     hostname: nod-browser
     restart: unless-stopped
@@ -117,7 +117,7 @@ services:
     build:
       context: .
       dockerfile: deployment/self-host/Dockerfile.workspace
-    image: nod-workspace:${NOD_VERSION:-1.35.5}
+    image: nod-workspace:${NOD_VERSION:-1.36.7}
     container_name: nod-workspace-${COMPOSE_PROJECT_NAME:-nod-agents-rs}
     hostname: nod-workspace
     restart: unless-stopped
@@ -140,7 +140,7 @@ services:
     build:
       context: .
       dockerfile: deployment/self-host/Dockerfile.workspace
-    image: nod-workspace:${NOD_VERSION:-1.35.5}
+    image: nod-workspace:${NOD_VERSION:-1.36.7}
     pull_policy: never
     dns: [1.1.1.1, 8.8.8.8]
     user: root
@@ -167,14 +167,13 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        # Image version: keep the default in sync with the VERSION
-        # file (setup.sh exports it from ../../VERSION).
-        NOD_VERSION: ${NOD_VERSION:-1.35.5}
+        # compose.sh passes VERSION for both this label and the image tag.
+        NOD_VERSION: ${NOD_VERSION:-1.36.7}
         # P2 fail-closed web assets (see Dockerfile web-assets stage).
         NOD_WEB_ARTIFACT_URL: ${NOD_WEB_ARTIFACT_URL:-}
         NOD_WEB_ARTIFACT_SHA256: ${NOD_WEB_ARTIFACT_SHA256:-}
         NOD_WEB_VERSION: ${NOD_WEB_VERSION:-}
-    image: nod-agents-rs:${NOD_VERSION:-1.35.5}
+    image: nod-agents-rs:${NOD_VERSION:-1.36.7}
     restart: unless-stopped
     init: true
     stop_grace_period: 15s

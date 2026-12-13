@@ -18,6 +18,7 @@ set -eu
 usage='Usage: sh stage-linux-bundle.sh <bin-dir> <web-dist-dir> <postgres-bin-dir> <out-dir> [icons-dir]'
 [ "$#" -eq 4 ] || [ "$#" -eq 5 ] || { echo "$usage" >&2; exit 1; }
 bin_dir=$1 web_dir=$2 pg_dir=$3 out_dir=$4 icons_dir=${5:-}
+case "$out_dir" in /*) ;; *) out_dir="$PWD/$out_dir" ;; esac
 
 for bin in nod-desktop nod-server; do
   [ -x "$bin_dir/$bin" ] || { echo "missing executable: $bin_dir/$bin (build it first: cargo build --release)" >&2; exit 1; }
@@ -27,8 +28,14 @@ for tool in initdb postgres psql; do
 done
 [ -f "$web_dir/index.html" ] || { echo "missing web root: $web_dir/index.html (P2 artifact contents)" >&2; exit 1; }
 
-[ ! -e "$out_dir" ] || { echo "refusing to overwrite existing output directory: $out_dir" >&2; exit 1; }
-[ ! -e "$out_dir.tar.gz" ] || { echo "refusing to overwrite existing tarball: $out_dir.tar.gz" >&2; exit 1; }
+if [ -e "$out_dir" ] || [ -L "$out_dir" ]; then
+  printf 'Move or remove the existing bundle directory %s before retrying.\n' "$out_dir" >&2
+  exit 1
+fi
+if [ -e "$out_dir.tar.gz" ] || [ -L "$out_dir.tar.gz" ]; then
+  printf 'Move or remove the existing bundle archive %s before retrying.\n' "$out_dir.tar.gz" >&2
+  exit 1
+fi
 mkdir -p "$out_dir/postgres/bin" "$out_dir/dist/web" \
   "$out_dir/share/applications" "$out_dir/share/icons/hicolor/256x256/apps"
 install -m 755 "$bin_dir/nod-desktop" "$bin_dir/nod-server" "$out_dir/"
