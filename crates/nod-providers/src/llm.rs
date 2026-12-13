@@ -26,7 +26,7 @@
 //! not pinned in this tree, so none are invented here.
 
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -1994,8 +1994,10 @@ impl ChatClient {
     }
 
     fn parse_google_models(parsed: &Value) -> Result<Vec<DiscoveredModel>, ProviderError> {
+        let entries = model_catalog_entries(parsed, "models")?;
+        let mut has_generation_methods = false;
         let mut models = Vec::new();
-        for item in model_catalog_entries(parsed, "models")? {
+        for item in entries {
             let name = model_catalog_identifier(item, "name")?;
             let id = name.strip_prefix("models/").unwrap_or(name);
             if id.is_empty() {
@@ -2008,6 +2010,7 @@ impl ChatClient {
             if methods.iter().any(|method| !method.is_string()) {
                 return Err(invalid_catalog_field("supportedGenerationMethods"));
             }
+            has_generation_methods = true;
             if !methods
                 .iter()
                 .any(|method| method.as_str() == Some("generateContent"))
@@ -2026,6 +2029,9 @@ impl ChatClient {
                 input_modalities: Vec::new(),
                 reasoning: false,
             });
+        }
+        if !entries.is_empty() && !has_generation_methods {
+            return Err(invalid_catalog_field("supportedGenerationMethods"));
         }
         Ok(models)
     }
@@ -2188,19 +2194,39 @@ impl ChatClient {
                     .header("Authorization", self.auth_header()),
             )
             .await?;
+        Self::parse_mistral_models(&parsed)
+    }
+
+    fn parse_mistral_models(parsed: &Value) -> Result<Vec<DiscoveredModel>, ProviderError> {
         let mut models = Vec::new();
-        for item in model_catalog_entries(&parsed, "data")? {
+        let mut missing_capabilities = BTreeSet::new();
+        let mut explicitly_ineligible = false;
+        for item in model_catalog_entries(parsed, "data")? {
             let id = model_catalog_identifier(item, "id")?;
-            let archived = optional_catalog_flag(item, "archived")?;
+            let archived = optional_catalog_flag(item, "archived")?.unwrap_or(false);
             let capabilities = item.get("capabilities").unwrap_or(&Value::Null);
             if !capabilities.is_null() && !capabilities.is_object() {
                 return Err(invalid_catalog_field("capabilities"));
             }
             let chat = optional_catalog_flag(capabilities, "completion_chat")?;
             let functions = optional_catalog_flag(capabilities, "function_calling")?;
-            let vision = optional_catalog_flag(capabilities, "vision")?;
-            let reasoning = optional_catalog_flag(capabilities, "reasoning")?;
-            if archived || !chat || !functions {
+            let vision = optional_catalog_flag(capabilities, "vision")?.unwrap_or(false);
+            let reasoning = optional_catalog_flag(capabilities, "reasoning")?.unwrap_or(false);
+            if archived || chat == Some(false) || functions == Some(false) {
+                explicitly_ineligible = true;
+                continue;
+            }
+            if capabilities.is_null() {
+                missing_capabilities.insert("capabilities");
+                continue;
+            }
+            if chat.is_none() || functions.is_none() {
+                if chat.is_none() {
+                    missing_capabilities.insert("capabilities.completion_chat");
+                }
+                if functions.is_none() {
+                    missing_capabilities.insert("capabilities.function_calling");
+                }
                 continue;
             }
             let modalities = if vision {
@@ -2218,6 +2244,17 @@ impl ChatClient {
                 cost: None,
                 input_modalities: modalities,
                 reasoning,
+            });
+        }
+        if models.is_empty() && !explicitly_ineligible && !missing_capabilities.is_empty() {
+            return Err(ProviderError::Decode {
+                message: format!(
+                    "model catalog entries are missing capability fields: {}",
+                    missing_capabilities
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
             });
         }
         Ok(models)
@@ -2315,11 +2352,10 @@ fn invalid_catalog_field(field: &str) -> ProviderError {
     }
 }
 
-fn optional_catalog_flag(item: &Value, field: &str) -> Result<bool, ProviderError> {
+fn optional_catalog_flag(item: &Value, field: &str) -> Result<Option<bool>, ProviderError> {
     item.get(field)
         .map(|value| value.as_bool().ok_or_else(|| invalid_catalog_field(field)))
         .transpose()
-        .map(|flag| flag.unwrap_or(false))
 }
 
 /// Wire APIs that can run a chat model step with tools.
@@ -3037,8 +3073,8 @@ async fn endpoint_server_json(
 }
 
 /// Parsed Ollama `/api/show` answer (plan G4, upstream
-/// `ollamaModel`): `usable` is `None` when capabilities are
-/// absent (keep), `Some(false)` when tools are unsupported (drop).
+/// `ollamaModel`): `usable` is `None` when capability data
+/// cannot establish tool support, `Some(false)` when tools are unsupported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OllamaShow {
     pub usable: Option<bool>,
@@ -3048,16 +3084,10 @@ pub struct OllamaShow {
 }
 
 pub fn parse_ollama_show(value: &Value) -> OllamaShow {
-    let capabilities: Option<Vec<String>> = value
-        .get("capabilities")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        });
+    let capabilities = value.get("capabilities").and_then(Value::as_array);
+    let has_capability = |name| {
+        capabilities.is_some_and(|items| items.iter().any(|item| item.as_str() == Some(name)))
+    };
     let trained = value
         .get("model_info")
         .and_then(Value::as_object)
@@ -3106,9 +3136,9 @@ pub fn parse_ollama_show(value: &Value) -> OllamaShow {
         .and_then(|t| t.get("values"))
         .and_then(Value::as_array)
         .is_some_and(|items| items.contains(&Value::Bool(true)));
-    let reasoning = match (&capabilities, &thinking_values) {
-        (Some(caps), Some(values)) if !caps.iter().any(|c| c == "thinking") => false,
-        (_, Some(values)) => {
+    let reasoning = match thinking_values {
+        Some(_) if capabilities.is_some() && !has_capability("thinking") => false,
+        Some(values) => {
             values.iter().any(|v| {
                 matches!(
                     v.as_str(),
@@ -3116,15 +3146,19 @@ pub fn parse_ollama_show(value: &Value) -> OllamaShow {
                 )
             }) || has_thinking_true
         }
-        _ => false,
+        None => false,
+    };
+    // Only a well-formed list can establish that tools are unsupported.
+    let usable = if has_capability("tools") {
+        Some(true)
+    } else {
+        capabilities
+            .filter(|items| items.iter().all(Value::is_string))
+            .map(|_| false)
     };
     OllamaShow {
-        usable: capabilities
-            .as_ref()
-            .map(|caps| caps.iter().any(|c| c == "tools")),
-        vision: capabilities
-            .as_ref()
-            .is_some_and(|caps| caps.iter().any(|c| c == "vision")),
+        usable,
+        vision: has_capability("vision"),
         context_window,
         reasoning,
     }
@@ -3798,6 +3832,103 @@ mod tests {
                 Err(ProviderError::Decode { .. })
             ));
         }
+    }
+
+    #[test]
+    fn google_catalog_rejects_list_when_all_entries_lack_generation_methods_field() {
+        let listing = json!({"models": [
+            {"name": "models/first"},
+            {"name": "models/second"}
+        ]});
+        assert!(matches!(
+            ChatClient::parse_google_models(&listing),
+            Err(ProviderError::Decode { message }) if message.contains("supportedGenerationMethods")
+        ));
+    }
+
+    #[test]
+    fn google_catalog_accepts_empty_and_explicitly_non_chat_lists() {
+        for listing in [
+            json!({"models": []}),
+            json!({"models": [
+                {"name": "models/embedding", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/retired", "supportedGenerationMethods": []}
+            ]}),
+            json!({"models": [
+                {"name": "models/unknown"},
+                {"name": "models/embedding", "supportedGenerationMethods": ["embedContent"]}
+            ]}),
+        ] {
+            assert!(
+                ChatClient::parse_google_models(&listing)
+                    .unwrap()
+                    .is_empty(),
+                "{listing}"
+            );
+        }
+    }
+
+    #[test]
+    fn mistral_catalog_rejects_entries_without_deciding_capabilities() {
+        for (entries, fields) in [
+            (
+                json!([{"id": "a"}, {"id": "b", "capabilities": null}]),
+                &["capabilities"][..],
+            ),
+            (
+                json!([{"id": "a", "capabilities": {"function_calling": true}}]),
+                &["completion_chat"][..],
+            ),
+            (
+                json!([{"id": "a", "capabilities": {"completion_chat": true}}]),
+                &["function_calling"][..],
+            ),
+            (
+                json!([{"id": "a", "capabilities": {}}, {
+                    "id": "b", "capabilities": {"completion_chat": true}
+                }]),
+                &["completion_chat", "function_calling"][..],
+            ),
+        ] {
+            let listing = json!({"data": entries});
+            let result = ChatClient::parse_mistral_models(&listing);
+            assert!(
+                matches!(&result, Err(ProviderError::Decode { message })
+                    if fields.iter().all(|field| message.contains(field))),
+                "{listing}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mistral_catalog_accepts_empty_and_explicitly_ineligible_lists() {
+        for entries in [
+            json!([]),
+            json!([
+                {"id": "embedding", "capabilities": {"completion_chat": false}},
+                {"id": "no-tools", "capabilities": {"completion_chat": true, "function_calling": false}},
+                {"id": "archived", "archived": true}
+            ]),
+            json!([
+                {"id": "unknown"},
+                {"id": "no-tools", "capabilities": {"function_calling": false}}
+            ]),
+        ] {
+            let listing = json!({"data": entries});
+            let models = ChatClient::parse_mistral_models(&listing).unwrap();
+            assert!(models.is_empty(), "{listing}");
+        }
+    }
+
+    #[test]
+    fn mistral_catalog_keeps_an_eligible_model_alongside_incomplete_entries() {
+        let listing = json!({"data": [
+            {"id": "unknown"},
+            {"id": "chat", "capabilities": {"completion_chat": true, "function_calling": true}}
+        ]});
+        let models = ChatClient::parse_mistral_models(&listing).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "chat");
     }
 
     #[tokio::test]
@@ -4804,6 +4935,12 @@ mod tests {
         assert_eq!(no_tools.context_window, None);
         let unknown = parse_ollama_show(&json!({ "model_info": {}, "parameters": "" }));
         assert_eq!(unknown.usable, None);
+    }
+
+    #[test]
+    fn ollama_show_malformed_capabilities_leave_usability_unknown() {
+        let shown = parse_ollama_show(&json!({"capabilities": ["completion", 42]}));
+        assert_eq!(shown.usable, None);
     }
 
     #[tokio::test]
