@@ -22,7 +22,7 @@ use nod_server::speech::{CancellationToken, SpeechRouter, SpeechService};
 use nod_server::{AppState, router};
 use tower::ServiceExt;
 
-use nod_ports::agent::{SummarizeRequest, Summarizer};
+use nod_ports::agent::{SessionEntry, SessionMessage, SummarizeRequest, Summarizer};
 use nod_ports::{
     Agent, AgentError, AgentOutcome, HistoryMessage, ModelFailure, ModelFailureKind, ToolCall,
     ToolDef, ToolExchange, ToolResult, TurnRequest, WaitingOutcome, WaitingReason,
@@ -191,6 +191,21 @@ async fn assistant_texts(pool: &PgPool, owner: &str, turn_id: Uuid) -> Vec<Strin
     rows.into_iter().map(|(text,)| text).collect()
 }
 
+const STOP_NOTICE: &str = "This turn was stopped.";
+
+fn assert_stop_entry(entries: &[SessionEntry], turn_id: Uuid) {
+    let expected = SessionEntry::message(
+        format!("turn-stopped:{turn_id}"),
+        Some(turn_id),
+        SessionMessage::assistant(STOP_NOTICE, Some("aborted")),
+    );
+    let notices: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.id == expected.id)
+        .collect();
+    assert_eq!(notices, [&expected]);
+}
+
 async fn submit_and_claim(pool: &PgPool, owner: &str, text: &str) -> (Uuid, ClaimedTurn) {
     let outcome = thread::submit_user_message(pool, owner, text, None, None, 0)
         .await
@@ -279,7 +294,7 @@ async fn success_settles_with_assistant_row_and_fence_bump() {
 
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
-async fn stop_during_hang_records_only_the_stop_notice() {
+async fn stop_during_hang_records_the_notice_only_in_model_history() {
     let (pool, owner) = setup("phase4-stop").await;
     let (_thread_id, claimed) = submit_and_claim(&pool, &owner, "hang please").await;
     let (registry, events, wake, shutdown) = harness();
@@ -328,8 +343,18 @@ async fn stop_during_hang_records_only_the_stop_notice() {
     assert!(!outcome.settled, "stop already settled the turn");
     assert_eq!(status_of(&pool, claimed.id).await, "cancelled");
     assert!(
-        assistant_texts(&pool, &owner, claimed.id).await == ["This turn was stopped."],
-        "the only assistant row is the stop notice"
+        assistant_texts(&pool, &owner, claimed.id).await.is_empty(),
+        "Stop leaves the chat without an assistant reply"
+    );
+    let (_, next) = submit_and_claim(&pool, &owner, "continue after Stop").await;
+    let (ctx, loaded) = load_session_for(&pool, &owner, &next).await;
+    assert_stop_entry(&loaded.entries, claimed.id);
+    assert_eq!(
+        ctx.history,
+        [
+            HistoryMessage::user("hang please"),
+            HistoryMessage::assistant(STOP_NOTICE)
+        ]
     );
 }
 
@@ -1365,17 +1390,24 @@ async fn insert_assistant_message_requires_live_fence() {
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
 async fn clear_chat_context_full_replay_and_markers() {
     let (pool, owner) = setup("phase4-clear").await;
+    execute_text_turn(&pool, &owner, "old question", "old reply").await;
     let submitted = thread::submit_user_message(&pool, &owner, "before clear", None, None, 0)
         .await
         .expect("seed submit");
 
-    let mut conn = pool.acquire().await.expect("clear conn");
+    let mut tx = pool.begin().await.expect("begin clear");
     let message_id = Uuid::new_v4();
     let cleared = thread::clear_chat_context_with_message_on_conn(
-        &mut conn, &owner, message_id, "web", true, None,
+        tx.as_mut(),
+        &owner,
+        message_id,
+        "web",
+        true,
+        None,
     )
     .await
     .expect("full clear");
+    tx.commit().await.expect("commit clear");
     assert!(cleared.inserted);
     let (restarted, cleared_at): (Option<time::OffsetDateTime>, Option<time::OffsetDateTime>) =
         sqlx::query_as("SELECT chat_restarted_at, chat_cleared_at FROM threads WHERE id = $1")
@@ -1387,6 +1419,45 @@ async fn clear_chat_context_full_replay_and_markers() {
     assert!(cleared_at.is_some(), "cleared marker set");
     // Main-session turn was cancelled by the clear.
     assert_eq!(status_of(&pool, submitted.turn_id).await, "cancelled");
+    assert!(
+        assistant_texts(&pool, &owner, submitted.turn_id)
+            .await
+            .is_empty()
+    );
+    let (old_context, bytes): (Option<time::OffsetDateTime>, Vec<u8>) = sqlx::query_as(
+        "SELECT context_restarted_at, entries FROM session_appends WHERE owner_id=$1 AND turn_id=$2",
+    )
+    .bind(&owner)
+    .bind(submitted.turn_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read the append for the cleared context");
+    assert_eq!(old_context, None);
+    let entries: Vec<SessionEntry> = serde_json::Deserializer::from_slice(&bytes)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .expect("parse the cleared context's append");
+    assert_stop_entry(&entries, submitted.turn_id);
+    assert_eq!(
+        nod_runtime::session::history_from_entries(&entries),
+        [
+            HistoryMessage::user("before clear"),
+            HistoryMessage::assistant(STOP_NOTICE)
+        ]
+    );
+
+    let (_, next) = submit_and_claim(&pool, &owner, "after clear").await;
+    let (context, loaded) = load_session_for(&pool, &owner, &next).await;
+    assert!(
+        context.history.is_empty(),
+        "fresh chat starts with empty history"
+    );
+    assert_eq!(
+        loaded.entries.len(),
+        1,
+        "only the context restart marker remains"
+    );
+    assert_eq!(pending_appends(&pool, &owner, submitted.thread_id).await, 0);
     // /clear turn + ack message exist.
     let (prompt, status): (String, String) =
         sqlx::query_as("SELECT prompt, status FROM turns WHERE id = $1")
@@ -1406,6 +1477,7 @@ async fn clear_chat_context_full_replay_and_markers() {
 
     // Replay with the same message id returns the prior result;
     // a different channel conflicts.
+    let mut conn = pool.acquire().await.expect("clear replay conn");
     let replay = thread::clear_chat_context_with_message_on_conn(
         &mut conn, &owner, message_id, "web", true, None,
     )
@@ -1624,6 +1696,128 @@ async fn latest_turn_in_session(pool: &PgPool, owner: &str, session_id: Uuid) ->
     .await
     .expect("latest turn in session");
     id
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn replacing_a_waiting_schedule_run_records_the_stop_in_its_model_history() {
+    let (pool, owner) = setup("schedule-replacement-context").await;
+    let thread_id = thread::active_thread(&pool, &owner).await.unwrap();
+    let (registry, events, wake, shutdown) = harness();
+    let runtime = Arc::new(ThreadTaskRuntime::new(
+        owner.clone(),
+        registry,
+        wake,
+        shutdown,
+    ));
+    let schedules = Schedules::new(pool.clone(), owner.clone(), runtime, events);
+    schedules.initialize().await.expect("initialize schedules");
+    let schedule = schedules
+        .create(
+            &json!({"title":"Check in","prompt":"Check the inbox","cron":"0 9 * * *","timeZone":"UTC"}),
+            None,
+        )
+        .await
+        .expect("create recurring schedule");
+    let schedule_id: Uuid = serde_json::from_value(schedule["id"].clone()).unwrap();
+    let original = schedules
+        .run_now(
+            schedule_id,
+            &json!({"requestId":Uuid::new_v4(),"expectedRevision":schedule["revision"]}),
+        )
+        .await
+        .expect("start the original run");
+    let original_id: Uuid = serde_json::from_value(original["turnId"].clone()).unwrap();
+    let original = thread::claim_turns(&pool, &owner, thread_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|turn| turn.id == original_id)
+        .expect("claim the original run");
+    assert!(
+        thread::settle_waiting(
+            &pool,
+            &owner,
+            &original,
+            &WaitingOutcome {
+                reason: WaitingReason::Question,
+                message: None,
+                browser_handoff: false,
+                pending_call: None,
+                blocked_calls: Vec::new(),
+            },
+            Some("Which inbox?"),
+        )
+        .await
+        .expect("original run waits for the owner")
+    );
+
+    let job_id: Uuid =
+        sqlx::query_scalar("SELECT job_id FROM schedules WHERE id=$1 AND owner_id=$2")
+            .bind(schedule_id)
+            .bind(&owner)
+            .fetch_one(&pool)
+            .await
+            .expect("find the recurrence job");
+    sqlx::query("UPDATE nod_jobs SET name=$2,start_after=now()-interval '1 second' WHERE id=$1")
+        .bind(job_id)
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .expect("make the recurrence due");
+    assert!(
+        jobs::process_one(&pool, SCHEDULE_QUEUE, Some(&owner), &schedules)
+            .await
+            .unwrap()
+    );
+    let replacement: Uuid = sqlx::query_scalar(
+        "SELECT turn_id FROM schedule_runs WHERE schedule_id=$1 AND owner_id=$2 AND job_id=$3",
+    )
+    .bind(schedule_id)
+    .bind(&owner)
+    .bind(job_id)
+    .fetch_one(&pool)
+    .await
+    .expect("dispatch queued the replacement run");
+    assert_ne!(replacement, original.id);
+    assert_eq!(status_of(&pool, original.id).await, "cancelled");
+    assert_eq!(
+        assistant_texts(&pool, &owner, original.id).await,
+        ["Which inbox?"]
+    );
+
+    let continuation = enqueue_committed(
+        &pool,
+        &owner,
+        "Review the previous run",
+        &EnqueueOptions {
+            source: "resume".to_string(),
+            session_id: Some(original.session_id),
+            background: true,
+            parent_turn_id: Some(original.id),
+            ..EnqueueOptions::default()
+        },
+    )
+    .await;
+    let claimed = thread::claim_turns(&pool, &owner, thread_id).await.unwrap();
+    let follow_up = claimed.iter().find(|turn| turn.id == continuation).unwrap();
+    let (previous, loaded) = load_session_for(&pool, &owner, follow_up).await;
+    assert_stop_entry(&loaded.entries, original.id);
+    assert_eq!(
+        previous.history,
+        [
+            HistoryMessage::assistant("Which inbox?"),
+            HistoryMessage::assistant(STOP_NOTICE),
+        ]
+    );
+    let replacement = claimed.iter().find(|turn| turn.id == replacement).unwrap();
+    assert!(
+        load_session_for(&pool, &owner, replacement)
+            .await
+            .0
+            .history
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -7822,7 +8016,8 @@ async fn owner_cancel_fences_the_turn_but_keeps_the_uncertain_write_event_and_no
             std::future::pending().await
         }
     }
-    for fence_elsewhere in [false, true] {
+    for (fence_elsewhere, clear_before_settlement) in [(false, false), (true, false), (true, true)]
+    {
         let (pool, owner) = setup("f13-fence").await;
         let (_, claimed) = submit_and_claim(&pool, &owner, "send it").await;
         let (registry, events, wake, shutdown) = harness();
@@ -7881,6 +8076,13 @@ async fn owner_cancel_fences_the_turn_but_keeps_the_uncertain_write_event_and_no
             .execute(&pool)
             .await
             .expect("move the fence externally");
+            if clear_before_settlement {
+                let mut tx = pool.begin().await.unwrap();
+                thread::clear_chat_context_on_conn(tx.as_mut(), &owner, claimed.thread_id, None)
+                    .await
+                    .expect("clear while the executor is still in dispatch");
+                tx.commit().await.unwrap();
+            }
             registry.cancel(claimed.id);
         } else {
             assert_eq!(
@@ -7917,6 +8119,25 @@ async fn owner_cancel_fences_the_turn_but_keeps_the_uncertain_write_event_and_no
                 .iter()
                 .any(|text| text == nod_runtime::tools::WRITE_OUTCOME_UNKNOWN_TEXT)
         );
+        let (_, next) = submit_and_claim(&pool, &owner, "next request").await;
+        let (ctx, loaded) = load_session_for(&pool, &owner, &next).await;
+        if clear_before_settlement {
+            assert!(
+                ctx.history.is_empty(),
+                "late warning leaked into fresh chat"
+            );
+        } else {
+            assert_eq!(
+                ctx.history
+                    .iter()
+                    .filter(|entry| entry.text == nod_runtime::tools::WRITE_OUTCOME_UNKNOWN_TEXT)
+                    .count(),
+                1
+            );
+            if !fence_elsewhere {
+                assert_stop_entry(&loaded.entries, claimed.id);
+            }
+        }
     }
 }
 
@@ -8670,27 +8891,33 @@ async fn assert_interrupted_history(
     pool: &PgPool,
     owner: &str,
     stopped: &ClaimedTurn,
-    notice: &str,
+    visible_notice: Option<&str>,
+    cancelled: bool,
 ) {
     assert_eq!(pending_appends(pool, owner, stopped.session_id).await, 1);
-    assert!(
-        assistant_texts(pool, owner, stopped.id)
-            .await
-            .iter()
-            .any(|text| text == notice)
-    );
+    let mut visible = vec!["already published update"];
+    let mut history = vec![
+        HistoryMessage::user("earlier request"),
+        HistoryMessage::assistant("earlier reply"),
+        HistoryMessage::user("interrupted request"),
+        HistoryMessage::assistant("already published update"),
+    ];
+    if let Some(notice) = visible_notice {
+        visible.push(notice);
+        history.push(HistoryMessage::assistant(notice));
+    }
+    let rows = assistant_texts(pool, owner, stopped.id).await;
+    assert!(!rows.iter().any(|text| text == STOP_NOTICE));
+    for expected in visible {
+        assert_eq!(rows.iter().filter(|text| *text == expected).count(), 1);
+    }
     let (_, next) = submit_and_claim(pool, owner, "next request").await;
     let (context, loaded) = load_session_for(pool, owner, &next).await;
-    assert_eq!(
-        context.history,
-        [
-            HistoryMessage::user("earlier request"),
-            HistoryMessage::assistant("earlier reply"),
-            HistoryMessage::user("interrupted request"),
-            HistoryMessage::assistant("already published update"),
-            HistoryMessage::assistant(notice),
-        ]
-    );
+    if cancelled {
+        history.push(HistoryMessage::assistant(STOP_NOTICE));
+        assert_stop_entry(&loaded.entries, stopped.id);
+    }
+    assert_eq!(context.history, history);
     assert_eq!(pending_appends(pool, owner, stopped.session_id).await, 0);
     let (reopened, reloaded) = load_session_for(pool, owner, &next).await;
     assert_eq!(reopened.history, context.history);
@@ -8705,7 +8932,7 @@ async fn stop_appends_the_request_published_update_and_notice_to_existing_contex
     let (_, claimed) = submit_and_claim(&pool, &owner, "interrupted request").await;
     stage_visible_update(&pool, &owner, &claimed).await;
     assert_eq!(thread::stop_thread(&pool, &owner).await.unwrap(), 1);
-    assert_interrupted_history(&pool, &owner, &claimed, "This turn was stopped.").await;
+    assert_interrupted_history(&pool, &owner, &claimed, None, true).await;
 }
 
 #[tokio::test]
@@ -8740,7 +8967,8 @@ async fn startup_recovery_appends_visible_context_and_the_uncertain_write_notice
         &pool,
         &owner,
         &claimed,
-        nod_runtime::tools::WRITE_OUTCOME_UNKNOWN_TEXT,
+        Some(nod_runtime::tools::WRITE_OUTCOME_UNKNOWN_TEXT),
+        false,
     )
     .await;
 }
@@ -8767,7 +8995,8 @@ async fn lease_sweep_appends_visible_context_and_the_interruption_notice() {
         &pool,
         &owner,
         &claimed,
-        thread::interruption_text(false, false),
+        Some(thread::interruption_text(false, false)),
+        false,
     )
     .await;
 }
@@ -8828,7 +9057,34 @@ async fn stop_and_inflight_settlement_record_the_turn_exactly_once() {
     barrier.commit().await.unwrap();
     assert_eq!(stop.await.unwrap(), 1);
     assert!(!settle.await.unwrap());
-    assert_interrupted_history(&pool, &owner, &claimed, "This turn was stopped.").await;
+    assert_interrupted_history(&pool, &owner, &claimed, None, true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn executor_cancellation_before_stop_records_the_warning_and_stop_notice_once() {
+    let (pool, owner) = setup("session-settle-before-stop").await;
+    execute_text_turn(&pool, &owner, "earlier request", "earlier reply").await;
+    let (_, claimed) = submit_and_claim(&pool, &owner, "interrupted request").await;
+    stage_visible_update(&pool, &owner, &claimed).await;
+    let warning = nod_runtime::tools::WRITE_OUTCOME_UNKNOWN_TEXT;
+    assert!(
+        thread::settle_turn(
+            &pool,
+            &owner,
+            &claimed,
+            "cancelled",
+            None,
+            Some(warning),
+            None,
+            None,
+            &[]
+        )
+        .await
+        .expect("executor cancellation settles first")
+    );
+    assert_eq!(thread::stop_thread(&pool, &owner).await.unwrap(), 0);
+    assert_interrupted_history(&pool, &owner, &claimed, Some(warning), true).await;
 }
 
 #[tokio::test]
@@ -8950,7 +9206,18 @@ async fn stop_after_an_acknowledged_dispatch_keeps_the_completed_write_without_a
     assert!(!outcome.settled && !outcome.requeued);
     assert_eq!(
         assistant_texts(&pool, &owner, claimed.id).await,
-        ["Published update", "This turn was stopped."]
+        ["Published update"]
+    );
+    let (_, next) = submit_and_claim(&pool, &owner, "next request").await;
+    let (ctx, loaded) = load_session_for(&pool, &owner, &next).await;
+    assert_stop_entry(&loaded.entries, claimed.id);
+    assert_eq!(
+        ctx.history,
+        [
+            HistoryMessage::user("publish the update"),
+            HistoryMessage::assistant("Published update"),
+            HistoryMessage::assistant(STOP_NOTICE),
+        ]
     );
 }
 
@@ -9630,7 +9897,7 @@ async fn task_runtime_cancellation_appends_visible_turn_context() {
         .expect("cancel the running task turn");
     assert_eq!(cancelled.ids, [running.id]);
     tx.commit().await.unwrap();
-    assert_interrupted_history(&pool, &owner, &running, "This turn was stopped.").await;
+    assert_interrupted_history(&pool, &owner, &running, None, true).await;
 }
 
 #[tokio::test]
@@ -9642,6 +9909,25 @@ async fn retiring_a_schedule_confirmation_appends_the_interrupted_turn_without_t
         execute_text_turn(&pool, &owner, "earlier request", "earlier reply").await;
         let (_, running) = submit_and_claim(&pool, &owner, "interrupted request").await;
         stage_visible_update(&pool, &owner, &running).await;
+        let task_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO tasks(id,owner_id,turn_id,title,done_when,now_text,session_id)
+             VALUES($1,$2,$3,'Scheduled task','Paused','Waiting for approval',$4)",
+        )
+        .bind(task_id)
+        .bind(&owner)
+        .bind(running.id)
+        .bind(running.session_id)
+        .execute(&pool)
+        .await
+        .expect("create the task associated with this approval");
+        sqlx::query("UPDATE turns SET task_id=$1 WHERE id=$2 AND owner_id=$3")
+            .bind(task_id)
+            .bind(running.id)
+            .bind(&owner)
+            .execute(&pool)
+            .await
+            .expect("link the interrupted turn to the task");
         let question = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text)
@@ -9706,7 +9992,8 @@ async fn retiring_a_schedule_confirmation_appends_the_interrupted_turn_without_t
             .await
             .unwrap();
         assert_eq!(status_of(&pool, running.id).await, "cancelled");
-        assert_interrupted_history(&pool, &owner, &running, "This turn was stopped.").await;
+        let notice = "The schedule has changed. This task is still open. Reply here if you want to continue it.";
+        assert_interrupted_history(&pool, &owner, &running, Some(notice), true).await;
     }
 }
 
@@ -9758,14 +10045,19 @@ async fn waiting_withdrawal_removes_the_request_and_keeps_the_published_question
     tx.commit().await.unwrap();
 
     let (_, next) = submit_and_claim(&pool, &owner, "continue after Stop").await;
-    let (context, _) = load_session_for(&pool, &owner, &next).await;
+    let (context, loaded) = load_session_for(&pool, &owner, &next).await;
+    assert_stop_entry(&loaded.entries, waiting.id);
+    assert_eq!(
+        assistant_texts(&pool, &owner, waiting.id).await,
+        ["Which city?"]
+    );
     assert_eq!(
         context.history,
         [
             HistoryMessage::user("earlier request"),
             HistoryMessage::assistant("earlier reply"),
             HistoryMessage::assistant("Which city?"),
-            HistoryMessage::assistant("This turn was stopped."),
+            HistoryMessage::assistant(STOP_NOTICE),
         ]
     );
 }

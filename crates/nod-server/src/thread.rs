@@ -3776,6 +3776,7 @@ pub struct SessionLoad {
     pub entries: Vec<SessionEntry>,
     pub version: Option<String>,
     pub resumed: bool,
+    context_restarted_at: Option<OffsetDateTime>,
 }
 
 fn expected_version(version: &Option<String>) -> ExpectedVersion {
@@ -3982,6 +3983,7 @@ async fn load_session_in_tx(
             entries,
             version,
             resumed: false,
+            context_restarted_at: restarted_at,
         });
     }
 
@@ -4095,6 +4097,7 @@ async fn load_session_in_tx(
         entries,
         version,
         resumed,
+        context_restarted_at: restarted_at,
     })
 }
 
@@ -4204,7 +4207,19 @@ async fn queue_session_append(
         )
     }));
 
-    queue_session_entries(tx.as_mut(), owner_id, turn_id, &new_entries).await
+    queue_session_entries(
+        tx.as_mut(),
+        owner_id,
+        turn_id,
+        &new_entries,
+        SessionAppendContext::Current,
+    )
+    .await
+}
+
+enum SessionAppendContext {
+    Current,
+    Loaded(Option<OffsetDateTime>),
 }
 
 async fn queue_session_entries(
@@ -4212,21 +4227,28 @@ async fn queue_session_entries(
     owner_id: &str,
     turn_id: Uuid,
     entries: &[SessionEntry],
+    context: SessionAppendContext,
 ) -> Result<(), sqlx::Error> {
     if entries.is_empty() {
         return Ok(());
     }
     let bytes =
         serialize_session_entries(entries).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+    let (use_loaded_context, restarted_at) = match context {
+        SessionAppendContext::Current => (false, None),
+        SessionAppendContext::Loaded(restarted_at) => (true, restarted_at),
+    };
     let inserted = sqlx::query(
         "INSERT INTO session_appends(owner_id, session_id, turn_id, context_restarted_at, entries)
-         SELECT u.owner_id, u.session_id, u.id, th.chat_restarted_at, $3
+         SELECT u.owner_id, u.session_id, u.id, CASE WHEN $4 THEN $5 ELSE th.chat_restarted_at END, $3
          FROM turns u JOIN threads th ON th.id=u.thread_id AND th.owner_id=u.owner_id
          WHERE u.owner_id=$1 AND u.id=$2",
     )
     .bind(owner_id)
     .bind(turn_id)
     .bind(bytes)
+    .bind(use_loaded_context)
+    .bind(restarted_at)
     .execute(conn)
     .await?;
     if inserted.rows_affected() != 1 {
@@ -4240,7 +4262,7 @@ async fn queue_interrupted_turn(
     conn: &mut PgConnection,
     owner_id: &str,
     turn_id: Uuid,
-    waiting: bool,
+    include_stop_notice: bool,
 ) -> Result<(), sqlx::Error> {
     let withdrawn = crate::approvals::withdrawn_sql("m");
     let rows: Vec<(Uuid, Option<Uuid>, String, String, bool)> =
@@ -4252,20 +4274,20 @@ async fn queue_interrupted_turn(
              WHERE u.id=$1 AND u.owner_id=$2 AND (
                (m.hidden_at IS NULL AND m.text <> ''
                  AND (m.role='assistant' OR (m.role='user' AND NOT {withdrawn}))
-                 AND (NOT $3 OR m.stream_id IN ('turn-stopped:' || u.id,
-                     'tool-uncertain:' || u.id, 'schedule-changed:' || u.id)))
-               OR ($3 AND m.hidden_at IS NOT NULL AND m.role='assistant'))
-             ORDER BY COALESCE(m.stream_id IN ('turn-stopped:' || u.id,
-                       'tool-uncertain:' || u.id, 'schedule-changed:' || u.id, 'failure:' || u.id), false),
+                 AND (NOT ($3 AND u.waiting_reason IS NOT NULL)
+                     OR m.stream_id IN ('tool-uncertain:' || u.id, 'schedule-changed:' || u.id)))
+               OR ($3 AND u.waiting_reason IS NOT NULL AND m.hidden_at IS NOT NULL AND m.role='assistant'))
+             ORDER BY COALESCE(m.stream_id IN ('tool-uncertain:' || u.id,
+                       'schedule-changed:' || u.id, 'failure:' || u.id), false),
                       m.created_at, m.id",
         )))
         .bind(turn_id)
         .bind(owner_id)
-        .bind(waiting)
+        .bind(include_stop_notice)
         .fetch_all(&mut *conn)
         .await?;
     // Waiting settlement recorded the prior messages, including any confirmation now hidden.
-    let entries: Vec<_> = rows
+    let mut entries: Vec<_> = rows
         .into_iter()
         .map(|(id, turn_id, role, text, hidden)| {
             if hidden {
@@ -4275,7 +4297,21 @@ async fn queue_interrupted_turn(
             }
         })
         .collect();
-    queue_session_entries(conn, owner_id, turn_id, &entries).await
+    if include_stop_notice {
+        entries.push(SessionEntry::message(
+            format!("turn-stopped:{turn_id}"),
+            Some(turn_id),
+            SessionMessage::assistant("This turn was stopped.", Some("aborted")),
+        ));
+    }
+    queue_session_entries(
+        conn,
+        owner_id,
+        turn_id,
+        &entries,
+        SessionAppendContext::Current,
+    )
+    .await
 }
 
 /// Run one compaction attempt over the loaded log and persist the
@@ -14919,9 +14955,14 @@ async fn execute_claimed_registered(
         // A separate cancellation path may have moved the fence during dispatch.
         let mut tx = pool.begin().await?;
         lock_thread(&mut tx, owner_id).await?;
-        let inserted =
-            warn_cancelled_tool_writes(tx.as_mut(), owner_id, claimed.thread_id, &[claimed.id])
-                .await?;
+        let inserted = warn_cancelled_tool_writes(
+            tx.as_mut(),
+            owner_id,
+            claimed.thread_id,
+            &[claimed.id],
+            session_load.context_restarted_at,
+        )
+        .await?;
         tx.commit().await?;
         inserted != 0
     } else {
@@ -15011,8 +15052,8 @@ pub(crate) async fn record_cancelled_turns(
     if cancelled.is_empty() {
         return Ok(());
     }
-    let turns: Vec<(Uuid, Uuid, bool, bool)> = sqlx::query_as(
-        "SELECT id, thread_id, waiting_reason IS NOT NULL,
+    let turns: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
+        "SELECT id, thread_id,
                 started_at IS NOT NULL OR waiting_reason IS NOT NULL OR (NOT withdrawn AND message_id IS NOT NULL)
          FROM turns WHERE owner_id=$1 AND id=ANY($2) AND status='cancelled'
          ORDER BY started_at NULLS LAST, created_at, id",
@@ -15021,32 +15062,23 @@ pub(crate) async fn record_cancelled_turns(
     .bind(cancelled)
     .fetch_all(&mut *conn)
     .await?;
-    for (id, thread_id, waiting, has_request) in turns {
-        let uncertain = has_unknown_tool_write(conn, id).await?;
-        if uncertain || has_request {
-            let (stream_id, notice) = if uncertain {
-                (format!("tool-uncertain:{id}"), WRITE_OUTCOME_UNKNOWN_TEXT)
-            } else {
-                (format!("turn-stopped:{id}"), "This turn was stopped.")
-            };
+    for (id, thread_id, has_request) in turns {
+        if has_unknown_tool_write(conn, id).await? {
             sqlx::query(
                 "INSERT INTO messages(id, owner_id, role, text, thread_id, turn_id, stream_id)
-                 SELECT $1, $2, 'assistant', $3, $4, $5, $6
-                 WHERE NOT EXISTS (SELECT 1 FROM messages WHERE owner_id=$2
-                     AND (stream_id=$6 OR (NOT $7 AND stream_id IN
-                         ('schedule-changed:' || $5::uuid, 'tool-uncertain:' || $5::uuid))))",
+                 SELECT $1, $2, 'assistant', $3, $4, $5, 'tool-uncertain:' || $5::uuid
+                 WHERE NOT EXISTS (SELECT 1 FROM messages
+                     WHERE owner_id=$2 AND stream_id='tool-uncertain:' || $5::uuid)",
             )
             .bind(Uuid::new_v4())
             .bind(owner_id)
-            .bind(notice)
+            .bind(WRITE_OUTCOME_UNKNOWN_TEXT)
             .bind(thread_id)
             .bind(id)
-            .bind(stream_id)
-            .bind(uncertain)
             .execute(&mut *conn)
             .await?;
         }
-        queue_interrupted_turn(conn, owner_id, id, waiting).await?;
+        queue_interrupted_turn(conn, owner_id, id, has_request).await?;
     }
     Ok(())
 }
@@ -15056,6 +15088,7 @@ async fn warn_cancelled_tool_writes(
     owner_id: &str,
     thread_id: Uuid,
     cancelled: &[Uuid],
+    context_restarted_at: Option<OffsetDateTime>,
 ) -> Result<u64, sqlx::Error> {
     if cancelled.is_empty() {
         return Ok(0);
@@ -15083,7 +15116,15 @@ async fn warn_cancelled_tool_writes(
             "assistant".to_string(),
             WRITE_OUTCOME_UNKNOWN_TEXT.to_string(),
         ));
-        queue_session_entries(conn, owner_id, *turn_id, &[entry]).await?;
+        // A warning persisted after /clear belongs to the context the executor loaded.
+        queue_session_entries(
+            conn,
+            owner_id,
+            *turn_id,
+            &[entry],
+            SessionAppendContext::Loaded(context_restarted_at),
+        )
+        .await?;
     }
     Ok(inserted.len() as u64)
 }
