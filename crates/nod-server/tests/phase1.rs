@@ -1623,6 +1623,28 @@ async fn http_approvals_flow() {
     .await;
     assert_eq!(status, StatusCode::OK, "dismiss: {body}");
     assert_eq!(body["status"], "cancelled");
+    // Dismissal fences the turn so an older worker cannot append
+    // after it, and queues the notice the next turn reads as the
+    // question's outcome.
+    let (fence_token,): (i32,) = sqlx::query_as("SELECT fence_token FROM turns WHERE id=$1")
+        .bind(question_turn_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read dismissed fence");
+    assert_eq!(fence_token, 1);
+    let (dismissal_queued,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM session_appends WHERE turn_id=$1 AND owner_id=$2 \
+         AND convert_from(entries, 'UTF8') LIKE '%The owner dismissed this question.%')",
+    )
+    .bind(question_turn_id)
+    .bind(&owner)
+    .fetch_one(&pool)
+    .await
+    .expect("read queued dismissal");
+    assert!(
+        dismissal_queued,
+        "dismissal notice queued for the next turn"
+    );
     let (status, body) = call(
         &app,
         Method::POST,

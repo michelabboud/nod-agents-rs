@@ -10821,6 +10821,297 @@ async fn waiting_withdrawal_removes_the_request_and_keeps_the_published_question
 
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn dismissed_question_reaches_the_next_turns_history() {
+    let (pool, owner) = setup("dismissed-question").await;
+    let (thread_id, waiting) = submit_and_claim(&pool, &owner, "ask me about the trip").await;
+    let (agent, _) = scripted_agent(vec![AgentOutcome::tool_calls(
+        vec![tool_call(
+            "question",
+            "ask_user",
+            json!({"question": "Which city?"}),
+        )],
+        None,
+    )]);
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(server_registry_with(&pool, &owner)),
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    assert!(
+        execute_tools_turn(&pool, &owner, &waiting, agent, None, built)
+            .await
+            .0
+            .settled
+    );
+    assert_eq!(status_of(&pool, waiting.id).await, "waiting");
+    let fence_before = slice4_turn_row(&pool, waiting.id).await.2;
+
+    // The dismiss transaction: fence-bump the waiting turn and
+    // queue the notice the next turn reads.
+    let mut tx = pool.begin().await.unwrap();
+    let dismissed: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        "UPDATE turns SET status='cancelled',finished_at=now(),fence_token=fence_token+1 \
+         WHERE owner_id=$1 AND session_id=$2 AND status='waiting' \
+         RETURNING id, waiting_reason",
+    )
+    .bind(&owner)
+    .bind(waiting.session_id)
+    .fetch_all(tx.as_mut())
+    .await
+    .unwrap();
+    assert_eq!(dismissed, [(waiting.id, Some("question".to_string()))]);
+    thread::record_dismissed_turns(tx.as_mut(), &owner, waiting.session_id, &dismissed)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(status_of(&pool, waiting.id).await, "cancelled");
+    assert_eq!(slice4_turn_row(&pool, waiting.id).await.2, fence_before + 1);
+
+    let (_, next) = submit_and_claim(&pool, &owner, "never mind, carry on").await;
+    let (context, loaded) = load_session_for(&pool, &owner, &next).await;
+    let notices: Vec<_> = loaded
+        .entries
+        .iter()
+        .filter(|entry| entry.id == format!("turn-dismissed:{}", waiting.id))
+        .collect();
+    assert_eq!(notices.len(), 1, "one dismissal notice in the log");
+    assert_eq!(
+        context.history,
+        [
+            HistoryMessage::user("ask me about the trip"),
+            HistoryMessage::assistant("Which city?"),
+            HistoryMessage::assistant(thread::DISMISSED_QUESTION_TEXT),
+        ]
+    );
+    assert_eq!(thread_id, next.thread_id);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn waiting_handoff_and_sign_in_text_stays_out_of_the_logged_call() {
+    // Browser handoff: the published waiting row carries the text,
+    // so the logged browser call must not repeat it.
+    let (pool, owner) = setup("handoff-dedupe").await;
+    let (_, claimed) = submit_and_claim(&pool, &owner, "finish the checkout").await;
+    let published = "Please finish the checkout yourself.";
+    let (agent, _) = scripted_agent(vec![AgentOutcome::tool_calls(
+        vec![tool_call(
+            "handoff",
+            "browser",
+            json!({
+                "action": "handoff",
+                "text": published,
+                "browserId": claimed.session_id.to_string(),
+            }),
+        )],
+        None,
+    )]);
+    let acts = Arc::new(Mutex::new(Vec::new()));
+    let browser = Arc::new(FakeBrowserComputer {
+        page: tier2_browser_page(),
+        unavailable: false,
+        acts,
+    });
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(nod_runtime::executor::BrowserToolRegistry::new(
+            Arc::new(server_registry_with(&pool, &owner)),
+            Some(browser),
+        )),
+        defs: bind_tool_defs(
+            &ToolBindOptions {
+                include_computer: true,
+                ..ToolBindOptions::default()
+            },
+            &[],
+        ),
+        memory: None,
+        learned_skills: None,
+    };
+    assert!(
+        execute_tools_turn(&pool, &owner, &claimed, agent, None, built)
+            .await
+            .0
+            .settled
+    );
+    assert_eq!(status_of(&pool, claimed.id).await, "waiting");
+    let (_, next) = submit_and_claim(&pool, &owner, "done, continue").await;
+    let (context, loaded) = load_session_for(&pool, &owner, &next).await;
+    let projected = nod_runtime::session::project(&loaded.entries);
+    let handoff = projected
+        .iter()
+        .flat_map(|entry| entry.message.tool_calls.iter())
+        .find(|call| call.name == "browser")
+        .expect("logged browser call");
+    assert_eq!(
+        handoff.arguments.get("text"),
+        None,
+        "handoff text stripped from the logged call: {}",
+        handoff.arguments
+    );
+    assert_eq!(
+        context
+            .history
+            .iter()
+            .filter(|message| message.text == published)
+            .count(),
+        1,
+        "handoff text published once"
+    );
+
+    // Sign-in: same dedupe for the `message` argument.
+    let (pool, owner) = setup("sign-in-dedupe").await;
+    let (_, claimed) = submit_and_claim(&pool, &owner, "sign in to the site").await;
+    let published = "Sign in to continue.";
+    let (agent, _) = scripted_agent(vec![AgentOutcome::tool_calls(
+        vec![tool_call(
+            "sign-in",
+            "sign_in",
+            json!({"origin": "https://example.com", "message": published}),
+        )],
+        None,
+    )]);
+    let acts = Arc::new(Mutex::new(Vec::new()));
+    let browser = Arc::new(FakeBrowserComputer {
+        page: tier2_browser_page(),
+        unavailable: false,
+        acts,
+    });
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(nod_runtime::executor::BrowserToolRegistry::new(
+            Arc::new(server_registry_with(&pool, &owner)),
+            Some(browser),
+        )),
+        defs: bind_tool_defs(
+            &ToolBindOptions {
+                include_computer: true,
+                ..ToolBindOptions::default()
+            },
+            &[],
+        ),
+        memory: None,
+        learned_skills: None,
+    };
+    assert!(
+        execute_tools_turn(&pool, &owner, &claimed, agent, None, built)
+            .await
+            .0
+            .settled
+    );
+    assert_eq!(status_of(&pool, claimed.id).await, "waiting");
+    let (_, next) = submit_and_claim(&pool, &owner, "signed in").await;
+    let (context, loaded) = load_session_for(&pool, &owner, &next).await;
+    let projected = nod_runtime::session::project(&loaded.entries);
+    let sign_in = projected
+        .iter()
+        .flat_map(|entry| entry.message.tool_calls.iter())
+        .find(|call| call.name == "sign_in")
+        .expect("logged sign_in call");
+    assert_eq!(
+        sign_in.arguments.get("message"),
+        None,
+        "sign-in message stripped from the logged call: {}",
+        sign_in.arguments
+    );
+    assert_eq!(
+        context
+            .history
+            .iter()
+            .filter(|message| message.text == published)
+            .count(),
+        1,
+        "sign-in message published once"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn send_message_update_presentation_is_not_stored_twice_after_waiting() {
+    let (pool, owner) = setup("send-message-presentation-dedupe").await;
+    let (_, claimed) = submit_and_claim(&pool, &owner, "show places then ask").await;
+    let published = "Working on it.";
+    let (agent, _) = scripted_agent(vec![
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "update",
+                "send_message",
+                json!({
+                    "text": published,
+                    "intent": "update",
+                    "presentation": {
+                        "version": 1,
+                        "type": "items",
+                        "title": "Places",
+                        "items": [{ "title": "Cafe", "status": "Pending review" }],
+                    },
+                }),
+            )],
+            None,
+        ),
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "question",
+                "ask_user",
+                json!({"question": "Which city?"}),
+            )],
+            None,
+        ),
+    ]);
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(server_registry_with(&pool, &owner)),
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    assert!(
+        execute_tools_turn(&pool, &owner, &claimed, agent, None, built)
+            .await
+            .0
+            .settled
+    );
+    assert_eq!(status_of(&pool, claimed.id).await, "waiting");
+    let (_, next) = submit_and_claim(&pool, &owner, "continue after the question").await;
+    let (context, loaded) = load_session_for(&pool, &owner, &next).await;
+    let projected = nod_runtime::session::project(&loaded.entries);
+    let update = projected
+        .iter()
+        .flat_map(|entry| entry.message.tool_calls.iter())
+        .find(|call| call.name == "send_message")
+        .expect("logged send_message call");
+    assert_eq!(
+        update.arguments.get("text"),
+        None,
+        "published text stripped from the logged call: {}",
+        update.arguments
+    );
+    assert_eq!(
+        update.arguments.get("presentation"),
+        Some(&json!({ "omitted": true })),
+        "presentation replaced with the omitted marker: {}",
+        update.arguments
+    );
+    assert_eq!(
+        context
+            .history
+            .iter()
+            .filter(|message| message.text == published)
+            .count(),
+        1,
+        "update text published once"
+    );
+    assert_eq!(
+        context
+            .history
+            .iter()
+            .filter(|message| message.text == "Which city?")
+            .count(),
+        1,
+        "question published once"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
 async fn selected_effort_reaches_the_wire_body_for_turns_and_summaries() {
     let (pool, owner) = setup("f24-effort-wire").await;
     let keys = Arc::new(nod_server::vault::CheckedKeyStore::new(

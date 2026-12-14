@@ -4261,9 +4261,9 @@ async fn queue_session_append(
         SettleStatus::Cancelled => format!("tool-uncertain:{}", claimed.id),
         _ => format!("failure:{}", claimed.id),
     };
-    let assistant_rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, text FROM messages WHERE owner_id=$1 AND turn_id=$2
-         AND role='assistant' AND hidden_at IS NULL AND ($3 OR stream_id=$4)
+    let assistant_rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT id, text, presentation IS NOT NULL FROM messages WHERE owner_id=$1 AND turn_id=$2
+         AND role='assistant' AND hidden_at IS NULL AND text <> '' AND ($3 OR stream_id=$4)
          ORDER BY COALESCE(stream_id=$4, false), created_at, id",
     )
     .bind(owner_id)
@@ -4285,7 +4285,7 @@ async fn queue_session_append(
         })
         .filter(|(call, question)| {
             call.name == "ask_user"
-                && assistant_rows.iter().any(|(_, text)| {
+                && assistant_rows.iter().any(|(_, text, _)| {
                     text == question
                         || text
                             .strip_prefix(question)
@@ -4317,15 +4317,60 @@ async fn queue_session_append(
                 let mut message = SessionMessage::new("assistant", String::new());
                 message.tool_calls = calls.clone();
                 for call in &mut message.tool_calls {
-                    if call.name == "send_message"
-                        && let Some(args) = call.arguments.as_object_mut()
-                        && let Some(text) = args.get("text").and_then(Value::as_str)
-                        && assistant_rows
-                            .iter()
-                            .any(|(_, published)| published == text)
-                    {
-                        // The published row already carries these exact words.
-                        args.remove("text");
+                    let Some(args) = call.arguments.as_object_mut() else {
+                        continue;
+                    };
+                    // A published assistant row already carries these exact
+                    // words, so the logged call keeps only what the row
+                    // does not: strip the duplicated text (and, for
+                    // send_message, the presentation the row persists).
+                    match call.name.as_str() {
+                        "send_message" => {
+                            let text = args.get("text").and_then(Value::as_str).map(str::to_string);
+                            if let Some(text) = text
+                                && assistant_rows
+                                    .iter()
+                                    .any(|(_, published, _)| published == &text)
+                            {
+                                args.remove("text");
+                                if args.contains_key("presentation")
+                                    && assistant_rows.iter().any(|(_, published, presented)| {
+                                        *presented && published == &text
+                                    })
+                                {
+                                    args.insert(
+                                        "presentation".to_string(),
+                                        serde_json::json!({ "omitted": true }),
+                                    );
+                                }
+                            }
+                        }
+                        "browser"
+                            if args.get("action").and_then(Value::as_str) == Some("handoff") =>
+                        {
+                            let text = args.get("text").and_then(Value::as_str).map(str::to_string);
+                            if let Some(text) = text
+                                && assistant_rows
+                                    .iter()
+                                    .any(|(_, published, _)| published == &text)
+                            {
+                                args.remove("text");
+                            }
+                        }
+                        "sign_in" => {
+                            let text = args
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            if let Some(text) = text
+                                && assistant_rows
+                                    .iter()
+                                    .any(|(_, published, _)| published == &text)
+                            {
+                                args.remove("message");
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 // The published question represents the ask_user call in history.
@@ -4410,7 +4455,7 @@ async fn queue_session_append(
             SessionMessage::assistant(MODEL_FAILURE_TEXT, Some(stop_reason)),
         ));
     }
-    new_entries.extend(assistant_rows.into_iter().map(|(id, text)| {
+    new_entries.extend(assistant_rows.into_iter().map(|(id, text, _)| {
         SessionEntry::message(
             format!("msg:{id}"),
             Some(turn_id),
@@ -4625,6 +4670,60 @@ async fn queue_interrupted_turn(
         SessionAppendContext::Current,
     )
     .await
+}
+
+/// The assistant text the next turn reads after the owner dismisses
+/// a waiting question, so the model knows the question went
+/// unanswered by the owner's choice rather than still pending.
+pub const DISMISSED_QUESTION_TEXT: &str = "The owner dismissed this question.";
+
+/// Queue the dismissal notice for each turn `dismiss_message`
+/// cancelled, mirroring `queue_interrupted_turn`: a replace edit
+/// retires the synthetic waiting result when one was recorded
+/// (a no-op when the published question already replaced the
+/// pending call), and the dismissal message itself closes the
+/// turn in the log. Callers fence-bump the cancelled turns in the
+/// same transaction so no older worker appends afterwards.
+pub async fn record_dismissed_turns(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    session_id: Uuid,
+    dismissed: &[(Uuid, Option<String>)],
+) -> Result<(), sqlx::Error> {
+    for (turn_id, _waiting_reason) in dismissed {
+        let in_session: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE id=$1 AND owner_id=$2 AND session_id=$3)",
+        )
+        .bind(turn_id)
+        .bind(owner_id)
+        .bind(session_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !in_session {
+            continue;
+        }
+        let entries = [
+            SessionEntry::replace_edit(
+                format!("turn:{turn_id}:waiting-dismissed"),
+                waiting_result_id(*turn_id),
+                DISMISSED_QUESTION_TEXT,
+            ),
+            SessionEntry::message(
+                format!("turn-dismissed:{turn_id}"),
+                Some(*turn_id),
+                SessionMessage::assistant(DISMISSED_QUESTION_TEXT, Some("aborted")),
+            ),
+        ];
+        queue_session_entries(
+            conn,
+            owner_id,
+            *turn_id,
+            &entries,
+            SessionAppendContext::Current,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Run one compaction attempt over the loaded log and persist the

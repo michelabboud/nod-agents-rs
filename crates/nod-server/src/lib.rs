@@ -1618,14 +1618,19 @@ async fn dismiss_message(
     .execute(tx.as_mut())
     .await
     .map_err(|e| ApiError::internal("dismiss_cards", e))?;
-    sqlx::query(
-        "UPDATE turns SET status='cancelled',finished_at=now() WHERE owner_id=$1 AND session_id=$2 AND status='waiting'",
+    let dismissed_turns: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        "UPDATE turns SET status='cancelled',finished_at=now(),fence_token=fence_token+1 \
+         WHERE owner_id=$1 AND session_id=$2 AND status='waiting' \
+         RETURNING id, waiting_reason",
     )
     .bind(&state.owner_id)
     .bind(session_id)
-    .execute(tx.as_mut())
+    .fetch_all(tx.as_mut())
     .await
     .map_err(|e| ApiError::internal("dismiss_cancel", e))?;
+    thread::record_dismissed_turns(tx.as_mut(), &state.owner_id, session_id, &dismissed_turns)
+        .await
+        .map_err(|e| ApiError::internal("dismiss_record", e))?;
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("dismiss_commit", e))?;
