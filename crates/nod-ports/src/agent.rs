@@ -40,6 +40,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
+use nod_shared::EFFORT_LEVELS;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -905,6 +906,95 @@ pub trait Agent: Send + Sync {
     async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError>;
 }
 
+/// Provider-neutral model-effort carrier shared by `nod-server`
+/// (which resolves it from the stored selection and the model's
+/// stored spec) and `nod-providers` (which serializes it per wire
+/// API). `effort` is the requested canonical level; `reasoning`
+/// mirrors the model's reasoning support; `thinking_level_map` is
+/// the upstream `thinkingLevelMap` (level to provider-specific
+/// value, where `null` removes that level); `compat` is the raw
+/// stored compat object; `max_tokens` caps budget-based thinking.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ModelEffortConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(
+        rename = "thinkingLevelMap",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub thinking_level_map: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat: Option<serde_json::Value>,
+    #[serde(rename = "maxTokens", default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+}
+
+/// Supported thinking levels for a reasoning model, in canonical
+/// order: levels mapped to `null` are removed, and `xhigh`/`max`
+/// are present only when the map explicitly provides a non-null
+/// value (upstream pi-ai `getSupportedThinkingLevels`).
+fn supported_thinking_levels(
+    thinking_level_map: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Vec<&'static str> {
+    EFFORT_LEVELS
+        .iter()
+        .copied()
+        .filter(|level| {
+            let mapped = thinking_level_map.and_then(|map| map.get(*level));
+            match mapped {
+                Some(serde_json::Value::Null) => false,
+                Some(_) => true,
+                None => !matches!(*level, "xhigh" | "max"),
+            }
+        })
+        .collect()
+}
+
+/// Resolve a requested effort to a level the model supports
+/// (upstream pi-ai `clampThinkingLevel`): a supported request
+/// stands; otherwise search upward from the requested level first,
+/// then downward, falling back to the lowest supported level (or
+/// `"off"` when nothing is supported). A `None` request resolves
+/// as `"off"`. Returns `None` only for non-reasoning models, where
+/// callers must emit no thinking/reasoning fields at all.
+pub fn clamp_thinking_level(
+    model_reasoning: bool,
+    thinking_level_map: Option<&serde_json::Map<String, serde_json::Value>>,
+    requested: Option<&str>,
+) -> Option<String> {
+    if !model_reasoning {
+        return None;
+    }
+    let supported = supported_thinking_levels(thinking_level_map);
+    let requested = requested.unwrap_or("off");
+    if supported.contains(&requested) {
+        return Some(requested.to_string());
+    }
+    let fallback = || {
+        supported
+            .first()
+            .map(|level| level.to_string())
+            .unwrap_or_else(|| "off".to_string())
+    };
+    let Some(requested_index) = EFFORT_LEVELS.iter().position(|level| *level == requested) else {
+        return Some(fallback());
+    };
+    for level in &EFFORT_LEVELS[requested_index..] {
+        if supported.contains(level) {
+            return Some(level.to_string());
+        }
+    }
+    for level in EFFORT_LEVELS[..requested_index].iter().rev() {
+        if supported.contains(level) {
+            return Some(level.to_string());
+        }
+    }
+    Some(fallback())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1055,5 +1145,136 @@ mod tests {
         assert_eq!(error.failure().kind, ModelFailureKind::Unavailable);
         assert!(error.failure().is_transient());
         assert!(!error.is_cancelled());
+    }
+
+    fn level_map(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        value
+            .as_object()
+            .expect("level map fixture is an object")
+            .clone()
+    }
+
+    #[test]
+    fn clamp_returns_none_for_non_reasoning_models() {
+        assert_eq!(clamp_thinking_level(false, None, Some("high")), None);
+        assert_eq!(clamp_thinking_level(false, None, Some("off")), None);
+        assert_eq!(clamp_thinking_level(false, None, None), None);
+        let map = level_map(serde_json::json!({ "low": "low" }));
+        assert_eq!(clamp_thinking_level(false, Some(&map), Some("low")), None);
+    }
+
+    #[test]
+    fn clamp_defaults_missing_request_to_off() {
+        assert_eq!(
+            clamp_thinking_level(true, None, None),
+            Some("off".to_string())
+        );
+        assert_eq!(
+            clamp_thinking_level(true, None, Some("off")),
+            Some("off".to_string())
+        );
+    }
+
+    #[test]
+    fn clamp_off_mapped_null_clamps_up_to_minimal() {
+        // openrouter/free shape: thinkingLevelMap.off is null, so
+        // "off" is unsupported and the upward search lands on
+        // "minimal".
+        let map = level_map(serde_json::json!({ "off": null }));
+        assert_eq!(
+            clamp_thinking_level(true, Some(&map), Some("off")),
+            Some("minimal".to_string())
+        );
+        assert_eq!(
+            clamp_thinking_level(true, Some(&map), None),
+            Some("minimal".to_string())
+        );
+    }
+
+    #[test]
+    fn clamp_unsupported_xhigh_clamps_down_to_high_when_max_absent() {
+        assert_eq!(
+            clamp_thinking_level(true, None, Some("xhigh")),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            clamp_thinking_level(true, None, Some("max")),
+            Some("high".to_string())
+        );
+    }
+
+    #[test]
+    fn clamp_xhigh_and_max_stand_when_mapped() {
+        let map = level_map(serde_json::json!({ "xhigh": "xhigh", "max": "max" }));
+        assert_eq!(
+            clamp_thinking_level(true, Some(&map), Some("xhigh")),
+            Some("xhigh".to_string())
+        );
+        assert_eq!(
+            clamp_thinking_level(true, Some(&map), Some("max")),
+            Some("max".to_string())
+        );
+        // A null mapping removes the level even when requested.
+        let null_map = level_map(serde_json::json!({ "xhigh": null, "max": null }));
+        assert_eq!(
+            clamp_thinking_level(true, Some(&null_map), Some("xhigh")),
+            Some("high".to_string())
+        );
+    }
+
+    #[test]
+    fn clamp_searches_upward_before_downward() {
+        // "low" removed by a null mapping: upward to "medium" wins
+        // over downward to "minimal".
+        let map = level_map(serde_json::json!({ "low": null }));
+        assert_eq!(
+            clamp_thinking_level(true, Some(&map), Some("low")),
+            Some("medium".to_string())
+        );
+        // "max" requested with only "xhigh" mapped: downward to
+        // "xhigh" after the upward search finds nothing.
+        let xhigh_only = level_map(serde_json::json!({ "xhigh": "xhigh" }));
+        assert_eq!(
+            clamp_thinking_level(true, Some(&xhigh_only), Some("max")),
+            Some("xhigh".to_string())
+        );
+    }
+
+    #[test]
+    fn clamp_supported_request_stands_and_unknown_falls_back() {
+        assert_eq!(
+            clamp_thinking_level(true, None, Some("medium")),
+            Some("medium".to_string())
+        );
+        // Unknown levels resolve to the lowest supported level,
+        // matching upstream's indexOf == -1 path (the legacy
+        // "none" spelling therefore lands on "off" where supported).
+        assert_eq!(
+            clamp_thinking_level(true, None, Some("none")),
+            Some("off".to_string())
+        );
+        let map = level_map(serde_json::json!({ "off": null }));
+        assert_eq!(
+            clamp_thinking_level(true, Some(&map), Some("bogus")),
+            Some("minimal".to_string())
+        );
+    }
+
+    #[test]
+    fn model_effort_config_defaults_to_no_effort() {
+        let config = ModelEffortConfig::default();
+        assert_eq!(config.effort, None);
+        assert!(!config.reasoning);
+        assert_eq!(config.thinking_level_map, None);
+        assert_eq!(config.compat, None);
+        assert_eq!(config.max_tokens, None);
+        assert_eq!(
+            clamp_thinking_level(
+                config.reasoning,
+                config.thinking_level_map.as_ref(),
+                config.effort.as_deref(),
+            ),
+            None
+        );
     }
 }

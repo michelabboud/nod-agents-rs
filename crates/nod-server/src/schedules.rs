@@ -895,7 +895,7 @@ pub fn parse_model_selection(value: &Value) -> Result<Value, ServiceError> {
         return Err(invalid("Invalid model."));
     }
     let effort = map.get("effort").and_then(Value::as_str).unwrap_or("");
-    if !["off", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&effort) {
+    if !nod_shared::is_valid_effort(effort) {
         return Err(invalid("Invalid model."));
     }
     Ok(json!({

@@ -53,6 +53,19 @@ impl Default for Configuration {
     }
 }
 
+/// Canonical model effort levels, lowest to highest (upstream
+/// `src/shared/models.ts` `ModelEffort`). Model catalogs emit from
+/// this list and selection parsing validates against it, so an
+/// emitted effort always round-trips. The legacy endpoint spelling
+/// `"none"` is not canonical; endpoint catalogs normalize it to
+/// `"off"` on ingest.
+pub const EFFORT_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Whether `value` is a canonical effort level.
+pub fn is_valid_effort(value: &str) -> bool {
+    EFFORT_LEVELS.contains(&value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,6 +80,21 @@ mod tests {
         assert_eq!(value["integrationsReady"], false);
         assert_eq!(value["conversationResetEnabled"], false);
         assert!(value.get("modelChecking").is_none());
+    }
+
+    #[test]
+    fn effort_levels_are_the_canonical_seven_in_order() {
+        assert_eq!(
+            EFFORT_LEVELS,
+            ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+        for level in EFFORT_LEVELS {
+            assert!(is_valid_effort(level), "{level} must be valid");
+        }
+        assert!(!is_valid_effort("none"));
+        assert!(!is_valid_effort(""));
+        assert!(!is_valid_effort("OFF"));
+        assert!(!is_valid_effort("high "));
     }
 
     #[test]

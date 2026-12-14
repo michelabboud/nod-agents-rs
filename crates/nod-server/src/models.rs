@@ -253,7 +253,7 @@ pub fn default_effort(definition: &ModelDefinition) -> String {
 
 pub fn lighter_effort(efforts: &[String], current: &str) -> String {
     let rank = |level: &str| {
-        ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        nod_shared::EFFORT_LEVELS
             .iter()
             .position(|candidate| *candidate == level)
             .map(|index| index as i64)
@@ -2270,9 +2270,9 @@ fn build_definitions(
             "id": model.id,
             "name": name,
             "efforts": if reasoning {
-                json!(["none", "low", "medium", "high"])
+                json!(["off", "low", "medium", "high"])
             } else {
-                json!(["none"])
+                json!(["off"])
             },
         });
         if modalities.iter().any(|m| m == "image") {
@@ -6779,5 +6779,57 @@ mod tests {
         .expect("writer and reader finished");
         changed.unwrap();
         assert_eq!(models.snapshot().routes, wanted);
+    }
+
+    #[test]
+    fn build_definitions_emits_off_never_none_and_passes_selection_parse() {
+        let discovered = |reasoning: bool| DiscoveredModel {
+            id: "m1".to_string(),
+            name: None,
+            context_window: None,
+            max_tokens: None,
+            cost: None,
+            input_modalities: Vec::new(),
+            reasoning,
+        };
+        let reasoning_definitions = build_definitions(
+            "openai",
+            "openai-responses",
+            "https://api.openai.com/v1",
+            vec![discovered(true)],
+            None,
+            "openai",
+            None,
+            None,
+        );
+        assert_eq!(reasoning_definitions.len(), 1);
+        assert_eq!(
+            reasoning_definitions[0].efforts(),
+            ["off", "low", "medium", "high"]
+        );
+        let plain_definitions = build_definitions(
+            "openai",
+            "openai-responses",
+            "https://api.openai.com/v1",
+            vec![discovered(false)],
+            None,
+            "openai",
+            None,
+            None,
+        );
+        assert_eq!(plain_definitions.len(), 1);
+        assert_eq!(plain_definitions[0].efforts(), ["off"]);
+        for definition in [&reasoning_definitions[0], &plain_definitions[0]] {
+            for effort in definition.efforts() {
+                assert_ne!(effort, "none");
+                let parsed = parse_model_selection(&json!({
+                    "connectionId": Uuid::nil().to_string(),
+                    "modelId": "m1",
+                    "effort": effort,
+                }))
+                .expect("emitted effort passes selection parsing");
+                assert_eq!(parsed["effort"], json!(effort));
+            }
+        }
     }
 }
