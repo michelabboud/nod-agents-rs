@@ -641,10 +641,6 @@ const ACCOUNT_PATCH_TRUE_ONLY: [&str; 3] = [
     "teamBotsDismissed",
 ];
 
-/// Monthly spending limit of a new owner (upstream ledger.ts
-/// `newOwnerMonthlyUsd`). The owner can change or remove it.
-const NEW_OWNER_MONTHLY_USD: i32 = 200;
-
 /// Refuse what the handler would otherwise ignore, so that a field this
 /// server does not act on never reads as saved. Returns whether the patch
 /// completes onboarding.
@@ -665,6 +661,13 @@ fn check_account_patch(body: &Value) -> Result<bool, String> {
             return Err(format!("{key} must be true."));
         }
     }
+    // Explicit null must not silently read as omitted for the fields
+    // the handler acts on (str_field/bool_field map null to None).
+    for key in ["theme", "usageData", "traces"] {
+        if fields.get(key) == Some(&Value::Null) {
+            return Err(format!("{key} must not be null."));
+        }
+    }
     Ok(fields.contains_key("onboardingCompleted"))
 }
 
@@ -673,6 +676,25 @@ fn model_usable(state: &AppState) -> bool {
         .models
         .as_ref()
         .is_some_and(|models| models.onboarding_usable().is_ok())
+}
+
+/// Display name for the onboarding greeting: the account name of the
+/// first connected Gmail connection, trimmed. `None` (no integrations
+/// service, no connected Gmail, or no usable name) falls back to the
+/// nameless greeting. Listing failures are swallowed for the same
+/// reason: a broken connection list must not block setup finishing.
+async fn owner_greeting_name(state: &AppState) -> Option<String> {
+    let integrations = state.integrations.as_ref()?;
+    let connections = integrations.list(false).await.ok()?;
+    connections
+        .iter()
+        .filter(|connection| {
+            connection.slug.eq_ignore_ascii_case("gmail") && connection.status == "connected"
+        })
+        .filter_map(|connection| connection.account_name.as_deref())
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+        .map(str::to_owned)
 }
 
 /// Mark setup complete and give the new owner the default spending limit
@@ -691,7 +713,7 @@ async fn complete_onboarding_on_conn(
         "INSERT INTO spending_limits(owner_id,monthly_usd) VALUES($1,$2) ON CONFLICT DO NOTHING",
     )
     .bind(owner_id)
-    .bind(NEW_OWNER_MONTHLY_USD)
+    .bind(crate::ledger::NEW_OWNER_MONTHLY_USD)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -758,6 +780,15 @@ pub async fn patch_account(
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("patch_account_commit", e))?;
+    if completes_now
+        && model_usable(&state)
+        && let Some(service) = state.onboarding_suggestions.clone()
+    {
+        let name = owner_greeting_name(&state).await;
+        if let Err(error) = service.complete(name.as_deref()).await {
+            tracing::warn!(%error, "could not write onboarding greeting on account patch");
+        }
+    }
     if let Some(analytics) = &state.analytics {
         crate::analytics::sync_from_settings(
             analytics,
@@ -815,12 +846,13 @@ pub async fn welcome(State(state): State<AppState>, body: Option<Json<Value>>) -
     if !row.onboarding_completed {
         return Err(ApiError::new(StatusCode::CONFLICT, "Finish setup first."));
     }
-    // Upstream greets by the owner's name; this route does not know it.
+    // Greet by the connected Gmail account name when one is known.
     if model_usable(&state)
         && let Some(service) = state.onboarding_suggestions.clone()
     {
+        let name = owner_greeting_name(&state).await;
         service
-            .complete(None)
+            .complete(name.as_deref())
             .await
             .map_err(|e| ApiError::internal("welcome_greeting", e))?;
     }
