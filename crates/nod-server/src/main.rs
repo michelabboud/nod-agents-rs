@@ -2310,7 +2310,10 @@ impl nod_ports::ReviewModel for ModelsReviewModel {
             .or_else(|| credential.get("access").and_then(serde_json::Value::as_str))
             .unwrap_or("")
             .to_string();
-        if api_key.is_empty() {
+        // Keyless local endpoints (type "endpoint") need no key.
+        if api_key.is_empty()
+            && credential.get("type").and_then(serde_json::Value::as_str) != Some("endpoint")
+        {
             return Err("The review model is not configured.".to_string());
         }
         let spec = &definition.spec;

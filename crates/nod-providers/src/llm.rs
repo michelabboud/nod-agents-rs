@@ -2065,6 +2065,24 @@ impl ChatClient {
         format!("Bearer {}", self.api_key)
     }
 
+    /// Adds the Bearer header only when a key is configured, so
+    /// keyless local endpoints never receive a malformed
+    /// `Authorization: Bearer ` (empty) header.
+    fn with_auth(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.api_key.trim().is_empty() {
+            request
+        } else {
+            request.header("Authorization", self.auth_header())
+        }
+    }
+
+    /// Optional header pair for the Responses-style helpers: an
+    /// `Authorization` header for keyed clients, `None` for
+    /// keyless endpoints.
+    fn auth_pair(&self) -> Option<(&'static str, String)> {
+        (!self.api_key.trim().is_empty()).then(|| ("Authorization", self.auth_header()))
+    }
+
     /// Vertex differences from the AI-Studio Google wire: the
     /// publishers path under the aiplatform `/v1` root
     /// (`POST {root}/publishers/google/models/{id}:generateContent`,
@@ -2237,10 +2255,11 @@ impl ChatClient {
         let body = chat_tools_body(effective, self.provider_id(), &self.base_url);
         let parsed = self
             .send_json(
-                self.http
-                    .post(format!("{}/chat/completions", self.base_url))
-                    .header("Authorization", self.auth_header())
-                    .json(&body),
+                self.with_auth(
+                    self.http
+                        .post(format!("{}/chat/completions", self.base_url)),
+                )
+                .json(&body),
             )
             .await?;
         parse_chat_tools_response(&parsed)
@@ -2253,7 +2272,7 @@ impl ChatClient {
         self.complete_tools_responses_at(
             request,
             format!("{}/responses", self.base_url),
-            ("Authorization", self.auth_header()),
+            self.auth_pair(),
         )
         .await
     }
@@ -2269,7 +2288,7 @@ impl ChatClient {
         self.complete_tools_responses_at(
             request,
             format!("{}/responses?api-version=v1", self.base_url),
-            ("api-key", self.api_key.clone()),
+            Some(("api-key", self.api_key.clone())),
         )
         .await
     }
@@ -2278,12 +2297,14 @@ impl ChatClient {
         &self,
         request: &ChatCompletionRequest,
         url: String,
-        header: (&str, String),
+        header: Option<(&str, String)>,
     ) -> Result<ChatCompletionResponse, ProviderError> {
         let body = responses_tools_body(request, self.provider_id());
-        let parsed = self
-            .send_json(self.http.post(url).header(header.0, header.1).json(&body))
-            .await?;
+        let mut builder = self.http.post(url);
+        if let Some((name, value)) = header {
+            builder = builder.header(name, value);
+        }
+        let parsed = self.send_json(builder.json(&body)).await?;
         parse_responses_tools_response(&parsed)
     }
 
@@ -2294,9 +2315,7 @@ impl ChatClient {
         let body = bedrock_tools_body(request);
         let parsed = self
             .send_json(
-                self.http
-                    .post(self.bedrock_converse_url(&request.model))
-                    .header("Authorization", self.auth_header())
+                self.with_auth(self.http.post(self.bedrock_converse_url(&request.model)))
                     .json(&body),
             )
             .await?;
@@ -2310,9 +2329,7 @@ impl ChatClient {
         let body = mistral_tools_body(request);
         let parsed = self
             .send_json(
-                self.http
-                    .post(self.mistral_chat_url())
-                    .header("Authorization", self.auth_header())
+                self.with_auth(self.http.post(self.mistral_chat_url()))
                     .json(&body),
             )
             .await?;
@@ -2433,9 +2450,7 @@ impl ChatClient {
         apply_bedrock_effort(&mut body, request.effort.as_ref(), &request.model);
         let parsed = self
             .send_json(
-                self.http
-                    .post(self.bedrock_converse_url(&request.model))
-                    .header("Authorization", self.auth_header())
+                self.with_auth(self.http.post(self.bedrock_converse_url(&request.model)))
                     .json(&body),
             )
             .await?;
@@ -2511,12 +2526,7 @@ impl ChatClient {
             );
         }
         let parsed = self
-            .send_json(
-                self.http
-                    .post(url)
-                    .header("Authorization", self.auth_header())
-                    .json(&body),
-            )
+            .send_json(self.with_auth(self.http.post(url)).json(&body))
             .await?;
         let message = parsed
             .get("choices")
@@ -2549,7 +2559,7 @@ impl ChatClient {
         self.complete_responses_at(
             request,
             format!("{}/responses", self.base_url),
-            ("Authorization", self.auth_header()),
+            self.auth_pair(),
         )
         .await
     }
@@ -2561,7 +2571,7 @@ impl ChatClient {
         self.complete_responses_at(
             request,
             format!("{}/responses?api-version=v1", self.base_url),
-            ("api-key", self.api_key.clone()),
+            Some(("api-key", self.api_key.clone())),
         )
         .await
     }
@@ -2570,7 +2580,7 @@ impl ChatClient {
         &self,
         request: &CompletionRequest,
         url: String,
-        header: (&str, String),
+        header: Option<(&str, String)>,
     ) -> Result<CompletionResponse, ProviderError> {
         let input: Value = if request.images.is_empty() {
             Value::String(request.prompt.clone())
@@ -2603,9 +2613,11 @@ impl ChatClient {
             });
         }
         apply_responses_effort(&mut body, request.effort.as_ref(), self.provider_id());
-        let parsed = self
-            .send_json(self.http.post(url).header(header.0, header.1).json(&body))
-            .await?;
+        let mut builder = self.http.post(url);
+        if let Some((name, value)) = header {
+            builder = builder.header(name, value);
+        }
+        let parsed = self.send_json(builder.json(&body)).await?;
         let mut text = parsed
             .get("output_text")
             .and_then(Value::as_str)
@@ -2807,11 +2819,7 @@ impl ChatClient {
 
     async fn list_openai(&self, per_million: f64) -> Result<Vec<DiscoveredModel>, ProviderError> {
         let parsed = self
-            .send_json(
-                self.http
-                    .get(format!("{}/models", self.base_url))
-                    .header("Authorization", self.auth_header()),
-            )
+            .send_json(self.with_auth(self.http.get(format!("{}/models", self.base_url))))
             .await?;
         Self::parse_openai_models(&parsed, per_million)
     }
@@ -2957,11 +2965,7 @@ impl ChatClient {
     /// input modalities (`capabilities.vision`).
     async fn list_mistral(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
         let parsed = self
-            .send_json(
-                self.http
-                    .get(self.mistral_models_url())
-                    .header("Authorization", self.auth_header()),
-            )
+            .send_json(self.with_auth(self.http.get(self.mistral_models_url())))
             .await?;
         Self::parse_mistral_models(&parsed)
     }
@@ -6049,6 +6053,110 @@ mod tests {
             requests[0]
                 .to_lowercase()
                 .contains("authorization: bearer test-key"),
+            "{}",
+            requests[0]
+        );
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn keyless_endpoints_omit_authorization_header() {
+        // Plain chat completion over the chat wire.
+        let completion = json!({
+            "choices": [{ "message": { "content": "ok" } }],
+            "usage": { "prompt_tokens": 1, "completion_tokens": 1 },
+        })
+        .to_string();
+        let (base, captured, handle) = serve_captured(vec![http_response(&completion)]).await;
+        let client = ChatClient::new("openai-completions", &base, "", None);
+        let reply = client
+            .complete(&CompletionRequest {
+                system: "sys".into(),
+                prompt: "hi".into(),
+                model: "m1".into(),
+                schema: None,
+                images: vec![],
+                effort: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "ok");
+        let requests = captured_text(&captured);
+        assert_eq!(requests.len(), 1);
+        assert!(
+            !requests[0].to_lowercase().contains("authorization:"),
+            "{}",
+            requests[0]
+        );
+        handle.await.unwrap();
+
+        // Tool completion over the chat wire.
+        let tools_reply = json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": { "content": null, "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": { "name": "get_weather", "arguments": "{\"city\":\"Rome\"}" },
+                }] },
+            }],
+            "usage": { "prompt_tokens": 7, "completion_tokens": 2 },
+        })
+        .to_string();
+        let (base, captured, handle) = serve_captured(vec![http_response(&tools_reply)]).await;
+        let client = ChatClient::new("openai-completions", &base, "", None);
+        let parsed = client
+            .complete_with_tools(&sample_tools_request())
+            .await
+            .unwrap();
+        assert_eq!(parsed.tool_calls[0].name, "get_weather");
+        let requests = captured_text(&captured);
+        assert_eq!(requests.len(), 1);
+        assert!(
+            !requests[0].to_lowercase().contains("authorization:"),
+            "{}",
+            requests[0]
+        );
+        handle.await.unwrap();
+
+        // Responses wire completion.
+        let responses_reply = json!({
+            "output_text": "ok",
+            "usage": { "input_tokens": 1, "output_tokens": 1 },
+        })
+        .to_string();
+        let (base, captured, handle) = serve_captured(vec![http_response(&responses_reply)]).await;
+        let client = ChatClient::new("openai-responses", &base, "", None);
+        let reply = client
+            .complete(&CompletionRequest {
+                system: "sys".into(),
+                prompt: "hi".into(),
+                model: "m1".into(),
+                schema: None,
+                images: vec![],
+                effort: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "ok");
+        let requests = captured_text(&captured);
+        assert_eq!(requests.len(), 1);
+        assert!(
+            !requests[0].to_lowercase().contains("authorization:"),
+            "{}",
+            requests[0]
+        );
+        handle.await.unwrap();
+
+        // Model listing.
+        let listing = json!({ "data": [{ "id": "m1" }] }).to_string();
+        let (base, captured, handle) = serve_captured(vec![http_response(&listing)]).await;
+        let client = ChatClient::new("openai-completions", &base, "", None);
+        let models = client.list_models(1.0).await.unwrap();
+        assert_eq!(models.len(), 1);
+        let requests = captured_text(&captured);
+        assert_eq!(requests.len(), 1);
+        assert!(
+            !requests[0].to_lowercase().contains("authorization:"),
             "{}",
             requests[0]
         );

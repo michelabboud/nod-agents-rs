@@ -2426,7 +2426,8 @@ pub(crate) fn chat_candidate<'a>(
         .iter()
         .find(|model| model.id() == selection.model_id)?;
     let credential = row.credential.as_ref()?;
-    match credential.get("type").and_then(Value::as_str) {
+    let credential_type = credential.get("type").and_then(Value::as_str);
+    match credential_type {
         Some("claude_cli") => {
             if row.provider != "anthropic" {
                 return None;
@@ -2439,7 +2440,8 @@ pub(crate) fn chat_candidate<'a>(
         }
         _ => {}
     }
-    if credential_key(credential).trim().is_empty() {
+    // Keyless local endpoints (Ollama, LM Studio, …) carry no key.
+    if credential_type != Some("endpoint") && credential_key(credential).trim().is_empty() {
         return None;
     }
     let api = match model.spec.get("api") {
@@ -3375,14 +3377,15 @@ impl Models {
         let map = body.as_object().ok_or_else(supplied)?;
         if map
             .keys()
-            .any(|key| !matches!(key.as_str(), "url" | "key" | "provider"))
+            .any(|key| !matches!(key.as_str(), "url" | "key" | "provider" | "clearKey"))
         {
             return Err(supplied());
         }
-        let provider = map
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or("compatible");
+        let provider = match map.get("provider") {
+            None => "compatible",
+            Some(Value::String(provider)) => provider.as_str(),
+            Some(_) => return Err(supplied()),
+        };
         if !matches!(provider, "compatible" | "bifrost") {
             return Err(supplied());
         }
@@ -3398,11 +3401,24 @@ impl Models {
             ));
         };
         let mut credential = json!({ "type": "endpoint", "url": url });
-        let submitted_key = map
-            .get("key")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|key| !key.is_empty());
+        // Explicit saved-key removal: `clearKey` must be boolean
+        // true when present, and must not accompany a submitted key.
+        let clear_key = match map.get("clearKey") {
+            None => false,
+            Some(Value::Bool(true)) => true,
+            Some(_) => return Err(supplied()),
+        };
+        let submitted_key = match map.get("key") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(key)) => {
+                let key = key.trim();
+                (!key.is_empty()).then_some(key)
+            }
+            Some(_) => return Err(supplied()),
+        };
+        if clear_key && submitted_key.is_some() {
+            return Err(supplied());
+        }
         // Capture the vault version before discovery so even a change back to
         // the original key invalidates an older result.
         let mut tx = self.begin_model_transaction().await?;
@@ -3413,12 +3429,20 @@ impl Models {
             .find(|row| same_account(row, provider, "api_key", &credential));
         let previous = connection_version(existing, &versions);
         let mut secrets = vec![url];
-        if let Some(key) = submitted_key.or_else(|| {
-            existing
-                .and_then(|row| row.credential.as_ref())
-                .map(credential_key)
-                .filter(|key| !key.is_empty())
-        }) {
+        // With `clearKey`, never fall back to the saved key: the
+        // credential is stored without a `key` field, which also
+        // clears the derived `keyEnding` on the connection row.
+        let effective_key = if clear_key {
+            None
+        } else {
+            submitted_key.or_else(|| {
+                existing
+                    .and_then(|row| row.credential.as_ref())
+                    .map(credential_key)
+                    .filter(|key| !key.is_empty())
+            })
+        };
+        if let Some(key) = effective_key {
             credential["key"] = json!(key);
             secrets.push(key.to_string());
         }
@@ -5559,6 +5583,49 @@ mod tests {
         assert_eq!(factory().expect("backup agent").context_window, Some(4096));
     }
 
+    #[test]
+    fn keyless_endpoint_credential_is_a_chat_candidate() {
+        let models = test_models();
+        let definition = json!({
+            "id": "llama3",
+            "api": "openai-completions",
+            "baseUrl": "http://127.0.0.1:11434/v1",
+            "contextWindow": 4096,
+        });
+        let install = |credential: Value| {
+            let mut row = speech_record("compatible", "api_key", "connected", Some(credential));
+            row.record
+                .models
+                .push(ModelDefinition::from_value(&definition));
+            let selection = Selection {
+                connection_id: row.record.id,
+                model_id: "llama3".into(),
+                effort: "medium".into(),
+            };
+            let mut cache = models.cache.write().unwrap();
+            cache.selection = Some(selection);
+            cache.rows = vec![row];
+        };
+        // A local endpoint credential carries no key and still counts
+        // as a usable chat candidate.
+        install(json!({"type": "endpoint", "url": "http://127.0.0.1:11434/v1"}));
+        assert!(models.onboarding_usable().is_ok());
+        assert!(
+            models
+                .configuration_for(&nod_shared::Configuration::default())
+                .llm_ready
+        );
+        // The exemption is scoped to endpoint credentials: an
+        // api_key credential without a key stays unusable.
+        install(json!({"type": "api_key"}));
+        assert!(models.onboarding_usable().is_err());
+        assert!(
+            !models
+                .configuration_for(&nod_shared::Configuration::default())
+                .llm_ready
+        );
+    }
+
     fn chatgpt_credential(expires: f64) -> Value {
         nod_providers::oauth::ChatGptCredential {
             access: "test-access".into(),
@@ -6508,6 +6575,72 @@ mod tests {
             _ = test => {}
             result = axum::serve(first, catalog_stub(first_requests.clone())) => panic!("first mock endpoint stopped: {result:?}"),
             result = axum::serve(second, catalog_stub(second_requests.clone())) => panic!("second mock endpoint stopped: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn clear_key_removes_saved_endpoint_key_without_losing_models() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}/v1", listener.local_addr().unwrap());
+        let router = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+            axum::Json(if uri.path() == "/v1/models" {
+                json!({"data": [{"id": "fixture-model"}]})
+            } else {
+                Value::Null
+            })
+        });
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let models = postgres_models(pool, nod_providers::ModelOAuth::new()).await;
+        let test = async {
+            let key = "saved-fixture-key-1234";
+            let id = models
+                .add_endpoint(&json!({"url": &root, "key": key}))
+                .await
+                .unwrap();
+            assert_eq!(models.read(id).await.unwrap().unwrap()["key"], key);
+
+            // Invalid clearKey shapes are rejected without mutating
+            // the saved credential.
+            for body in [
+                json!({"url": &root, "clearKey": false}),
+                json!({"url": &root, "clearKey": "yes"}),
+                json!({"url": &root, "key": "sk-1", "clearKey": true}),
+            ] {
+                let error = models.add_endpoint(&body).await.unwrap_err();
+                assert_eq!(error.status, 400, "{body}");
+            }
+            assert_eq!(models.read(id).await.unwrap().unwrap()["key"], key);
+
+            // Explicit removal keeps the same connection and its
+            // models, but drops the saved key.
+            let cleared_id = models
+                .add_endpoint(&json!({"url": &root, "clearKey": true}))
+                .await
+                .unwrap();
+            assert_eq!(cleared_id, id);
+            let credential = models.read(id).await.unwrap().unwrap();
+            assert_eq!(credential["type"], "endpoint");
+            assert_eq!(credential["url"], root);
+            assert!(credential.get("key").is_none(), "{credential}");
+
+            models.reload().await.unwrap();
+            let cache = models.snapshot();
+            let row = cache
+                .rows
+                .iter()
+                .find(|row| row.record.id == id)
+                .expect("connection survives key removal");
+            assert_eq!(row.record.status, "connected");
+            assert!(row.key_ending.is_none());
+            let model_ids: Vec<&str> = row.record.models.iter().map(|model| model.id()).collect();
+            assert_eq!(model_ids, ["fixture-model"]);
+        };
+        tokio::select! {
+            _ = test => {}
+            result = axum::serve(listener, router) => panic!("mock endpoint stopped: {result:?}"),
         }
     }
 

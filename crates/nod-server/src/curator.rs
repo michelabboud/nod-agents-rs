@@ -150,7 +150,9 @@ impl ModelCurator {
             .or_else(|| credential.get("access").and_then(Value::as_str))
             .unwrap_or("")
             .to_string();
-        if api_key.is_empty() {
+        // Keyless local endpoints (type "endpoint") need no key.
+        if api_key.is_empty() && credential.get("type").and_then(Value::as_str) != Some("endpoint")
+        {
             return None;
         }
         let spec = &definition.spec;
