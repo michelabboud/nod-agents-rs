@@ -41,6 +41,7 @@ use uuid::Uuid;
 
 use nod_ports::ChannelProvider;
 use nod_providers::telegram::TapResult;
+use nod_providers::whatsapp::whatsapp_linked::is_nod_message_id;
 
 use crate::channel_settings::ChannelSettings;
 use crate::channel_transports::{
@@ -245,6 +246,21 @@ impl ChannelDrain {
             Some(provider_id) => self.resolve_reply(provider_id).await?,
             None => None,
         };
+
+        // Other-Nod quote drop (upstream `quotesUnknownNod` drain
+        // check, 36e61cd9): a reply quoting a tagged Nod message
+        // this Nod never sent belongs to the other Nod's chat —
+        // answering it would start the two-Nod loop. The DB
+        // outbox join above is the authority (upstream checks
+        // the same join when its provider flag is set).
+        if let Some(quoted) = msg.reply_to_provider_id.as_deref()
+            && is_nod_message_id(quoted)
+            && reply_to.is_none()
+        {
+            self.insert_discarded(msg, &source_id, &channel, message_uuid)
+                .await?;
+            return Ok(());
+        }
 
         // Approval pre-read (lib.rs submit replica): a plain reply
         // answering a waiting confirmation routes through

@@ -134,6 +134,37 @@ pub struct SystemPromptOptions {
     pub has_browser_tool: bool,
     /// Deferred (MCP) tools are bound.
     pub has_deferred_tools: bool,
+    /// This runtime can reach the owner's computer files
+    /// (upstream `RuntimeContext.localFiles`): selects the
+    /// [`device_access`] wording.
+    pub local_files: bool,
+    /// Computer use is available and on (upstream
+    /// `RuntimeContext.computerUse`).
+    pub computer_use: bool,
+    /// Computer use is available but off (upstream
+    /// `RuntimeContext.computerUseOff`, e5a00989).
+    pub computer_use_off: bool,
+}
+
+/// Device-access line (upstream `deviceAccess(context)` in
+/// `prompt.ts`, e5a00989): what this runtime can reach on the
+/// owner's computer, so a missing tool here is reported as
+/// "works in the desktop app / turn it on in Settings", never
+/// as "Nod can't".
+pub fn device_access(local_files: bool, computer_use: bool, computer_use_off: bool) -> String {
+    if !local_files {
+        return "Device access: This runtime cannot reach the owner's computer. Local files and computer use run only in the Nod desktop app, so say that they work there, not that Nod can't do them.".to_string();
+    }
+    let files = "Device access: In work the owner starts here, you can work with files on the owner's computer (the files tool asks the owner to turn access on if it is off)";
+    if computer_use {
+        return format!("{files} and use apps on it with the computer tool.");
+    }
+    if computer_use_off {
+        return format!(
+            "{files}. Computer use, which works in apps on the computer, is off: the owner turns it on in Settings → Computer use."
+        );
+    }
+    format!("{files}.")
 }
 
 /// The guides line (upstream `guides()` in `prompt.ts:41-50`,
@@ -268,6 +299,15 @@ pub fn system_prompt(options: &SystemPromptOptions) -> String {
         guides_para,
         memory_para,
         workspace_para,
+        // Upstream places `deviceAccess` in the per-turn owner
+        // context; the Rust assembly has no separate owner-context
+        // text block (layer 3 rides as JSON data), so the line
+        // rides the system prompt beside the workspace paragraph.
+        device_access(
+            options.local_files,
+            options.computer_use,
+            options.computer_use_off,
+        ),
         REQUEST_DATA.to_string(),
         tail.to_string(),
     ];
@@ -296,6 +336,9 @@ mod tests {
             has_sandbox_tools: true,
             has_browser_tool: true,
             has_deferred_tools: false,
+            local_files: false,
+            computer_use: false,
+            computer_use_off: false,
         }
     }
 
@@ -400,6 +443,43 @@ mod tests {
         assert_eq!(
             compact_memory_index(&"x".repeat(2000)).chars().count(),
             1024
+        );
+    }
+
+    #[test]
+    fn device_access_covers_every_runtime_branch() {
+        // e5a00989: hosted runtime points at the desktop app
+        // instead of claiming Nod can't use the owner's computer.
+        let hosted = device_access(false, false, false);
+        assert!(
+            hosted.contains("Local files and computer use run only in the Nod desktop app"),
+            "{hosted}"
+        );
+        assert!(hosted.contains("not that Nod can't do them"), "{hosted}");
+        let on = device_access(true, true, false);
+        assert!(
+            on.ends_with("and use apps on it with the computer tool."),
+            "{on}"
+        );
+        let off = device_access(true, false, true);
+        assert!(
+            off.contains("Computer use, which works in apps on the computer, is off"),
+            "{off}"
+        );
+        assert!(off.contains("Settings → Computer use."), "{off}");
+        let neither = device_access(true, false, false);
+        assert!(
+            neither.ends_with("turn access on if it is off)."),
+            "{neither}"
+        );
+        // The assembled prompt carries the line for the options.
+        let mut opts = options();
+        opts.local_files = true;
+        opts.computer_use_off = true;
+        let prompt = system_prompt(&opts);
+        assert!(
+            prompt.contains("is off: the owner turns it on in"),
+            "{prompt}"
         );
     }
 

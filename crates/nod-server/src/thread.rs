@@ -4992,6 +4992,10 @@ pub struct PromptContext {
     pub session_resumed: bool,
     /// Learned-skills index entries. Untrusted data.
     pub learned_skills: Vec<Value>,
+    /// Owner's local-files toggle (`preferences.local_files_enabled`):
+    /// the device-access signal at prompt assembly (see the
+    /// `SystemPromptOptions` wiring in `execute_claimed_registered`).
+    pub local_files_enabled: bool,
 }
 
 /// Load the Slice 4 prompt inputs for one turn. Database errors on
@@ -5004,27 +5008,33 @@ pub async fn load_prompt_context(
     memory: Option<&crate::memory::MemoryService>,
     learned_skills: Option<&crate::learned_skills::LearnedSkills>,
 ) -> Result<PromptContext, sqlx::Error> {
-    let prefs: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT notification_rule, rules, time_zone, locale FROM preferences WHERE owner_id = $1",
-    )
-    .bind(owner_id)
-    .fetch_optional(pool)
-    .await?;
-    let (notification_rule, rules, time_zone, locale) = prefs
-        .map(|(notification_rule, rules, time_zone, locale)| {
-            (
-                notification_rule,
-                rules,
-                time_zone.unwrap_or_else(|| "UTC".to_string()),
-                locale.unwrap_or_default(),
-            )
-        })
+    let prefs: Option<(String, String, Option<String>, Option<String>, Option<bool>)> =
+        sqlx::query_as(
+            "SELECT notification_rule, rules, time_zone, locale, local_files_enabled \
+             FROM preferences WHERE owner_id = $1",
+        )
+        .bind(owner_id)
+        .fetch_optional(pool)
+        .await?;
+    let (notification_rule, rules, time_zone, locale, local_files_enabled) = prefs
+        .map(
+            |(notification_rule, rules, time_zone, locale, local_files_enabled)| {
+                (
+                    notification_rule,
+                    rules,
+                    time_zone.unwrap_or_else(|| "UTC".to_string()),
+                    locale.unwrap_or_default(),
+                    local_files_enabled.unwrap_or(false),
+                )
+            },
+        )
         .unwrap_or_else(|| {
             (
                 String::new(),
                 String::new(),
                 "UTC".to_string(),
                 String::new(),
+                false,
             )
         });
 
@@ -5097,6 +5107,7 @@ pub async fn load_prompt_context(
         memory_index,
         session_resumed: false,
         learned_skills: learned,
+        local_files_enabled,
     })
 }
 
@@ -5970,6 +5981,11 @@ const BUILT_IN_SKILL_BODIES: &[(&str, &str)] = &[
         "video-links",
         include_str!("../assets/builtin_skills/video-links/SKILL.md"),
     ),
+    // The `nod` guide (upstream runtime skill, e5a00989): not a
+    // core skill, so it stays out of `BUILT_IN_CATALOG` /
+    // `CORE_SKILLS`; the skills-read dispatch below resolves it
+    // by name, mirroring upstream's runtime-skill discovery.
+    ("nod", include_str!("../assets/builtin_skills/nod/SKILL.md")),
 ];
 
 /// Built-in reference files (`references/<file>.md` per guide).
@@ -10133,7 +10149,11 @@ impl ServerToolRegistry {
                         body,
                     ));
                 }
-                let built_in = crate::learned_skills::BUILT_IN_CATALOG.contains(&name);
+                // `nod` resolves here too: upstream serves it as
+                // a runtime skill outside `coreSkills` (e5a00989),
+                // and the prompt instructs reading it by name.
+                let built_in =
+                    crate::learned_skills::BUILT_IN_CATALOG.contains(&name) || name == "nod";
                 if built_in {
                     // Built-in guides resolve before the learned
                     // lookup (upstream `tools.ts:1500-1522`): the
@@ -15001,6 +15021,22 @@ async fn execute_claimed_registered(
                         .any(|def| SANDBOX_TOOLS.contains(&def.name.as_str())),
                     has_browser_tool: effective_defs.iter().any(|def| def.name == "browser"),
                     has_deferred_tools: effective_defs.iter().any(|def| def.is_deferred()),
+                    // Device access (e5a00989): the local-files
+                    // capability bit lived on the integrations
+                    // handle consumed at registry build, so the
+                    // owner's toggle is the signal available at
+                    // assembly (desktop toggle-off therefore
+                    // reads as unreachable — recorded divergence
+                    // from upstream's capability flag). Computer
+                    // use capability is unwired in the Rust
+                    // runtime (desktop helper seam at the binding
+                    // gates), so upstream's
+                    // `computerUse = capability && preference` and
+                    // `computerUseOff = capability && !preference`
+                    // both stay false until the helper wires.
+                    local_files: prompt.local_files_enabled,
+                    computer_use: false,
+                    computer_use_off: false,
                 });
             }
             Err(error) => {

@@ -21,8 +21,8 @@ FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad
 ARG NOD_WEB_ARTIFACT_URL=""
 ARG NOD_WEB_ARTIFACT_SHA256=""
 ARG NOD_WEB_VERSION=""
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl \
+RUN apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+ && apt-get install -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
  && if [ -z "$NOD_WEB_ARTIFACT_URL" ] || [ -z "$NOD_WEB_ARTIFACT_SHA256" ]; then \
       echo "P2 fail-closed: pass --build-arg NOD_WEB_ARTIFACT_URL and --build-arg NOD_WEB_ARTIFACT_SHA256 (pinned dist/web tarball + sha256). No placeholder fallback exists." >&2; \
@@ -71,8 +71,8 @@ RUN cargo build --release --locked -p nod-server
 
 # --- runtime: debian-slim, non-root -----------------------------------------
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl \
+RUN apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+ && apt-get install -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --create-home --home-dir /home/nod nod \
  && mkdir -p /app/dist/web /data \

@@ -677,6 +677,7 @@ pub mod whatsapp_linked {
     use std::time::Duration;
 
     use nod_ports::ChannelLinkStatus;
+    use sha2::{Digest, Sha256};
     use whatsapp_rust::download::{DownloadLimits, DownloadParams, MediaType};
     use whatsapp_rust::media::{AudioOptions, DocumentOptions, ImageOptions, VideoOptions};
     use whatsapp_rust::pair_code::PairCodeOptions;
@@ -685,6 +686,7 @@ pub mod whatsapp_linked {
 
     pub use whatsapp_rust::Jid;
     pub use whatsapp_rust::prelude::{BotHandle, Client};
+    use whatsapp_rust::{MessageId, SendOptions};
 
     /// Inbound media cap at the adapter boundary (upstream 50 MiB).
     pub const LINKED_MEDIA_BYTES: u64 = 50 * 1024 * 1024;
@@ -712,6 +714,50 @@ pub mod whatsapp_linked {
     /// Digits before `@` in a JID string (`49151@s.whatsapp.net`).
     pub fn jid_user(jid: &str) -> &str {
         jid.split('@').next().unwrap_or(jid)
+    }
+
+    /// Other-Nod tag (upstream `nodTag`, 36e61cd9): the first
+    /// eight uppercase hex chars of the SHA-256 of
+    /// `nod-whatsapp:<prefix>`, appended to a generated message
+    /// id prefix so any updated Nod can recognize the message
+    /// as one a Nod sent.
+    fn nod_tag(prefix: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(format!("nod-whatsapp:{prefix}").as_bytes());
+        let digest = hasher.finalize();
+        digest[..4]
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect::<String>()
+    }
+
+    /// A fresh outgoing message id carrying this Nod's tag
+    /// (upstream `nodMessageId`): a Baileys-shaped `3EB0` plus
+    /// ten random uppercase hex chars (the 14-char prefix),
+    /// then the tag — 22 chars matching `^3EB0[0-9A-F]{18}$`.
+    pub fn nod_message_id() -> String {
+        let raw = uuid::Uuid::new_v4().to_string();
+        let hex: String = raw
+            .chars()
+            .filter(|ch| *ch != '-')
+            .take(10)
+            .collect::<String>()
+            .to_ascii_uppercase();
+        let prefix = format!("3EB0{hex}");
+        format!("{prefix}{}", nod_tag(&prefix))
+    }
+
+    /// Whether `id` is a tagged Nod message id (upstream
+    /// `isNodMessageId`): `3EB0` shape, eighteen uppercase hex
+    /// chars, and the trailing tag recomputes from the prefix.
+    pub fn is_nod_message_id(id: &str) -> bool {
+        id.len() == 22
+            && id.is_ascii()
+            && id.starts_with("3EB0")
+            && id[4..]
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_lowercase())
+            && &id[14..] == nod_tag(&id[..14])
     }
 
     /// Phone-number JID for a digits-only number.
@@ -1126,6 +1172,15 @@ pub mod whatsapp_linked {
                         });
                         return;
                     }
+                    // Other-Nod drop (upstream `other_nod` intake,
+                    // 36e61cd9): a tagged id is never queued here —
+                    // another Nod's message, or this Nod's own
+                    // tagged echo (normalize's `own_echo` covers
+                    // the untagged media paths). Owner-typed
+                    // messages carry ordinary phone ids and pass.
+                    if is_nod_message_id(ctx.info.id.as_str()) {
+                        return;
+                    }
                     let media = base
                         .image_message
                         .as_option()
@@ -1239,9 +1294,16 @@ pub mod whatsapp_linked {
         Ok(bot.spawn())
     }
     /// Send one text chunk; returns the provider message id.
+    /// The id carries this Nod's tag (upstream `nodMessageId`,
+    /// 36e61cd9) so another updated Nod drops the echo instead
+    /// of answering it; media sends stay untagged, as upstream.
     pub async fn send_text(client: &Client, jid: &Jid, text: &str) -> Result<String, String> {
+        let message_id = MessageId::new(nod_message_id()).map_err(|error| error.to_string())?;
         let sent = client
-            .send(SendRequest::new(jid, wa::Message::text(text)))
+            .send(
+                SendRequest::new(jid, wa::Message::text(text))
+                    .with_options(SendOptions::default().with_message_id(message_id)),
+            )
             .await
             .map_err(|error| error.to_string())?;
         Ok(sent.message_id.to_string())
@@ -1393,6 +1455,19 @@ pub mod whatsapp_linked {
                 sender_alt_jid: None,
                 emoji: Some("ok".to_string()),
             }
+        }
+
+        #[test]
+        fn nod_message_ids_carry_a_verifiable_tag() {
+            // Upstream 36e61cd9 vectors: the known tagged id
+            // verifies, an all-zero suffix does not, and fresh
+            // ids round-trip through the checker.
+            assert!(is_nod_message_id("3EB00123456789C96191F8"));
+            assert!(!is_nod_message_id(&format!("3EB0{}", "0".repeat(18))));
+            let fresh = nod_message_id();
+            assert_eq!(fresh.len(), 22);
+            assert!(is_nod_message_id(&fresh), "{fresh}");
+            assert!(!is_nod_message_id("wamid.0"));
         }
 
         #[test]

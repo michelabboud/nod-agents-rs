@@ -293,21 +293,45 @@ pub fn dedupe_updates(updates: Vec<Value>) -> Vec<Value> {
 }
 
 /// Private-link gate for outbound text (upstream `channelText`
-/// safety): loopback hosts, artifact/vault/credential/payment/
-/// approval/browser paths must never reach a channel. The drain's
-/// full `present()` rewrite stays Part B; this is the hard reject.
+/// safety): loopback hosts, artifact/vault/trust/credential/
+/// payment/approval/browser paths must never reach a channel.
+/// The drain's full `present()` rewrite stays Part B; this is
+/// the hard reject. Path markers need a boundary before the
+/// slash (upstream 09543717): a relative path that merely
+/// contains a page name as a later segment (`app/browser`,
+/// `exports/payments/...`) is ordinary text, not a private
+/// link; `browser` also needs a boundary after it, so a word
+/// like `browser2` stays ordinary text.
 pub fn contains_private_link(text: &str) -> bool {
     let lowered = text.to_ascii_lowercase();
     const MARKERS: [&str; 7] = [
-        "/api/artifacts/",
+        "/api/artifacts",
         "/vault",
+        "/trust",
+        "/browser",
         "/credentials",
         "/payments",
         "/approvals",
-        "/browser",
-        "localhost",
     ];
-    if MARKERS.iter().any(|marker| lowered.contains(marker)) {
+    for marker in MARKERS {
+        let mut from = 0;
+        while let Some(relative) = lowered[from..].find(marker) {
+            let index = from + relative;
+            let before_ok = lowered[..index].chars().next_back().is_none_or(|ch| {
+                !(ch.is_alphanumeric() || matches!(ch, '_' | '.' | '~' | '/' | '-'))
+            });
+            let after_ok = marker != "/browser"
+                || lowered[index + marker.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|ch| !(ch.is_alphanumeric() || matches!(ch, '_' | '-')));
+            if before_ok && after_ok {
+                return true;
+            }
+            from = index + 1;
+        }
+    }
+    if lowered.contains("localhost") {
         return true;
     }
     for token in lowered.split_whitespace() {
@@ -2822,6 +2846,15 @@ mod tests {
         assert!(contains_private_link("go to http://127.0.0.1/x"));
         assert!(!contains_private_link("see https://example.com/docs"));
         assert!(!contains_private_link("plain reply with no links"));
+        // 09543717: relative paths containing page names as later
+        // segments are ordinary text, not private links.
+        assert!(!contains_private_link(
+            "Clear the app/browser cache and open exports/payments/march.csv."
+        ));
+        assert!(contains_private_link("open /browser to see"));
+        assert!(!contains_private_link("open /browser2 settings"));
+        assert!(contains_private_link("see /trust?add=login"));
+        assert!(contains_private_link("/vault"));
     }
 
     #[test]

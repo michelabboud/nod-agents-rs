@@ -397,7 +397,14 @@ fn secret_variants(secrets: &[String], minimum_length: usize) -> Vec<String> {
     let mut values: Vec<String> = Vec::new();
     for secret in secrets {
         for candidate in [secret.clone(), secret.trim().to_string()] {
-            if candidate.len() >= minimum_length && seen.insert(candidate.clone()) {
+            // Upstream f7f42b23: a one-character secret never
+            // redacts (masking every copy of that character would
+            // gut ordinary text); counted in characters, as
+            // upstream's `[...secret].length`, not bytes.
+            if candidate.len() >= minimum_length
+                && candidate.chars().count() > 1
+                && seen.insert(candidate.clone())
+            {
                 values.push(candidate);
             }
         }
@@ -1520,6 +1527,22 @@ mod tests {
         let spaced = TextRedactor::new(&["my secret phrase".to_string()]);
         let out = spaced.redact("leak: my%20secret%20phrase end");
         assert!(!out.contains("secret%20phrase"), "{out}");
+    }
+
+    #[test]
+    fn one_character_secrets_are_never_redacted() {
+        // Upstream f7f42b23 single-character-literal case: with a
+        // 1-byte minimum the char-count filter is what keeps a
+        // one-character secret from gutting ordinary text.
+        let redactor = TextRedactor::with_minimum(&["v".to_string(), "😀".to_string()], 1);
+        let out = redactor.redact("The selected model is unavailable. Provider: nvidia 😀");
+        assert!(out.contains("unavailable"), "{out}");
+        assert!(out.contains("Provider: nvidia"), "{out}");
+        assert!(out.contains("😀"), "{out}");
+        // Two characters still redact at the same minimum.
+        let two = TextRedactor::with_minimum(&["xx".to_string()], 1);
+        let out = two.redact("value xx end");
+        assert!(!out.contains("xx"), "{out}");
     }
 
     #[test]

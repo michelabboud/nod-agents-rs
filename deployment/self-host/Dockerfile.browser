@@ -20,7 +20,7 @@ FROM node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc
 ARG NOD_RUNTIME_REFRESH
 ARG NOD_BROWSER_BUNDLE_URL=""
 ARG NOD_BROWSER_BUNDLE_SHA256=""
-RUN apt-get update -o Acquire::Retries=3 && apt-get install -o Acquire::Retries=3 -y --no-install-recommends \
+RUN apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 && apt-get install -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -y --no-install-recommends \
     chromium xvfb xauth xdotool ffmpeg fonts-liberation fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
  && if [ -z "$NOD_BROWSER_BUNDLE_URL" ] || [ -z "$NOD_BROWSER_BUNDLE_SHA256" ]; then \
