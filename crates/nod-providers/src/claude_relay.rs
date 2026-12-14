@@ -185,13 +185,55 @@ pub fn stabilize_anthropic_body(raw: &str, host: &[Vec<Value>]) -> String {
     let Ok(mut parsed) = serde_json::from_str::<Value>(raw) else {
         return raw.to_string();
     };
-    let Some(messages) = parsed.get_mut("messages").and_then(Value::as_array_mut) else {
-        return raw.to_string();
-    };
-    if messages.is_empty() {
+    let has_messages = parsed
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| !messages.is_empty());
+    if !has_messages {
         return raw.to_string();
     }
     let mut changed = false;
+    // Drop `clear_thinking` context edits when plan thinking is off
+    // (upstream f9afda41): the CLI rejects them without thinking.
+    let thinking_type = parsed
+        .get("thinking")
+        .and_then(|thinking| thinking.get("type"))
+        .and_then(Value::as_str);
+    if thinking_type != Some("enabled") && thinking_type != Some("adaptive") {
+        let edits: Option<Vec<Value>> = parsed
+            .get("context_management")
+            .and_then(|management| management.get("edits"))
+            .and_then(Value::as_array)
+            .cloned();
+        if let Some(edits) = edits {
+            let original_len = edits.len();
+            let kept: Vec<Value> = edits
+                .into_iter()
+                .filter(|edit| {
+                    !edit
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| kind.starts_with("clear_thinking"))
+                })
+                .collect();
+            if kept.len() != original_len {
+                changed = true;
+                if kept.is_empty() {
+                    if let Some(object) = parsed.as_object_mut() {
+                        object.remove("context_management");
+                    }
+                } else if let Some(management) = parsed
+                    .get_mut("context_management")
+                    .and_then(Value::as_object_mut)
+                {
+                    management.insert("edits".to_string(), Value::Array(kept));
+                }
+            }
+        }
+    }
+    let Some(messages) = parsed.get_mut("messages").and_then(Value::as_array_mut) else {
+        return raw.to_string();
+    };
     // Trailing date-line system fold.
     let is_system = |m: &Value| m.get("role").and_then(Value::as_str) == Some("system");
     let has_first_system = messages.iter().any(is_system);
@@ -1832,6 +1874,45 @@ mod tests {
         assert_eq!(stabilize_anthropic_body("not json", &[]), "not json");
         let plain = json!({ "messages": [{ "role": "user", "content": "hi" }] }).to_string();
         assert_eq!(stabilize_anthropic_body(&plain, &[]), plain);
+    }
+
+    #[test]
+    fn stabilize_drops_clear_thinking_edits_when_thinking_off() {
+        let edits = json!([
+            { "type": "clear_thinking_20251015", "keep": "all" },
+            { "type": "clear_tool_uses_20250919" },
+        ]);
+        let body = |extra: Value| {
+            let mut value = json!({
+                "messages": [{ "role": "user", "content": "hi" }],
+                "context_management": { "edits": edits },
+            });
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            value.to_string()
+        };
+        // No thinking: clear_thinking dropped, the other edit kept.
+        let out: Value =
+            serde_json::from_str(&stabilize_anthropic_body(&body(json!({})), &[])).unwrap();
+        assert_eq!(
+            out.pointer("/context_management/edits"),
+            Some(&json!([{ "type": "clear_tool_uses_20250919" }]))
+        );
+        // Enabled and adaptive thinking keep every edit verbatim.
+        for thinking in [json!({ "type": "enabled" }), json!({ "type": "adaptive" })] {
+            let raw = body(json!({ "thinking": thinking }));
+            assert_eq!(stabilize_anthropic_body(&raw, &[]), raw);
+        }
+        // Only clear_thinking edits: context_management goes entirely.
+        let only = json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "context_management": { "edits": [{ "type": "clear_thinking_20251015" }] },
+        })
+        .to_string();
+        let out: Value = serde_json::from_str(&stabilize_anthropic_body(&only, &[])).unwrap();
+        assert!(out.get("context_management").is_none(), "{out}");
     }
 
     async fn serve_http_responses(

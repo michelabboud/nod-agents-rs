@@ -454,10 +454,13 @@ fn route_selection(
     {
         return Some(choice);
     }
+    // One lane route serves schedules and the work Nod starts on its
+    // own (upstream fe054035): every non-chat kind reads the
+    // `schedule` route; there is no separate `background` route.
     let route = if kind == "chat" {
         None
     } else {
-        routes.get(kind).cloned()
+        routes.get("schedule").cloned()
     };
     if route.as_ref().and_then(Value::as_str) == Some("light")
         && let Some(light) = light
@@ -548,6 +551,10 @@ pub struct Models {
     desktop: bool,
     origin: String,
     closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Latest catalog-check failure per managed provider (upstream
+    /// `managedIssues`, 77fab1db): shown as the connection's `issue`
+    /// while a managed row is not `connected`, cleared on success.
+    managed_issues: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Models {
@@ -596,6 +603,7 @@ impl Models {
             desktop,
             origin,
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            managed_issues: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1098,6 +1106,18 @@ impl Models {
             .execute(&self.pool)
             .await?;
         self.change(async |state| {
+            // One lane route (upstream fe054035): fold a stored
+            // `background` route into `schedule` when no schedule
+            // route is set, then drop the `background` key.
+            if let Some(routes) = state.routes.as_object_mut()
+                && routes.contains_key("background")
+            {
+                let background = routes.remove("background").unwrap_or(Value::Null);
+                let schedule_unset = matches!(routes.get("schedule"), None | Some(Value::Null));
+                if schedule_unset && !background.is_null() {
+                    routes.insert("schedule".to_string(), background);
+                }
+            }
             // No bootstrap credentials in the Rust composition yet:
             // managed rows cannot be refreshed and are dropped, as
             // upstream drops managed rows without bootstrap values.
@@ -1298,7 +1318,7 @@ impl Models {
 
     fn unpriced_preparation_model(&self, cache: &Cached) -> Option<String> {
         let light = self.light_model(cache);
-        let background = route_selection(
+        let scheduled = route_selection(
             &cache.rows,
             &cache.selection,
             &cache.routes,
@@ -1307,11 +1327,11 @@ impl Models {
             None,
         )?;
         for auxiliary in [false, true] {
-            let (_, def_index, companion) = self.chosen(cache, auxiliary, Some(&background))?;
+            let (_, def_index, companion) = self.chosen(cache, auxiliary, Some(&scheduled))?;
             let row_index = cache
                 .rows
                 .iter()
-                .position(|row| row.record.id == background.connection_id)?;
+                .position(|row| row.record.id == scheduled.connection_id)?;
             let target = &cache.rows[row_index].record.models[companion.unwrap_or(def_index)];
             let pricing = model_pricing(target).unwrap_or(Value::Null);
             if !crate::schedules::bounded_price(&pricing) {
@@ -1323,6 +1343,7 @@ impl Models {
 
     pub async fn view(&self) -> ServiceResult<Value> {
         let cache = self.cache.read().unwrap().clone();
+        let managed_issues = self.managed_issues.lock().unwrap().clone();
         let light = self.light_model(&cache);
         let unpriced = self.unpriced_preparation_model(&cache);
         let connections: Vec<Value> = cache
@@ -1364,7 +1385,16 @@ impl Models {
                     "managed": record.managed,
                     "models": models,
                 });
-                if let Some(issue) = &row.issue {
+                // A managed connection's latest check failure wins
+                // over request-failure issues (upstream 77fab1db).
+                let managed_issue = if record.managed && record.status != "connected" {
+                    managed_issues.get(&record.provider)
+                } else {
+                    None
+                };
+                if let Some(reason) = managed_issue {
+                    entry["issue"] = json!({ "reason": reason });
+                } else if let Some(issue) = &row.issue {
                     entry["issue"] = issue.clone();
                 }
                 if let Some(key_ending) = &row.key_ending {
@@ -1676,7 +1706,7 @@ impl Models {
     }
 
     pub async fn set_route(&self, lane: &str, raw: &Value) -> ServiceResult<()> {
-        if lane != "schedule" && lane != "background" {
+        if lane != "schedule" {
             return Err(ServiceError::bad_request("Invalid model route."));
         }
         let route_value: Value = if raw.is_null() || raw.as_str() == Some("light") {
@@ -3619,27 +3649,53 @@ impl Models {
     }
 
     pub async fn refresh_catalog(&self, id: Uuid) -> ServiceResult<()> {
-        let (provider, managed) = {
+        let (provider, managed, status) = {
             let cache = self.cache.read().unwrap();
             let row = cache
                 .rows
                 .iter()
                 .find(|row| row.record.id == id)
                 .ok_or_else(|| ServiceError::bad_request(CONNECTION_UNAVAILABLE))?;
-            (row.record.provider.clone(), row.record.managed)
-        };
-        let credential = if managed {
-            None
-        } else {
-            Some(
-                self.read(id)
-                    .await?
-                    .ok_or_else(|| ServiceError::bad_request(CONNECTION_UNAVAILABLE))?,
+            (
+                row.record.provider.clone(),
+                row.record.managed,
+                row.record.status.clone(),
             )
         };
-        let (resolved, definitions) = self.acquire_catalog(&provider, credential.as_ref()).await?;
-        self.store_discovered_catalog(id, credential.as_ref(), resolved, definitions)
-            .await
+        let attempt = async {
+            let credential = if managed {
+                None
+            } else {
+                Some(
+                    self.read(id)
+                        .await?
+                        .ok_or_else(|| ServiceError::bad_request(CONNECTION_UNAVAILABLE))?,
+                )
+            };
+            let (resolved, definitions) =
+                self.acquire_catalog(&provider, credential.as_ref()).await?;
+            self.store_discovered_catalog(id, credential.as_ref(), resolved, definitions)
+                .await
+        }
+        .await;
+        // Record a managed connection's check failure so the list
+        // shows why (upstream 77fab1db); success clears it. The
+        // error still propagates to the caller either way.
+        if managed {
+            match &attempt {
+                Ok(()) => {
+                    self.managed_issues.lock().unwrap().remove(&provider);
+                }
+                Err(error) if status != "connected" => {
+                    self.managed_issues
+                        .lock()
+                        .unwrap()
+                        .insert(provider, error.message.clone());
+                }
+                Err(_) => {}
+            }
+        }
+        attempt
     }
 
     async fn store_discovered_catalog(
@@ -3738,7 +3794,7 @@ const CHATGPT_DIDNT_FINISH: &str = "ChatGPT sign-in didn’t finish. Try again."
 const CHATGPT_CANCELED: &str = "ChatGPT sign-in was canceled.";
 const CHATGPT_START_FAIL: &str = "ChatGPT sign-in couldn’t start. Try again.";
 const CLAUDE_CANCELED: &str = "Claude sign-in was canceled.";
-const CLAUDE_INSTALL_HINT: &str = "Claude Code is not installed. Install it with `npm install -g @anthropic-ai/claude-code`, run `claude auth login`, then connect again.";
+const CLAUDE_INSTALL_HINT: &str = "Nod could not find Claude Code on this computer. Install it with Anthropic’s installer: `curl -fsSL https://claude.ai/install.sh | bash` on macOS or Linux, or `irm https://claude.ai/install.ps1 | iex` in PowerShell on Windows. Then run `claude auth login` and connect again.";
 const NO_MODELS: &str = "This connection has no supported models.";
 
 const CATALOG_CREDENTIAL_CHANGED: &str = "catalog_credential_changed";
@@ -4332,6 +4388,15 @@ struct PreparedAttempt {
     response: Value,
 }
 
+/// Whether reconnecting skips the signed-in shortcut (upstream
+/// 280cc451): only a previous `claude_cli` credential counts, so a
+/// reconnect always spawns a fresh `claude auth login`.
+fn claude_reconnect_skips_shortcut(previous: &Option<Value>) -> bool {
+    previous
+        .as_ref()
+        .is_some_and(|value| value.get("type").and_then(Value::as_str) == Some("claude_cli"))
+}
+
 /// Sign-in version gate (upstream `claudeSignIn`): a parseable
 /// version below `[2,1,280]` is rejected; an unparseable version
 /// slips through. Runs `--version` server-side because the
@@ -4551,9 +4616,15 @@ impl Models {
                     .and_then(|value| value.get("configDir"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let shortcut =
+                // Reconnecting an existing Claude plan always runs a
+                // fresh login (upstream 280cc451): the signed-in
+                // shortcut would keep an expired login alive.
+                let shortcut = if claude_reconnect_skips_shortcut(&previous) {
+                    None
+                } else {
                     nod_providers::claude_cli::claude_precheck(&command, config_dir.as_deref())
-                        .await;
+                        .await
+                };
                 let state = nod_providers::claude_cli::mint_claude_state();
                 let attempt = new_attempt(
                     state.clone(),
@@ -7379,5 +7450,167 @@ mod tests {
                 assert_eq!(parsed["effort"], json!(effort));
             }
         }
+    }
+
+    fn route_test_row(id: Uuid) -> ModelRow {
+        ModelRow {
+            record: ModelRecord {
+                id,
+                provider: "anthropic".to_string(),
+                method: "api_key".to_string(),
+                label: "Fixture".to_string(),
+                status: "connected".to_string(),
+                models: Vec::new(),
+                managed: false,
+                credential: None,
+                request_failures: json!({}),
+            },
+            credential_tag: None,
+            key_ending: None,
+            issue: None,
+            retry: Map::new(),
+        }
+    }
+
+    #[test]
+    fn route_selection_background_reads_schedule_route() {
+        let chat_id = Uuid::new_v4();
+        let lane_id = Uuid::new_v4();
+        let stale_id = Uuid::new_v4();
+        let rows = vec![
+            route_test_row(chat_id),
+            route_test_row(lane_id),
+            route_test_row(stale_id),
+        ];
+        let selection = Selection::from_value(&json!({
+            "connectionId": chat_id.to_string(), "modelId": "chat-model", "effort": "off",
+        }));
+        let routes = json!({
+            "schedule": { "connectionId": lane_id.to_string(), "modelId": "lane-model", "effort": "off" },
+            "background": { "connectionId": stale_id.to_string(), "modelId": "stale-model", "effort": "off" },
+        });
+        let background = route_selection(&rows, &selection, &routes, None, "background", None)
+            .expect("background kind resolves");
+        assert_eq!(background.connection_id, lane_id);
+        assert_eq!(background.model_id, "lane-model");
+        let chat = route_selection(&rows, &selection, &routes, None, "chat", None)
+            .expect("chat kind resolves");
+        assert_eq!(chat.connection_id, chat_id);
+    }
+
+    #[test]
+    fn claude_reconnect_shortcut_skip_predicate() {
+        let claude_cli = Some(json!({ "type": "claude_cli", "accountId": "a1" }));
+        assert!(claude_reconnect_skips_shortcut(&claude_cli));
+        assert!(!claude_reconnect_skips_shortcut(&None));
+        let oauth = Some(json!({ "type": "oauth", "accountId": "a1" }));
+        assert!(!claude_reconnect_skips_shortcut(&oauth));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn schedule_route_migration_and_validation() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let models = postgres_models(pool.clone(), nod_providers::ModelOAuth::new()).await;
+        let background = json!({
+            "connectionId": Uuid::new_v4().to_string(), "modelId": "bg-model", "effort": "off",
+        });
+        let seed_routes = |routes: Value| {
+            let pool = pool.clone();
+            let owner = models.owner_id.clone();
+            async move {
+                sqlx::query("UPDATE model_settings SET routes=$1 WHERE owner_id=$2")
+                    .bind(routes)
+                    .bind(owner)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        // A lone background route folds into schedule.
+        seed_routes(json!({ "background": background })).await;
+        models.initialize().await.unwrap();
+        let view = models.view().await.unwrap();
+        assert_eq!(view["routes"]["schedule"], background);
+        assert!(
+            view["routes"].get("background").is_none(),
+            "{}",
+            view["routes"]
+        );
+        // An existing schedule route wins; background is dropped.
+        let scheduled = json!({
+            "connectionId": Uuid::new_v4().to_string(), "modelId": "lane-model", "effort": "low",
+        });
+        seed_routes(json!({ "schedule": scheduled, "background": background })).await;
+        models.initialize().await.unwrap();
+        let view = models.view().await.unwrap();
+        assert_eq!(view["routes"]["schedule"], scheduled);
+        assert!(
+            view["routes"].get("background").is_none(),
+            "{}",
+            view["routes"]
+        );
+        // Only `schedule` is a valid lane now.
+        let error = models
+            .set_route("background", &json!("light"))
+            .await
+            .expect_err("background lane rejected");
+        assert_eq!(error.message, "Invalid model route.");
+        models.set_route("schedule", &json!("light")).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn managed_catalog_failure_issue_lifecycle() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let models = postgres_models(pool.clone(), nod_providers::ModelOAuth::new()).await;
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO model_connections(id,owner_id,provider,method,label,status,models,managed,request_failures) \
+             VALUES($1,$2,'anthropic','api_key','Managed fixture','reconnect','[]'::jsonb,true,'{}'::jsonb)",
+        )
+        .bind(id)
+        .bind(&models.owner_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        models.reload().await.unwrap();
+        let issue_of = |view: &Value| {
+            view["connections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == json!(id.to_string()))
+                .and_then(|row| row.get("issue"))
+                .cloned()
+        };
+        assert!(issue_of(&models.view().await.unwrap()).is_none());
+        // A failed catalog check records the reason for the list.
+        assert!(models.refresh_catalog(id).await.is_err());
+        let issue = issue_of(&models.view().await.unwrap()).expect("managed issue shown");
+        let reason = issue["reason"].as_str().expect("reason text");
+        assert!(!reason.is_empty(), "reason must explain the failure");
+        // Once connected, failures no longer surface as an issue.
+        sqlx::query("UPDATE model_connections SET status='connected' WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        models.reload().await.unwrap();
+        let _ = models.refresh_catalog(id).await;
+        assert!(issue_of(&models.view().await.unwrap()).is_none());
+        // Back in reconnect, the next failed check shows again.
+        sqlx::query("UPDATE model_connections SET status='reconnect' WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        models.reload().await.unwrap();
+        assert!(models.refresh_catalog(id).await.is_err());
+        assert!(issue_of(&models.view().await.unwrap()).is_some());
     }
 }

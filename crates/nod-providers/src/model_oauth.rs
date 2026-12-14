@@ -89,7 +89,7 @@ pub const CHATGPT_CANCELED: &str = "ChatGPT sign-in was canceled.";
 pub const CHATGPT_DIFFERENT_ACCOUNT: &str =
     "That’s a different ChatGPT account. Add it as a new connection instead.";
 pub const CHATGPT_UNAVAILABLE: &str = "ChatGPT is temporarily unavailable. Try again.";
-pub const CLAUDE_INSTALL_HINT: &str = "Claude Code is not installed. Install it with `npm install -g @anthropic-ai/claude-code`, run `claude auth login`, then connect again.";
+pub const CLAUDE_INSTALL_HINT: &str = "Nod could not find Claude Code on this computer. Install it with Anthropic’s installer: `curl -fsSL https://claude.ai/install.sh | bash` on macOS or Linux, or `irm https://claude.ai/install.ps1 | iex` in PowerShell on Windows. Then run `claude auth login` and connect again.";
 pub const CLAUDE_LOGIN_HINT: &str =
     "Claude Code is not signed in to a Claude plan. Run `claude auth login`, then connect again.";
 pub const CLAUDE_METERED_MESSAGE: &str = "Claude Code is signed in with an API key or cloud backend, which bills API usage instead of a Claude plan. Run `claude auth login` with your Claude account, then connect again.";
@@ -1128,9 +1128,41 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// First line of `path` when it carries a `#!` shebang (upstream
+/// `shebang`, 274b929d): reads at most 128 bytes.
+#[cfg(not(windows))]
+fn shebang_first_line(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 128];
+    let read = file.read(&mut head).ok()?;
+    let text = String::from_utf8_lossy(&head[..read]);
+    let line = text.lines().next()?;
+    line.starts_with("#!").then(|| line.to_string())
+}
+
+/// Node-shebang unwrap target (upstream `claudeInvocation` via
+/// `process.execPath`): when the script's shebang names `node`, the
+/// sibling `node` executable in the same install folder runs it, so
+/// an npm/version-manager install works without `node` on `PATH`.
+/// The desktop app has no bundled node to re-exec with (upstream's
+/// `process.execPath` is its own node), so the sibling binary is the
+/// Rust equivalent; without one the script runs directly.
+#[cfg(not(windows))]
+fn node_shebang_target(path: &Path) -> Option<PathBuf> {
+    let line = shebang_first_line(path)?;
+    let names_node = line
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|word| word == "node");
+    if !names_node {
+        return None;
+    }
+    let sibling = path.parent()?.join("node");
+    is_executable_file(&sibling).then_some(sibling)
+}
+
 /// Upstream `claudeInvocation` (non-Windows parity; Windows `.cmd`
-/// via `cmd /C` is the V8-deferred approximation, shebang unwrapping
-/// via node is not ported — the Electron branch does not exist here).
+/// via `cmd /C` is the V8-deferred approximation).
 #[cfg(windows)]
 fn invocation_command(path: &Path) -> std::process::Command {
     let is_cmd = path
@@ -1148,7 +1180,14 @@ fn invocation_command(path: &Path) -> std::process::Command {
 
 #[cfg(not(windows))]
 fn invocation_command(path: &Path) -> std::process::Command {
-    std::process::Command::new(path)
+    match node_shebang_target(path) {
+        Some(node) => {
+            let mut cmd = std::process::Command::new(node);
+            cmd.arg(path);
+            cmd
+        }
+        None => std::process::Command::new(path),
+    }
 }
 
 #[cfg(windows)]
@@ -1168,7 +1207,14 @@ pub(crate) fn tokio_invocation_command(path: &Path) -> Command {
 
 #[cfg(not(windows))]
 pub(crate) fn tokio_invocation_command(path: &Path) -> Command {
-    Command::new(path)
+    match node_shebang_target(path) {
+        Some(node) => {
+            let mut cmd = Command::new(node);
+            cmd.arg(path);
+            cmd
+        }
+        None => Command::new(path),
+    }
 }
 
 fn version_cache() -> &'static Mutex<HashMap<String, Option<[u32; 3]>>> {
@@ -1237,14 +1283,80 @@ fn run_version_probe(command: &Path) -> Option<[u32; 3]> {
     parse_version_triple(&String::from_utf8_lossy(&out))
 }
 
-const HOME_PREFIXES: [&str; 6] = [
+const HOME_PREFIXES: [&str; 15] = [
     ".local/bin",
     ".claude/local",
     "bin",
     ".npm-global/bin",
     ".bun/bin",
     ".volta/bin",
+    "AppData/Roaming/npm",
+    "AppData/Local/pnpm",
+    "Library/pnpm",
+    ".local/share/pnpm",
+    ".nvm/versions/node/*/bin",
+    ".local/share/fnm/node-versions/*/installation/bin",
+    "Library/Application Support/fnm/node-versions/*/installation/bin",
+    ".local/share/mise/installs/node/*/bin",
+    ".asdf/installs/nodejs/*/bin",
 ];
+
+/// Expands one home prefix (upstream `homeFolders`, 274b929d): a
+/// `/*/` segment enumerates the parent directory's entries newest
+/// first (numeric-aware descending, so `v22.4.0` precedes
+/// `v20.11.1`); a missing/unreadable parent yields no folders. Plain
+/// prefixes resolve to themselves.
+fn home_folders(home: &Path, prefix: &str) -> Vec<PathBuf> {
+    let Some((before, after)) = prefix.split_once("/*/") else {
+        return vec![home.join(prefix)];
+    };
+    let parent = home.join(before);
+    let Ok(entries) = std::fs::read_dir(&parent) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort_by(|a, b| natural_descending(a, b));
+    names
+        .into_iter()
+        .map(|name| parent.join(name).join(after))
+        .collect()
+}
+
+/// Descending natural order: digit runs compare numerically,
+/// other bytes lexicographically (upstream `localeCompare` with
+/// `numeric: true`, reversed).
+fn natural_descending(a: &str, b: &str) -> std::cmp::Ordering {
+    fn chunks(text: &str) -> Vec<(bool, String)> {
+        let mut out: Vec<(bool, String)> = Vec::new();
+        for ch in text.chars() {
+            let digit = ch.is_ascii_digit();
+            match out.last_mut() {
+                Some((last_digit, run)) if *last_digit == digit => run.push(ch),
+                _ => out.push((digit, ch.to_string())),
+            }
+        }
+        out
+    }
+    let left = chunks(a);
+    let right = chunks(b);
+    for (l, r) in left.iter().zip(right.iter()) {
+        let ord = match (l.0, r.0) {
+            (true, true) => {
+                let lv = l.1.trim_start_matches('0');
+                let rv = r.1.trim_start_matches('0');
+                lv.len().cmp(&rv.len()).then_with(|| lv.cmp(rv))
+            }
+            _ => l.1.cmp(&r.1),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord.reverse();
+        }
+    }
+    b.len().cmp(&a.len())
+}
 #[cfg(not(windows))]
 const SYSTEM_PREFIXES: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 
@@ -1267,7 +1379,7 @@ fn resolve_claude_cli_from(env_get: &dyn Fn(&str) -> Option<String>) -> Option<P
     }
     if let Some(home) = &home {
         for p in HOME_PREFIXES {
-            prefixes.push(Path::new(home).join(p));
+            prefixes.extend(home_folders(Path::new(home), p));
         }
     }
     #[cfg(not(windows))]
@@ -2615,6 +2727,77 @@ mod tests {
             resolve_claude_cli_from(&|k| env2.get(k).cloned()),
             Some(good.clone())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_finds_version_manager_installs() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_test_dir("resolve-nvm");
+        let write = |relative: &str, version: &str| {
+            let path = home.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\necho \"{version} (Claude Code)\"\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        // Upstream 274b929d fixture: an outdated newer nvm install and
+        // a current older one; resolution must skip the outdated one.
+        write(".nvm/versions/node/v22.4.0/bin/claude", "2.1.0");
+        let current = write(".nvm/versions/node/v20.11.1/bin/claude", "2.1.300");
+        let env: StdHashMap<&str, String> = StdHashMap::from([
+            ("HOME", home.to_string_lossy().into_owned()),
+            ("PATH", home.join("empty").to_string_lossy().into_owned()),
+        ]);
+        assert_eq!(
+            resolve_claude_cli_from(&|k| env.get(k).cloned()),
+            Some(current)
+        );
+        // An earlier-prefix install (`.local/bin`) still wins.
+        let shell = write(".local/bin/claude", "2.1.300");
+        assert_eq!(
+            resolve_claude_cli_from(&|k| env.get(k).cloned()),
+            Some(shell)
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_shebang_runs_via_sibling_node() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_test_dir("resolve-node");
+        let bin = dir.join(".nvm/versions/node/v20.11.1/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("claude");
+        std::fs::write(
+            &script,
+            "#!/usr/bin/env node\nconsole.log('2.1.300 (Claude Code)');\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Fake sibling node: `<script> --version` prints the version.
+        let node = bin.join("node");
+        std::fs::write(
+            &node,
+            "#!/bin/sh\nif [ \"$2\" = \"--version\" ]; then echo \"2.1.300 (Claude Code)\"; exit 0; fi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cmd = invocation_command(&script);
+        assert_eq!(cmd.get_program(), node.as_os_str());
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), vec![script.as_os_str()]);
+        assert_eq!(cli_version(&script), Some([2, 1, 300]));
+        // A shell-shebang script runs directly.
+        let shell = bin.join("claude-sh");
+        std::fs::write(&shell, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(invocation_command(&shell).get_program(), shell.as_os_str());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

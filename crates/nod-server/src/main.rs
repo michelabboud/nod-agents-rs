@@ -2897,9 +2897,12 @@ impl PersonalApprovalExecutor {
     }
 
     /// `NOD_model_select` replay (upstream `personal.manage`
-    /// model_select): scoped chat/schedules/background/schedule/
-    /// task selection with `use: light|same` lane values and a
-    /// default-effort resolution from the cached catalog.
+    /// model_select): scoped chat/schedules/schedule/task
+    /// selection with `use: light|same` lane values and a
+    /// default-effort resolution from the cached catalog. The
+    /// `schedules` scope covers schedules and the work Nod starts
+    /// on its own through the one `schedule` lane route (upstream
+    /// fe054035); there is no separate `background` scope.
     async fn exec_model_select(
         &self,
         action: &str,
@@ -2916,12 +2919,9 @@ impl PersonalApprovalExecutor {
             .get("scope")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("chat");
-        if !matches!(
-            scope,
-            "chat" | "schedules" | "background" | "schedule" | "task"
-        ) {
+        if !matches!(scope, "chat" | "schedules" | "schedule" | "task") {
             return Err(ExecFailure::Failed(format!(
-                "Unknown model scope '{scope}'. Choose chat, schedules, background, \
+                "Unknown model scope '{scope}'. Choose chat, schedules, \
                  schedule or task. The action did not run."
             )));
         }
@@ -2950,9 +2950,9 @@ impl PersonalApprovalExecutor {
                  The action did not run.",
             ));
         }
-        if use_arg == Some("light") && !matches!(scope, "schedules" | "background") {
+        if use_arg == Some("light") && scope != "schedules" {
             return Err(failed(
-                "The light model is a choice for schedules or background work. \
+                "The light model is a choice for schedules and background work. \
                  The action did not run.",
             ));
         }
@@ -3038,14 +3038,9 @@ impl PersonalApprovalExecutor {
                     .await
                     .map_err(personal_service_failed)?;
             }
-            "schedules" | "background" => {
-                let lane = if scope == "schedules" {
-                    "schedule"
-                } else {
-                    "background"
-                };
+            "schedules" => {
                 models
-                    .set_route(lane, &model_value)
+                    .set_route("schedule", &model_value)
                     .await
                     .map_err(personal_service_failed)?;
             }
