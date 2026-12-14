@@ -2,7 +2,7 @@
 
 The plans ready for execution (see [docs/plans/README.md](docs/plans/README.md) for the Ember execution guide, shared gates, and execution order), and the ones completed before them. Details live in `docs/plans/`.
 
-Development stage: **mvp** (default; owner decides when to promote to `production`).
+Development stage: mvp (default; the owner decides when to promote to `production` — graduation criteria are in [docs/release-checklist.md](docs/release-checklist.md)).
 
 | Plan | What it does | Status | Written | Approved | Updated |
 |---|---|---|---|---|---|

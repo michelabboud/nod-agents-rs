@@ -34,8 +34,10 @@ the Rust server).
 
 ## Status
 
-Current version: **1.36.9** (`VERSION`). The migration is
-complete by the parity standard recorded in
+Current version: **1.36.9** (`VERSION`). Development stage: mvp
+(default; the owner decides when to promote to `production` — graduation
+criteria are in [docs/release-checklist.md](docs/release-checklist.md)). The
+migration is complete by the parity standard recorded in
 [docs/parity-audit.md](docs/parity-audit.md): 310 audited upstream
 surfaces — 267 done in Rust, 43 carried as evidence-backed seams, zero
 gaps. A done surface means the route exists; 1.36.9 found one that ignored
@@ -88,7 +90,8 @@ Recorded seams — behavior kept fail-closed on purpose, never faked:
 Owner-run manual gates (CI cannot perform them, and no result is claimed
 until recorded): the live-model eval subset (see
 [docs/evals.md](docs/evals.md)), the windowed GPUI smoke, a real
-WhatsApp pairing, and the real-browser-worker smoke.
+WhatsApp pairing, and the real-browser-worker smoke. Runbook and
+sign-off template: [docs/release-checklist.md](docs/release-checklist.md).
 
 ## Run it
 
@@ -128,6 +131,7 @@ needs the system X11/Wayland libraries on Linux.
 | [docs/desktop-decision.md](docs/desktop-decision.md) | Desktop shell decision: native GPUI over Electron/Tauri |
 | [docs/self-host.md](docs/self-host.md) | Self-host quickstart, env table, volumes and backups |
 | [docs/evals.md](docs/evals.md) | Eval harness, corpus format, and the owner-run live-model gate |
+| [docs/release-checklist.md](docs/release-checklist.md) | Owner manual QA runbook, pre-`v*` review gate, and governance sign-off |
 
 ## References
 
