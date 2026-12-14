@@ -112,7 +112,11 @@ impl std::error::Error for TranscriptionLengthError {}
 /// upstream Zod-rejection shape; `Message` is a plain upstream
 /// `Error` (only the spending-limit message passes the service
 /// synthesize wrapper unchanged); `Cancelled` mirrors the abort
-/// rethrow in upstream catches.
+/// rethrow in upstream catches. `NotConfigured` preserves the
+/// provider-layer pre-send refusal (missing key, unavailable
+/// voice) instead of collapsing it into a post-send provider
+/// failure, so synthesis callers can tell "never sent" apart
+/// from "sent, outcome unknown".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpeechError {
     Setup,
@@ -120,6 +124,7 @@ pub enum SpeechError {
     Validation,
     Provider(String),
     Message(String),
+    NotConfigured(String),
     Cancelled,
 }
 
@@ -128,8 +133,24 @@ impl SpeechError {
         match self {
             SpeechError::Setup => Some(SPEECH_SETUP_MESSAGE),
             SpeechError::TooLong => Some(TRANSCRIPTION_TOO_LONG_MESSAGE),
-            SpeechError::Provider(message) => Some(message),
+            SpeechError::Provider(message) | SpeechError::NotConfigured(message) => Some(message),
             _ => None,
+        }
+    }
+
+    /// True only when the failure is definitely pre-send for a
+    /// synthesis request: setup/validation gates and preserved
+    /// not-configured or spending-limit refusals never reached a
+    /// provider. `Cancelled` is excluded because post-send
+    /// cancellation surfaces identically; callers that must
+    /// distinguish check their token before dispatch. `TooLong`
+    /// is a post-recognition length gate and is never produced
+    /// by synthesize.
+    pub fn is_not_run(&self) -> bool {
+        match self {
+            SpeechError::Setup | SpeechError::Validation | SpeechError::NotConfigured(_) => true,
+            SpeechError::Message(message) => message == crate::ledger::SPENDING_LIMIT_REACHED,
+            SpeechError::Provider(_) | SpeechError::TooLong | SpeechError::Cancelled => false,
         }
     }
 }
@@ -273,9 +294,9 @@ impl SpeechRouter {
                 match &self.local {
                     Some(local) => &**local,
                     None => {
-                        return Err(SpeechProviderError::Message(
-                            VOICE_UNAVAILABLE_MESSAGE.to_string(),
-                        ));
+                        return Err(SpeechProviderError::NotConfigured {
+                            message: VOICE_UNAVAILABLE_MESSAGE.to_string(),
+                        });
                     }
                 }
             }
@@ -294,9 +315,9 @@ impl SpeechRouter {
                 {
                     &**local
                 } else {
-                    return Err(SpeechProviderError::Message(
-                        VOICE_UNAVAILABLE_MESSAGE.to_string(),
-                    ));
+                    return Err(SpeechProviderError::NotConfigured {
+                        message: VOICE_UNAVAILABLE_MESSAGE.to_string(),
+                    });
                 }
             }
         };
@@ -687,8 +708,19 @@ impl SpeechService {
                     {
                         SpeechError::Message(message)
                     }
+                    // Pre-send refusals keep their identity instead
+                    // of collapsing into the post-send provider
+                    // rewrap: the request never reached a provider.
+                    SpeechProviderError::NotConfigured { message } => {
+                        SpeechError::NotConfigured(message)
+                    }
+                    SpeechProviderError::Message(message)
+                        if message == VOICE_UNAVAILABLE_MESSAGE =>
+                    {
+                        SpeechError::NotConfigured(message)
+                    }
                     SpeechProviderError::Cancelled => SpeechError::Cancelled,
-                    SpeechProviderError::NotConfigured { .. } | SpeechProviderError::Message(_) => {
+                    SpeechProviderError::Message(_) => {
                         SpeechError::Provider(SYNTHESIZE_REWRAP_MESSAGE.to_string())
                     }
                 })
@@ -890,6 +922,12 @@ fn route_error(error: SpeechError) -> ApiError {
         }
         SpeechError::Validation => ApiError::new(crate::status_code(400), GENERIC_SUPPLIED_MESSAGE),
         SpeechError::Provider(message) => ApiError::new(crate::status_code(400), &message),
+        // Pre-send refusals surface exactly like the provider
+        // rewrap they used to collapse into, so HTTP clients see
+        // no change; only in-process callers distinguish them.
+        SpeechError::NotConfigured(_) => {
+            ApiError::new(crate::status_code(400), SYNTHESIZE_REWRAP_MESSAGE)
+        }
         SpeechError::Message(message) if message == crate::ledger::SPENDING_LIMIT_REACHED => {
             ApiError::new(crate::status_code(400), &message)
         }
@@ -2195,7 +2233,7 @@ mod tests {
             .await;
         assert!(matches!(
             refused,
-            Err(SpeechProviderError::Message(ref message)) if message == "That voice is unavailable."
+            Err(SpeechProviderError::NotConfigured { ref message }) if message == "That voice is unavailable."
         ));
         let total: usize = states
             .iter()
@@ -2546,6 +2584,32 @@ mod tests {
                 crate::ledger::SPENDING_LIMIT_REACHED.to_string()
             ))
         );
+        assert!(
+            SpeechError::Message(crate::ledger::SPENDING_LIMIT_REACHED.to_string()).is_not_run()
+        );
+        // Not-configured refusals are pre-send and keep their
+        // identity instead of collapsing into the provider rewrap.
+        let (service, _) = service_with_openai(
+            true,
+            Err(SpeechProviderError::NotConfigured {
+                message: "That voice is unavailable.".to_string(),
+            }),
+            Ok("hi".to_string()),
+        );
+        let refused = service
+            .synthesize("hello", token.clone(), None, opts(None), None)
+            .await;
+        assert_eq!(
+            refused,
+            Err(SpeechError::NotConfigured(
+                "That voice is unavailable.".to_string()
+            ))
+        );
+        assert!(refused.unwrap_err().is_not_run());
+        assert!(SpeechError::Setup.is_not_run());
+        assert!(SpeechError::Validation.is_not_run());
+        assert!(!SpeechError::Provider("boom".to_string()).is_not_run());
+        assert!(!SpeechError::Cancelled.is_not_run());
         let (service, _) = service_with_openai(false, Ok(audio()), Ok("hi".to_string()));
         assert_eq!(
             service

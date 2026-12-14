@@ -1492,12 +1492,24 @@ fn browser_engine_unavailable(tool_name: &str) -> ToolDispatch {
     ))
 }
 
-fn browser_engine_failed(error: &nod_ports::BrowserError) -> ToolDispatch {
+fn browser_engine_failed(action: &str, error: &nod_ports::BrowserError) -> ToolDispatch {
     let message = error.to_string();
     let nothing_ran =
         error.not_run || matches!(error.code, nod_ports::BrowserErrorCode::Unavailable);
-    if nothing_ran && !message.contains("did not run") {
-        ToolDispatch::failed(format!("{message} The action did not run."))
+    if nothing_ran {
+        if !message.contains("did not run") {
+            ToolDispatch::failed(format!("{message} The action did not run."))
+        } else {
+            ToolDispatch::failed(message)
+        }
+    } else if matches!(action, "open" | "reload" | "back" | "forward") {
+        // Navigation may already have taken effect when the engine
+        // reported failure, so the outcome is genuinely unknown:
+        // never claim the page did not load or move.
+        ToolDispatch::OutcomeUnknown(format!(
+            "{message} The page may already have loaded or navigated, so the \
+             outcome is unknown. Run snapshot before retrying."
+        ))
     } else {
         ToolDispatch::failed(message)
     }
@@ -1576,7 +1588,7 @@ impl BrowserToolRegistry {
                 Ok(None) => ToolDispatch::failed(
                     "No browser screenshot is available. The action did not run.".to_string(),
                 ),
-                Err(error) => browser_engine_failed(&error),
+                Err(error) => browser_engine_failed(action, &error),
             };
         }
         if browser_is_committing_action(action) {
@@ -1600,7 +1612,7 @@ impl BrowserToolRegistry {
         };
         match computer.act(&thread_id, &step, ctx.cancel.clone()).await {
             Ok(observation) => ToolDispatch::completed(observation_text(&observation)),
-            Err(error) => browser_engine_failed(&error),
+            Err(error) => browser_engine_failed(action, &error),
         }
     }
 }
@@ -4077,6 +4089,40 @@ mod tests {
         assert_eq!(acts[0].0, session_id.to_string());
         assert_eq!(acts[0].1.action, nod_ports::BrowserActionKind::Snapshot);
         assert!(inner.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_navigation_failure_is_outcome_unknown_not_failed() {
+        let mut fake = FakeComputer::new();
+        fake.act_error = Some(nod_ports::BrowserError::with_detail(
+            nod_ports::BrowserErrorCode::NavigationFailed,
+            "navigation timed out",
+        ));
+        let computer = Arc::new(fake);
+        let inner = Arc::new(FakeRegistry::new(HashMap::new()));
+        let registry = BrowserToolRegistry::new(inner, Some(computer));
+        let (ctx, _) = browser_dispatch_ctx();
+        for action in ["open", "reload", "back", "forward"] {
+            let call = tool_call_args("c1", "browser", serde_json::json!({"action": action}));
+            match registry.dispatch(&call, &ctx).await {
+                ToolDispatch::OutcomeUnknown(text) => {
+                    assert!(
+                        text.contains("snapshot before retrying"),
+                        "{action}: {text}"
+                    );
+                    assert!(!text.contains("did not run"), "{action}: {text}");
+                }
+                other => panic!("{action} must be outcome-unknown, got {other:?}"),
+            }
+        }
+        // Read-only preparation actions keep the plain failure.
+        let call = tool_call_args("c1", "browser", serde_json::json!({"action": "snapshot"}));
+        match registry.dispatch(&call, &ctx).await {
+            ToolDispatch::Failed(text) => {
+                assert!(!text.contains("outcome is unknown"), "{text}");
+            }
+            other => panic!("snapshot must stay failed, got {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -8597,13 +8597,25 @@ async fn owner_cancel_fences_the_turn_but_keeps_the_uncertain_write_event_and_no
             ("write-before-cancel".to_string(), claimed.fence_token)
         );
         let texts = assistant_texts(&pool, &owner, claimed.id).await;
-        assert_eq!(texts.len(), 2);
-        assert!(texts.iter().any(|text| text == "committed update"));
-        assert!(
-            texts
-                .iter()
-                .any(|text| text == nod_runtime::tools::WRITE_OUTCOME_UNKNOWN_TEXT)
-        );
+        if clear_before_settlement {
+            // The chat was cleared after dispatch committed but
+            // before settlement, so the late uncertain-action
+            // warning must not be inserted into the cleared chat.
+            assert_eq!(texts, ["committed update"]);
+            assert!(
+                !texts
+                    .iter()
+                    .any(|text| text == nod_runtime::tools::WRITE_OUTCOME_UNKNOWN_TEXT)
+            );
+        } else {
+            assert_eq!(texts.len(), 2);
+            assert!(texts.iter().any(|text| text == "committed update"));
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text == nod_runtime::tools::WRITE_OUTCOME_UNKNOWN_TEXT)
+            );
+        }
         let (_, next) = submit_and_claim(&pool, &owner, "next request").await;
         let (ctx, loaded) = load_session_for(&pool, &owner, &next).await;
         if clear_before_settlement {

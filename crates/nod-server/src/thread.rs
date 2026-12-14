@@ -4488,21 +4488,21 @@ async fn interrupted_tool_notice(
         Vec<String>,
         Vec<String>,
     ) = sqlx::query_as(
-        "SELECT ARRAY(SELECT DISTINCT e.summary FROM turn_events e
+        "SELECT ARRAY(SELECT DISTINCT COALESCE(e.command->>'label', e.summary) AS tool_label FROM turn_events e
                       WHERE e.turn_id=$1 AND e.type='tool_write_complete' AND e.summary<>'ask_user'
                         AND NOT EXISTS (SELECT 1 FROM turn_events w
                           WHERE w.turn_id=e.turn_id AND w.type='agent_waiting'
                             AND w.detail=e.detail)
-                      ORDER BY e.summary),
-                ARRAY(SELECT DISTINCT e.summary FROM turn_events e
+                      ORDER BY tool_label),
+                ARRAY(SELECT DISTINCT COALESCE(e.command->>'label', e.summary) AS tool_label FROM turn_events e
                       JOIN turns u ON u.id=e.turn_id
                       WHERE e.turn_id=$1 AND e.type='tool_waiting_for_owner'
-                        AND u.waiting_reason IS NULL ORDER BY e.summary),
-                ARRAY(SELECT DISTINCT summary FROM turn_events
-                      WHERE turn_id=$1 AND type='tool_write_failed_after_effect' ORDER BY summary),
-                ARRAY(SELECT DISTINCT summary FROM turn_events
-                      WHERE turn_id=$1 AND type IN ('tool_write_pending', 'tool_outcome_unknown')
-                        AND summary<>'ask_user' ORDER BY summary)",
+                        AND u.waiting_reason IS NULL ORDER BY tool_label),
+                ARRAY(SELECT DISTINCT COALESCE(e.command->>'label', e.summary) AS tool_label FROM turn_events e
+                      WHERE e.turn_id=$1 AND e.type='tool_write_failed_after_effect' ORDER BY tool_label),
+                ARRAY(SELECT DISTINCT COALESCE(e.command->>'label', e.summary) AS tool_label FROM turn_events e
+                      WHERE e.turn_id=$1 AND e.type IN ('tool_write_pending', 'tool_outcome_unknown')
+                        AND e.summary<>'ask_user' ORDER BY tool_label)",
     )
     .bind(turn_id)
     .fetch_one(conn)
@@ -12765,6 +12765,13 @@ impl ServerToolRegistry {
             .await
             .ok()
             .and_then(|prefs| prefs.speech_voice);
+        if ctx.cancel.is_cancelled() {
+            return fail(
+                "Audio generation was cancelled before it was sent. \
+                 The action did not run."
+                    .to_string(),
+            );
+        }
         let audio = match speech
             .synthesize(
                 text,
@@ -12776,12 +12783,22 @@ impl ServerToolRegistry {
             .await
         {
             Ok(audio) => audio,
-            Err(crate::speech::SpeechError::Setup) => {
+            Err(error) if matches!(error, crate::speech::SpeechError::Setup) => {
                 return fail("Audio generation is not available in this runtime.".to_string());
             }
-            Err(error) => {
+            Err(error) if error.is_not_run() => {
                 return fail(format!(
-                    "Audio generation failed: {error}. The action did not run."
+                    "Audio generation failed: {}. The action did not run.",
+                    safe_tool_error(&error.to_string())
+                ));
+            }
+            Err(error) => {
+                return ToolDispatch::OutcomeUnknown(format!(
+                    "Audio generation failed: {}. The request was sent to the \
+                     speech provider and may have been charged, so its outcome \
+                     is unknown. Check whether audio was generated before \
+                     retrying.",
+                    safe_tool_error(&error.to_string())
                 ));
             }
         };
@@ -13306,6 +13323,7 @@ impl ServerToolRegistry {
         &self,
         call: &ToolCall,
         ctx: &ToolDispatchContext,
+        read_only: Option<bool>,
     ) -> ToolDispatch {
         let Some(mut args) = call.arguments.as_object().cloned() else {
             return ToolDispatch::Failed(format!(
@@ -13314,8 +13332,13 @@ impl ServerToolRegistry {
             ));
         };
         args.insert("tool".to_string(), Value::String(call.name.clone()));
-        self.dispatch_through_approvals("NOD_workspace_command", Value::Object(args), ctx)
-            .await
+        self.dispatch_approval_with_verdict(
+            "NOD_workspace_command",
+            Value::Object(args),
+            ctx,
+            read_only,
+        )
+        .await
     }
 
     /// Committing `browser` actions (delegated here by
@@ -13610,6 +13633,22 @@ impl ToolRegistry for ServerToolRegistry {
                     | "channels_get"
                     | "prepared_list"
             )),
+            // `bash` shares the workspace-command snapshot with
+            // `write`/`edit`, but a read-only trust verdict lets
+            // it run without owner confirmation (and after an
+            // unknown write outcome). The `tool` field is forced
+            // to "bash" so a model-supplied value cannot spoof
+            // the classifier; `write`/`edit` stay unclassified.
+            "bash" => {
+                let Some(mut args) = call.arguments.as_object().cloned() else {
+                    return Some(false);
+                };
+                args.insert("tool".to_string(), Value::String("bash".to_string()));
+                Some(
+                    self.approval_read_only("NOD_workspace_command", &Value::Object(args))
+                        .await,
+                )
+            }
             _ => None,
         }
     }
@@ -13666,7 +13705,10 @@ impl ToolRegistry for ServerToolRegistry {
             // Committing sandbox tools delegate here from
             // `WorkspaceToolRegistry` into the workspace-command
             // approval snapshot.
-            "bash" | "write" | "edit" => self.dispatch_workspace_committing(call, ctx).await,
+            "bash" | "write" | "edit" => {
+                self.dispatch_workspace_committing(call, ctx, read_only)
+                    .await
+            }
             // Committing browser actions delegate here from
             // `BrowserToolRegistry` into the `NOD_browser`
             // approval snapshot; preparation actions never reach
@@ -13734,6 +13776,81 @@ impl ToolRegistry for ServerToolRegistry {
 // around the browser/workspace/server chain with the
 // child-bound definitions computed there.
 
+/// Precise label for one journaled tool call, stored in the
+/// `command` JSONB alongside the fence token so interrupted-turn
+/// notices can name the action ("apps (GMAIL_SEND_EMAIL)") instead
+/// of only the tool. `summary` stays the bare tool name for every
+/// existing `summary <> 'ask_user'` predicate; `None` (single-action
+/// tools, MCP calls, unparseable calls) falls back to `summary`.
+/// Model-supplied fragments are redacted and length-capped.
+fn tool_write_label(call: &ToolCall) -> Option<String> {
+    fn clean(value: &str) -> String {
+        safe_tool_error(value)
+            .trim()
+            .chars()
+            .take(80)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    }
+    fn action_label(tool: &str, action: &str) -> Option<String> {
+        let action = clean(action);
+        if action.is_empty() {
+            None
+        } else {
+            Some(format!("{tool} ({action})"))
+        }
+    }
+    match call.name.as_str() {
+        "apps" => {
+            let (action, args) = parse_apps_call(&call.arguments).ok()?;
+            if action != "CONNECTED_HTTP" {
+                return action_label("apps", &action);
+            }
+            let method = args
+                .get("method")
+                .and_then(Value::as_str)
+                .map(|method| clean(&method.to_uppercase()))
+                .filter(|method| !method.is_empty());
+            let raw_path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .or_else(|| args.get("url").and_then(Value::as_str))
+                .unwrap_or_default();
+            // Strip any query/fragment (may carry secrets) and any
+            // scheme prefix, leaving host/path or the relative path.
+            let without_query = raw_path.split(['?', '#']).next().unwrap_or_default();
+            let host_path = without_query
+                .split_once("://")
+                .map(|(_, rest)| rest)
+                .unwrap_or(without_query)
+                .trim();
+            let path = clean(host_path);
+            Some(match (method, path.is_empty()) {
+                (Some(method), false) => {
+                    format!("apps (CONNECTED_HTTP {method} {path})")
+                }
+                (Some(method), true) => format!("apps (CONNECTED_HTTP {method})"),
+                (None, false) => format!("apps (CONNECTED_HTTP {path})"),
+                (None, true) => "apps (CONNECTED_HTTP)".to_string(),
+            })
+        }
+        "proactive_issue" => {
+            let action = call
+                .arguments
+                .get("input")
+                .and_then(|input| input.get("action"))
+                .and_then(Value::as_str)?;
+            action_label("proactive_issue", action)
+        }
+        "files" | "task" | "browser" | "memory" | "nod" | "skills" | "manage_apps" => {
+            let action = call.arguments.get("action").and_then(Value::as_str)?;
+            action_label(&call.name, action)
+        }
+        _ => None,
+    }
+}
+
 /// Journal writes around the complete dispatch chain, including decorators.
 struct JournaledToolRegistry<'a> {
     inner: &'a dyn ToolRegistry,
@@ -13766,9 +13883,10 @@ impl ToolRegistry for JournaledToolRegistry<'_> {
         ctx: &ToolDispatchContext,
     ) -> Result<Option<Uuid>, String> {
         let id = Uuid::new_v4();
+        let label = tool_write_label(call);
         let inserted = sqlx::query(
             "INSERT INTO turn_events(id, turn_id, type, summary, detail, command) \
-             SELECT $1, u.id, 'tool_write_pending', $2, $3, jsonb_build_object('fenceToken', $6::integer) \
+             SELECT $1, u.id, 'tool_write_pending', $2, $3, jsonb_build_object('fenceToken', $6::integer, 'label', $7::text) \
              FROM (SELECT id FROM turns WHERE id = $4 AND owner_id = $5 AND fence_token = $6 \
                    AND status = 'running' AND lease_expires_at > clock_timestamp() FOR NO KEY UPDATE) u",
         )
@@ -13778,6 +13896,7 @@ impl ToolRegistry for JournaledToolRegistry<'_> {
         .bind(ctx.turn_id)
         .bind(self.owner_id)
         .bind(ctx.fence_token)
+        .bind(label)
         .execute(self.pool)
         .await;
         match inserted {
@@ -15415,8 +15534,11 @@ async fn warn_cancelled_tool_writes(
     let inserted: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "INSERT INTO messages(id, owner_id, role, text, thread_id, turn_id, stream_id) \
          SELECT gen_random_uuid(), $1, 'assistant', $4, $2, u.id, 'tool-uncertain:' || u.id \
-         FROM turns u WHERE u.id = ANY($3) AND u.owner_id = $1 AND u.thread_id = $2 \
+         FROM turns u \
+         JOIN threads th ON th.id = u.thread_id AND th.owner_id = u.owner_id \
+         WHERE u.id = ANY($3) AND u.owner_id = $1 AND u.thread_id = $2 \
          AND u.status = 'cancelled' \
+         AND th.chat_restarted_at IS NOT DISTINCT FROM $5 \
          AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.owner_id=$1 AND m.stream_id='tool-uncertain:' || u.id) \
          AND EXISTS (SELECT 1 FROM turn_events e WHERE e.turn_id = u.id \
                      AND e.type IN ('tool_write_pending', 'tool_outcome_unknown') \
@@ -15426,6 +15548,7 @@ async fn warn_cancelled_tool_writes(
     .bind(thread_id)
     .bind(cancelled)
     .bind(WRITE_OUTCOME_UNKNOWN_TEXT)
+    .bind(context_restarted_at)
     .fetch_all(&mut *conn)
     .await?;
     for (message_id, turn_id) in &inserted {
@@ -16526,7 +16649,11 @@ mod tests {
                 name: name.into(),
                 arguments: serde_json::json!({}),
             };
-            assert_eq!(registry.classify_read_only(&call).await, None, "{name}");
+            // `bash` is classified through the workspace-command
+            // trust verdict (Some(false) with no trust wired, like
+            // `apps`); every other tool here stays unclassified.
+            let expected = if name == "bash" { Some(false) } else { None };
+            assert_eq!(registry.classify_read_only(&call).await, expected, "{name}");
         }
 
         for (name, field, cases) in [
@@ -16778,6 +16905,248 @@ mod tests {
             defs.is_empty(),
             "tools missing expected verdicts: {:?}",
             defs.keys()
+        );
+    }
+
+    #[test]
+    fn tool_write_labels_name_actions_and_hide_secrets() {
+        let label = |name: &str, arguments: Value| {
+            tool_write_label(&ToolCall {
+                id: "c1".to_string(),
+                name: name.to_string(),
+                arguments,
+            })
+        };
+        assert_eq!(
+            label("apps", serde_json::json!({"action": "GMAIL_LIST_MESSAGES"})),
+            Some("apps (GMAIL_LIST_MESSAGES)".to_string())
+        );
+        assert_eq!(
+            label(
+                "apps",
+                serde_json::json!({"action": "CONNECTED_HTTP", "args": {"method": "post", "path": "/items/42?token=secret#frag"}})
+            ),
+            Some("apps (CONNECTED_HTTP POST /items/42)".to_string())
+        );
+        assert_eq!(
+            label("files", serde_json::json!({"action": "read"})),
+            Some("files (read)".to_string())
+        );
+        assert_eq!(
+            label(
+                "proactive_issue",
+                serde_json::json!({"input": {"action": "list"}})
+            ),
+            Some("proactive_issue (list)".to_string())
+        );
+        // Single-action and unparseable calls fall back to summary.
+        assert_eq!(
+            label("create_audio", serde_json::json!({"text": "hi"})),
+            None
+        );
+        assert_eq!(label("bash", serde_json::json!({"command": "ls"})), None);
+        assert_eq!(label("mcp__mail__send_mail", serde_json::json!({})), None);
+        assert_eq!(label("apps", serde_json::json!({})), None);
+        assert_eq!(label("files", serde_json::json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn read_only_bash_runs_after_an_unknown_write_outcome() {
+        // The read-only verdict itself comes from
+        // `Trust::read_only` (wiring asserted in
+        // `production_registry_classifies_every_builtin_tool_and_action`);
+        // this stub supplies its `Some(true)` outcome so the
+        // executor gate is exercised end to end.
+        struct BashAfterUnknown {
+            server: ServerToolRegistry,
+            bash_dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolRegistry for BashAfterUnknown {
+            async fn classify_read_only(&self, call: &ToolCall) -> Option<bool> {
+                if call.name == "bash" {
+                    Some(true)
+                } else {
+                    self.server.classify_read_only(call).await
+                }
+            }
+
+            async fn dispatch(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
+                self.dispatch_classified(call, ctx, None).await
+            }
+
+            async fn dispatch_classified(
+                &self,
+                call: &ToolCall,
+                ctx: &ToolDispatchContext,
+                read_only: Option<bool>,
+            ) -> ToolDispatch {
+                match call.name.as_str() {
+                    "write" => ToolDispatch::OutcomeUnknown(WRITE_OUTCOME_UNKNOWN_TEXT.to_string()),
+                    "bash" => {
+                        self.bash_dispatched
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        self.server.dispatch_classified(call, ctx, read_only).await
+                    }
+                    _ => self.server.dispatch_classified(call, ctx, read_only).await,
+                }
+            }
+        }
+
+        struct WriteThenBash;
+
+        #[async_trait::async_trait]
+        impl Agent for WriteThenBash {
+            async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+                if request.tool_exchange.is_empty() {
+                    Ok(AgentOutcome::tool_calls(
+                        vec![
+                            ToolCall {
+                                id: "w1".to_string(),
+                                name: "write".to_string(),
+                                arguments: serde_json::json!({"path": "a.txt", "content": "x"}),
+                            },
+                            ToolCall {
+                                id: "b1".to_string(),
+                                name: "bash".to_string(),
+                                arguments: serde_json::json!({"command": "ls"}),
+                            },
+                        ],
+                        None,
+                    ))
+                } else {
+                    Ok(AgentOutcome::failed(ModelFailure::simple(
+                        ModelFailureKind::Unavailable,
+                    )))
+                }
+            }
+        }
+
+        let bash_dispatched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let registry = BashAfterUnknown {
+            server: bare_registry(),
+            bash_dispatched: bash_dispatched.clone(),
+        };
+        let defs = sandbox_tool_defs();
+        let ctx = TurnContext {
+            turn_id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            fence_token: 1,
+            history: Vec::new(),
+            user_text: "write then list".to_string(),
+            system_prompt: MINIMAL_SYSTEM_PROMPT.to_string(),
+            session_entries: Vec::new(),
+            context_window: None,
+            owner_message_count: 1,
+            retry_count: 0,
+        };
+        let plan = TurnExecutor::default()
+            .execute_with_tools(
+                &WriteThenBash,
+                &registry,
+                &ctx,
+                CancellationToken::new(),
+                None,
+                &defs,
+                false,
+                None,
+                None,
+            )
+            .await;
+        assert!(plan.write_outcome_unknown);
+        assert!(
+            bash_dispatched.load(std::sync::atomic::Ordering::SeqCst),
+            "read-only bash must dispatch after an unknown write outcome"
+        );
+        let bash_result = plan
+            .tool_exchange
+            .iter()
+            .filter_map(|entry| match entry {
+                ToolExchange::Results(results) => Some(results.iter()),
+                ToolExchange::AssistantCalls(_) => None,
+            })
+            .flatten()
+            .find(|result| result.tool_call_id == "b1")
+            .expect("bash result recorded");
+        assert!(
+            bash_result
+                .content
+                .contains("approvals executor is not wired"),
+            "bash reached dispatch: {}",
+            bash_result.content
+        );
+        assert!(
+            !bash_result
+                .content
+                .contains(nod_runtime::tools::WRITE_OUTCOME_BLOCKED_TEXT)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn interrupted_notice_names_distinct_app_actions() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("notice-labels-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let submitted = submit_user_message(&pool, &owner, "check mail", None, None, 0)
+            .await
+            .unwrap();
+        let claimed = claim_turns(&pool, &owner, submitted.thread_id)
+            .await
+            .unwrap()
+            .remove(0);
+        let unavailable = nod_runtime::tools::UnavailableToolRegistry;
+        let journal = JournaledToolRegistry {
+            inner: &unavailable,
+            pool: &pool,
+            owner_id: &owner,
+        };
+        let ctx = ToolDispatchContext {
+            turn_id: claimed.id,
+            thread_id: claimed.thread_id,
+            session_id: claimed.session_id,
+            fence_token: claimed.fence_token,
+            cancel: CancellationToken::new(),
+            is_delegate_child: false,
+        };
+        for (call_id, action, outcome) in [
+            ("listed", "GMAIL_LIST_MESSAGES", ToolWriteOutcome::Completed),
+            ("sent", "GMAIL_SEND_EMAIL", ToolWriteOutcome::Unknown),
+        ] {
+            let call = ToolCall {
+                id: call_id.to_string(),
+                name: "apps".to_string(),
+                arguments: serde_json::json!({"action": action, "args": {}}),
+            };
+            let attempt = journal
+                .begin_write(&call, &ctx)
+                .await
+                .unwrap()
+                .expect("attempt journaled");
+            journal.finish_write(attempt, outcome).await.unwrap();
+        }
+        // Summary stays the bare tool name for existing predicates.
+        let summary: String = sqlx::query_scalar(
+            "SELECT summary FROM turn_events WHERE turn_id = $1 AND detail = 'listed'",
+        )
+        .bind(claimed.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(summary, "apps");
+
+        let mut conn = pool.acquire().await.unwrap();
+        let notice = interrupted_tool_notice(&mut conn, claimed.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            notice,
+            "Already completed: apps (GMAIL_LIST_MESSAGES). \
+             Outcome unknown: apps (GMAIL_SEND_EMAIL)."
         );
     }
 
