@@ -5,6 +5,16 @@
 > here while it ignored `onboardingCompleted`, so onboarding could not finish
 > (fixed in 1.36.9). Treat DONE rows as unverified until a test replays the
 > requests of the web client.
+>
+> **Slice 5A strictness pass (Plan 05).** The three routes found broken by
+> replay — `POST /api/messages` (web `attachmentIds`/`threadId`/
+> `chatClearedAt`/`replyQuote`/`seenMessageId` were dropped),
+> `POST /api/onboarding/profile` and `POST /api/phone-offer` (web fields
+> ignored, wrong response shape) — now match the upstream strict schemas,
+> and the remaining mutating routes reject unknown fields with 400
+> (`crates/nod-server/tests/route_strictness.rs` replays the web payloads).
+> DONE rows for these routes are verified only once that suite runs green;
+> all other DONE rows remain unverified until replayed.
 
 Date: 2026-12-09. Upstream: `github.com/n8n-io/nod @ 23b3df84`.
 Rust: `nod-agents-rs` at checkpoint/1.35.0 plus the uncommitted fix pass

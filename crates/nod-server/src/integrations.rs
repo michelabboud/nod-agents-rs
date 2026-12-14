@@ -6797,6 +6797,7 @@ async fn callback_handler(
 async fn disconnect_handler(
     State(state): State<AppState>,
     Path((slug, connection_id)): Path<(String, String)>,
+    _: crate::EmptyOrEmptyObject,
 ) -> Response {
     let service = match svc(&state) {
         Ok(service) => service,

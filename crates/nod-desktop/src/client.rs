@@ -241,8 +241,9 @@ pub struct ApprovalAnswer {
 }
 
 /// Request body for an ordinary send. Slice 1 sends only `text` +
-/// `clientMessageId`; the server silently drops the upstream-only
-/// optional fields on this path, so they are not modelled here.
+/// `clientMessageId`; the server accepts the upstream optional
+/// fields (`threadId`, `attachmentIds`, …) on this path, but this
+/// client does not model them yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SubmitRequest {

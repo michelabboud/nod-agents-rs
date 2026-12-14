@@ -3886,6 +3886,7 @@ async fn run_handler(
 async fn stop_run_handler(
     State(state): State<crate::AppState>,
     Path((raw_id, raw_turn)): Path<(String, String)>,
+    _: crate::EmptyOrEmptyObject,
 ) -> Result<Json<Value>, crate::ApiError> {
     Ok(Json(
         svc(&state)?
@@ -3983,6 +3984,7 @@ async fn put_model_handler(
 async fn delete_handler(
     State(state): State<crate::AppState>,
     Path(raw_id): Path<String>,
+    _: crate::EmptyOrEmptyObject,
 ) -> Result<Json<Value>, crate::ApiError> {
     Ok(Json(svc(&state)?.remove(path_id(&raw_id)?).await?))
 }

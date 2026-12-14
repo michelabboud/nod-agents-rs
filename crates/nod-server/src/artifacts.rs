@@ -758,7 +758,7 @@ pub async fn upload(
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid upload."))?
     {
         if field.name() != Some("file") {
-            continue;
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid upload."));
         }
         let filename = field.file_name().unwrap_or("file").to_string();
         let declared = field.content_type().map(str::to_string);
@@ -1072,6 +1072,7 @@ pub async fn metadata(
 pub async fn remove(
     State(state): State<AppState>,
     AxumPath(raw_id): AxumPath<String>,
+    _: crate::EmptyOrEmptyObject,
 ) -> ApiResult<serde_json::Value> {
     let pool = state.require_pool()?.clone();
     let id = parse_uuid_param(&raw_id)?;

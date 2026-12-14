@@ -2405,6 +2405,7 @@ pub async fn update_handler(
 pub async fn delete_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    _: crate::EmptyOrEmptyObject,
 ) -> ApiResult<serde_json::Value> {
     let pool = state.require_pool()?.clone();
     delete_entry(&pool, &state.owner_id, &id)

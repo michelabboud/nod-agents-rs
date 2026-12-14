@@ -1596,6 +1596,7 @@ async fn memory_change_handler(
 async fn memory_forget_handler(
     State(state): State<AppState>,
     Path((area, slug)): Path<(String, String)>,
+    _: crate::EmptyOrEmptyObject,
 ) -> Result<Json<Value>, ApiError> {
     let memory = memory_of(&state)?;
     let target = json!(format!("{area}/{slug}"));
@@ -1608,6 +1609,7 @@ async fn memory_forget_handler(
 async fn memory_archive_handler(
     State(state): State<AppState>,
     Path((area, slug)): Path<(String, String)>,
+    _: crate::EmptyOrEmptyObject,
 ) -> Result<Json<Value>, ApiError> {
     let memory = memory_of(&state)?;
     let target = json!(format!("{area}/{slug}"));

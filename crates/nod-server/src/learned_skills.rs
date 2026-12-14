@@ -744,6 +744,7 @@ async fn skill_change_handler(
 async fn skill_forget_handler(
     State(state): State<AppState>,
     Path(name): Path<String>,
+    _: crate::EmptyOrEmptyObject,
 ) -> Result<Json<Value>, ApiError> {
     if let Some(skills) = &state.learned_skills {
         skills.forget(&name).await.map_err(to_api)?;

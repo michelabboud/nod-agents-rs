@@ -5381,6 +5381,7 @@ async fn routes_handler(
 async fn delete_handler(
     State(state): State<crate::AppState>,
     Path(raw_id): Path<String>,
+    _: crate::EmptyOrEmptyObject,
 ) -> Result<Json<Value>, crate::ApiError> {
     let service = svc(&state)?;
     let id = Uuid::parse_str(&raw_id).map_err(|_| ServiceError::bad_request("Invalid id."))?;
@@ -5416,6 +5417,7 @@ async fn oauth_status_handler(
 async fn oauth_cancel_handler(
     State(state): State<crate::AppState>,
     Path(attempt): Path<String>,
+    _: crate::EmptyOrEmptyObject,
 ) -> Result<Json<Value>, crate::ApiError> {
     if !valid_attempt_shape(&attempt) {
         return Err(supplied_values().into());
@@ -5513,6 +5515,7 @@ async fn azure_handler(
 async fn refresh_handler(
     State(state): State<crate::AppState>,
     Path(raw_id): Path<String>,
+    _: crate::EmptyOrEmptyObject,
 ) -> Result<Json<Value>, crate::ApiError> {
     let service = svc(&state)?;
     let id = Uuid::parse_str(&raw_id)

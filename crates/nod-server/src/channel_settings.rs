@@ -1408,6 +1408,28 @@ fn too_large() -> crate::ApiError {
     crate::ApiError::new(crate::status_code(503), GENERIC_ERROR)
 }
 
+/// Slice 5A: reconnect/pairing/phone/disable routes take no JSON
+/// fields — an empty body or `{}` only; anything else is a 400
+/// instead of silently ignoring the body.
+fn ensure_empty_body(body: &Bytes, limit: usize) -> Result<(), crate::ApiError> {
+    if body.len() > limit {
+        return Err(too_large());
+    }
+    if body.is_empty() {
+        return Ok(());
+    }
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|_| crate::ApiError::new(crate::status_code(400), "Check the channel request."))?;
+    if value.as_object().is_some_and(|object| object.is_empty()) {
+        Ok(())
+    } else {
+        Err(crate::ApiError::new(
+            crate::status_code(400),
+            "Check the channel request.",
+        ))
+    }
+}
+
 fn body_value(bytes: &Bytes, limit: usize) -> Result<Value, crate::ApiError> {
     if bytes.len() > limit {
         return Err(too_large());
@@ -1461,11 +1483,9 @@ async fn reconnect_handler(
     axum::extract::Path(provider): axum::extract::Path<String>,
     body: Bytes,
 ) -> Result<Response, crate::ApiError> {
+    ensure_empty_body(&body, 1024)?;
     let service = svc(&state)?;
     let provider = provider_param(&provider)?;
-    if body.len() > 1024 {
-        return Err(too_large());
-    }
     let outcome = service.reconnect(provider).await.map_err(route_error)?;
     Ok(outcome_response(outcome))
 }
@@ -1556,10 +1576,8 @@ async fn restart_handler(
     provider: ChannelProvider,
     body: Bytes,
 ) -> Result<Response, crate::ApiError> {
+    ensure_empty_body(&body, 1024)?;
     let service = svc(&state)?;
-    if body.len() > 1024 {
-        return Err(too_large());
-    }
     let outcome = service
         .restart_pairing(provider)
         .await
@@ -1609,11 +1627,9 @@ pub fn routes() -> Router<crate::AppState> {
                 |State(state): State<crate::AppState>,
                  axum::extract::Path(provider): axum::extract::Path<String>,
                  body: Bytes| async move {
+                    ensure_empty_body(&body, 1_048_576)?;
                     let service = svc(&state)?;
                     let provider = provider_param(&provider)?;
-                    if body.len() > 1_048_576 {
-                        return Err(too_large());
-                    }
                     let outcome = service.disable(provider).await.map_err(route_error)?;
                     Ok(outcome_response(outcome))
                 },

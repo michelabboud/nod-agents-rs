@@ -363,10 +363,13 @@ fn bool_field(object: &Value, key: &str) -> Result<Option<bool>, String> {
     }
 }
 
-/// Apply a JSON patch to preferences with upstream zod limits.
-/// Unknown keys are stripped (zod default behaviour); explicit null
-/// clears nullable fields (timeZone, speechVoice, locale) and resets
-/// speechReply reads to the `auto` default.
+/// Apply a JSON patch to preferences with upstream zod limits
+/// (`preferencesSchema.partial().strict()`): unknown keys are
+/// rejected, never stripped (slice 5A); explicit null clears only
+/// the nullable fields (timeZone, speechVoice, locale) and is
+/// rejected on every non-nullable field. Length caps match
+/// upstream (4000). `computerUse` is not in the upstream schema
+/// and no client sends it, so unknown-key rejection covers it.
 pub fn apply_preferences_patch(
     current: &Preferences,
     patch: &Value,
@@ -374,18 +377,50 @@ pub fn apply_preferences_patch(
     let Some(object) = patch.as_object() else {
         return Err("Preferences must be an object.".to_string());
     };
+    const ALLOWED: &[&str] = &[
+        "speechVoice",
+        "speechReply",
+        "notificationRule",
+        "rules",
+        "timeZone",
+        "locale",
+        "hourCycle",
+        "quietHoursEnabled",
+        "quietStart",
+        "quietEnd",
+        "proactivePaused",
+        "localFilesEnabled",
+    ];
+    if object.keys().any(|key| !ALLOWED.contains(&key.as_str())) {
+        return Err("Unknown preference field.".to_string());
+    }
+    for key in [
+        "notificationRule",
+        "rules",
+        "quietStart",
+        "quietEnd",
+        "quietHoursEnabled",
+        "speechReply",
+        "proactivePaused",
+        "localFilesEnabled",
+        "hourCycle",
+    ] {
+        if object.get(key) == Some(&Value::Null) {
+            return Err(format!("{key} must not be null."));
+        }
+    }
     let mut next = current.clone();
     if let Some(value) = str_field(patch, "notificationRule")? {
         let trimmed = value.trim();
-        if trimmed.chars().count() > 2000 {
-            return Err("notificationRule must be at most 2000 characters.".to_string());
+        if trimmed.chars().count() > 4000 {
+            return Err("notificationRule must be at most 4000 characters.".to_string());
         }
         next.notification_rule = trimmed.to_string();
     }
     if let Some(value) = str_field(patch, "rules")? {
         let trimmed = value.trim();
-        if trimmed.chars().count() > 10000 {
-            return Err("rules must be at most 10000 characters.".to_string());
+        if trimmed.chars().count() > 4000 {
+            return Err("rules must be at most 4000 characters.".to_string());
         }
         next.rules = trimmed.to_string();
     }
@@ -450,9 +485,6 @@ pub fn apply_preferences_patch(
     }
     if let Some(value) = bool_field(patch, "localFilesEnabled")? {
         next.local_files_enabled = value;
-    }
-    if let Some(value) = bool_field(patch, "computerUse")? {
-        next.computer_use = value;
     }
     if object.contains_key("locale") {
         match str_field(patch, "locale")? {
@@ -801,15 +833,45 @@ pub async fn patch_account(
     session_json(&state).await
 }
 
+/// Upstream survey id shape (`account.ts` survey-seen):
+/// `^[0-9a-f-]{36}(_\d{1,9})?$` case-insensitive.
+fn valid_survey_id(value: &str) -> bool {
+    let (head, suffix) = match value.split_once('_') {
+        Some((head, suffix)) => (head, Some(suffix)),
+        None => (value, None),
+    };
+    if head.len() != 36 || !head.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return false;
+    }
+    match suffix {
+        None => true,
+        Some(suffix) => {
+            !suffix.is_empty() && suffix.len() <= 9 && suffix.chars().all(|c| c.is_ascii_digit())
+        }
+    }
+}
+
+/// `POST /api/account/survey-seen` (upstream `account.ts`): strict
+/// `{survey}` body, validated id shape, answers `{ok: true}` — the
+/// web client ignores the body. (Slice 5A: was a silent-strip
+/// SessionResponse; upstream is the wire authority.)
 pub async fn survey_seen(
     State(state): State<AppState>,
     Json(body): Json<Value>,
-) -> ApiResult<SessionResponse> {
+) -> ApiResult<Value> {
     let pool = state.require_pool()?.clone();
-    let survey = str_field(&body, "survey").map_err(bad_request)?;
-    let Some(survey) = survey.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(object) = body.as_object() else {
+        return Err(bad_request("Check the request fields.".to_string()));
+    };
+    if object.keys().any(|key| key != "survey") {
+        return Err(bad_request("Check the request fields.".to_string()));
+    }
+    let Some(survey) = object.get("survey").and_then(Value::as_str) else {
         return Err(bad_request("survey is required.".to_string()));
     };
+    if !valid_survey_id(survey) {
+        return Err(bad_request("Invalid survey.".to_string()));
+    }
     let mut tx = pool
         .begin()
         .await
@@ -827,7 +889,7 @@ pub async fn survey_seen(
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("survey_seen_commit", e))?;
-    session_json(&state).await
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// POST /api/account/welcome (upstream account.ts): strict {} body.
@@ -903,37 +965,332 @@ pub async fn update_preferences(
     Ok(next)
 }
 
+/// Validated `POST /api/onboarding/profile` input (upstream
+/// `profileInput.strict()`, onboarding-profile.ts).
+struct OnboardingProfileInput {
+    scope: Option<String>,
+    roles: Vec<String>,
+    role_text: Option<String>,
+    who_for: Option<String>,
+    company_size: Option<String>,
+    jobs: Vec<String>,
+    jobs_text: Option<String>,
+}
+
+const PROFILE_SCOPES: &[(&str, &str)] = &[
+    ("work", "Mostly work"),
+    ("personal", "Mostly personal life"),
+    ("both", "Both"),
+];
+const PROFILE_ROLES: &[(&str, &str)] = &[
+    ("owner", "I run my own business"),
+    ("freelance", "Freelance or consulting"),
+    ("agency", "Agency"),
+    ("engineering", "Engineering"),
+    ("product", "Product or design"),
+    ("gtm", "Sales, marketing or ops"),
+    ("manager", "Manager or executive"),
+    ("student", "Student"),
+    ("not_working", "Not working right now"),
+];
+const PROFILE_WHO_FOR: &[(&str, &str)] = &[
+    ("me", "For me"),
+    ("clients", "For my clients"),
+    ("both", "Both"),
+];
+const PROFILE_COMPANY_SIZES: &[(&str, &str)] = &[
+    ("solo", "Just me"),
+    ("2_10", "2\u{2013}10"),
+    ("11_100", "11\u{2013}100"),
+    ("101_1000", "101\u{2013}1,000"),
+    ("1000_plus", "More than 1,000"),
+];
+const PROFILE_JOBS: &[(&str, &str)] = &[
+    ("email", "Stay on top of email and Slack"),
+    ("calendar", "Manage my calendar"),
+    ("meetings", "Prep my meetings and day"),
+    ("errands", "Handle bookings and errands online"),
+    ("research", "Research things for me"),
+    ("routines", "Take care of recurring tasks"),
+];
+
+fn profile_choice(table: &[(&str, &str)], value: &str) -> Option<&str> {
+    table
+        .iter()
+        .find(|(id, _)| *id == value)
+        .map(|(_, label)| *label)
+}
+
+fn profile_asks_who_for(scope: Option<&str>, roles: &[String]) -> bool {
+    scope != Some("personal")
+        && roles
+            .iter()
+            .any(|role| ["owner", "freelance", "agency"].contains(&role.as_str()))
+}
+
+fn parse_profile_choices(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    table: &[(&str, &str)],
+) -> Result<Vec<String>, String> {
+    let Some(value) = object.get(key) else {
+        return Err(format!("{key} is required."));
+    };
+    let Some(items) = value.as_array() else {
+        return Err(format!("{key} must be a list."));
+    };
+    if items.len() > table.len() {
+        return Err(format!("{key} has too many values."));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let Some(id) = item.as_str() else {
+            return Err(format!("{key} must contain only text."));
+        };
+        if profile_choice(table, id).is_none() {
+            return Err(format!("Check the {key} values."));
+        }
+        if out.iter().any(|existing| existing == id) {
+            return Err("Choose each value once.".to_string());
+        }
+        out.push(id.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_profile_text(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 200 {
+                Err(format!("{key} must be 1 to 200 characters."))
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err(format!("{key} must be text.")),
+    }
+}
+
+fn parse_profile_optional_choice(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    table: &[(&str, &str)],
+) -> Result<Option<String>, String> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::String(value)) if profile_choice(table, value).is_some() => {
+            Ok(Some(value.clone()))
+        }
+        Some(_) => Err(format!("Check the {key} value.")),
+    }
+}
+
+fn parse_onboarding_profile(body: &Value) -> Result<OnboardingProfileInput, String> {
+    let Some(object) = body.as_object() else {
+        return Err("Profile must be an object.".to_string());
+    };
+    const ALLOWED: &[&str] = &[
+        "scope",
+        "roles",
+        "roleText",
+        "whoFor",
+        "companySize",
+        "jobs",
+        "jobsText",
+    ];
+    if object.keys().any(|key| !ALLOWED.contains(&key.as_str())) {
+        return Err("Check the profile fields.".to_string());
+    }
+    let scope = parse_profile_optional_choice(object, "scope", PROFILE_SCOPES)?;
+    let who_for = parse_profile_optional_choice(object, "whoFor", PROFILE_WHO_FOR)?;
+    let company_size = parse_profile_optional_choice(object, "companySize", PROFILE_COMPANY_SIZES)?;
+    let roles = parse_profile_choices(object, "roles", PROFILE_ROLES)?;
+    let jobs = parse_profile_choices(object, "jobs", PROFILE_JOBS)?;
+    let role_text = parse_profile_text(object, "roleText")?;
+    let jobs_text = parse_profile_text(object, "jobsText")?;
+    if scope.as_deref() != Some("personal")
+        && roles
+            .iter()
+            .any(|role| role == "student" || role == "not_working")
+    {
+        return Err("Role is not available.".to_string());
+    }
+    if who_for.is_some() && !profile_asks_who_for(scope.as_deref(), &roles) {
+        return Err("Answer is not applicable.".to_string());
+    }
+    if scope.as_deref() == Some("personal") && company_size.is_some() {
+        return Err("Answer is not applicable.".to_string());
+    }
+    Ok(OnboardingProfileInput {
+        scope,
+        roles,
+        role_text,
+        who_for,
+        company_size,
+        jobs,
+        jobs_text,
+    })
+}
+
+/// Upstream `profileNote()` (onboarding-profile.ts): labelled
+/// sentences joined by spaces. Free text follows upstream `own()`
+/// inclusion: text unsafe alone, or safe alone but unsafe when
+/// concatenated with the other free text, is left out.
+fn profile_note(profile: &OnboardingProfileInput) -> String {
+    let concatenated = format!(
+        "{}{}",
+        profile.role_text.as_deref().unwrap_or(""),
+        profile.jobs_text.as_deref().unwrap_or("")
+    );
+    let split = crate::memory_tree::is_unsafe(&[Some(concatenated.as_str())])
+        && !crate::memory_tree::is_unsafe(&[
+            profile.role_text.as_deref(),
+            profile.jobs_text.as_deref(),
+        ]);
+    let own = |value: &Option<String>| -> Option<String> {
+        let value = value.as_deref()?;
+        if split || crate::memory_tree::is_unsafe(&[Some(value)]) {
+            None
+        } else {
+            Some(value.to_string())
+        }
+    };
+    let labelled = |table: &[(&str, &str)], ids: &[String], extra: Option<String>| {
+        let mut out: Vec<String> = Vec::new();
+        for id in ids {
+            if let Some(label) = profile_choice(table, id)
+                && !out.iter().any(|existing| existing == label)
+            {
+                out.push(label.to_string());
+            }
+        }
+        if let Some(extra) = extra {
+            out.push(extra);
+        }
+        out
+    };
+    let roles = labelled(PROFILE_ROLES, &profile.roles, own(&profile.role_text));
+    let jobs = labelled(PROFILE_JOBS, &profile.jobs, own(&profile.jobs_text));
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(scope) = profile
+        .scope
+        .as_deref()
+        .and_then(|id| profile_choice(PROFILE_SCOPES, id))
+    {
+        parts.push(format!("Where they want Nod\u{2019}s help: {scope}."));
+    }
+    if !roles.is_empty() {
+        parts.push(format!("What they do: {}.", roles.join("; ")));
+    }
+    if profile_asks_who_for(profile.scope.as_deref(), &profile.roles)
+        && let Some(who) = profile
+            .who_for
+            .as_deref()
+            .and_then(|id| profile_choice(PROFILE_WHO_FOR, id))
+    {
+        parts.push(format!("Who it\u{2019}s for: {who}."));
+    }
+    if let Some(size) = profile
+        .company_size
+        .as_deref()
+        .and_then(|id| profile_choice(PROFILE_COMPANY_SIZES, id))
+    {
+        parts.push(format!("Company size: {size}."));
+    }
+    if !jobs.is_empty() {
+        parts.push(format!(
+            "What they want off their plate first: {}.",
+            jobs.join("; ")
+        ));
+    }
+    parts.join(" ")
+}
+
+/// `POST /api/onboarding/profile` (upstream onboarding-profile.ts):
+/// strict profile input; persist the `about/onboarding` memory
+/// note when memory is enabled (archive the previous note when the
+/// note is empty); answer `{ok: true, shared: false}`. Sharing is
+/// forced off in this build, so `shared` never becomes true and no
+/// analytics submission happens.
 pub async fn onboarding_profile(
     State(state): State<AppState>,
     Json(body): Json<Value>,
-) -> ApiResult<Preferences> {
-    // Only profile fields apply here; forward present keys only so
-    // absent fields never clear stored values.
-    let mut patch = serde_json::Map::new();
-    for key in ["timeZone", "locale", "hourCycle"] {
-        if let Some(value) = body.get(key) {
-            patch.insert(key.to_string(), value.clone());
+) -> ApiResult<Value> {
+    let profile = parse_onboarding_profile(&body).map_err(bad_request)?;
+    let note = profile_note(&profile);
+    if let Some(memory) = &state.memory
+        && memory
+            .enabled()
+            .await
+            .map_err(|e| ApiError::internal("onboarding_profile_memory", e))?
+    {
+        if !note.is_empty() {
+            memory
+                .restate(&json!([{ "area": "about", "slug": "onboarding", "text": note }]))
+                .await
+                .map_err(|error| ApiError::new(crate::status_code(error.status), &error.message))?;
+        } else {
+            memory
+                .edit(false, |tree| {
+                    if let Some(previous) =
+                        crate::memory_tree::locate(tree, "about/onboarding").cloned()
+                    {
+                        crate::memory_tree::archive_entry(
+                            tree,
+                            &previous,
+                            "superseded",
+                            &crate::memory::now_iso(),
+                            None,
+                        );
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|error| ApiError::new(crate::status_code(error.status), &error.message))?;
         }
     }
-    patch_preferences(State(state), Json(Value::Object(patch))).await
+    Ok(Json(json!({ "ok": true, "shared": false })))
 }
 
+/// `POST /api/phone-offer` (upstream phone-offer.ts): strict
+/// `{choice}` body; `not_now` dismisses the offer, any choice
+/// clears the pending offer turn. Answers `{ok: true}`.
 pub async fn phone_offer(
     State(state): State<AppState>,
     Json(body): Json<Value>,
-) -> ApiResult<Preferences> {
-    let pool = state.require_pool()?.clone();
-    if bool_field(&body, "dismissed").map_err(bad_request)? == Some(true) {
-        sqlx::query(
-            "INSERT INTO preferences(owner_id, phone_offer_dismissed) VALUES($1,true) \
-             ON CONFLICT(owner_id) DO UPDATE SET phone_offer_dismissed=true",
-        )
-        .bind(&state.owner_id)
-        .execute(&pool)
-        .await
-        .map_err(|e| ApiError::internal("phone_offer", e))?;
+) -> ApiResult<Value> {
+    let Some(object) = body.as_object() else {
+        return Err(bad_request("Check the request fields.".to_string()));
+    };
+    if object.keys().any(|key| key != "choice") {
+        return Err(bad_request("Check the request fields.".to_string()));
     }
-    get_preferences(State(state)).await
+    let choice = object
+        .get("choice")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !["telegram", "whatsapp", "not_now"].contains(&choice) {
+        return Err(bad_request("Invalid phone offer choice.".to_string()));
+    }
+    let pool = state.require_pool()?.clone();
+    sqlx::query(
+        "INSERT INTO preferences(owner_id, phone_offer_dismissed) VALUES($1,$2) \
+         ON CONFLICT(owner_id) DO UPDATE SET phone_offer_turn = NULL, \
+         phone_offer_dismissed = preferences.phone_offer_dismissed \
+             OR EXCLUDED.phone_offer_dismissed",
+    )
+    .bind(&state.owner_id)
+    .bind(choice == "not_now")
+    .execute(&pool)
+    .await
+    .map_err(|e| ApiError::internal("phone_offer", e))?;
+    state.events.refresh();
+    Ok(Json(json!({ "ok": true })))
 }
 
 pub async fn sleep_notice(State(state): State<AppState>) -> ApiResult<Value> {
@@ -950,7 +1307,10 @@ pub async fn sleep_notice(State(state): State<AppState>) -> ApiResult<Value> {
     Ok(Json(json!({ "show": false })))
 }
 
-pub async fn sleep_notice_seen(State(state): State<AppState>) -> ApiResult<Value> {
+pub async fn sleep_notice_seen(
+    State(state): State<AppState>,
+    _: crate::EmptyOrEmptyObject,
+) -> ApiResult<Value> {
     let pool = state.require_pool()?.clone();
     sqlx::query(
         "INSERT INTO preferences(owner_id, sleep_notice_seen) VALUES($1,true) \
@@ -966,22 +1326,136 @@ pub async fn sleep_notice_seen(State(state): State<AppState>) -> ApiResult<Value
 /// Upstream `POST /api/sleep-notice` (sleep-notice.ts): mark seen
 /// and answer `{ ok: true }`. The GET/`/seen` split above stays for
 /// the existing Rust web client.
-pub async fn sleep_notice_post(State(state): State<AppState>) -> ApiResult<Value> {
-    let _ = sleep_notice_seen(State(state)).await?;
+pub async fn sleep_notice_post(
+    State(state): State<AppState>,
+    _: crate::EmptyOrEmptyObject,
+) -> ApiResult<Value> {
+    let _ = sleep_notice_seen(State(state), crate::EmptyOrEmptyObject).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
+/// Upstream `fixedChoices` guard (onboarding-profile.ts): 1..=n
+/// unique allowed strings; `skipped` only ever alone.
+fn fixed_profile_choices(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    allowed: &[&str],
+) -> Result<Vec<String>, String> {
+    let Some(value) = object.get(key) else {
+        return Err("Check the profile fields.".to_string());
+    };
+    let Some(items) = value.as_array() else {
+        return Err("Check the profile fields.".to_string());
+    };
+    if items.is_empty() || items.len() > allowed.len() {
+        return Err("Check the profile fields.".to_string());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let Some(id) = item.as_str() else {
+            return Err("Check the profile fields.".to_string());
+        };
+        if !allowed.contains(&id) || out.iter().any(|existing| existing == id) {
+            return Err("Check the profile fields.".to_string());
+        }
+        out.push(id.to_string());
+    }
+    if out.len() > 1 && out.iter().any(|value| value == "skipped") {
+        return Err("Check the profile fields.".to_string());
+    }
+    Ok(out)
+}
+
+fn fixed_profile_choice(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    allowed: &[&str],
+) -> Result<String, String> {
+    match object.get(key) {
+        Some(Value::String(value)) if allowed.contains(&value.as_str()) => Ok(value.clone()),
+        _ => Err("Check the profile fields.".to_string()),
+    }
+}
+
+/// Upstream `fixedProfileInput.strict()` (onboarding-profile.ts):
+/// the fixed-shape profile the web client attaches to the
+/// updates-email signup. All six keys required, no others.
+fn validate_fixed_email_profile(profile: &Value) -> Result<(), String> {
+    let Some(object) = profile.as_object() else {
+        return Err("Profile must be an object.".to_string());
+    };
+    const KEYS: &[&str] = &[
+        "onboarding_profile_completed",
+        "onboarding_scope",
+        "onboarding_roles",
+        "onboarding_who_for",
+        "onboarding_company_size",
+        "onboarding_jobs",
+    ];
+    if object.keys().any(|key| !KEYS.contains(&key.as_str()))
+        || KEYS.iter().any(|key| !object.contains_key(*key))
+    {
+        return Err("Check the profile fields.".to_string());
+    }
+    if object.get("onboarding_profile_completed") != Some(&Value::Bool(true)) {
+        return Err("Check the profile fields.".to_string());
+    }
+    let mut scope_allowed: Vec<&str> = PROFILE_SCOPES.iter().map(|(id, _)| *id).collect();
+    scope_allowed.push("skipped");
+    let scope = fixed_profile_choice(object, "onboarding_scope", &scope_allowed)?;
+    let mut role_allowed: Vec<&str> = PROFILE_ROLES.iter().map(|(id, _)| *id).collect();
+    role_allowed.extend(["other", "skipped"]);
+    let roles = fixed_profile_choices(object, "onboarding_roles", &role_allowed)?;
+    let mut who_allowed: Vec<&str> = PROFILE_WHO_FOR.iter().map(|(id, _)| *id).collect();
+    who_allowed.extend(["skipped", "not_asked"]);
+    let who_for = fixed_profile_choice(object, "onboarding_who_for", &who_allowed)?;
+    let mut size_allowed: Vec<&str> = PROFILE_COMPANY_SIZES.iter().map(|(id, _)| *id).collect();
+    size_allowed.extend(["skipped", "not_asked"]);
+    let company_size = fixed_profile_choice(object, "onboarding_company_size", &size_allowed)?;
+    let mut job_allowed: Vec<&str> = PROFILE_JOBS.iter().map(|(id, _)| *id).collect();
+    job_allowed.extend(["other", "skipped"]);
+    let jobs = fixed_profile_choices(object, "onboarding_jobs", &job_allowed)?;
+    let _ = jobs;
+    let asks_who_for = profile_asks_who_for(Some(scope.as_str()), &roles);
+    if (who_for == "not_asked") == asks_who_for {
+        return Err("Invalid answer.".to_string());
+    }
+    if (company_size == "not_asked") != (scope == "personal") {
+        return Err("Invalid answer.".to_string());
+    }
+    if scope != "personal"
+        && roles
+            .iter()
+            .any(|role| role == "student" || role == "not_working")
+    {
+        return Err("Invalid answer.".to_string());
+    }
+    Ok(())
+}
+
 /// `POST /api/onboarding/updates-email` (onboarding-profile.ts):
-/// signature opt-in gated on the analytics consent snapshot. The
-/// upstream composition also records the email/profile as PostHog
-/// person properties (`setUpdatesEmail`); that write has no Rust
-/// analytics equivalent yet, so the n8n webhook submit is the only
-/// delivery here. Consent re-checks mirror upstream's
-/// enabled/version/revision equality through the submit.
+/// strict `{email, consent: true, profile?}` input (upstream
+/// `updatesEmailInput.strict()` — consent is part of it and stays
+/// required here), signature opt-in gated on the analytics consent
+/// snapshot. The upstream composition also records the
+/// email/profile as PostHog person properties (`setUpdatesEmail`);
+/// that write has no Rust analytics equivalent yet, so the n8n
+/// webhook submit is the only delivery here. Consent re-checks
+/// mirror upstream's enabled/version/revision equality through
+/// the submit.
 pub async fn updates_email(
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> ApiResult<Value> {
+    let Some(object) = body.as_object() else {
+        return Err(bad_request("Invalid email address.".to_string()));
+    };
+    if object
+        .keys()
+        .any(|key| !["email", "consent", "profile"].contains(&key.as_str()))
+    {
+        return Err(bad_request("Check the request fields.".to_string()));
+    }
     let email = body
         .get("email")
         .and_then(Value::as_str)
@@ -998,7 +1472,16 @@ pub async fn updates_email(
     if body.get("consent") != Some(&Value::Bool(true)) {
         return Err(bad_request("Consent is required.".to_string()));
     }
-    let profile = body.get("profile").filter(|value| value.is_object());
+    let profile = match body.get("profile") {
+        None => None,
+        Some(value @ Value::Object(_)) => {
+            validate_fixed_email_profile(value).map_err(bad_request)?;
+            Some(value)
+        }
+        Some(_) => {
+            return Err(bad_request("Profile must be an object.".to_string()));
+        }
+    };
     let Some(provider) = &state.onboarding_email else {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -1072,8 +1555,10 @@ pub async fn computer_use_status() -> ApiResult<Value> {
 }
 
 /// `PATCH /api/computer-use` (computer-use.ts): the no-desktop
-/// branch answers 503 before any body validation.
-pub async fn computer_use_patch() -> ApiResult<Value> {
+/// branch answers 503. Slice 5A puts the shared empty-or-`{}`
+/// guard in front, so a body with fields is a 400 while the
+/// normal empty/`{}` calls still reach the 503 branch.
+pub async fn computer_use_patch(_: crate::EmptyOrEmptyObject) -> ApiResult<Value> {
     Err(ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "Computer use works only in the Nod desktop app.",
@@ -1081,8 +1566,8 @@ pub async fn computer_use_patch() -> ApiResult<Value> {
 }
 
 /// `POST /api/computer-use/permission` (computer-use.ts): same
-/// no-desktop 503 branch.
-pub async fn computer_use_permission() -> ApiResult<Value> {
+/// no-desktop 503 branch (behind the slice 5A body guard).
+pub async fn computer_use_permission(_: crate::EmptyOrEmptyObject) -> ApiResult<Value> {
     Err(ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "Computer use works only in the Nod desktop app.",
@@ -1090,8 +1575,8 @@ pub async fn computer_use_permission() -> ApiResult<Value> {
 }
 
 /// `DELETE /api/computer-use/keep-out` (computer-use.ts): same
-/// no-desktop 503 branch.
-pub async fn computer_use_keep_out_delete() -> ApiResult<Value> {
+/// no-desktop 503 branch (behind the slice 5A body guard).
+pub async fn computer_use_keep_out_delete(_: crate::EmptyOrEmptyObject) -> ApiResult<Value> {
     Err(ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "Computer use works only in the Nod desktop app.",
@@ -1176,7 +1661,7 @@ mod tests {
         let current = Preferences::default();
         let patched = apply_preferences_patch(
             &current,
-            &json!({ "quietStart": "23:15", "timeZone": " Europe/Paris ", "speechReply": null }),
+            &json!({ "quietStart": "23:15", "timeZone": " Europe/Paris " }),
         )
         .unwrap();
         assert_eq!(patched.quiet_start, "23:15");
@@ -1227,6 +1712,19 @@ mod tests {
         assert!(apply_preferences_patch(&current, &json!({ "speechReply": "loud" })).is_err());
         assert!(apply_preferences_patch(&current, &json!({ "hourCycle": "h24" })).is_err());
         assert!(apply_preferences_patch(&current, &json!({ "rules": 42 })).is_err());
+        // Slice 5A strictness: unknown keys and null on
+        // non-nullable fields are rejected (upstream
+        // preferencesSchema.partial().strict()); caps are 4000.
+        assert!(apply_preferences_patch(&current, &json!({ "computerUse": true })).is_err());
+        assert!(apply_preferences_patch(&current, &json!({ "speechReply": null })).is_err());
+        assert!(apply_preferences_patch(&current, &json!({ "notificationRule": null })).is_err());
+        assert!(apply_preferences_patch(&current, &json!({ "hourCycle": null })).is_err());
+        assert!(
+            apply_preferences_patch(&current, &json!({ "notificationRule": "x".repeat(4001) }))
+                .is_err()
+        );
+        assert!(apply_preferences_patch(&current, &json!({ "rules": "x".repeat(4001) })).is_err());
+        assert!(apply_preferences_patch(&current, &json!({ "rules": "x".repeat(4000) })).is_ok());
 
         let cleared = apply_preferences_patch(&patched, &json!({ "timeZone": null })).unwrap();
         assert_eq!(cleared.time_zone, None);
@@ -1241,5 +1739,106 @@ mod tests {
         assert_eq!(settings.seen_surveys.len(), 99);
         assert_eq!(settings.seen_surveys[0], "s51");
         assert_eq!(settings.seen_surveys[98], "s149");
+    }
+
+    #[test]
+    fn survey_id_shape_matches_upstream() {
+        assert!(valid_survey_id("01234567-89ab-cdef-0123-456789abcdef"));
+        assert!(valid_survey_id("01234567-89AB-CDEF-0123-456789ABCDEF_42"));
+        assert!(!valid_survey_id("onboarding-v1"));
+        assert!(!valid_survey_id("sharing"));
+        assert!(!valid_survey_id("01234567-89ab-cdef-0123-456789abcdef_"));
+        assert!(!valid_survey_id(
+            "01234567-89ab-cdef-0123-456789abcdef_1234567890"
+        ));
+        assert!(!valid_survey_id("01234567-89ab-cdef-0123-456789abcdeg"));
+        assert!(!valid_survey_id(""));
+    }
+
+    #[test]
+    fn onboarding_profile_parse_and_note_match_upstream() {
+        let profile = parse_onboarding_profile(&json!({
+            "scope": "work",
+            "roles": ["owner", "engineering"],
+            "roleText": "  runs a studio  ",
+            "whoFor": "clients",
+            "companySize": "2_10",
+            "jobs": ["email"],
+        }))
+        .unwrap();
+        assert_eq!(profile.role_text.as_deref(), Some("runs a studio"));
+        assert_eq!(
+            profile_note(&profile),
+            "Where they want Nod\u{2019}s help: Mostly work. \
+             What they do: I run my own business; Engineering; runs a studio. \
+             Who it\u{2019}s for: For my clients. \
+             Company size: 2\u{2013}10. \
+             What they want off their plate first: Stay on top of email and Slack."
+        );
+        for bad in [
+            json!({ "roles": [], "jobs": [], "extra": 1 }),
+            json!({ "roles": ["bogus"], "jobs": [] }),
+            json!({ "roles": ["owner", "owner"], "jobs": [] }),
+            json!({ "jobs": [] }),
+            json!({ "roles": [], "jobs": [], "roleText": "   " }),
+            json!({ "scope": "personal", "roles": [], "jobs": [], "companySize": "solo" }),
+            json!({ "scope": "work", "roles": ["student"], "jobs": [] }),
+            json!({ "scope": "personal", "roles": ["student"], "jobs": [], "whoFor": "me" }),
+        ] {
+            assert!(parse_onboarding_profile(&bad).is_err(), "{bad}");
+        }
+        // Personal student with no inapplicable answers is valid.
+        assert!(
+            parse_onboarding_profile(
+                &json!({ "scope": "personal", "roles": ["student"], "jobs": ["research"] })
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn fixed_email_profile_validation_matches_upstream() {
+        let valid = json!({
+            "onboarding_profile_completed": true,
+            "onboarding_scope": "work",
+            "onboarding_roles": ["owner"],
+            "onboarding_who_for": "me",
+            "onboarding_company_size": "solo",
+            "onboarding_jobs": ["email"],
+        });
+        assert!(validate_fixed_email_profile(&valid).is_ok());
+        // Skipped shape: no business role asks who-for, company
+        // still asked for non-personal scope.
+        let skipped = json!({
+            "onboarding_profile_completed": true,
+            "onboarding_scope": "skipped",
+            "onboarding_roles": ["skipped"],
+            "onboarding_who_for": "not_asked",
+            "onboarding_company_size": "skipped",
+            "onboarding_jobs": ["skipped"],
+        });
+        assert!(validate_fixed_email_profile(&skipped).is_ok());
+        for bad in [
+            json!({ "onboarding_profile_completed": true }),
+            json!({
+                "onboarding_profile_completed": true,
+                "onboarding_scope": "work",
+                "onboarding_roles": ["skipped", "owner"],
+                "onboarding_who_for": "me",
+                "onboarding_company_size": "solo",
+                "onboarding_jobs": ["email"],
+            }),
+            json!({
+                "onboarding_profile_completed": true,
+                "onboarding_scope": "work",
+                "onboarding_roles": ["owner"],
+                "onboarding_who_for": "not_asked",
+                "onboarding_company_size": "solo",
+                "onboarding_jobs": ["email"],
+            }),
+            json!("not-an-object"),
+        ] {
+            assert!(validate_fixed_email_profile(&bad).is_err(), "{bad}");
+        }
     }
 }

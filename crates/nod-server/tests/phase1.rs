@@ -436,14 +436,14 @@ async fn http_account_and_preferences_flow() {
         &app,
         Method::POST,
         "/api/account/survey-seen",
-        Some(r#"{"survey":"onboarding-v1"}"#),
+        Some(r#"{"survey":"01234567-89ab-cdef-0123-456789abcdef"}"#),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    // seenSurveys is not part of the session settings upstream
-    // (it rides the analytics block); the response still carries
-    // the wrapped settings.
-    assert_eq!(body["settings"]["onboardingCompleted"], false);
+    // Upstream answers `{ok: true}` (slice 5A); seenSurveys is not
+    // part of the session settings upstream, so persistence is
+    // asserted in the DB.
+    assert_eq!(body["ok"], true);
     let saved_settings = nod_server::account::read_settings(&pool, &owner)
         .await
         .expect("read settings after survey-seen");
@@ -451,7 +451,7 @@ async fn http_account_and_preferences_flow() {
         saved_settings
             .settings
             .seen_surveys
-            .contains(&"onboarding-v1".to_string()),
+            .contains(&"01234567-89ab-cdef-0123-456789abcdef".to_string()),
         "survey-seen must persist to DB: {:?}",
         saved_settings.settings.seen_surveys
     );
@@ -1666,7 +1666,7 @@ async fn http_approvals_flow() {
         &app,
         Method::POST,
         "/api/messages",
-        Some(r#"{"text":"never mind, do something else","sourceId":"ordinary-close-test"}"#),
+        Some(r#"{"text":"never mind, do something else"}"#),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -5022,7 +5022,7 @@ async fn legacy_sharing_normalized_and_spies_silent() {
         (
             Method::POST,
             "/api/account/survey-seen",
-            Some(r#"{"survey":"sharing"}"#),
+            Some(r#"{"survey":"01234567-89ab-cdef-0123-456789abcdef"}"#),
         ),
     ] {
         let mut builder = Request::builder().method(method).uri(uri);
@@ -5043,6 +5043,29 @@ async fn legacy_sharing_normalized_and_spies_silent() {
             .await
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        // Survey-seen answers `{ok: true}` upstream (slice 5A);
+        // read the session for the sharing assertions there.
+        let json = if json.get("settings").is_none() {
+            assert_eq!(json["ok"], true, "{uri}");
+            let session = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/session")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(session.status(), StatusCode::OK, "{uri}");
+            let bytes = axum::body::to_bytes(session.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        } else {
+            json
+        };
         assert_eq!(json["settings"]["usageData"], false, "{uri}");
         assert_eq!(json["settings"]["traces"], false, "{uri}");
         assert_eq!(json["capabilities"]["traces"], false, "{uri}");
@@ -5492,7 +5515,7 @@ async fn concurrent_account_and_survey_seen_preserve_both_updates() {
                 .method(Method::POST)
                 .uri("/api/account/survey-seen")
                 .header("content-type", "application/json")
-                .body(Body::from(format!(r#"{{"survey":"survey-{i}"}}"#)))
+                .body(Body::from(format!(r#"{{"survey":"{:036}"}}"#, i)))
                 .unwrap();
             let resp = app_survey.oneshot(req).await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
@@ -5520,7 +5543,7 @@ async fn concurrent_account_and_survey_seen_preserve_both_updates() {
     assert_eq!(settings.theme, "dark");
     assert!(settings.team_bots_dismissed);
     for i in 0..8 {
-        let expected = format!("survey-{i}");
+        let expected = format!("{i:036}");
         assert!(
             settings.seen_surveys.contains(&expected),
             "lost {expected}: {:?}",

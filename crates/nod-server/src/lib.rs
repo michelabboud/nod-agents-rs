@@ -266,6 +266,42 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Shared guard for bodyless mutating routes (slice 5A): accepts an
+/// empty body or `{}`, rejects any other body with 400. Web `post(...)`
+/// calls send `{}` or no body; unknown fields must never be silently
+/// ignored on a mutating route.
+#[derive(Debug, Default)]
+pub(crate) struct EmptyOrEmptyObject;
+
+impl<S> axum::extract::FromRequest<S> for EmptyOrEmptyObject
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(
+        req: axum::extract::Request,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let bytes = axum::body::to_bytes(req.into_body(), 1_048_576)
+            .await
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid request body."))?;
+        if bytes.is_empty() {
+            return Ok(Self);
+        }
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid request body."))?;
+        if value.as_object().is_some_and(|object| object.is_empty()) {
+            Ok(Self)
+        } else {
+            Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Invalid request body.",
+            ))
+        }
+    }
+}
+
 type ApiResult<T> = Result<Json<T>, ApiError>;
 
 async fn health(State(state): State<AppState>) -> Response {
@@ -312,14 +348,25 @@ async fn configuration(State(state): State<AppState>) -> Json<Configuration> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AccessRequest {
     key: String,
 }
 
 async fn access_exchange(
     State(state): State<AppState>,
-    Json(body): Json<AccessRequest>,
+    body: Result<Json<AccessRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Invalid access request." })),
+            )
+                .into_response();
+        }
+    };
     let Some(want) = &state.auth.access_key else {
         return (
             StatusCode::UNAUTHORIZED,
@@ -610,8 +657,11 @@ async fn around_message(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReactionRequest {
-    reaction: Option<String>,
+    // The `reaction` key must be present (slice 5A): a string sets
+    // the reaction, explicit null clears it; a missing key is a 400.
+    reaction: Option<Option<String>>,
 }
 
 /// `POST /api/messages/{id}/reaction` (upstream app.ts): store the
@@ -620,11 +670,14 @@ struct ReactionRequest {
 async fn react_to_message(
     State(state): State<AppState>,
     axum::extract::Path(raw_id): axum::extract::Path<String>,
-    Json(body): Json<ReactionRequest>,
+    body: Result<Json<ReactionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Value> {
+    let Json(body) =
+        body.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid reaction request."))?;
+    let reaction = body.reaction.flatten();
     let id = Uuid::parse_str(&raw_id)
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid message id."))?;
-    if let Some(reaction) = &body.reaction
+    if let Some(reaction) = &reaction
         && !thread::is_message_reaction(reaction)
     {
         return Err(ApiError::new(
@@ -637,7 +690,7 @@ async fn react_to_message(
         &pool,
         &state.owner_id,
         id,
-        body.reaction.as_deref(),
+        reaction.as_deref(),
         effective_configuration(&state).llm_ready,
         Some("web"),
         state.burst_coalesce_ms,
@@ -659,7 +712,7 @@ async fn react_to_message(
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ResetRequest {
     thread_id: Uuid,
     #[serde(default)]
@@ -742,7 +795,7 @@ async fn reset_conversation(
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RestartContextRequest {
     thread_id: Uuid,
     turn_id: Uuid,
@@ -753,8 +806,10 @@ struct RestartContextRequest {
 /// (upstream `chatRecovery` gate) by stamping `chat_restarted_at`.
 async fn restart_context(
     State(state): State<AppState>,
-    Json(body): Json<RestartContextRequest>,
+    body: Result<Json<RestartContextRequest>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Value> {
+    let Json(body) =
+        body.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid restart request."))?;
     let pool = state.require_pool()?.clone();
     let mut tx = pool
         .begin()
@@ -849,18 +904,26 @@ async fn select_interaction(
         )
     };
     let id = Uuid::parse_str(&raw_id).map_err(|_| not_found())?;
-    let option_ids: Vec<String> = body
+    // Strict allowlist (slice 5A): only `optionIds`, every element a
+    // string; mixed shapes are a 400, never silently filtered away.
+    fn invalid_selection() -> ApiError {
+        ApiError::new(StatusCode::BAD_REQUEST, "Invalid selection.")
+    }
+    let Some(object) = body.as_object() else {
+        return Err(invalid_selection());
+    };
+    if object.keys().any(|key| key != "optionIds") {
+        return Err(invalid_selection());
+    }
+    let option_ids: Vec<String> = object
         .get("optionIds")
         .and_then(Value::as_array)
         .filter(|items| (1..=6).contains(&items.len()))
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_string))
-                .collect::<Vec<_>>()
-        })
-        .filter(|items| !items.is_empty())
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "Invalid selection."))?;
+        .ok_or_else(invalid_selection)?
+        .iter()
+        .map(|item| item.as_str().map(str::to_string))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid_selection)?;
     if !effective_configuration(&state).llm_ready {
         return Err(ApiError::with_code(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1076,28 +1139,94 @@ fn interaction_error(
     error
 }
 
+/// `chatClearedAt` (upstream `z.iso.datetime().nullable().optional()`):
+/// absent skips the check, explicit null pins the pre-clear NULL, a
+/// string pins that instant. Plain `Option<Option<OffsetDateTime>>`
+/// cannot tell absent from null under serde_json, hence this visitor.
+fn deserialize_chat_cleared_at<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<OffsetDateTime>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ChatClearedAtVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ChatClearedAtVisitor {
+        type Value = Option<Option<OffsetDateTime>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an RFC3339 timestamp or null")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(None))
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(None))
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            let raw = String::deserialize(deserializer)?;
+            let parsed =
+                OffsetDateTime::parse(&raw, &time::format_description::well_known::Rfc3339)
+                    .map_err(serde::de::Error::custom)?;
+            Ok(Some(Some(parsed)))
+        }
+    }
+
+    deserializer.deserialize_option(ChatClearedAtVisitor)
+}
+
+/// `POST /api/messages` body: upstream `messageInput.strict()`
+/// (`audio-messages.ts`) field for field, plus the legacy Rust-only
+/// `attachments: [{id}]` alias. The alias stays because
+/// `phase4_runtime` (outside this slice's owned files) still sends
+/// it; web payloads use `attachmentIds`. Unknown keys are a 400.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SubmitRequest {
+    #[serde(default)]
     text: String,
-    #[serde(default)]
-    client_message_id: Option<Uuid>,
-    #[serde(default)]
-    source_id: Option<String>,
-    #[serde(default)]
-    reply_to_message_id: Option<Uuid>,
     #[serde(default)]
     display_text: Option<String>,
     #[serde(default)]
-    approval_answer: Option<ApprovalAnswerInput>,
+    attachment_ids: Vec<Uuid>,
+    #[serde(default)]
+    attachments: Option<Value>,
+    #[serde(default)]
+    reply_to_message_id: Option<Uuid>,
     #[serde(default)]
     question_answer: Option<Value>,
     #[serde(default)]
-    attachments: Option<Value>,
+    card_choice: Option<bool>,
+    #[serde(default)]
+    approval_answer: Option<ApprovalAnswerInput>,
+    #[serde(default)]
+    reply_quote: Option<String>,
+    #[serde(default)]
+    seen_message_id: Option<Uuid>,
+    #[serde(default)]
+    client_message_id: Option<Uuid>,
+    #[serde(default)]
+    thread_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "deserialize_chat_cleared_at")]
+    chat_cleared_at: Option<Option<OffsetDateTime>>,
+    #[serde(default)]
+    verification_request_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ApprovalAnswerInput {
     approval_id: Uuid,
     approved: bool,
@@ -1113,9 +1242,40 @@ struct SubmitResponse {
 
 async fn submit_message(
     State(state): State<AppState>,
-    Json(body): Json<SubmitRequest>,
+    body: Result<Json<SubmitRequest>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<SubmitResponse> {
-    if body.text.contains('\0')
+    let Json(body) =
+        body.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid message."))?;
+    // Upstream whitespace-only text collapses to empty (`messageInput`
+    // transform); other text is stored exactly as sent.
+    let text = if body.text.trim().is_empty() {
+        String::new()
+    } else {
+        body.text.clone()
+    };
+    if body.card_choice == Some(false) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Invalid card choice.",
+        ));
+    }
+    if body
+        .reply_quote
+        .as_deref()
+        .is_some_and(|quote| quote.chars().count() > 4000)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Reply quote is too long.",
+        ));
+    }
+    // `verificationRequestId` parity (slice 5A): accepted and typed
+    // as upstream so the web client is not rejected; the upstream
+    // verification-code pre-submit acceptance has no Rust owner on
+    // this route (the same documented gap as the audio route in
+    // speech.rs), so the id is not otherwise consumed here.
+    let _ = body.verification_request_id;
+    if text.contains('\0')
         || body
             .display_text
             .as_deref()
@@ -1126,16 +1286,17 @@ async fn submit_message(
             "Message text must not contain a null character.",
         ));
     }
-    let requested_attachment_ids: Vec<Uuid> = match &body.attachments {
-        None | Some(Value::Null) => Vec::new(),
+    // Web `attachmentIds` (uuid strings) plus the legacy Rust-only
+    // `attachments: [{id}]` alias, merged and de-duplicated.
+    let mut requested_attachment_ids: Vec<Uuid> = Vec::new();
+    for id in &body.attachment_ids {
+        if !requested_attachment_ids.contains(id) {
+            requested_attachment_ids.push(*id);
+        }
+    }
+    match &body.attachments {
+        None | Some(Value::Null) => {}
         Some(Value::Array(items)) => {
-            if items.len() > 20 {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "Attach at most 20 files per message.",
-                ));
-            }
-            let mut ids = Vec::with_capacity(items.len());
             for item in items {
                 let Some(raw_id) = item
                     .as_object()
@@ -1149,11 +1310,10 @@ async fn submit_message(
                 };
                 let id = Uuid::parse_str(raw_id)
                     .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid attachment."))?;
-                if !ids.contains(&id) {
-                    ids.push(id);
+                if !requested_attachment_ids.contains(&id) {
+                    requested_attachment_ids.push(id);
                 }
             }
-            ids
         }
         Some(_) => {
             return Err(ApiError::new(
@@ -1161,13 +1321,19 @@ async fn submit_message(
                 "Invalid attachments.",
             ));
         }
-    };
+    }
+    if requested_attachment_ids.len() > 20 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Attach at most 20 files per message.",
+        ));
+    }
     let pool = state.require_pool()?.clone();
     let has_attachments = !requested_attachment_ids.is_empty();
     if body.approval_answer.is_some()
         && (body.question_answer.is_some()
             || body.reply_to_message_id.is_none()
-            || body.text.trim().is_empty()
+            || text.trim().is_empty()
             || has_attachments)
     {
         return Err(ApiError::new(
@@ -1184,15 +1350,20 @@ async fn submit_message(
         let active_thread_id = thread::active_thread(&pool, &state.owner_id)
             .await
             .map_err(|e| ApiError::internal("submit_thread", e))?;
+        // A pinned `threadId` naming another conversation skips the
+        // approval fast-path; the main submit then answers 409.
+        let pinned_elsewhere = body
+            .thread_id
+            .is_some_and(|thread_id| thread_id != active_thread_id);
         let mut input = approvals::ChatAnswerInput {
-            text: body.text.clone(),
+            text: text.clone(),
             display_text: body.display_text.clone(),
             channel: "web".to_string(),
             thread_id: active_thread_id,
             reply_to_message_id: body.reply_to_message_id,
-            seen_message_id: None,
+            seen_message_id: body.seen_message_id,
             client_message_id: body.client_message_id,
-            source_id: body.source_id.clone(),
+            source_id: None,
             has_attachments,
             answer: None,
             clicked: false,
@@ -1210,7 +1381,7 @@ async fn submit_message(
         {
             input.answer = Some(classified);
         }
-        if input.answer.is_some() {
+        if input.answer.is_some() && !pinned_elsewhere {
             let mut tx = pool
                 .begin()
                 .await
@@ -1299,18 +1470,22 @@ async fn submit_message(
 
     let options = thread::SubmitUserMessageOptions {
         client_message_id: body.client_message_id,
-        source_id: body.source_id.clone(),
+        thread_id: body.thread_id,
+        chat_cleared_at: body.chat_cleared_at,
         channel: Some("web".to_string()),
         display_text: body.display_text.clone(),
         reply_to_message_id: body.reply_to_message_id,
+        reply_quote: body.reply_quote.clone(),
+        seen_message_id: body.seen_message_id,
         question_answer: body.question_answer.clone(),
+        card_choice: body.card_choice.unwrap_or(false),
         attachments: resolved_attachments,
         ..thread::SubmitUserMessageOptions::default()
     };
     let outcome = thread::submit_user_message_on_conn(
         tx.as_mut(),
         &state.owner_id,
-        &body.text,
+        &text,
         &options,
         state.burst_coalesce_ms,
     )
@@ -1369,6 +1544,7 @@ async fn submit_message(
 async fn dismiss_message(
     State(state): State<AppState>,
     axum::extract::Path(raw_id): axum::extract::Path<String>,
+    _: EmptyOrEmptyObject,
 ) -> Result<Json<Value>, ApiError> {
     let id = Uuid::parse_str(&raw_id)
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid message id."))?;
@@ -1446,6 +1622,7 @@ async fn dismiss_message(
 async fn dismiss_interaction(
     State(state): State<AppState>,
     axum::extract::Path(raw_id): axum::extract::Path<String>,
+    _: EmptyOrEmptyObject,
 ) -> Result<Json<Value>, ApiError> {
     let not_found = || {
         ApiError::with_code(
@@ -1502,7 +1679,7 @@ async fn dismiss_interaction(
     })))
 }
 
-async fn stop_chat(State(state): State<AppState>) -> ApiResult<Value> {
+async fn stop_chat(State(state): State<AppState>, _: EmptyOrEmptyObject) -> ApiResult<Value> {
     let pool = state.require_pool()?;
     // DB cancel plus registry abort in the same operation (plan
     // §2.2 item 4): the fence bump fences the executor out, the

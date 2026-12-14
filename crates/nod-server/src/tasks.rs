@@ -4162,6 +4162,7 @@ async fn commands_handler(
 async fn stop_handler(
     State(state): State<crate::AppState>,
     Path(raw_id): Path<String>,
+    _: crate::EmptyOrEmptyObject,
 ) -> Result<Json<Value>, crate::ApiError> {
     let service = svc(&state)?;
     let id = path_id(&raw_id)?;
