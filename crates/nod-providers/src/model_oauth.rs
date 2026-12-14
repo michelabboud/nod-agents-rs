@@ -1149,11 +1149,23 @@ fn shebang_first_line(path: &Path) -> Option<String> {
 /// `process.execPath` is its own node), so the sibling binary is the
 /// Rust equivalent; without one the script runs directly.
 #[cfg(not(windows))]
+fn shebang_names_node(line: &str) -> bool {
+    // Upstream `nodeShebang` (4a733329):
+    // /^#!.*\bnode(?:js|\d+(?:\.\d+)*)?\b/ — `node`, `nodejs`, or
+    // a versioned `node<digits>` token.
+    line.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|word| {
+            word == "node"
+                || word == "nodejs"
+                || word.strip_prefix("node").is_some_and(|rest| {
+                    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                })
+        })
+}
+
 fn node_shebang_target(path: &Path) -> Option<PathBuf> {
     let line = shebang_first_line(path)?;
-    let names_node = line
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|word| word == "node");
+    let names_node = shebang_names_node(&line);
     if !names_node {
         return None;
     }
@@ -1283,15 +1295,16 @@ fn run_version_probe(command: &Path) -> Option<[u32; 3]> {
     parse_version_triple(&String::from_utf8_lossy(&out))
 }
 
-const HOME_PREFIXES: [&str; 15] = [
+/// POSIX home install prefixes (upstream `posixHomePrefixes`,
+/// 4a733329; the pre-4a733329 mixed list leaked Windows-only
+/// entries into POSIX resolution and vice versa).
+const POSIX_HOME_PREFIXES: [&str; 13] = [
     ".local/bin",
     ".claude/local",
     "bin",
     ".npm-global/bin",
     ".bun/bin",
     ".volta/bin",
-    "AppData/Roaming/npm",
-    "AppData/Local/pnpm",
     "Library/pnpm",
     ".local/share/pnpm",
     ".nvm/versions/node/*/bin",
@@ -1301,16 +1314,44 @@ const HOME_PREFIXES: [&str; 15] = [
     ".asdf/installs/nodejs/*/bin",
 ];
 
-/// Expands one home prefix (upstream `homeFolders`, 274b929d): a
-/// `/*/` segment enumerates the parent directory's entries newest
-/// first (numeric-aware descending, so `v22.4.0` precedes
-/// `v20.11.1`); a missing/unreadable parent yields no folders. Plain
-/// prefixes resolve to themselves.
-fn home_folders(home: &Path, prefix: &str) -> Vec<PathBuf> {
-    let Some((before, after)) = prefix.split_once("/*/") else {
-        return vec![home.join(prefix)];
+/// Windows home install prefixes (upstream
+/// `windowsHomePrefixes`, 4a733329).
+#[cfg(windows)]
+const WINDOWS_HOME_PREFIXES: [&str; 11] = [
+    ".local/bin",
+    ".claude/local",
+    "bin",
+    ".bun/bin",
+    ".volta/bin",
+    "AppData/Roaming/npm",
+    "AppData/Local/pnpm",
+    "AppData/Roaming/nvm/*",
+    "AppData/Roaming/fnm/node-versions/*/installation",
+    "AppData/Local/fnm/node-versions/*/installation",
+    "AppData/Local/mise/installs/node/*",
+];
+
+/// Expands one install-folder pattern under `base` (upstream
+/// `expandFolders`, 4a733329): a `*` segment enumerates the
+/// parent directory's entries newest first (numeric-aware
+/// descending, so `v22.4.0` precedes `v20.11.1`); a trailing `*`
+/// yields the entries themselves. A missing/unreadable parent
+/// yields no folders. Plain patterns resolve to themselves.
+fn expand_folders(base: &Path, pattern: &str) -> Vec<PathBuf> {
+    let Some(star) = pattern.find('*') else {
+        return vec![if pattern.is_empty() {
+            base.to_path_buf()
+        } else {
+            base.join(pattern)
+        }];
     };
-    let parent = home.join(before);
+    let before = pattern[..star].trim_end_matches(['/', '\\']);
+    let after = pattern[star + 1..].trim_start_matches(['/', '\\']);
+    let parent = if before.is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(before)
+    };
     let Ok(entries) = std::fs::read_dir(&parent) else {
         return Vec::new();
     };
@@ -1321,8 +1362,87 @@ fn home_folders(home: &Path, prefix: &str) -> Vec<PathBuf> {
     names.sort_by(|a, b| natural_descending(a, b));
     names
         .into_iter()
-        .map(|name| parent.join(name).join(after))
+        .map(|name| {
+            if after.is_empty() {
+                parent.join(&name)
+            } else {
+                parent.join(&name).join(after)
+            }
+        })
         .collect()
+}
+
+/// Version-manager folders from the environment (upstream
+/// `envManagedPrefixes`, 4a733329): `PNPM_HOME` always, then the
+/// platform's `NVM_DIR`/`FNM_DIR`/`MISE_DATA_DIR`/`ASDF_DATA_DIR`
+/// (or `XDG_DATA_HOME`) install roots. Custom manager locations
+/// resolve even when they sit outside `$HOME`.
+fn env_managed_prefixes(env_get: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = Vec::new();
+    let add = |base: Option<String>, pattern: &str, folders: &mut Vec<PathBuf>| {
+        if let Some(base) = base {
+            let trimmed = base.trim();
+            if !trimmed.is_empty() {
+                folders.extend(expand_folders(Path::new(trimmed), pattern));
+            }
+        }
+    };
+    add(env_get("PNPM_HOME"), "", &mut folders);
+    if cfg!(windows) {
+        add(env_get("APPDATA"), "npm", &mut folders);
+        add(env_get("LOCALAPPDATA"), "pnpm", &mut folders);
+        add(env_get("NVM_HOME"), "*", &mut folders);
+        add(
+            env_get("FNM_DIR"),
+            "node-versions/*/installation",
+            &mut folders,
+        );
+        add(
+            env_get("APPDATA"),
+            "fnm/node-versions/*/installation",
+            &mut folders,
+        );
+        add(
+            env_get("LOCALAPPDATA"),
+            "fnm/node-versions/*/installation",
+            &mut folders,
+        );
+        add(env_get("MISE_DATA_DIR"), "installs/node/*", &mut folders);
+        add(
+            env_get("LOCALAPPDATA"),
+            "mise/installs/node/*",
+            &mut folders,
+        );
+    } else {
+        add(env_get("NVM_DIR"), "versions/node/*/bin", &mut folders);
+        add(
+            env_get("FNM_DIR"),
+            "node-versions/*/installation/bin",
+            &mut folders,
+        );
+        add(env_get("XDG_DATA_HOME"), "pnpm", &mut folders);
+        add(
+            env_get("XDG_DATA_HOME"),
+            "fnm/node-versions/*/installation/bin",
+            &mut folders,
+        );
+        add(
+            env_get("MISE_DATA_DIR"),
+            "installs/node/*/bin",
+            &mut folders,
+        );
+        add(
+            env_get("XDG_DATA_HOME"),
+            "mise/installs/node/*/bin",
+            &mut folders,
+        );
+        add(
+            env_get("ASDF_DATA_DIR"),
+            "installs/nodejs/*/bin",
+            &mut folders,
+        );
+    }
+    folders
 }
 
 /// Descending natural order: digit runs compare numerically,
@@ -1377,15 +1497,25 @@ fn resolve_claude_cli_from(env_get: &dyn Fn(&str) -> Option<String>) -> Option<P
             }
         }
     }
+    // 4a733329: env-managed version-manager dirs come before the
+    // home guesses, and the whole list is deduped (upstream
+    // `new Set(...)`) so a folder reachable both ways probes once.
+    prefixes.extend(env_managed_prefixes(env_get));
     if let Some(home) = &home {
-        for p in HOME_PREFIXES {
-            prefixes.extend(home_folders(Path::new(home), p));
+        #[cfg(windows)]
+        let home_prefixes: &[&str] = &WINDOWS_HOME_PREFIXES;
+        #[cfg(not(windows))]
+        let home_prefixes: &[&str] = &POSIX_HOME_PREFIXES;
+        for p in home_prefixes {
+            prefixes.extend(expand_folders(Path::new(home), p));
         }
     }
     #[cfg(not(windows))]
     for p in SYSTEM_PREFIXES {
         prefixes.push(PathBuf::from(p));
     }
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    prefixes.retain(|path| seen.insert(path.clone()));
     #[cfg(windows)]
     let names: [&str; 2] = ["claude.exe", "claude.cmd"];
     #[cfg(not(windows))]
@@ -1412,9 +1542,10 @@ fn resolve_claude_cli_from(env_get: &dyn Fn(&str) -> Option<String>) -> Option<P
 
 /// Resolves the `claude` binary (upstream `resolveClaudeCli`):
 /// `NOD_CLAUDE_PATH` trimmed wins outright with NO fallback when set
-/// but not executable; else `$PATH`, then home prefixes, then system
-/// prefixes; first candidate meeting [`CLAUDE_MIN_VERSION`] wins,
-/// otherwise the first executable candidate is the fallback.
+/// but not executable; else `$PATH`, env-managed version-manager
+/// dirs, home prefixes, then system prefixes (deduped); first
+/// candidate meeting [`CLAUDE_MIN_VERSION`] wins, otherwise the
+/// first executable candidate is the fallback.
 pub fn resolve_claude_cli() -> Option<PathBuf> {
     resolve_claude_cli_from(&|key| std::env::var(key).ok())
 }
@@ -2765,6 +2896,44 @@ mod tests {
             Some(shell)
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_finds_custom_nvm_dir() {
+        // 4a733329: `NVM_DIR` outside `$HOME` resolves via the
+        // env-managed prefixes, ahead of home guesses.
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_test_dir("resolve-custom-nvm");
+        let custom_nvm = home.join("custom-nvm");
+        let custom_bin = custom_nvm.join("versions/node/v22.5.0/bin");
+        std::fs::create_dir_all(&custom_bin).unwrap();
+        let custom_cli = custom_bin.join("claude");
+        std::fs::write(&custom_cli, "#!/bin/sh\necho \"2.1.301 (Claude Code)\"\n").unwrap();
+        std::fs::set_permissions(&custom_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env: StdHashMap<&str, String> = StdHashMap::from([
+            ("HOME", home.join("other").to_string_lossy().into_owned()),
+            ("NVM_DIR", custom_nvm.to_string_lossy().into_owned()),
+            ("PATH", home.join("empty").to_string_lossy().into_owned()),
+        ]);
+        assert_eq!(
+            resolve_claude_cli_from(&|k| env.get(k).cloned()),
+            Some(custom_cli)
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_shebang_names_versioned_node() {
+        // 4a733329 `nodeShebang`: versioned node tokens unwrap too.
+        assert!(shebang_names_node("#!/usr/bin/env node"));
+        assert!(shebang_names_node("#!/opt/homebrew/bin/nodejs"));
+        assert!(shebang_names_node("#!/usr/local/bin/node20"));
+        assert!(shebang_names_node("#!/usr/bin/env -S node20.11"));
+        assert!(!shebang_names_node("#!/bin/sh"));
+        assert!(!shebang_names_node("#!/usr/bin/anode"));
+        assert!(!shebang_names_node("#!/usr/bin/node20js"));
     }
 
     #[cfg(unix)]

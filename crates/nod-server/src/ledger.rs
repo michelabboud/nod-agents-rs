@@ -263,16 +263,76 @@ pub async fn set_limits(pool: &PgPool, owner_id: &str, body: &Value) -> Result<V
     limits_view(pool, owner_id).await.map_err(|e| e.to_string())
 }
 
+/// Ensures the persisted preparation-decline table exists
+/// (upstream 4a733329 `preparation_declines`, created in ledger
+/// initialize; the Rust ledger has no init hook and the schema
+/// list in `db.rs` is outside slice 6C, so creation rides the
+/// read path idempotently). A decline records the largest
+/// refused request size this month: check-ins stay paused until
+/// a request of that size fits again, across restarts.
+async fn ensure_preparation_declines(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS preparation_declines (\
+         owner_id text PRIMARY KEY, month timestamptz NOT NULL,\
+         maximum_usd numeric NOT NULL CHECK (maximum_usd >= 0))",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Records a refused preparation request size for this month
+/// (upstream 4a733329 reserve-decline upsert): same-month entries
+/// keep the greatest refused size; a new month replaces.
+pub async fn record_preparation_decline(
+    pool: &PgPool,
+    owner_id: &str,
+    month: OffsetDateTime,
+    maximum_usd: f64,
+) -> Result<(), sqlx::Error> {
+    ensure_preparation_declines(pool).await?;
+    sqlx::query(
+        "INSERT INTO preparation_declines(owner_id,month,maximum_usd) VALUES($1,$2,$3) \
+         ON CONFLICT(owner_id) DO UPDATE SET month=EXCLUDED.month, \
+           maximum_usd=CASE WHEN preparation_declines.month=EXCLUDED.month \
+             THEN GREATEST(preparation_declines.maximum_usd,EXCLUDED.maximum_usd) \
+             ELSE EXCLUDED.maximum_usd END",
+    )
+    .bind(owner_id)
+    .bind(month)
+    .bind(maximum_usd)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Clears any recorded preparation decline (upstream
+/// `clearPreparationDecline`, fired when the model choice
+/// changes so a differently-priced model is not held to the old
+/// refusal).
+pub async fn clear_preparation_decline(pool: &PgPool, owner_id: &str) -> Result<(), sqlx::Error> {
+    ensure_preparation_declines(pool).await?;
+    sqlx::query("DELETE FROM preparation_declines WHERE owner_id=$1")
+        .bind(owner_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn preparation_limit(pool: &PgPool, owner_id: &str) -> Result<Value, sqlx::Error> {
+    ensure_preparation_declines(pool).await?;
     let sql = format!(
         "WITH budget AS MATERIALIZED (SELECT COALESCE((SELECT preparation_usd FROM spending_limits WHERE owner_id=$1),{DEFAULT_PREPARATION_USD})::text::numeric AS maximum, {MONTH_START} AS month, \
          COALESCE((SELECT sum(COALESCE(cost_usd::text::numeric,(details->>'estimateUsd')::numeric,0)) FROM model_usage \
            WHERE owner_id=$1 AND created_at>={MONTH_START} AND details->>'preparation'='true'),0) AS spent, \
          COALESCE((SELECT sum(GREATEST(0,r.maximum_usd-COALESCE((SELECT sum(COALESCE(m.cost_usd::text::numeric,(m.details->>'estimateUsd')::numeric,0)) \
            FROM model_usage m WHERE m.owner_id=$1 AND m.details->>'preparationId'=r.id::text AND m.created_at>=r.month),0))) \
-           FROM preparation_reservations r WHERE r.owner_id=$1 AND r.month={MONTH_START}),0) AS reserved) \
-         SELECT maximum::float8,spent::float8,reserved::float8, \
-           spent+reserved>=maximum AS reached FROM budget"
+           FROM preparation_reservations r WHERE r.owner_id=$1 AND r.month={MONTH_START}),0) AS reserved), \
+         declined AS (SELECT month,maximum_usd FROM preparation_declines WHERE owner_id=$1) \
+         SELECT b.maximum::float8,b.spent::float8,b.reserved::float8, \
+           b.spent+b.reserved>=b.maximum AS exhausted, \
+           b.spent+b.reserved>=b.maximum OR (COALESCE(b.month=d.month,false) AND b.spent+b.reserved+COALESCE(d.maximum_usd,0)>b.maximum) AS reached \
+         FROM budget b LEFT JOIN declined d ON true"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(owner_id)
@@ -282,6 +342,11 @@ pub async fn preparation_limit(pool: &PgPool, owner_id: &str) -> Result<Value, s
         "monthlyUsd": row.try_get::<f64, _>("maximum").unwrap_or(0.0),
         "spentUsd": row.try_get::<f64, _>("spent").unwrap_or(0.0),
         "reservedUsd": row.try_get::<f64, _>("reserved").unwrap_or(0.0),
+        // f5be4dec: `exhausted` is the allowance itself used up;
+        // `reached` additionally holds while a declined request
+        // size still does not fit (check-ins pause on `reached`,
+        // other preparation only on `exhausted`).
+        "exhausted": row.try_get::<bool, _>("exhausted").unwrap_or(false),
         "reached": row.try_get::<bool, _>("reached").unwrap_or(false),
     }))
 }
@@ -2562,6 +2627,66 @@ pub async fn set_limit_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn preparation_decline_persists_until_it_fits() {
+        // f5be4dec + 4a733329: a refused preparation size keeps
+        // `reached` true (but not `exhausted`) across reads until
+        // the allowance fits it or the decline is cleared; a
+        // smaller refusal never shrinks the recorded size.
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+        let pool = sqlx::pool::PoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect to disposable Postgres");
+        let owner = format!("preparation-decline-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner)
+            .await
+            .expect("initialize full schema");
+        set_limits(&pool, &owner, &json!({ "preparationUsd": 5 }))
+            .await
+            .expect("set preparation limit");
+        let month_start: OffsetDateTime = sqlx::query_scalar(
+            "SELECT (date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')::timestamptz",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("month start");
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reached"], false, "{limit}");
+        assert_eq!(limit["exhausted"], false, "{limit}");
+
+        record_preparation_decline(&pool, &owner, month_start, 6.0)
+            .await
+            .expect("record decline");
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reached"], true, "{limit}");
+        assert_eq!(limit["exhausted"], false, "{limit}");
+
+        record_preparation_decline(&pool, &owner, month_start, 5.5)
+            .await
+            .expect("record smaller decline");
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reached"], true, "{limit}");
+
+        set_limits(&pool, &owner, &json!({ "preparationUsd": 7 }))
+            .await
+            .expect("raise preparation limit");
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reached"], false, "{limit}");
+
+        set_limits(&pool, &owner, &json!({ "preparationUsd": 5 }))
+            .await
+            .expect("lower preparation limit");
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reached"], true, "{limit}");
+        clear_preparation_decline(&pool, &owner)
+            .await
+            .expect("clear decline");
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reached"], false, "{limit}");
+    }
 
     #[test]
     fn cost_sanitization_matches_upstream() {

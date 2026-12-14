@@ -403,7 +403,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         ),
         def(
             "send_message",
-            "Deliver a checked result, decision or handoff. intent \"final\" ends the turn and settles a task; \"handoff\" acknowledges right before starting a task; omit/\"update\" continues. Use presentation for structured data to scan instead of markdown tables. Keep text to 1-3 short sentences or \"\" if self-contained. No recaps.",
+            "Deliver a checked result, decision or handoff. intent \"final\" ends the turn and settles a task; \"handoff\" acknowledges right before starting a task; omit/\"update\" continues. Use presentation for structured data to scan instead of markdown tables. Skip presentation and use plain text when an owner length or sentence limit would be exceeded by card items plus text. Keep text to 1-3 short sentences or \"\" if self-contained. No recaps.",
             json!({"type":"object","properties":{"text":{"type":"string"},"presentation":{"type":"object"},"replyToMessageId":{"type":"string"},"intent":{"type":"string","enum":["update","final","handoff"]},"scheduleCompleted":{"type":"boolean"}},"required":["text"]}),
             true,
             false,
@@ -468,7 +468,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         ),
         def(
             "pay",
-            "Submit the current checkout through private payment approval. Finish other checkout fields first. Pass the visible total as digits with a dot, its ISO currency, fresh field refs or CSS selectors, and the submit control. card selects the owner’s named card or last four digits. Expiry fields also accept {selector,format,locale?}, with M/MM/MMM/MMMM and YY/YYYY. The owner approves privately with the card security code. Never ask for card data in chat. Nod enters and submits once; inspect the result without submitting again. Card entry does not prove settlement. A newer owner message closes an unanswered request without entering the card; call pay again when the owner still wants to pay.",
+            "Submit the current checkout through private payment approval. Finish other checkout fields first. Pass the visible total as digits with a dot, its ISO currency, fresh field refs or CSS selectors, and the submit control. card selects the owner’s named card or last four digits. Expiry fields also accept {selector,format,locale?}, with M/MM/MMM/MMMM and YY/YYYY. The owner approves privately with the card security code. Never ask for card data in chat. Nod enters and submits once; inspect the result without submitting again. Card entry does not prove settlement. If the chosen item sells out, is declined or fails at checkout, stop and tell the owner what happened (and whether anything was charged) instead of silently switching to another item or requesting approval for a different product. If a payment frame moves to another site, stop and explain that the card form redirected and card details were not sent there. A newer owner message closes an unanswered request without entering the card; call pay again when the owner still wants to pay.",
             json!({"type":"object","properties":{
                 "amount":{"type":"string"},
                 "currency":{"type":"string"},

@@ -619,15 +619,43 @@ fn calendar_fact(year: i32, month: u8, day: u8) -> Value {
     })
 }
 
+/// Bounded resolution memo (upstream 3295f248 `resolvedZones`,
+/// cleared wholesale at 128 entries): zone names repeat per
+/// trust check and resolution is pure.
+fn resolved_zones() -> &'static std::sync::Mutex<std::collections::HashMap<String, Option<String>>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 pub fn trust_time_zone(value: Option<&str>) -> Option<String> {
     let value = value?;
     if value.is_empty() {
         return None;
     }
-    if value.eq_ignore_ascii_case("utc") {
-        return Some("UTC".to_string());
+    if let Some(cached) = resolved_zones()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(value)
+        .cloned()
+    {
+        return cached;
     }
-    time_tz::timezones::get_by_name(value).map(|_| value.to_string())
+    let resolved = if value.eq_ignore_ascii_case("utc") {
+        Some("UTC".to_string())
+    } else {
+        time_tz::timezones::get_by_name(value).map(|_| value.to_string())
+    };
+    let mut cache = resolved_zones()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.insert(value.to_string(), resolved.clone());
+    resolved
 }
 
 fn zone_local(value: time::OffsetDateTime, zone_name: &str) -> Option<time::OffsetDateTime> {

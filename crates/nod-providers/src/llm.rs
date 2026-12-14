@@ -52,6 +52,10 @@ pub struct CompletionRequest {
     /// `None` (or a non-reasoning config) emits no
     /// thinking/reasoning wire fields.
     pub effort: Option<ModelEffortConfig>,
+    /// Output-token ceiling override (upstream observer cap,
+    /// f5be4dec): `Some(cap)` clamps the wire output limit to at
+    /// most `cap`; `None` keeps each builder's default.
+    pub max_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -300,6 +304,16 @@ pub struct ChatCompletionRequest {
     /// Canonical effort + model thinking metadata; see
     /// `CompletionRequest::effort`.
     pub effort: Option<ModelEffortConfig>,
+    /// Output-token ceiling override; see
+    /// `CompletionRequest::max_tokens`.
+    pub max_tokens: Option<u64>,
+}
+
+/// Builder-default output limit clamped by the request override
+/// (upstream `min(options.maxTokens ?? target.maxTokens,
+/// observerOutputTokens)`, f5be4dec).
+fn capped_output_limit(requested: Option<u64>, default: u64) -> u64 {
+    requested.map_or(default, |cap| cap.min(default))
 }
 
 /// Response of one model step: final text and/or tool calls.
@@ -1247,7 +1261,7 @@ pub(crate) fn anthropic_tools_body(request: &ChatCompletionRequest) -> Value {
     flush_results(&mut messages, &mut pending_results);
     let mut body = serde_json::json!({
         "model": request.model,
-        "max_tokens": 16384,
+        "max_tokens": capped_output_limit(request.max_tokens, 16384),
         "system": request.system,
         "messages": messages,
     });
@@ -1437,6 +1451,12 @@ fn chat_tools_body_base(request: &ChatCompletionRequest) -> Value {
             }),
         };
     }
+    // Observer cap (f5be4dec): only ever set the field when the
+    // caller asked for a ceiling, so unconstrained requests keep
+    // the provider default exactly as before.
+    if let Some(cap) = request.max_tokens {
+        body["max_tokens"] = serde_json::json!(cap);
+    }
     body
 }
 
@@ -1565,6 +1585,9 @@ fn responses_tools_body(request: &ChatCompletionRequest, provider: &str) -> Valu
                 "name": name,
             }),
         };
+    }
+    if let Some(cap) = request.max_tokens {
+        body["max_output_tokens"] = serde_json::json!(cap);
     }
     apply_responses_effort(&mut body, request.effort.as_ref(), provider);
     body
@@ -1705,6 +1728,12 @@ fn google_tools_body(request: &ChatCompletionRequest) -> Value {
         }
         body["toolConfig"] = serde_json::json!({ "functionConfig": function_config });
     }
+    if let Some(cap) = request.max_tokens {
+        if !body["generationConfig"].is_object() {
+            body["generationConfig"] = serde_json::json!({});
+        }
+        body["generationConfig"]["maxOutputTokens"] = serde_json::json!(cap);
+    }
     apply_google_effort(&mut body, request.effort.as_ref(), &request.model);
     body
 }
@@ -1838,7 +1867,7 @@ fn bedrock_tools_body(request: &ChatCompletionRequest) -> Value {
     flush_results(&mut messages, &mut pending_results);
     let mut body = serde_json::json!({
         "messages": messages,
-        "inferenceConfig": { "maxTokens": 16384 },
+        "inferenceConfig": { "maxTokens": capped_output_limit(request.max_tokens, 16384) },
     });
     if !request.system.is_empty() {
         body["system"] = serde_json::json!([{ "text": request.system }]);
@@ -2249,6 +2278,7 @@ impl ChatClient {
                     tools: request.tools.clone(),
                     tool_choice: request.tool_choice.clone(),
                     effort: request.effort.clone(),
+                    max_tokens: None,
                     messages: request
                         .messages
                         .iter()
@@ -2389,7 +2419,7 @@ impl ChatClient {
         }
         let mut body = serde_json::json!({
             "model": request.model,
-            "max_tokens": 16384,
+            "max_tokens": capped_output_limit(request.max_tokens, 16384),
             "system": request.system,
             "messages": [{ "role": "user", "content": content }],
         });
@@ -2465,7 +2495,7 @@ impl ChatClient {
         }
         let mut body = serde_json::json!({
             "messages": [{ "role": "user", "content": content }],
-            "inferenceConfig": { "maxTokens": 16384 },
+            "inferenceConfig": { "maxTokens": capped_output_limit(request.max_tokens, 16384) },
         });
         if !request.system.is_empty() {
             body["system"] = serde_json::json!([{ "text": request.system }]);
@@ -2537,6 +2567,9 @@ impl ChatClient {
                 "type": "json_schema",
                 "json_schema": { "name": "nod_response", "schema": schema, "strict": true },
             });
+        }
+        if let Some(cap) = request.max_tokens {
+            body["max_tokens"] = serde_json::json!(cap);
         }
         if mistral {
             apply_mistral_effort(&mut body, request.effort.as_ref());
@@ -2635,6 +2668,9 @@ impl ChatClient {
                 },
             });
         }
+        if let Some(cap) = request.max_tokens {
+            body["max_output_tokens"] = serde_json::json!(cap);
+        }
         apply_responses_effort(&mut body, request.effort.as_ref(), self.provider_id());
         let mut builder = self.http.post(url);
         if let Some((name, value)) = header {
@@ -2686,6 +2722,9 @@ impl ChatClient {
             }));
         }
         let mut generation_config = Map::new();
+        if let Some(cap) = request.max_tokens {
+            generation_config.insert("maxOutputTokens".into(), serde_json::json!(cap));
+        }
         if request.schema.is_some() {
             generation_config.insert(
                 "responseMimeType".into(),
@@ -4520,6 +4559,7 @@ mod tests {
                 schema: None,
                 images: vec![],
                 effort: None,
+                max_tokens: None,
             })
             .await
             .unwrap();
@@ -4874,6 +4914,7 @@ mod tests {
             )],
             tool_choice: ToolChoice::Auto,
             effort: None,
+            max_tokens: None,
         }
     }
 
@@ -4936,6 +4977,7 @@ mod tests {
             tools: vec![],
             tool_choice: ToolChoice::Auto,
             effort: None,
+            max_tokens: None,
             messages: vec![ChatMessage::user_audio(
                 "transcript caption",
                 "fallback transcript",
@@ -4966,6 +5008,7 @@ mod tests {
                 tools: vec![],
                 tool_choice: ToolChoice::Auto,
                 effort: None,
+                max_tokens: None,
                 messages: vec![],
             }
         };
@@ -5015,6 +5058,7 @@ mod tests {
             tools: vec![],
             tool_choice: ToolChoice::Auto,
             effort: None,
+            max_tokens: None,
             messages: vec![ChatMessage::user_audio(
                 "caption",
                 "fallback transcript",
@@ -5337,6 +5381,50 @@ mod tests {
         request.model = model.to_string();
         request.effort = effort;
         request
+    }
+
+    #[test]
+    fn observer_cap_clamps_every_wire_output_limit() {
+        // f5be4dec: restricted requests carry a 16,000-token output
+        // ceiling on every wire shape; unset requests keep the
+        // builders' previous defaults (no new fields).
+        let mut capped = tools_request("m1", None);
+        capped.max_tokens = Some(16_000);
+        assert_eq!(
+            anthropic_tools_body(&capped)["max_tokens"],
+            serde_json::json!(16_000)
+        );
+        assert_eq!(
+            bedrock_tools_body(&capped)["inferenceConfig"]["maxTokens"],
+            serde_json::json!(16_000)
+        );
+        assert_eq!(
+            chat_tools_body(&capped, "openai", "https://api.openai.com")["max_tokens"],
+            serde_json::json!(16_000)
+        );
+        assert_eq!(
+            responses_tools_body(&capped, "openai")["max_output_tokens"],
+            serde_json::json!(16_000)
+        );
+        assert_eq!(
+            google_tools_body(&capped)["generationConfig"]["maxOutputTokens"],
+            serde_json::json!(16_000)
+        );
+        let plain = tools_request("m1", None);
+        assert_eq!(
+            anthropic_tools_body(&plain)["max_tokens"],
+            serde_json::json!(16384)
+        );
+        assert!(
+            chat_tools_body(&plain, "openai", "https://api.openai.com")
+                .get("max_tokens")
+                .is_none()
+        );
+        assert!(
+            responses_tools_body(&plain, "openai")
+                .get("max_output_tokens")
+                .is_none()
+        );
     }
 
     #[test]
@@ -6130,6 +6218,7 @@ mod tests {
                 schema: None,
                 images: vec![],
                 effort: None,
+                max_tokens: None,
             })
             .await
             .unwrap();
@@ -6187,6 +6276,7 @@ mod tests {
                 schema: None,
                 images: vec![],
                 effort: None,
+                max_tokens: None,
             })
             .await
             .unwrap();
@@ -6229,6 +6319,7 @@ mod tests {
                     schema: None,
                     images: vec![],
                     effort: None,
+                    max_tokens: None,
                 })
                 .await
                 .unwrap_err();

@@ -64,6 +64,11 @@ pub enum BrowserErrorCode {
     CardTotal,
     CardUnread,
     CardChanged,
+    /// A payment frame navigated to another origin while card
+    /// fields were being prepared (upstream
+    /// `browser_card_frame_moved`, 4369bb17): nothing was entered,
+    /// and the detail names the from/to origins.
+    CardFrameMoved,
     TargetChanged,
     ScriptWrites,
     DownloadControl,
@@ -99,6 +104,7 @@ impl BrowserErrorCode {
             Self::CardTotal => "browser_card_total",
             Self::CardUnread => "browser_card_unread",
             Self::CardChanged => "browser_card_changed",
+            Self::CardFrameMoved => "browser_card_frame_moved",
             Self::TargetChanged => "browser_target_changed",
             Self::ScriptWrites => "browser_script_writes",
             Self::DownloadControl => "browser_download_control",
@@ -134,6 +140,7 @@ impl BrowserErrorCode {
             "browser_card_total" => Self::CardTotal,
             "browser_card_unread" => Self::CardUnread,
             "browser_card_changed" => Self::CardChanged,
+            "browser_card_frame_moved" => Self::CardFrameMoved,
             "browser_target_changed" => Self::TargetChanged,
             "browser_script_writes" => Self::ScriptWrites,
             "browser_download_control" => Self::DownloadControl,

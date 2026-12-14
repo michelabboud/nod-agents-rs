@@ -657,31 +657,7 @@ impl Integrations {
         {
             return Ok(());
         }
-        let reason = match &wait.code {
-            Some(code) => format!("{code}, HTTP {}", wait.status),
-            None => format!("HTTP {}", wait.status),
-        };
-        let verb = if wait.status == 429 {
-            "is rate limiting this install"
-        } else {
-            "is unavailable"
-        };
-        let until = iso_from_unix_ms(wait.until);
-        let tail = if work == "background" {
-            "Nod did not read this source. Do not retry this source now; it is checked again after that time."
-        } else {
-            "Nod did not send this action. It can run after that time."
-        };
-        let mut error = IntegrationError::with_code(
-            wait.status,
-            format!(
-                "The connection service {verb} ({reason}), so Nod is not calling it until {until}. {tail}"
-            ),
-            wait.code.as_deref().unwrap_or(""),
-        );
-        error.code = wait.code.clone();
-        error.not_run = true;
-        Err(error)
+        Err(backoff_refusal(&wait, work))
     }
 
     fn configuration_matches(&self, row: &ConnectionRow) -> bool {
@@ -792,7 +768,16 @@ impl Integrations {
                 let events = self.events.clone();
                 let state = self.state.clone();
                 tokio::spawn(async move {
-                    refresh_accounts_task(&pool, &provider, &owner_id, &events, snapshot).await;
+                    let _ = refresh_accounts_task(
+                        &pool,
+                        &provider,
+                        &owner_id,
+                        &events,
+                        snapshot,
+                        false,
+                        "background",
+                    )
+                    .await;
                     *state.refreshing.lock().await = false;
                 });
             }
@@ -874,7 +859,14 @@ impl Integrations {
                     entry.connection_id = Some(row.id.to_string());
                     entry.account_id = row.account_id.clone();
                     entry.disconnect_pending = Some(row.revoked);
-                    entry.reconnect_required = Some(changed || row.inbox_reconnect_required);
+                    // 6ef4527f: an inactive (but not revoked) account
+                    // needs reconnecting, exactly like a changed
+                    // configuration or expired inbox history.
+                    entry.reconnect_required = Some(
+                        changed
+                            || row.inbox_reconnect_required
+                            || (!row.revoked && !row.account_active),
+                    );
                     entry.can_reconnect = Some(
                         !row.revoked
                             && self.provider.configured()
@@ -910,6 +902,8 @@ impl Integrations {
                     "Nod's app connection settings changed since this account was connected. Connect it again to use it.".to_string()
                 } else if row.is_some_and(|r| r.inbox_reconnect_required) {
                     "Inbox history expired. Reconnect this account to resume new email updates. Review the missing interval separately; reconnecting does not recover it.".to_string()
+                } else if row.is_some_and(|r| !r.revoked && !r.account_active) {
+                    "This account is inactive. Reconnect it to use it again.".to_string()
                 } else {
                     service.description.clone()
                 };
@@ -995,13 +989,21 @@ fn utf16_slice(text: &str, limit: usize) -> String {
     out
 }
 
+/// Account refresh (upstream `refreshAccounts`, 6ef4527f +
+/// 4a733329): re-inspects each pending account under the caller's
+/// work class (`serviceWait(work)` gate included), returning
+/// per-connection errors so `SEARCH_TOOLS` can surface a forced
+/// refresh failure instead of a bare "unavailable". `force`
+/// bypasses the 60-second freshness window.
 async fn refresh_accounts_task(
     pool: &PgPool,
     provider: &Arc<dyn IntegrationProvider>,
     owner_id: &str,
     events: &EventBus,
     rows: Vec<ConnectionRow>,
-) {
+    force: bool,
+    work: &'static str,
+) -> HashMap<Uuid, IntegrationError> {
     let pending: Vec<ConnectionRow> = rows
         .into_iter()
         .filter(|row| {
@@ -1016,9 +1018,10 @@ async fn refresh_accounts_task(
                         row.configuration_id.as_deref() == Some(configured.as_str())
                     }
                 }
-                && row.account_checked_at.is_none_or(|checked| {
-                    checked < time::OffsetDateTime::now_utc() - time::Duration::seconds(60)
-                })
+                && (force
+                    || row.account_checked_at.is_none_or(|checked| {
+                        checked < time::OffsetDateTime::now_utc() - time::Duration::seconds(60)
+                    }))
         })
         .collect();
     let queue = Arc::new(TokioMutex::new(
@@ -1026,6 +1029,7 @@ async fn refresh_accounts_task(
             .into_iter()
             .collect::<std::collections::VecDeque<_>>(),
     ));
+    let errors = Arc::new(TokioMutex::new(HashMap::<Uuid, IntegrationError>::new()));
     let workers = 4usize.min(queue.lock().await.len());
     let mut handles = Vec::new();
     for _ in 0..workers {
@@ -1034,46 +1038,71 @@ async fn refresh_accounts_task(
         let provider = provider.clone();
         let owner_id = owner_id.to_string();
         let events = events.clone();
+        let errors = errors.clone();
         handles.push(tokio::spawn(async move {
             loop {
                 let row = queue.lock().await.pop_front();
                 let Some(row) = row else { break };
                 let account_id = row.account_id.clone().unwrap_or_default();
-                let operation = provider.inspect_account(&account_id, &owner_id, false);
-                let outcome = tokio::time::timeout(Duration::from_secs(10), operation).await;
-                match outcome {
-                    Ok(Ok(remote)) => {
-                        let active = remote.active && remote.service == row.slug;
-                        let _ = sqlx::query(
-                            "UPDATE app_connections SET account_active=$4,                             account_name=COALESCE($5,account_name),                             account_email=COALESCE($6,account_email),account_checked_at=now()                              WHERE id=$1 AND owner_id=$2 AND provider_id=$3 AND account_id=$7 AND NOT revoked",
-                        )
-                        .bind(row.id)
-                        .bind(&owner_id)
-                        .bind(&row.provider_id)
-                        .bind(active)
-                        .bind(&remote.account_name)
-                        .bind(&remote.account_email)
-                        .bind(&account_id)
-                        .execute(&pool)
-                        .await;
-                        if active != row.account_active
-                            || remote.account_name.as_deref() != row.account_name.as_deref()
-                            || remote.account_email.as_deref() != row.account_email.as_deref()
-                        {
-                            events.refresh();
+                // serviceWait(work) gate (4a733329): a backoff
+                // refusal is this row's refresh error, never an
+                // inspection. `read` work is never gated.
+                let refusal = provider.connection_backoff().and_then(|wait| {
+                    if work == "read" {
+                        None
+                    } else {
+                        Some(backoff_refusal(&wait, work))
+                    }
+                });
+                let failure: Option<IntegrationError> = match refusal {
+                    Some(refusal) => Some(refusal),
+                    None => {
+                        let operation =
+                            provider.inspect_account(&account_id, &owner_id, false);
+                        match tokio::time::timeout(Duration::from_secs(10), operation).await {
+                            Ok(Ok(remote)) => {
+                                let active = remote.active && remote.service == row.slug;
+                                let _ = sqlx::query(
+                                    "UPDATE app_connections SET account_active=$4, account_name=COALESCE($5,account_name), account_email=COALESCE($6,account_email),account_checked_at=now() WHERE id=$1 AND owner_id=$2 AND provider_id=$3 AND account_id=$7 AND NOT revoked",
+                                )
+                                .bind(row.id)
+                                .bind(&owner_id)
+                                .bind(&row.provider_id)
+                                .bind(active)
+                                .bind(&remote.account_name)
+                                .bind(&remote.account_email)
+                                .bind(&account_id)
+                                .execute(&pool)
+                                .await;
+                                if active != row.account_active
+                                    || remote.account_name.as_deref()
+                                        != row.account_name.as_deref()
+                                    || remote.account_email.as_deref()
+                                        != row.account_email.as_deref()
+                                {
+                                    events.refresh();
+                                }
+                                None
+                            }
+                            Ok(Err(error)) => Some(port_error(error)),
+                            Err(_) => Some(service_error(
+                                504,
+                                "The connection service took too long to confirm this account.",
+                            )),
                         }
                     }
-                    _ => {
-                        let _ = sqlx::query(
-                            "UPDATE app_connections SET account_checked_at=now()                              WHERE id=$1 AND owner_id=$2 AND provider_id=$3 AND account_id=$4 AND NOT revoked",
-                        )
-                        .bind(row.id)
-                        .bind(&owner_id)
-                        .bind(&row.provider_id)
-                        .bind(&account_id)
-                        .execute(&pool)
-                        .await;
-                    }
+                };
+                if let Some(failure) = failure {
+                    errors.lock().await.insert(row.id, failure);
+                    let _ = sqlx::query(
+                        "UPDATE app_connections SET account_checked_at=now() WHERE id=$1 AND owner_id=$2 AND provider_id=$3 AND account_id=$4 AND NOT revoked",
+                    )
+                    .bind(row.id)
+                    .bind(&owner_id)
+                    .bind(&row.provider_id)
+                    .bind(&account_id)
+                    .execute(&pool)
+                    .await;
                 }
             }
         }));
@@ -1081,6 +1110,7 @@ async fn refresh_accounts_task(
     for handle in handles {
         let _ = handle.await;
     }
+    errors.lock().await.clone()
 }
 
 impl Integrations {
@@ -1632,8 +1662,50 @@ impl Integrations {
     }
 }
 
+/// The `serviceWait(work)` refusal for an active connection
+/// backoff (upstream `serviceWait` error shape), shared by the
+/// request path and account refresh (4a733329 passes the caller's
+/// work class into refresh so background searches stay gated
+/// exactly like direct ones).
+fn backoff_refusal(wait: &nod_ports::IntegrationBackoff, work: &str) -> IntegrationError {
+    let reason = match &wait.code {
+        Some(code) => format!("{code}, HTTP {}", wait.status),
+        None => format!("HTTP {}", wait.status),
+    };
+    let verb = if wait.status == 429 {
+        "is rate limiting this install"
+    } else {
+        "is unavailable"
+    };
+    let until = iso_from_unix_ms(wait.until);
+    let tail = if work == "background" {
+        "Nod did not read this source. Do not retry this source now; it is checked again after that time."
+    } else {
+        "Nod did not send this action. It can run after that time."
+    };
+    let mut error = IntegrationError::with_code(
+        wait.status,
+        format!(
+            "The connection service {verb} ({reason}), so Nod is not calling it until {until}. {tail}"
+        ),
+        wait.code.as_deref().unwrap_or(""),
+    );
+    error.code = wait.code.clone();
+    error.not_run = true;
+    error
+}
+
 fn port_error(error: nod_ports::IntegrationError) -> IntegrationError {
-    IntegrationError::new(error.status_code(), error.to_string())
+    // Preserve the connection-service code (6ef4527f searches
+    // branch on `toolkit_unavailable`); the message/status mapping
+    // is unchanged.
+    let code = match &error {
+        nod_ports::IntegrationError::Connection(connection) => connection.code.clone(),
+        _ => None,
+    };
+    let mut mapped = IntegrationError::new(error.status_code(), error.to_string());
+    mapped.code = code;
+    mapped
 }
 
 fn sign_in_port_error(error: nod_ports::IntegrationError) -> IntegrationError {
@@ -4257,6 +4329,69 @@ impl Integrations {
     /// exact-name and indexed-schema selection, and the
     /// `CONNECTED_*` pseudo-actions advertised whenever
     /// discovered accounts exist (upstream `integrations.ts:1816`).
+    /// One managed-catalog search over `rows` (upstream
+    /// `searchManagedRows`, 6ef4527f): `serviceWait(work)`, session
+    /// search, offered-action memoisation, and retired/selected
+    /// filtering. The error tuple's bool marks a connection-service
+    /// refusal (upstream `failed instanceof
+    /// IntegrationConnectionError`), which the background-refusal
+    /// rule in `search_tools` reads.
+    async fn search_managed_rows(
+        &self,
+        rows: &[ConnectionRow],
+        query: &str,
+        services: &HashSet<String>,
+        scoped: bool,
+        work: &str,
+    ) -> Result<
+        (
+            serde_json::Map<String, Value>,
+            Vec<nod_ports::SearchSuggestion>,
+        ),
+        (IntegrationError, bool),
+    > {
+        self.service_wait(work, None)
+            .map_err(|error| (error, false))?;
+        let (session, provider) = self
+            .account_session(rows)
+            .await
+            .map_err(|error| (error, false))?;
+        let found = session.search(query).await;
+        Self::close_session(provider.as_ref(), session.as_ref()).await;
+        let found = found.map_err(|error| {
+            let connection = matches!(error, nod_ports::IntegrationError::Connection(_));
+            (port_error(error), connection)
+        })?;
+        let mut tools: serde_json::Map<String, Value> = serde_json::Map::new();
+        if let Some(found_tools) = found.tools.as_object() {
+            for name in found_tools.keys() {
+                self.state.offered_actions.lock().await.insert(name.clone());
+            }
+            for (name, definition) in found_tools {
+                let slug = matching_service(name, services);
+                let retired = slug.as_deref() == Some("notion_mcp");
+                let selected = !scoped
+                    || slug
+                        .as_ref()
+                        .is_some_and(|slug| rows.iter().any(|row| &row.slug == slug));
+                if !retired && selected {
+                    tools.insert(name.clone(), definition.clone());
+                }
+            }
+        }
+        let suggestions = found
+            .suggestions
+            .into_iter()
+            .filter(|suggestion| {
+                suggestion
+                    .primary_tool_slugs
+                    .iter()
+                    .all(|name| tools.contains_key(name))
+            })
+            .collect();
+        Ok((tools, suggestions))
+    }
+
     async fn search_tools(
         &self,
         args: &Value,
@@ -4293,18 +4428,102 @@ impl Integrations {
             return Ok(invalid());
         };
         let search = async {
-            let inventory = self.list(false).await?;
-            if let Some(connection_id) = &connection_id
-                && !inventory.iter().any(|connection| {
-                    connection.connection_id.as_deref() == Some(connection_id.as_str())
+            let work_static: &'static str = if work == "read" {
+                "read"
+            } else if work == "action" {
+                "action"
+            } else {
+                "background"
+            };
+            let in_inventory = |inventory: &[Connection], id: &str| {
+                inventory.iter().any(|connection| {
+                    connection.connection_id.as_deref() == Some(id)
                 })
+            };
+            let mut inventory = self.list(false).await?;
+            let mut owner_rows = self.connection_rows().await?;
+            if let Some(connection_id) = &connection_id
+                && !in_inventory(&inventory, connection_id)
             {
-                return Err(service_error(
-                    404,
-                    "This connected account is unavailable.",
-                ));
+                // 6ef4527f inactive-account recovery: a named but
+                // inactive connection gets one forced refresh;
+                // still missing afterwards surfaces the refresh
+                // error or a 409, never a bare 404.
+                let inactive = owner_rows
+                    .iter()
+                    .find(|row| {
+                        row.id.to_string() == *connection_id
+                            && row.account_id.is_some()
+                            && !row.revoked
+                            && !row.account_active
+                            && row.slug != "notion_mcp"
+                            && self.configuration_matches(row)
+                    })
+                    .cloned();
+                if let Some(inactive) = inactive.filter(|_| self.provider.configured()) {
+                    let refresh_errors = refresh_accounts_task(
+                        &self.pool,
+                        &self.provider,
+                        &self.owner_id,
+                        &self.events,
+                        vec![inactive.clone()],
+                        true,
+                        work_static,
+                    )
+                    .await;
+                    owner_rows = self.connection_rows().await?;
+                    inventory = self.list(false).await?;
+                    if !in_inventory(&inventory, connection_id) {
+                        if let Some(error) = refresh_errors.get(&inactive.id) {
+                            return Err(error.clone());
+                        }
+                        return Err(service_error(
+                            409,
+                            "This connected account is inactive. Reconnect it before using it again.",
+                        ));
+                    }
+                }
+                if !in_inventory(&inventory, connection_id) {
+                    return Err(service_error(
+                        404,
+                        "This connected account is unavailable.",
+                    ));
+                }
+            } else if connection_id.is_none() && self.provider.configured() {
+                // Unscoped searches first refresh stale inactive
+                // accounts (60-second freshness, as in `list`) so
+                // a just-reconnected account joins this search.
+                let stale: Vec<ConnectionRow> = owner_rows
+                    .iter()
+                    .filter(|row| {
+                        row.account_id.is_some()
+                            && !row.revoked
+                            && !row.account_active
+                            && row.slug != "notion_mcp"
+                            && self.configuration_matches(row)
+                            && row.account_checked_at.is_none_or(|checked| {
+                                checked
+                                    < time::OffsetDateTime::now_utc()
+                                        - time::Duration::seconds(60)
+                            })
+                    })
+                    .cloned()
+                    .collect();
+                if !stale.is_empty() {
+                    let _ = refresh_accounts_task(
+                        &self.pool,
+                        &self.provider,
+                        &self.owner_id,
+                        &self.events,
+                        stale,
+                        false,
+                        work_static,
+                    )
+                    .await;
+                    owner_rows = self.connection_rows().await?;
+                    inventory = self.list(false).await?;
+                }
             }
-            let owner_rows = self.connection_rows().await?;
             let rows: Vec<ConnectionRow> = owner_rows
                 .iter()
                 .filter(|row| {
@@ -4324,70 +4543,95 @@ impl Integrations {
             let mut suggestions: Vec<nod_ports::SearchSuggestion> = Vec::new();
             let mut searched = false;
             let mut failed: Option<IntegrationError> = None;
+            let mut failed_was_connection = false;
             if self.provider.configured()
                 && (connection_id.is_none() || !rows.is_empty())
             {
-                match self.service_wait(work, None) {
-                    Ok(()) => {}
-                    Err(error) => failed = Some(error),
-                }
-                if failed.is_none() {
-                    match self.account_session(&rows).await {
-                        Ok((session, provider)) => {
-                            let found = session.search(query).await;
-                            Self::close_session(provider.as_ref(), session.as_ref()).await;
-                            match found {
-                                Ok(found) => {
-                                    if let Some(found_tools) = found.tools.as_object() {
-                                        for name in found_tools.keys() {
-                                            self.state
-                                                .offered_actions
-                                                .lock()
-                                                .await
-                                                .insert(name.clone());
+                match self
+                    .search_managed_rows(
+                        &rows,
+                        query,
+                        &services,
+                        connection_id.is_some(),
+                        work,
+                    )
+                    .await
+                {
+                    Ok((found_tools, found_suggestions)) => {
+                        tools = found_tools;
+                        suggestions = found_suggestions;
+                        searched = true;
+                    }
+                    Err((error, was_connection)) => {
+                        failed = Some(error);
+                        failed_was_connection = was_connection;
+                        // 6ef4527f per-service isolation: an
+                        // unscoped toolkit outage retries per slug
+                        // group so one broken service cannot hide
+                        // every other service's tools.
+                        let mut by_slug: std::collections::BTreeMap<String, Vec<ConnectionRow>> =
+                            std::collections::BTreeMap::new();
+                        for row in &rows {
+                            by_slug.entry(row.slug.clone()).or_default().push(row.clone());
+                        }
+                        if connection_id.is_none()
+                            && failed.as_ref().is_some_and(|error| {
+                                error.code.as_deref() == Some("toolkit_unavailable")
+                            })
+                            && by_slug.len() > 1
+                        {
+                            // Upstream keeps the first per-group
+                            // rejection as the failure, not the
+                            // combined-search error.
+                            failed = None;
+                            failed_was_connection = false;
+                            for group in by_slug.values() {
+                                match self
+                                    .search_managed_rows(
+                                        group,
+                                        query,
+                                        &services,
+                                        false,
+                                        work,
+                                    )
+                                    .await
+                                {
+                                    Ok((group_tools, group_suggestions)) => {
+                                        for (name, definition) in group_tools {
+                                            tools.insert(name, definition);
                                         }
-                                        for (name, definition) in found_tools {
-                                            let slug =
-                                                matching_service(name, &services);
-                                            let retired =
-                                                slug.as_deref() == Some("notion_mcp");
-                                            let selected = connection_id.is_none()
-                                                || slug.as_ref().is_some_and(|slug| {
-                                                    rows.iter()
-                                                        .any(|row| &row.slug == slug)
-                                                });
-                                            if !retired && selected {
-                                                tools.insert(
-                                                    name.clone(),
-                                                    definition.clone(),
-                                                );
-                                            }
+                                        suggestions.extend(group_suggestions);
+                                        searched = true;
+                                    }
+                                    Err((error, was_connection)) => {
+                                        if failed.is_none() {
+                                            failed = Some(error);
+                                            failed_was_connection = was_connection;
                                         }
                                     }
-                                    suggestions = found
-                                        .suggestions
-                                        .into_iter()
-                                        .filter(|suggestion| {
-                                            suggestion.primary_tool_slugs.iter().all(|name| {
-                                                tools.contains_key(name)
-                                            })
-                                        })
-                                        .collect();
-                                    searched = true;
                                 }
-                                Err(error) => failed = Some(port_error(error)),
                             }
                         }
-                        Err(error) => failed = Some(error),
                     }
                 }
             }
             let discovered = self
                 .discovered_search(query, connection_id.as_deref(), cancel.clone())
                 .await?;
+            // 6ef4527f background service refusal: a background
+            // search that hit a coded 503/connection refusal fails
+            // even when discovered accounts could answer, so
+            // callers back off instead of treating a partial
+            // catalog as complete.
+            let background_refusal = work == "background"
+                && failed.as_ref().is_some_and(|error| {
+                    error.code.is_some()
+                        && (error.status_code == 503 || failed_was_connection)
+                });
             if !searched
-                && discovered.is_empty()
-                && (failed.is_some() || self.discovered_transport.is_none())
+                && (background_refusal
+                    || (discovered.is_empty()
+                        && (failed.is_some() || self.discovered_transport.is_none())))
             {
                 if let Some(failed) = &failed {
                     return Err(failed.clone());
@@ -4867,6 +5111,46 @@ impl Integrations {
         Ok(json!({
             "requestComplete": true,
             "request": shown,
+            "verifiedBinding": discovered_binding_string(&row),
+        }))
+    }
+
+    /// Verified MCP call details for the confirmation card and
+    /// the trust check (upstream `approvalDetails` for
+    /// `CONNECTED_MCP_CALL`, 6ef4527f): the account and exact tool
+    /// are resolved from the saved access path, never from
+    /// caller-supplied args.
+    pub(crate) async fn mcp_confirmation_details(&self, args: &Value) -> ServiceResult<Value> {
+        if self.discovered_transport.is_none() {
+            return Err(service_error(
+                503,
+                "Discovered connections are unavailable.",
+            ));
+        }
+        let (row, path, call) = self.discovered_selected("CONNECTED_MCP_CALL", args).await?;
+        if row.reconnect_required {
+            return Err(service_error(
+                409,
+                "This connected account needs to be reconnected.",
+            ));
+        }
+        if path.get("local").and_then(Value::as_bool) == Some(true) {
+            return Err(service_error(
+                503,
+                "Connections to local addresses are unavailable.",
+            ));
+        }
+        let DiscoveredCall::Mcp { tool, input } = call else {
+            return Err(service_error(400, "Choose an MCP access path."));
+        };
+        let account = if row.account_name.trim().is_empty() {
+            format!("{} ({})", row.service, row.id)
+        } else {
+            format!("{} ({})", row.account_name, row.service)
+        };
+        Ok(json!({
+            "account": account,
+            "tool": { "name": tool, "input": Value::Object(input) },
             "verifiedBinding": discovered_binding_string(&row),
         }))
     }

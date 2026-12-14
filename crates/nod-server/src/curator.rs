@@ -264,6 +264,7 @@ impl MemoryCurator for ModelCurator {
                 })
                 .collect(),
             effort: access.effort.clone(),
+            max_tokens: None,
         };
         let mut attempt = client.complete(&request).await;
         // Some compatible servers reject structured-output schemas;

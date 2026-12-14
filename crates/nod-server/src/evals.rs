@@ -829,6 +829,7 @@ impl ScenarioContext {
             context_window: self.context_window,
             owner_message_count: self.owner_message_count,
             retry_count: self.retry_count,
+            restricted: false,
         }
     }
 }

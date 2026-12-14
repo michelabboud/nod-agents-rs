@@ -9109,6 +9109,7 @@ async fn selected_agent_keeps_its_window_and_model_but_uses_current_credentials_
         tool_exchange: Vec::new(),
         steered_messages: Vec::new(),
         steer_queue: nod_ports::SteerQueue::new(),
+        restricted: false,
     };
     let initial = first
         .agent
@@ -11216,6 +11217,7 @@ async fn selected_effort_reaches_the_wire_body_for_turns_and_summaries() {
         tool_exchange: Vec::new(),
         steered_messages: Vec::new(),
         steer_queue: nod_ports::SteerQueue::new(),
+        restricted: false,
     };
     let outcome = resolved
         .agent

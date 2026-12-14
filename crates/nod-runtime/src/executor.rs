@@ -99,6 +99,10 @@ pub struct TurnContext {
     /// feeding the read-only retry gate.
     pub owner_message_count: usize,
     pub retry_count: i32,
+    /// Observer/restricted session (upstream `input.restricted`,
+    /// f5be4dec; slice 6C plumbing): forwarded onto every
+    /// `TurnRequest` step so providers cap output tokens.
+    pub restricted: bool,
 }
 
 /// How a finished execution must be settled by the DB half.
@@ -339,6 +343,7 @@ fn build_step_request_with_history(
         tool_exchange: tool_exchange.to_vec(),
         steered_messages: steered_messages.to_vec(),
         steer_queue: steer_queue.clone(),
+        restricted: ctx.restricted,
     }
 }
 
@@ -2082,6 +2087,7 @@ impl DelegateSpawner for ExecutorDelegateSpawner {
             context_window: None,
             owner_message_count: 1,
             retry_count: 0,
+            restricted: false,
         };
         let child_cancel = ctx.cancel.child_token();
         let executor = TurnExecutor {
@@ -2283,6 +2289,7 @@ mod tests {
             context_window: None,
             owner_message_count: 1,
             retry_count: 0,
+            restricted: false,
         }
     }
 

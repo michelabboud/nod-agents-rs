@@ -2459,6 +2459,7 @@ impl nod_ports::ReviewModel for ModelsReviewModel {
                 &selection.effort,
                 spec,
             )),
+            max_tokens: None,
         };
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(10),

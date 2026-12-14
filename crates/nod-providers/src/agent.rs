@@ -129,6 +129,11 @@ pub fn build_completion_request(request: &TurnRequest, model: &str) -> Completio
         schema: None,
         images: Vec::new(),
         effort: None,
+        // Observer cap (f5be4dec): restricted sessions hold less
+        // of the preparation allowance per request.
+        max_tokens: request
+            .restricted
+            .then_some(nod_ports::agent::OBSERVER_OUTPUT_TOKENS),
     }
 }
 
@@ -287,6 +292,10 @@ pub fn build_chat_completion_request(request: &TurnRequest, model: &str) -> Chat
         tools: port_tools_to_wire(&direct),
         tool_choice: ToolChoice::Auto,
         effort: None,
+        // Observer cap (f5be4dec); see `build_completion_request`.
+        max_tokens: request
+            .restricted
+            .then_some(nod_ports::agent::OBSERVER_OUTPUT_TOKENS),
     }
 }
 
@@ -512,7 +521,7 @@ impl Agent for ClaudeRelayAgent {
             completion.effort = self.effort.clone();
             let mut body = json!({
                 "model": completion.model,
-                "max_tokens": 16384,
+                "max_tokens": completion.max_tokens.map_or(16384, |cap| cap.min(16384)),
                 "system": completion.system,
                 "messages": [{ "role": "user", "content": completion.prompt }],
             });
@@ -568,6 +577,7 @@ mod tests {
             tool_exchange: Vec::new(),
             steered_messages: Vec::new(),
             steer_queue: nod_ports::agent::SteerQueue::new(),
+            restricted: false,
         }
     }
 

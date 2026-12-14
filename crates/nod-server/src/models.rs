@@ -555,6 +555,11 @@ pub struct Models {
     /// `managedIssues`, 77fab1db): shown as the connection's `issue`
     /// while a managed row is not `connected`, cleared on success.
     managed_issues: Arc<Mutex<HashMap<String, String>>>,
+    /// Fired after a published cache changes the selection or
+    /// routes (upstream `onModelChoiceChanged`, 4a733329): the
+    /// composition layer clears the preparation decline so a
+    /// differently-priced model is not held to the old refusal.
+    on_choice_changed: Arc<std::sync::RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
 impl Models {
@@ -604,7 +609,16 @@ impl Models {
             origin,
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             managed_issues: Arc::new(Mutex::new(HashMap::new())),
+            on_choice_changed: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    /// Registers the model-choice-changed callback (upstream
+    /// `setRequestBudget(reserve, onChoiceChanged)`, 4a733329).
+    /// Fires only for changes published after initialization,
+    /// mirroring upstream's `initialized` guard.
+    pub fn set_on_choice_changed(&self, callback: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_choice_changed.write().unwrap() = Some(callback);
     }
 
     async fn read_state(
@@ -1077,12 +1091,28 @@ impl Models {
 
     pub(crate) fn publish_cached(&self, next: Cached) -> bool {
         let mut cache = self.cache.write().unwrap();
-        if next.generation > cache.generation {
-            *cache = next;
-            true
-        } else {
-            false
+        if next.generation <= cache.generation {
+            return false;
         }
+        // Upstream 4a733329: notify on a post-initialization
+        // selection/routes change (connection, model, effort, or
+        // routes value) so preparation-decline state resets.
+        let initialized = cache.generation > 0;
+        let selection_changed = match (&cache.selection, &next.selection) {
+            (Some(before), Some(after)) => {
+                before.connection_id != after.connection_id
+                    || before.model_id != after.model_id
+                    || before.effort != after.effort
+            }
+            (before, after) => before.is_some() != after.is_some(),
+        };
+        let changed = initialized && (selection_changed || cache.routes != next.routes);
+        *cache = next;
+        drop(cache);
+        if changed && let Some(callback) = self.on_choice_changed.read().unwrap().clone() {
+            callback();
+        }
+        true
     }
 
     pub async fn reload(&self) -> ServiceResult<()> {

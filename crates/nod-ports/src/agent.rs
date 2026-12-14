@@ -697,7 +697,16 @@ pub struct TurnRequest {
     /// not drain it: drain timing is the executor's, gated by the
     /// stop check.
     pub steer_queue: SteerQueue,
+    /// Observer/restricted session (upstream `input.restricted`,
+    /// f5be4dec): proactivity observer turns cap their output at
+    /// [`OBSERVER_OUTPUT_TOKENS`] so a check-in holds less of the
+    /// preparation allowance.
+    pub restricted: bool,
 }
+
+/// Output-token cap for restricted (observer) sessions (upstream
+/// `observerOutputTokens`, f5be4dec).
+pub const OBSERVER_OUTPUT_TOKENS: u64 = 16_000;
 
 /// Upstream `ModelFailure.kind` vocabulary (research-turn §5.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -715,6 +724,12 @@ pub enum ModelFailureKind {
     ContextTooLarge,
     OutputLimit,
     InvalidToolCalls,
+    /// The request never reached the provider: it did not fit the
+    /// monthly preparation allowance (upstream
+    /// `PreparationLimitError` kind, f5be4dec). Distinct from
+    /// `model` failures so check-ins stay paused until a request
+    /// of that size fits again.
+    PreparationLimit,
 }
 
 impl ModelFailureKind {
@@ -732,6 +747,7 @@ impl ModelFailureKind {
             Self::ContextTooLarge => "context_too_large",
             Self::OutputLimit => "output_limit",
             Self::InvalidToolCalls => "invalid_tool_calls",
+            Self::PreparationLimit => "preparation_limit",
         }
     }
 
@@ -750,6 +766,7 @@ impl ModelFailureKind {
             "context_too_large" => Self::ContextTooLarge,
             "output_limit" => Self::OutputLimit,
             "invalid_tool_calls" => Self::InvalidToolCalls,
+            "preparation_limit" => Self::PreparationLimit,
             _ => Self::Unknown,
         }
     }

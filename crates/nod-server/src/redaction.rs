@@ -45,6 +45,10 @@ fn push_span(spans: &mut Vec<Span>, start: usize, end: usize, replacement: &str)
 }
 
 fn render_spans(input: &str, spans: &[Span]) -> String {
+    // 3295f248: no spans, no copy.
+    if spans.is_empty() {
+        return input.to_string();
+    }
     let mut sorted: Vec<Span> = spans.to_vec();
     sorted.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
     let mut merged: Vec<Span> = Vec::new();
@@ -103,9 +107,38 @@ fn is_field_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '.' | '$' | '-')
 }
 
+/// Bounded memo for `secret_field` (upstream 3295f248
+/// `secretFieldCache`, cleared wholesale at 1024 entries): field
+/// names repeat heavily across payloads, and the classification
+/// is pure.
+fn secret_field_cache() -> &'static std::sync::Mutex<HashMap<String, bool>> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
 /// Port of `secretField`: exact secret names after stripping
 /// non-alphanumerics, or a camelCase-split suffix match.
 pub fn secret_field(key: &str) -> bool {
+    if let Some(cached) = secret_field_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key)
+        .copied()
+    {
+        return cached;
+    }
+    let result = compute_secret_field(key);
+    let mut cache = secret_field_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.len() >= 1024 {
+        cache.clear();
+    }
+    cache.insert(key.to_string(), result);
+    result
+}
+
+fn compute_secret_field(key: &str) -> bool {
     let stripped: String = key.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     if secret_key_re().is_match(&stripped) {
         return true;
@@ -263,6 +296,10 @@ fn assignment_value_end(input: &str, start: usize) -> usize {
 }
 
 fn for_each_secret_assignment(input: &str, mut add: impl FnMut(usize, usize, usize)) {
+    // 3295f248 early-out: assignments need a `:` or `=` somewhere.
+    if !input.contains(':') && !input.contains('=') {
+        return;
+    }
     let mut search_from = 0usize;
     while search_from < input.len() {
         let Some(captures) = assignment_prefix_re()
@@ -303,7 +340,13 @@ fn for_each_credential_span(input: &str, mut add: impl FnMut(usize, usize)) {
     // PEM private key blocks first (whole block when an END marker or
     // nested BEGIN bounds it, otherwise to end of input).
     let mut key_end = 0usize;
-    for m in private_key_re().find_iter(input) {
+    // 3295f248 early-out: PEM scan only when a BEGIN marker exists.
+    let pem_matches: Vec<regex::Match> = if input.contains("-----BEGIN ") {
+        private_key_re().find_iter(input).collect()
+    } else {
+        Vec::new()
+    };
+    for m in pem_matches {
         if m.start() < key_end {
             continue;
         }
@@ -330,8 +373,11 @@ fn for_each_credential_span(input: &str, mut add: impl FnMut(usize, usize)) {
             add(whole.start(), whole.end());
         }
     }
-    for m in private_header_re().find_iter(input) {
-        add(m.start(), m.end());
+    // 3295f248 early-out: header assignments need a `:`.
+    if input.contains(':') {
+        for m in private_header_re().find_iter(input) {
+            add(m.start(), m.end());
+        }
     }
 }
 
@@ -341,31 +387,41 @@ fn secret_text_spans(input: &str) -> Vec<Span> {
     for m in token_shapes_re().find_iter(input) {
         add_span(&mut spans, m.start(), m.end(), HIDDEN);
     }
-    for captures in private_route_re().captures_iter(input) {
-        let whole = captures.get(0).expect("match");
-        let group = captures.get(1).expect("prefix");
-        add_span(&mut spans, group.end(), whole.end(), HIDDEN);
+    // 3295f248 early-outs: each scan only runs when its defining
+    // characters exist in the input at all.
+    if input.contains('/') {
+        for captures in private_route_re().captures_iter(input) {
+            let whole = captures.get(0).expect("match");
+            let group = captures.get(1).expect("prefix");
+            add_span(&mut spans, group.end(), whole.end(), HIDDEN);
+        }
     }
-    for captures in private_query_re().captures_iter(input) {
-        let whole = captures.get(0).expect("match");
-        let group = captures.get(1).expect("prefix");
-        add_span(&mut spans, group.end(), whole.end(), HIDDEN);
+    if input.contains('=') {
+        for captures in private_query_re().captures_iter(input) {
+            let whole = captures.get(0).expect("match");
+            let group = captures.get(1).expect("prefix");
+            add_span(&mut spans, group.end(), whole.end(), HIDDEN);
+        }
     }
-    for captures in private_userinfo_re().captures_iter(input) {
-        let whole = captures.get(0).expect("match");
-        let group = captures.get(1).expect("prefix");
-        add_span(
-            &mut spans,
-            group.end(),
-            whole.end().saturating_sub(1),
-            HIDDEN,
-        );
+    if input.contains("://") {
+        for captures in private_userinfo_re().captures_iter(input) {
+            let whole = captures.get(0).expect("match");
+            let group = captures.get(1).expect("prefix");
+            add_span(
+                &mut spans,
+                group.end(),
+                whole.end().saturating_sub(1),
+                HIDDEN,
+            );
+        }
     }
     for_each_secret_assignment(input, |_, start, end| {
         add_span(&mut spans, start, end, HIDDEN)
     });
-    for m in base64_data_re().find_iter(input) {
-        add_span(&mut spans, m.start(), m.end(), "[binary omitted]");
+    if input.contains("data:") {
+        for m in base64_data_re().find_iter(input) {
+            add_span(&mut spans, m.start(), m.end(), "[binary omitted]");
+        }
     }
     spans
 }

@@ -183,6 +183,10 @@ impl IntegrationConnectionError {
             ConnectionReason::Authorization | ConnectionReason::Permission => 503,
             ConnectionReason::RateLimit => 429,
             ConnectionReason::Timeout => 504,
+            // Upstream 6ef4527f: a service-reported 503 keeps its
+            // status instead of collapsing to the generic 502, so
+            // background refusals stay distinguishable downstream.
+            _ if self.status == Some(503) => 503,
             _ => 502,
         }
     }
@@ -1049,5 +1053,32 @@ mod tests {
             transient.message,
             "The inbox check temporarily failed (HTTP 429): public_budget_exceeded."
         );
+    }
+
+    #[test]
+    fn connection_error_503_keeps_its_status() {
+        // 6ef4527f: a service-reported 503 surfaces as 503, not the
+        // generic 502, so background refusals stay distinguishable.
+        let unavailable = IntegrationConnectionError::new(
+            ConnectionReason::Unavailable,
+            ConnectionPhase::Session,
+            Some(503),
+            Some("toolkit_unavailable"),
+        );
+        assert_eq!(unavailable.status_code(), 503);
+        let other = IntegrationConnectionError::new(
+            ConnectionReason::Unavailable,
+            ConnectionPhase::Session,
+            Some(500),
+            None,
+        );
+        assert_eq!(other.status_code(), 502);
+        let rate_limited = IntegrationConnectionError::new(
+            ConnectionReason::RateLimit,
+            ConnectionPhase::Session,
+            Some(503),
+            None,
+        );
+        assert_eq!(rate_limited.status_code(), 429);
     }
 }

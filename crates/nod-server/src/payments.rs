@@ -577,6 +577,9 @@ pub fn browser_error_message(code: &str) -> Option<&'static str> {
         "browser_card_changed" => {
             "The checkout page changed. The operation may have reached the site. Check the result before another attempt."
         }
+        "browser_card_frame_moved" => {
+            "A payment frame navigated to another site while preparing private entry, so Nod stopped without entering card details. Check the checkout and report that the card form moved before trying again."
+        }
         "browser_target_changed" => {
             "Nod could not confirm it was still on the page and control it checked, so nothing was done. Take a fresh snapshot and choose the control again."
         }
