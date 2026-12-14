@@ -249,7 +249,8 @@ impl MemoryCurator for ModelCurator {
             &access.base_url,
             &access.api_key,
             access.workspace_id.clone(),
-        );
+        )
+        .with_provider(access.provider.clone());
         let request = CompletionRequest {
             system: instructions.to_string(),
             prompt: input.to_string(),

@@ -47,8 +47,10 @@ async fn route_strictness_suite() {
         .await
         .expect("initialize schema");
 
-    let mut configuration = nod_shared::Configuration::default();
-    configuration.conversation_reset_enabled = true;
+    let configuration = nod_shared::Configuration {
+        conversation_reset_enabled: true,
+        ..Default::default()
+    };
     let mut state = nod_server::AppState::new(
         Some(pool.clone()),
         configuration,

@@ -741,7 +741,11 @@ fn resolve_chat_template_values(
             resolved.insert(key.clone(), value);
         }
     }
-    (!resolved.is_empty()).then(|| Value::Object(resolved))
+    if resolved.is_empty() {
+        None
+    } else {
+        Some(Value::Object(resolved))
+    }
 }
 
 /// Serialize effort onto openai-completions bodies. The thinking
@@ -910,14 +914,13 @@ fn apply_openai_completions_effort(
                 if supports {
                     body["reasoning_effort"] = mapped;
                 }
-            } else if supports {
-                if let Some(Value::String(text)) = config
+            } else if supports
+                && let Some(Value::String(text)) = config
                     .thinking_level_map
                     .as_ref()
                     .and_then(|map| map.get("off"))
-                {
-                    body["reasoning_effort"] = serde_json::json!(text);
-                }
+            {
+                body["reasoning_effort"] = serde_json::json!(text);
             }
         }
     }
@@ -1095,11 +1098,29 @@ fn apply_bedrock_effort(body: &mut Value, effort: Option<&ModelEffortConfig>, mo
                 "output_config": { "effort": anthropic_mapped_effort(config, level) },
             });
         } else {
+            // Budget thinking shares the response ceiling: raise
+            // inferenceConfig.maxTokens by the budget (capped at
+            // the model cap when known), then clamp the budget
+            // to leave answer room, mirroring the
+            // anthropic-messages path. Without the raise, high
+            // effort emits budget_tokens == maxTokens, which
+            // Bedrock rejects.
+            let mut budget = thinking_budget_for_level(level);
+            let current_max = body
+                .pointer("/inferenceConfig/maxTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(16384);
+            let mut new_max = current_max.saturating_add(budget);
+            if let Some(cap) = config.max_tokens {
+                new_max = new_max.min(u64::from(cap));
+            }
+            budget = budget.min(new_max.saturating_sub(1024));
+            if !body["inferenceConfig"].is_object() {
+                body["inferenceConfig"] = serde_json::json!({});
+            }
+            body["inferenceConfig"]["maxTokens"] = serde_json::json!(new_max);
             thinking.insert("type".into(), Value::String("enabled".to_string()));
-            thinking.insert(
-                "budget_tokens".into(),
-                serde_json::json!(thinking_budget_for_level(level)),
-            );
+            thinking.insert("budget_tokens".into(), serde_json::json!(budget));
             if !gov_cloud {
                 thinking.insert("display".into(), Value::String("summarized".to_string()));
             }
@@ -2046,7 +2067,9 @@ impl ChatClient {
     }
 
     fn provider_id(&self) -> &str {
-        if let Some(provider) = &self.provider {
+        if let Some(provider) = &self.provider
+            && !provider.is_empty()
+        {
             return provider;
         }
         // Legacy constructors carry no provider id: only the
@@ -5437,6 +5460,23 @@ mod tests {
     }
 
     #[test]
+    fn provider_id_prefers_explicit_provider_and_falls_back_to_openai_host() {
+        let copilot = ChatClient::new(
+            "openai-responses",
+            "https://api.githubcopilot.com",
+            "",
+            None,
+        )
+        .with_provider("github-copilot");
+        assert_eq!(copilot.provider_id(), "github-copilot");
+        let openai = ChatClient::new("openai-responses", "https://api.openai.com/v1", "", None);
+        assert_eq!(openai.provider_id(), "openai");
+        let blank = ChatClient::new("openai-responses", "https://api.openai.com/v1", "", None)
+            .with_provider("");
+        assert_eq!(blank.provider_id(), "openai");
+    }
+
+    #[test]
     fn chat_completions_effort_formats() {
         // OpenRouter nested reasoning object.
         let openrouter = |level: &str| {
@@ -5700,6 +5740,19 @@ mod tests {
             fields["anthropic_beta"],
             json!(["interleaved-thinking-2025-05-14"])
         );
+        assert_eq!(older["inferenceConfig"]["maxTokens"], 18432);
+
+        // High budget stays below the raised maxTokens ceiling
+        // (budget == maxTokens is rejected by Bedrock).
+        let older_high = bedrock_tools_body(&tools_request(
+            "anthropic.claude-3-5-sonnet-20241022-v2:0",
+            Some(effort_cfg("high")),
+        ));
+        assert_eq!(
+            older_high["additionalModelRequestFields"]["thinking"]["budget_tokens"],
+            16384
+        );
+        assert_eq!(older_high["inferenceConfig"]["maxTokens"], 32768);
 
         // Claude off sends no additional fields.
         let off = bedrock_tools_body(&tools_request(

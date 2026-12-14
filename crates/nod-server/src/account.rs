@@ -1014,7 +1014,7 @@ const PROFILE_JOBS: &[(&str, &str)] = &[
     ("routines", "Take care of recurring tasks"),
 ];
 
-fn profile_choice(table: &[(&str, &str)], value: &str) -> Option<&str> {
+fn profile_choice<'a>(table: &[(&'a str, &'a str)], value: &str) -> Option<&'a str> {
     table
         .iter()
         .find(|(id, _)| *id == value)

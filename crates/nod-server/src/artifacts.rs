@@ -752,7 +752,7 @@ pub async fn upload(
     mut multipart: Multipart,
 ) -> ApiResult<ArtifactView> {
     let pool = state.require_pool()?.clone();
-    while let Some(mut field) = multipart
+    if let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid upload."))?

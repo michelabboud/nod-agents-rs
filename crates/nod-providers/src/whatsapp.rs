@@ -757,7 +757,7 @@ pub mod whatsapp_linked {
             && id[4..]
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_lowercase())
-            && &id[14..] == nod_tag(&id[..14])
+            && id[14..] == nod_tag(&id[..14])
     }
 
     /// Phone-number JID for a digits-only number.

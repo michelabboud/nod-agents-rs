@@ -1581,13 +1581,18 @@ async fn run() -> anyhow::Result<()> {
     // 10s — well under docker-compose's 15s stop_grace_period.
     // The post-serve cleanup below repeats these idempotent
     // actions so final cleanup still runs if drain is forced.
-    let served = {
+    let graceful_token = shutdown_token.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { graceful_token.cancelled().await })
+            .await
+    });
+    let on_signal = {
         let signal_shutdown = shutdown.clone();
         let signal_token = shutdown_token.clone();
         let signal_speech = speech_service.clone();
         let signal_registry = turn_registry.clone();
-        let graceful = async move {
-            shutdown_signal().await;
+        move || {
             signal_token.cancel();
             signal_shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(speech) = &signal_speech {
@@ -1596,22 +1601,15 @@ async fn run() -> anyhow::Result<()> {
             if let Some(registry) = &signal_registry {
                 registry.cancel_all();
             }
-        };
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            axum::serve(listener, app).with_graceful_shutdown(graceful),
-        )
-        .await
-    };
-    let served = match served {
-        Ok(result) => Some(result),
-        Err(_) => {
-            tracing::warn!(
-                "graceful shutdown drain exceeded 10s; forcing exit after final cleanup"
-            );
-            None
         }
     };
+    let served = wait_for_server(
+        server,
+        shutdown_signal(),
+        on_signal,
+        std::time::Duration::from_secs(10),
+    )
+    .await;
     // Shutdown (plan §3.3, pin 12): signal every loop to stop and
     // cancel all registered turn tokens. An executor that has not
     // settled by process exit is abandoned here and failed as
@@ -1652,6 +1650,49 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => tracing::info!("received Ctrl+C, shutting down"),
         _ = terminate => tracing::info!("received SIGTERM, shutting down"),
+    }
+}
+
+/// Wait for the spawned serve task or the shutdown signal. The
+/// drain timeout starts only when the signal arrives: `on_signal`
+/// runs first (cancel the token/streams, stop the workers), then
+/// the serve task gets at most `drain` to finish. Returns the
+/// serve result, or `None` when the drain was forced.
+async fn wait_for_server(
+    mut server: tokio::task::JoinHandle<std::io::Result<()>>,
+    signal: impl std::future::Future<Output = ()>,
+    on_signal: impl FnOnce(),
+    drain: std::time::Duration,
+) -> Option<std::io::Result<()>> {
+    tokio::pin!(signal);
+    let mut signalled = false;
+    let mut finished: Option<std::io::Result<()>> = None;
+    tokio::select! {
+        result = &mut server => {
+            finished = Some(match result {
+                Ok(result) => result,
+                Err(error) => Err(std::io::Error::other(error.to_string())),
+            });
+        }
+        _ = &mut signal => {
+            signalled = true;
+        }
+    }
+    if !signalled {
+        return finished;
+    }
+    on_signal();
+    match tokio::time::timeout(drain, &mut server).await {
+        Ok(Ok(result)) => Some(result),
+        Ok(Err(error)) => Some(Err(std::io::Error::other(error.to_string()))),
+        Err(_) => {
+            tracing::warn!(
+                "graceful shutdown drain exceeded {:?}; forcing exit after final cleanup",
+                drain
+            );
+            server.abort();
+            None
+        }
     }
 }
 
@@ -2381,7 +2422,8 @@ impl nod_ports::ReviewModel for ModelsReviewModel {
             .get("workspaceId")
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
-        let client = nod_providers::llm::ChatClient::new(&api, &base_url, &api_key, workspace_id);
+        let client = nod_providers::llm::ChatClient::new(&api, &base_url, &api_key, workspace_id)
+            .with_provider(row.record.provider.clone());
         let mut prompt = format!("Input:\n{input}");
         if let Some(question) = question {
             let choices: Vec<String> = question
@@ -3228,6 +3270,47 @@ mod tests {
     use serde_json::json;
     use std::{path::PathBuf, sync::Arc, time::Duration};
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn drain_timeout_starts_at_signal_not_at_serve_start() {
+        // Server finishes at 300ms; signal at 150ms; drain budget
+        // 200ms from the signal (deadline 350ms). The finished
+        // result must come back, not a forced timeout at 200ms
+        // from serve start.
+        let server = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(())
+        });
+        let signal = async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        };
+        let started = std::time::Instant::now();
+        let result = wait_for_server(server, signal, || {}, Duration::from_millis(200)).await;
+        assert!(matches!(result, Some(Ok(()))), "{result:?}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "returned before the server finished: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_timeout_forces_exit_after_signal() {
+        let server = tokio::spawn(std::future::pending::<std::io::Result<()>>());
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = fired.clone();
+        let started = std::time::Instant::now();
+        let result = wait_for_server(
+            server,
+            async {},
+            move || flag.store(true, std::sync::atomic::Ordering::SeqCst),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(result.is_none());
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 
     #[tokio::test]
     async fn http_presenter_renders_the_verified_request_and_refuses_missing_method() {

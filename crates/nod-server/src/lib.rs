@@ -271,7 +271,7 @@ impl IntoResponse for ApiError {
 /// calls send `{}` or no body; unknown fields must never be silently
 /// ignored on a mutating route.
 #[derive(Debug, Default)]
-pub(crate) struct EmptyOrEmptyObject;
+pub struct EmptyOrEmptyObject;
 
 impl<S> axum::extract::FromRequest<S> for EmptyOrEmptyObject
 where
@@ -1715,7 +1715,6 @@ impl tokio_stream::Stream for EventStream {
         // Shutdown race (Plan 03 slice 3A): poll the token future
         // first so its waker is registered alongside the receiver;
         // a cancel wakes this stream and ends it immediately.
-        use std::future::Future as _;
         if self.shutdown.as_mut().poll(cx).is_ready() {
             return std::task::Poll::Ready(None);
         }

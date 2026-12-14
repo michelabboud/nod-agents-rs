@@ -3259,7 +3259,8 @@ impl Summarizer for ModelSessionSummarizer {
             &access.base_url,
             &access.api_key,
             access.workspace_id.clone(),
-        );
+        )
+        .with_provider(access.provider.clone());
         let completion = nod_providers::llm::CompletionRequest {
             system: request.instructions.clone(),
             prompt: summarize_prompt(&request),
@@ -3295,6 +3296,7 @@ struct ChatAccess {
     base_url: String,
     api_key: String,
     workspace_id: Option<String>,
+    provider: String,
     model_id: String,
     context_window: Option<u64>,
     effort: Option<ModelEffortConfig>,
@@ -3335,6 +3337,7 @@ fn agent_for_access(access: &ChatAccess) -> Arc<dyn Agent> {
                 access.workspace_id.clone(),
                 access.model_id.clone(),
             )
+            .with_provider(access.provider.clone())
             .with_effort(access.effort.clone()),
         ),
     }
@@ -3374,7 +3377,8 @@ pub fn effort_config_for(selection_effort: &str, spec: &Value) -> ModelEffortCon
                 .as_u64()
                 .or_else(|| value.as_f64().map(|number| number as u64))
         })
-        .and_then(|value| u32::try_from(value).ok());
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value > 0);
     ModelEffortConfig {
         effort: nod_shared::is_valid_effort(selection_effort).then(|| selection_effort.to_string()),
         reasoning: spec
@@ -3499,6 +3503,7 @@ fn resolve_chat_access(
             base_url: String::new(),
             api_key: String::new(),
             workspace_id: None,
+            provider: row.provider.clone(),
             model_id: definition.id().to_string(),
             context_window,
             effort,
@@ -3517,6 +3522,7 @@ fn resolve_chat_access(
             .get("workspaceId")
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
+        provider: row.provider.clone(),
         model_id: definition.id().to_string(),
         context_window,
         effort,
@@ -4998,6 +5004,8 @@ pub struct PromptContext {
     pub local_files_enabled: bool,
 }
 
+type PromptPrefsRow = Option<(String, String, Option<String>, Option<String>, Option<bool>)>;
+
 /// Load the Slice 4 prompt inputs for one turn. Database errors on
 /// the core tables propagate; the memory/skills indexes fail soft
 /// to empty (logged by the caller path) because an index outage
@@ -5008,14 +5016,13 @@ pub async fn load_prompt_context(
     memory: Option<&crate::memory::MemoryService>,
     learned_skills: Option<&crate::learned_skills::LearnedSkills>,
 ) -> Result<PromptContext, sqlx::Error> {
-    let prefs: Option<(String, String, Option<String>, Option<String>, Option<bool>)> =
-        sqlx::query_as(
-            "SELECT notification_rule, rules, time_zone, locale, local_files_enabled \
+    let prefs: PromptPrefsRow = sqlx::query_as(
+        "SELECT notification_rule, rules, time_zone, locale, local_files_enabled \
              FROM preferences WHERE owner_id = $1",
-        )
-        .bind(owner_id)
-        .fetch_optional(pool)
-        .await?;
+    )
+    .bind(owner_id)
+    .fetch_optional(pool)
+    .await?;
     let (notification_rule, rules, time_zone, locale, local_files_enabled) = prefs
         .map(
             |(notification_rule, rules, time_zone, locale, local_files_enabled)| {
@@ -12803,7 +12810,7 @@ impl ServerToolRegistry {
             .await
         {
             Ok(audio) => audio,
-            Err(error) if matches!(error, crate::speech::SpeechError::Setup) => {
+            Err(crate::speech::SpeechError::Setup) => {
                 return fail("Audio generation is not available in this runtime.".to_string());
             }
             Err(error) if error.is_not_run() => {

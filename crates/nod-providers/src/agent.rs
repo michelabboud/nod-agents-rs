@@ -81,6 +81,15 @@ impl ChatClientAgent {
         self
     }
 
+    /// Record the catalog provider id on the wire client so
+    /// provider-gated effort serialization (for example the
+    /// github-copilot off guard) sees the real provider in
+    /// production, not only the host-derived fallback.
+    pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
+        self.client = self.client.with_provider(provider);
+        self
+    }
+
     pub fn model(&self) -> &str {
         &self.model
     }

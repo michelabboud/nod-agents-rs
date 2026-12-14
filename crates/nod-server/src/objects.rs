@@ -492,7 +492,7 @@ mod tests {
             2
         );
 
-        let mut surviving: Vec<String> = sqlx::query_scalar(
+        let surviving: Vec<String> = sqlx::query_scalar(
             "SELECT object_key FROM private_objects WHERE owner_id = $1 ORDER BY object_key",
         )
         .bind(&owner)

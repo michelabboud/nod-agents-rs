@@ -1631,7 +1631,7 @@ pub fn routes() -> Router<crate::AppState> {
                     let service = svc(&state)?;
                     let provider = provider_param(&provider)?;
                     let outcome = service.disable(provider).await.map_err(route_error)?;
-                    Ok(outcome_response(outcome))
+                    Ok::<Response, crate::ApiError>(outcome_response(outcome))
                 },
             ),
         )

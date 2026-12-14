@@ -884,7 +884,7 @@ impl Models {
     /// no model transaction or owner lock held open across it.
     async fn short_read_connection(&self, id: Uuid) -> ServiceResult<Option<ModelRecord>> {
         let mut conn = self.pool.acquire().await?;
-        let (state, _) = self.read_state(&mut *conn).await?;
+        let (state, _) = self.read_state(&mut conn).await?;
         Ok(state.connections.into_iter().find(|row| row.id == id))
     }
 
