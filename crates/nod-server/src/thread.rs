@@ -4196,6 +4196,15 @@ async fn load_session_in_tx(
             )
             .await?,
         );
+        if archive_key.is_some() {
+            // Retention runs in the archival transaction, right
+            // after the rejected blob is archived: keep the newest
+            // five archives per session, none older than 30 days.
+            // The live session key never matches the archive
+            // pattern, so the just-written log is untouched.
+            crate::objects::prune_session_archives(tx.as_mut(), owner_id, Some(session_id), 5, 30)
+                .await?;
+        }
     }
     if last_id != 0 {
         sqlx::query(

@@ -1400,6 +1400,8 @@ async fn run() -> anyhow::Result<()> {
             let handler: std::sync::Arc<dyn nod_server::jobs::JobHandler> =
                 std::sync::Arc::new(MemoryLearningJobHandler {
                     learning: learning.clone(),
+                    pool: pool.clone(),
+                    owner_id: config.owner_id.clone(),
                 });
             tokio::spawn(nod_server::jobs::run_worker(
                 pool.clone(),
@@ -1419,12 +1421,33 @@ async fn run() -> anyhow::Result<()> {
         // shutdown before claiming work.
         let sweep_tasks = tasks_service.clone();
         let sweep_shutdown = shutdown.clone();
+        let sweep_pool = pool.clone();
+        let sweep_owner = config.owner_id.clone();
         let sweep_phase: nod_server::thread::HeartbeatPhase = std::sync::Arc::new(move || {
             let tasks = sweep_tasks.clone();
             let phase_shutdown = sweep_shutdown.clone();
+            let phase_pool = sweep_pool.clone();
+            let phase_owner = sweep_owner.clone();
             Box::pin(async move {
                 if phase_shutdown.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
+                }
+                // Scheduled artifact sweep (every 5 minutes with the
+                // heartbeat): remove expired/deleting unreferenced
+                // uploads. A sweep failure is logged and must never
+                // abort the task wake below.
+                match nod_server::artifacts::sweep_eligible(&phase_pool, &phase_owner).await {
+                    Ok(0) => {}
+                    Ok(deleted) => {
+                        tracing::debug!(
+                            event = "artifacts_swept",
+                            deleted,
+                            "swept expired artifacts"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(event = "artifact_sweep_failed", error = %error, "scheduled artifact sweep failed");
+                    }
                 }
                 if let Err(error) = tasks.wake_due().await {
                     tracing::error!(event = "task_wake_failed", error = %error.message, "heartbeat task wake failed");
@@ -1636,6 +1659,8 @@ async fn shutdown_signal() {
 /// `initializeMemoryLearning` work callback).
 struct MemoryLearningJobHandler {
     learning: std::sync::Arc<nod_server::memory_learning::MemoryLearning>,
+    pool: sqlx::PgPool,
+    owner_id: String,
 }
 
 #[async_trait::async_trait]
@@ -1644,10 +1669,32 @@ impl nod_server::jobs::JobHandler for MemoryLearningJobHandler {
         &self,
         _job: &nod_server::jobs::Job,
     ) -> Result<(), nod_server::jobs::JobFailure> {
-        self.learning
+        let result = self
+            .learning
             .run()
             .await
-            .map_err(|error| nod_server::jobs::JobFailure::Failed(error.to_string()))
+            .map_err(|error| nod_server::jobs::JobFailure::Failed(error.to_string()));
+        // Hourly session-archive retention for every session of
+        // this owner (newest five per session, nothing older than
+        // 30 days). Housekeeping only: a pruning failure is logged
+        // and retried on the next hourly run, never masking the
+        // memory-learning result.
+        match nod_server::objects::prune_session_archives(&self.pool, &self.owner_id, None, 5, 30)
+            .await
+        {
+            Ok(0) => {}
+            Ok(deleted) => {
+                tracing::debug!(
+                    event = "session_archives_pruned",
+                    deleted,
+                    "pruned archived session blobs"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(event = "session_archive_pruning_failed", error = %error, "session archive pruning failed");
+            }
+        }
+        result
     }
 }
 
@@ -3310,6 +3357,50 @@ mod tests {
                 .unwrap_err();
             assert!(error.contains("a link that cannot be shown on this channel"));
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn heartbeat_artifact_sweep_removes_expired_unreferenced_upload() {
+        let pool = sqlx::PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("artifact-sweep-test-{}", Uuid::new_v4());
+        nod_server::db::initialize_database(&pool, &owner)
+            .await
+            .unwrap();
+
+        let stored = std::env::temp_dir().join(format!("nod-sweep-test-{}", Uuid::new_v4()));
+        std::fs::write(&stored, b"expired bytes").unwrap();
+        let artifact_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO artifacts(id,owner_id,name,mime_type,size,storage_path,expires_at,created_at) \
+             VALUES($1,$2,'expired.txt','text/plain',13,$3,now() - interval '1 day',now() - interval '1 day')",
+        )
+        .bind(artifact_id)
+        .bind(&owner)
+        .bind(stored.to_str().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // The exact call the heartbeat sweep_phase makes every
+        // five minutes.
+        assert_eq!(
+            nod_server::artifacts::sweep_eligible(&pool, &owner)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(!stored.exists(), "swept artifact file must be unlinked");
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE id = $1 AND owner_id = $2")
+                .bind(artifact_id)
+                .bind(&owner)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, 0, "swept artifact row must be deleted");
     }
 
     #[tokio::test]

@@ -1753,7 +1753,14 @@ fn write_new_file(path: &Path, data: &[u8]) -> Result<(), IntegrationError> {
         .create_new(true)
         .open(path)
         .map_err(|error| io_plain(&error))?;
-    file.write_all(data).map_err(|error| io_plain(&error))
+    match file.write_all(data) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            Err(io_plain(&error))
+        }
+    }
 }
 
 fn mkdtemp_folder(folder: &Path) -> Result<PathBuf, IntegrationError> {
@@ -3267,5 +3274,53 @@ mod tests {
             .expect_err("export without reader");
         assert_eq!(unavailable.status_code, 503, "{unavailable}");
         assert_eq!(unavailable.message, "Workspace files are unavailable.");
+    }
+
+    /// A failed `write_all` must remove the partially written temp
+    /// file instead of leaking `.nod-*.tmp` litter. A FIFO whose
+    /// reader opens and immediately closes makes the 1 MiB write
+    /// fail deterministically with a broken pipe: no reader drains
+    /// the pipe, so the write cannot complete.
+    #[test]
+    #[cfg(unix)]
+    fn failed_write_new_file_leaves_no_temp_file() {
+        let serial = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "nod-write-new-file-{}-{serial}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).expect("mkdir fixture");
+        let path = dir.join(".nod-write-fails.tmp");
+        let c_path = std::ffi::CString::new(path.to_str().expect("UTF-8 fixture path"))
+            .expect("path without NUL");
+        assert_eq!(
+            unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) },
+            0,
+            "mkfifo {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+
+        let reader_path = path.clone();
+        let reader = std::thread::spawn(move || {
+            // Opening rendezvouses with the writer's open; dropping
+            // the handle at once leaves the writer with no reader.
+            let _ = std::fs::File::open(&reader_path);
+        });
+        let result = write_new_file(&path, &vec![0u8; 1024 * 1024]);
+        reader.join().expect("reader thread");
+        assert!(result.is_err(), "write to a readerless FIFO must fail");
+
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read fixture dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".nod-") && name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "failed write_new_file left temp files behind: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

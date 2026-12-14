@@ -309,6 +309,46 @@ pub async fn remove_object(
     Ok(())
 }
 
+/// Delete archived session blobs (`sessions/<session>/<uuid>.jsonl`)
+/// beyond retention: for each session, only the newest `keep_latest`
+/// archives (ordered by `created_at DESC, object_key DESC`) younger
+/// than `max_age_days` survive; anything ranked below the keep count
+/// or at least that old is removed. The live blob key
+/// `sessions/<session>.jsonl` never matches the two-segment archive
+/// pattern, so the live log is never pruned. `session_id` scopes the
+/// sweep to one session; `None` prunes every session for the owner.
+/// Returns the number of rows deleted.
+pub async fn prune_session_archives<'e>(
+    executor: impl PgExecutor<'e>,
+    owner_id: &str,
+    session_id: Option<Uuid>,
+    keep_latest: i64,
+    max_age_days: i32,
+) -> Result<u64, sqlx::Error> {
+    let deleted = sqlx::query(
+        "DELETE FROM private_objects \
+         WHERE owner_id = $1 AND object_key LIKE 'sessions/%/%.jsonl' \
+           AND ($2::text IS NULL OR split_part(object_key, '/', 2) = $2) \
+           AND (created_at < now() - make_interval(days => $3) \
+                OR object_key IN ( \
+                    SELECT object_key FROM ( \
+                        SELECT object_key, ROW_NUMBER() OVER ( \
+                            PARTITION BY split_part(object_key, '/', 2) \
+                            ORDER BY created_at DESC, object_key DESC) AS rn \
+                        FROM private_objects \
+                        WHERE owner_id = $1 AND object_key LIKE 'sessions/%/%.jsonl' \
+                          AND ($2::text IS NULL OR split_part(object_key, '/', 2) = $2) \
+                    ) ranked WHERE rn > $4))",
+    )
+    .bind(owner_id)
+    .bind(session_id.map(|id| id.to_string()))
+    .bind(max_age_days)
+    .bind(keep_latest)
+    .execute(executor)
+    .await?;
+    Ok(deleted.rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,5 +397,122 @@ mod tests {
         assert!(!valid_stored_version(
             "550E8400-E29B-41D4-A716-446655440000"
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn session_archive_pruning_keeps_five_newest_within_thirty_days() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("prune-archives-test-{}", Uuid::new_v4());
+        let other_owner = format!("prune-archives-other-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        crate::db::initialize_database(&pool, &other_owner)
+            .await
+            .unwrap();
+
+        let session_a = Uuid::new_v4();
+        let session_b = Uuid::new_v4();
+        let live_a = format!("sessions/{session_a}.jsonl");
+        let live_b = format!("sessions/{session_b}.jsonl");
+        // Newest first: ages in days. The session-A archives at ages
+        // 6 and 7 fall outside the newest five; the age-40 archive
+        // is older than the 30-day bound. Both session-B archives
+        // are older than 30 days, so the age rule removes them even
+        // though they rank within the newest five.
+        let archives_a: Vec<(String, i32)> = [1, 2, 3, 4, 5, 6, 7, 40]
+            .into_iter()
+            .map(|days| {
+                (
+                    format!("sessions/{session_a}/{}.jsonl", Uuid::new_v4()),
+                    days,
+                )
+            })
+            .collect();
+        let archives_b: Vec<(String, i32)> = [40, 41]
+            .into_iter()
+            .map(|days| {
+                (
+                    format!("sessions/{session_b}/{}.jsonl", Uuid::new_v4()),
+                    days,
+                )
+            })
+            .collect();
+        let kept_a: Vec<String> = archives_a[..5].iter().map(|(key, _)| key.clone()).collect();
+        let foreign_archive = format!("sessions/{session_a}/{}.jsonl", Uuid::new_v4());
+
+        async fn insert_archive(pool: &PgPool, owner: &str, key: &str, age_days: i32) {
+            sqlx::query(
+                "INSERT INTO private_objects(owner_id, object_key, version, bytes, created_at) \
+                 VALUES($1,$2,$3,$4, now() - make_interval(days => $5))",
+            )
+            .bind(owner)
+            .bind(key)
+            .bind(Uuid::new_v4().to_string())
+            .bind(b"archive")
+            .bind(age_days)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        insert_archive(&pool, &owner, &live_a, 90).await;
+        insert_archive(&pool, &owner, &live_b, 90).await;
+        for (key, days) in &archives_a {
+            insert_archive(&pool, &owner, key, *days).await;
+        }
+        for (key, days) in &archives_b {
+            insert_archive(&pool, &owner, key, *days).await;
+        }
+        insert_archive(&pool, &other_owner, &foreign_archive, 90).await;
+
+        // Scoped to session A: only its excess/expired archives go.
+        assert_eq!(
+            prune_session_archives(&pool, &owner, Some(session_a), 5, 30)
+                .await
+                .unwrap(),
+            3
+        );
+        let surviving_b: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM private_objects WHERE owner_id = $1 AND object_key LIKE 'sessions/' || $2 || '/%.jsonl'",
+        )
+        .bind(&owner)
+        .bind(session_b.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(surviving_b, 2, "scoped pruning must not touch session B");
+
+        // Unscoped: session B archives older than 30 days are deleted.
+        assert_eq!(
+            prune_session_archives(&pool, &owner, None, 5, 30)
+                .await
+                .unwrap(),
+            2
+        );
+
+        let mut surviving: Vec<String> = sqlx::query_scalar(
+            "SELECT object_key FROM private_objects WHERE owner_id = $1 ORDER BY object_key",
+        )
+        .bind(&owner)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let mut expected = kept_a;
+        expected.push(live_a);
+        expected.push(live_b);
+        expected.sort();
+        assert_eq!(surviving, expected);
+
+        let foreign: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM private_objects WHERE owner_id = $1 AND object_key = $2",
+        )
+        .bind(&other_owner)
+        .bind(&foreign_archive)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(foreign, 1, "another owner's archives are untouched");
     }
 }

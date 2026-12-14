@@ -285,8 +285,10 @@ const CORE_STATEMENTS: &[&str] = &[
     "ALTER TABLE preferences ADD COLUMN IF NOT EXISTS rules text NOT NULL DEFAULT ''",
     "CREATE TABLE IF NOT EXISTS private_objects (
         owner_id text NOT NULL, object_key text NOT NULL, version text NOT NULL, bytes bytea NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
         PRIMARY KEY (owner_id, object_key)
     )",
+    "ALTER TABLE private_objects ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now()",
     "CREATE TABLE IF NOT EXISTS session_appends (
         id bigserial PRIMARY KEY, owner_id text NOT NULL, session_id uuid NOT NULL,
         turn_id uuid NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
