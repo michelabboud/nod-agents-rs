@@ -5734,10 +5734,13 @@ async fn running_job_renews_beyond_original_expiry() {
             .unwrap();
         let original_expiry =
             job.started_at.unwrap() + time::Duration::seconds(i64::from(JOB_TEST_LEASE_SECS));
-        let until_expiry = (original_expiry - OffsetDateTime::now_utc()).whole_milliseconds();
-        tokio::time::sleep(Duration::from_millis(until_expiry.max(0) as u64 + 100)).await;
-        let now = OffsetDateTime::now_utc();
-        assert!(now > original_expiry);
+        let mut now = OffsetDateTime::now_utc();
+        while now <= original_expiry {
+            let remaining_ms = (original_expiry - now).whole_milliseconds();
+            let wait_ms = (remaining_ms.max(0) as u64).clamp(25, 200) + 10;
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            now = OffsetDateTime::now_utc();
+        }
         assert_eq!(
             jobs::reclaim_expired(&pool, Some(&queue), now)
                 .await
