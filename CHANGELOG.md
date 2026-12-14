@@ -5,11 +5,15 @@ Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.3
 ## 1.36.9 — 2026-12-14
 
 ### Fixed
-- **Setup finishes.** "Start chatting" at the end of onboarding did nothing: the server ignored the request and answered as if it had worked. It now completes setup, opens the chat and writes the greeting before it answers. Without a usable model it sends you back to the model step.
-- A change to the account that the server does not support is refused instead of being accepted and ignored.
+- **Setup finishes.** "Start chatting" at the end of onboarding did nothing: the server ignored the request and answered as if it had worked. It now completes setup and opens the chat, and the chat's first load writes the greeting before it answers. Without a usable model it sends you back to the model step (409 with `step: "brain"`).
+- `PATCH /api/account` refuses fields it does not know, and `false` for the fields that can only be switched on, instead of accepting and ignoring them. `usageData` and `traces` are still accepted and forced off, as since 1.36.8.
 
 ### Changed
-- A new owner starts with a monthly spending limit of 200 USD, as in the original. It can be changed or removed in the settings.
+- When setup finishes for the first time, the owner gets a monthly spending limit of 200 USD, as in the original, unless a spending limit was already saved. It can be changed or removed in the settings.
+- `POST /api/account/welcome` only writes the greeting: it takes an empty body, answers `{ok: true}` instead of the session, answers 409 before setup is finished, and waits for the greeting before it replies. It no longer completes setup itself.
+
+### Reviewed
+- Reviewed by Opus 5.5 as the fallback reviewer because Astra had no allowance: no blocking findings ([review](docs/reviews/2026-12-14-1.36.9-review.md)). The follow-ups are in [BACKLOG.md](BACKLOG.md).
 
 ## 1.36.8 — 2026-12-13
 

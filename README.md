@@ -38,7 +38,9 @@ Current version: **1.36.9** (`VERSION`). The migration is
 complete by the parity standard recorded in
 [docs/parity-audit.md](docs/parity-audit.md): 310 audited upstream
 surfaces — 267 done in Rust, 43 carried as evidence-backed seams, zero
-gaps.
+gaps. A done surface means the route exists; 1.36.9 found one that ignored
+a request field, so the audit's done rows are being re-checked against the
+web client's requests (see the correction at the top of the audit).
 
 Version 1.36.8 fixes the findings of the
 [1.36.6 code review](docs/code-review-1.36.6.md). The fixes were reviewed
