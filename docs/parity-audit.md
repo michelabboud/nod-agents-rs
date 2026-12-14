@@ -1,5 +1,11 @@
 # Full-parity audit — upstream Nod (TS) vs Rust port
 
+> **Correction, 2026-12-14.** A DONE row means that the route exists. It does
+> not prove that each request field was handled. `PATCH /api/account` was DONE
+> here while it ignored `onboardingCompleted`, so onboarding could not finish
+> (fixed in 1.36.9). Treat DONE rows as unverified until a test replays the
+> requests of the web client.
+
 Date: 2026-12-09. Upstream: `github.com/n8n-io/nod @ 23b3df84`.
 Rust: `nod-agents-rs` at checkpoint/1.35.0 plus the uncommitted fix pass
 described below. Four area audits were run against source (server HTTP API,

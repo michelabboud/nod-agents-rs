@@ -2,6 +2,15 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.9 — 2026-12-14
+
+### Fixed
+- **Setup finishes.** "Start chatting" at the end of onboarding did nothing: the server ignored the request and answered as if it had worked. It now completes setup, opens the chat and writes the greeting before it answers. Without a usable model it sends you back to the model step.
+- A change to the account that the server does not support is refused instead of being accepted and ignored.
+
+### Changed
+- A new owner starts with a monthly spending limit of 200 USD, as in the original. It can be changed or removed in the settings.
+
 ## 1.36.8 — 2026-12-13
 
 Fixes for the findings of the 1.36.6 review, done in three rounds. The evidence is in [docs/reviews](docs/reviews/).

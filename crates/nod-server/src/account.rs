@@ -624,10 +624,84 @@ pub async fn model_setup(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+/// Fields of `PATCH /api/account` (upstream `accountUpdate`, strict).
+const ACCOUNT_PATCH_FIELDS: [&str; 6] = [
+    "theme",
+    "onboardingCompleted",
+    "usageData",
+    "traces",
+    "teamBotsNotified",
+    "teamBotsDismissed",
+];
+
+/// Fields that can only be switched on (upstream `z.literal(true)`).
+const ACCOUNT_PATCH_TRUE_ONLY: [&str; 3] = [
+    "onboardingCompleted",
+    "teamBotsNotified",
+    "teamBotsDismissed",
+];
+
+/// Monthly spending limit of a new owner (upstream ledger.ts
+/// `newOwnerMonthlyUsd`). The owner can change or remove it.
+const NEW_OWNER_MONTHLY_USD: i32 = 200;
+
+/// Refuse what the handler would otherwise ignore, so that a field this
+/// server does not act on never reads as saved. Returns whether the patch
+/// completes onboarding.
+fn check_account_patch(body: &Value) -> Result<bool, String> {
+    let fields = body
+        .as_object()
+        .filter(|fields| {
+            fields
+                .keys()
+                .all(|key| ACCOUNT_PATCH_FIELDS.contains(&key.as_str()))
+        })
+        .ok_or_else(|| "Check the request fields.".to_string())?;
+    for key in ACCOUNT_PATCH_TRUE_ONLY {
+        if fields
+            .get(key)
+            .is_some_and(|value| value != &Value::Bool(true))
+        {
+            return Err(format!("{key} must be true."));
+        }
+    }
+    Ok(fields.contains_key("onboardingCompleted"))
+}
+
+fn model_usable(state: &AppState) -> bool {
+    state
+        .models
+        .as_ref()
+        .is_some_and(|models| models.onboarding_usable().is_ok())
+}
+
+/// Mark setup complete and give the new owner the default spending limit
+/// (upstream account-store.ts `update` with ledger.ts `onboard`).
+async fn complete_onboarding_on_conn(
+    conn: &mut sqlx::PgConnection,
+    owner_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE account_settings SET onboarding_completed=true, updated_at=now() WHERE owner_id=$1",
+    )
+    .bind(owner_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO spending_limits(owner_id,monthly_usd) VALUES($1,$2) ON CONFLICT DO NOTHING",
+    )
+    .bind(owner_id)
+    .bind(NEW_OWNER_MONTHLY_USD)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 pub async fn patch_account(
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> ApiResult<SessionResponse> {
+    let complete_onboarding = check_account_patch(&body).map_err(bad_request)?;
     let pool = state.require_pool()?.clone();
     let mut tx = pool
         .begin()
@@ -639,6 +713,16 @@ pub async fn patch_account(
     let mut row = read_settings_on_conn(tx.as_mut(), &state.owner_id)
         .await
         .map_err(|e| ApiError::internal("patch_account_read", e))?;
+    let completes_now = complete_onboarding && !row.onboarding_completed;
+    if completes_now && !model_usable(&state) {
+        let mut error = ApiError::new(
+            StatusCode::CONFLICT,
+            "Connect an AI provider before finishing setup.",
+        );
+        // The client uses `step` to send the owner back to that screen.
+        error.extra = Some(Box::new(json!({ "step": "brain" })));
+        return Err(error);
+    }
     if let Some(theme) = str_field(&body, "theme").map_err(bad_request)? {
         if !valid_theme(theme) {
             return Err(bad_request(
@@ -666,6 +750,11 @@ pub async fn patch_account(
     save_settings_on_conn(tx.as_mut(), &state.owner_id, &row.settings)
         .await
         .map_err(|e| ApiError::internal("patch_account_save", e))?;
+    if completes_now {
+        complete_onboarding_on_conn(tx.as_mut(), &state.owner_id)
+            .await
+            .map_err(|e| ApiError::internal("patch_account_onboarding", e))?;
+    }
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("patch_account_commit", e))?;
@@ -710,45 +799,32 @@ pub async fn survey_seen(
     session_json(&state).await
 }
 
-pub async fn welcome(State(state): State<AppState>) -> ApiResult<SessionResponse> {
-    let pool = state.require_pool()?.clone();
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|e| ApiError::internal("welcome_tx", e))?;
-    lock_account_tx(&mut tx, &state.owner_id)
-        .await
-        .map_err(|e| ApiError::internal("welcome_lock", e))?;
-    sqlx::query(
-        "INSERT INTO account_settings(owner_id, usage_data, usage_data_revision) VALUES($1,false,1) \
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(&state.owner_id)
-    .execute(tx.as_mut())
-    .await
-    .map_err(|e| ApiError::internal("welcome_seed", e))?;
-    sqlx::query(
-        "UPDATE account_settings SET onboarding_completed=true, usage_data=false, traces=false, \
-         usage_data_revision=CASE WHEN usage_data THEN 2 ELSE usage_data_revision END, \
-         updated_at=now() WHERE owner_id=$1",
-    )
-    .bind(&state.owner_id)
-    .execute(tx.as_mut())
-    .await
-    .map_err(|e| ApiError::internal("welcome_update", e))?;
-    tx.commit()
-        .await
-        .map_err(|e| ApiError::internal("welcome_commit", e))?;
-    // Upstream welcome flow calls
-    // `onboardingSuggestions.complete(name)`; the Rust
-    // welcome route carries no name, so the greeting is
-    // nameless. Fire-and-forget like upstream.
-    if let Some(service) = state.onboarding_suggestions.clone() {
-        tokio::spawn(async move {
-            let _ = service.complete(None).await;
-        });
+/// POST /api/account/welcome (upstream account.ts): strict {} body.
+/// The client asks for this when it opens an empty chat and reloads the
+/// chat as soon as it answers, so the greeting is written before the reply.
+pub async fn welcome(State(state): State<AppState>, body: Option<Json<Value>>) -> ApiResult<Value> {
+    if let Some(Json(value)) = &body
+        && value.as_object().is_none_or(|object| !object.is_empty())
+    {
+        return Err(bad_request("Check the request fields.".to_string()));
     }
-    session_json(&state).await
+    let pool = state.require_pool()?.clone();
+    let row = read_settings(&pool, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("welcome_read", e))?;
+    if !row.onboarding_completed {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Finish setup first."));
+    }
+    // Upstream greets by the owner's name; this route does not know it.
+    if model_usable(&state)
+        && let Some(service) = state.onboarding_suggestions.clone()
+    {
+        service
+            .complete(None)
+            .await
+            .map_err(|e| ApiError::internal("welcome_greeting", e))?;
+    }
+    Ok(Json(json!({ "ok": true })))
 }
 
 pub async fn get_preferences(State(state): State<AppState>) -> ApiResult<Preferences> {

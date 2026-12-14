@@ -399,10 +399,34 @@ async fn http_account_and_preferences_flow() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["quietStart"], "23:00");
 
-    // Welcome flips onboardingCompleted; survey-seen records the survey.
+    // Setup cannot finish without a usable model, and the greeting waits for setup.
+    let (status, body) = call(
+        &app,
+        Method::PATCH,
+        "/api/account",
+        Some(r#"{"onboardingCompleted":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["step"], "brain");
+    assert_eq!(
+        body["error"],
+        "Connect an AI provider before finishing setup."
+    );
     let (status, body) = call(&app, Method::POST, "/api/account/welcome", Some("{}")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["settings"]["onboardingCompleted"], true);
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "Finish setup first.");
+
+    // A field the server does not act on is an error, never a silent success.
+    for body in [
+        r#"{"onboardingCompleted":false}"#,
+        r#"{"onboardingComplete":true}"#,
+        r#"{"teamBotsNotified":false}"#,
+        "[]",
+    ] {
+        let (status, _) = call(&app, Method::PATCH, "/api/account", Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
     let (status, body) = call(
         &app,
         Method::POST,
@@ -414,7 +438,7 @@ async fn http_account_and_preferences_flow() {
     // seenSurveys is not part of the session settings upstream
     // (it rides the analytics block); the response still carries
     // the wrapped settings.
-    assert_eq!(body["settings"]["onboardingCompleted"], true);
+    assert_eq!(body["settings"]["onboardingCompleted"], false);
     let saved_settings = nod_server::account::read_settings(&pool, &owner)
         .await
         .expect("read settings after survey-seen");
@@ -1084,9 +1108,15 @@ async fn http_ledger_and_model_setup_flow() {
     assert_eq!(status, StatusCode::CONFLICT, "model-setup: {body}");
     assert_eq!(body["error"], "Connect an AI provider before continuing.");
 
-    // After welcome, setup is already complete.
-    let (status, _) = call(&app, Method::POST, "/api/account/welcome", Some("{}")).await;
-    assert_eq!(status, StatusCode::OK);
+    // Once onboarding is complete, setup is already complete.
+    sqlx::query(
+        "INSERT INTO account_settings(owner_id,onboarding_completed) VALUES($1,true) \
+         ON CONFLICT(owner_id) DO UPDATE SET onboarding_completed=true",
+    )
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .expect("complete onboarding");
     let (status, body) = call(&app, Method::POST, "/api/account/model-setup", Some("{}")).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "Setup is already complete.");
@@ -4984,7 +5014,11 @@ async fn legacy_sharing_normalized_and_spies_silent() {
             "/api/account",
             Some(r#"{"usageData":true,"traces":true}"#),
         ),
-        (Method::POST, "/api/account/welcome", Some("{}")),
+        (
+            Method::POST,
+            "/api/account/survey-seen",
+            Some(r#"{"survey":"sharing"}"#),
+        ),
     ] {
         let mut builder = Request::builder().method(method).uri(uri);
         if body.is_some() {
@@ -5470,15 +5504,6 @@ async fn concurrent_account_and_survey_seen_preserve_both_updates() {
             assert_eq!(resp.status(), StatusCode::OK);
         }));
     }
-    handles.push(tokio::spawn(async move {
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/api/account/welcome")
-            .body(Body::empty())
-            .unwrap();
-        let response = app.oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-    }));
     for handle in handles {
         handle.await.expect("concurrent task completed");
     }
@@ -5486,7 +5511,6 @@ async fn concurrent_account_and_survey_seen_preserve_both_updates() {
     let row = nod_server::account::read_settings(&pool, &owner)
         .await
         .expect("read final settings");
-    assert!(row.onboarding_completed);
     let settings = row.settings;
     assert_eq!(settings.theme, "dark");
     assert!(settings.team_bots_dismissed);
@@ -6168,4 +6192,167 @@ async fn endpoint_key_replacement_keeps_choices_and_rejects_discovery_from_an_ol
         result = tokio::time::timeout(Duration::from_secs(30), test) => result.expect("endpoint replacement and discovery must settle"),
         result = axum::serve(listener, router) => panic!("mock endpoint stopped: {result:?}"),
     }
+}
+
+/// Replays the two requests the web client sends for "Start chatting":
+/// PATCH completes setup, then the empty chat asks for the greeting.
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn finishing_onboarding_opens_a_greeted_chat() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use tower::ServiceExt;
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let owner = format!("finish-onboarding-{}", Uuid::new_v4());
+    nod_server::db::initialize_database(&pool, &owner)
+        .await
+        .unwrap();
+    let keys = std::sync::Arc::new(nod_server::vault::CheckedKeyStore::new(
+        std::sync::Arc::new(nod_server::vault::EnvKeyStore {
+            value: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".into()),
+        }),
+        pool.clone(),
+        owner.clone(),
+    ));
+    let connection_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO model_connections(id,owner_id,provider,method,label,models,status) \
+         VALUES($1,$2,'openai','api_key','Test',$3,'connected')",
+    )
+    .bind(connection_id)
+    .bind(&owner)
+    .bind(serde_json::json!([{"id": "chat", "api": "openai-completions", "baseUrl": "https://example.invalid"}]))
+    .execute(&pool)
+    .await
+    .unwrap();
+    nod_server::vault::grant_put(
+        &pool,
+        &keys,
+        &owner,
+        &connection_id.to_string(),
+        &serde_json::json!({"type": "api_key", "key": "test-key"}).to_string(),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO model_settings(owner_id,selection,selection_set) VALUES($1,$2,true) \
+         ON CONFLICT(owner_id) DO UPDATE SET selection=excluded.selection,selection_set=true",
+    )
+    .bind(&owner)
+    .bind(serde_json::json!({"connectionId": connection_id, "modelId": "chat", "effort": "medium"}))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let events = nod_server::events::EventBus::new();
+    let models = std::sync::Arc::new(nod_server::models::Models::new(
+        pool.clone(),
+        owner.clone(),
+        Some(keys),
+        events.clone(),
+        false,
+        "http://127.0.0.1:8080".into(),
+    ));
+    models.initialize().await.unwrap();
+    let mut state = nod_server::AppState::new(
+        Some(pool.clone()),
+        nod_shared::Configuration::default(),
+        "dist/web".into(),
+    );
+    state.owner_id.clone_from(&owner);
+    state.models = Some(models);
+    state.onboarding_suggestions = Some(std::sync::Arc::new(
+        nod_server::onboarding_suggestions::OnboardingSuggestions::new(
+            pool.clone(),
+            owner.clone(),
+            events,
+            None,
+            None,
+            None,
+            None,
+        ),
+    ));
+    let app = nod_server::router(state);
+    let send = async |method: Method, uri: &str, body: &str| {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        (status, body)
+    };
+
+    let (status, body) = send(
+        Method::PATCH,
+        "/api/account",
+        r#"{"onboardingCompleted":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["settings"]["onboardingCompleted"], true);
+    let limit: Option<f64> =
+        sqlx::query_scalar("SELECT monthly_usd::float8 FROM spending_limits WHERE owner_id=$1")
+            .bind(&owner)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(limit, Some(200.0));
+
+    // The client reloads as soon as this answers, so the greeting must exist.
+    let (status, body) = send(Method::POST, "/api/account/welcome", "{}").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, serde_json::json!({ "ok": true }));
+    let greetings = async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM messages WHERE owner_id=$1 AND role='assistant' AND text LIKE 'Hi! I%'",
+        )
+        .bind(&owner)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(greetings().await, 1);
+
+    // Repeating either request changes nothing: one greeting, and the limit
+    // the owner may have changed is kept.
+    sqlx::query("UPDATE spending_limits SET monthly_usd=5 WHERE owner_id=$1")
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, _) = send(
+        Method::PATCH,
+        "/api/account",
+        r#"{"onboardingCompleted":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(Method::POST, "/api/account/welcome", "{}").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(greetings().await, 1);
+    let limit: Option<f64> =
+        sqlx::query_scalar("SELECT monthly_usd::float8 FROM spending_limits WHERE owner_id=$1")
+            .bind(&owner)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(limit, Some(5.0));
+
+    // Other settings never undo completion.
+    let (status, body) = send(Method::PATCH, "/api/account", r#"{"theme":"dark"}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["settings"]["onboardingCompleted"], true);
 }

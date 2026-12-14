@@ -34,7 +34,7 @@ the Rust server).
 
 ## Status
 
-Current version: **1.36.8** (`VERSION`). The migration is
+Current version: **1.36.9** (`VERSION`). The migration is
 complete by the parity standard recorded in
 [docs/parity-audit.md](docs/parity-audit.md): 310 audited upstream
 surfaces — 267 done in Rust, 43 carried as evidence-backed seams, zero
