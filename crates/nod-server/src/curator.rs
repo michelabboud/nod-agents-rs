@@ -31,6 +31,7 @@ struct ResolvedAccess {
     cache_read_rate: f64,
     cache_write_rate: f64,
     priced: bool,
+    effort: Option<nod_ports::agent::ModelEffortConfig>,
 }
 
 impl ResolvedAccess {
@@ -192,6 +193,7 @@ impl ModelCurator {
             cache_read_rate: rate("cacheRead"),
             cache_write_rate: rate("cacheWrite"),
             priced: cost.is_some(),
+            effort: Some(crate::thread::effort_config_for(&selection.effort, spec)),
         })
     }
 }
@@ -258,6 +260,7 @@ impl MemoryCurator for ModelCurator {
                     data: image.data.clone(),
                 })
                 .collect(),
+            effort: access.effort.clone(),
         };
         let mut attempt = client.complete(&request).await;
         // Some compatible servers reject structured-output schemas;

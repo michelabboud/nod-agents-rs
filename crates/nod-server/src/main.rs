@@ -2323,6 +2323,10 @@ impl nod_ports::ReviewModel for ModelsReviewModel {
             model: definition.id().to_string(),
             schema: response_schema.cloned(),
             images: Vec::new(),
+            effort: Some(nod_server::thread::effort_config_for(
+                &selection.effort,
+                spec,
+            )),
         };
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(10),

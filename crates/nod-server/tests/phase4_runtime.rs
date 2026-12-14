@@ -10806,3 +10806,266 @@ async fn waiting_withdrawal_removes_the_request_and_keeps_the_published_question
         ]
     );
 }
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn selected_effort_reaches_the_wire_body_for_turns_and_summaries() {
+    let (pool, owner) = setup("f24-effort-wire").await;
+    let keys = Arc::new(nod_server::vault::CheckedKeyStore::new(
+        Arc::new(nod_server::vault::EnvKeyStore {
+            value: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_string()),
+        }),
+        pool.clone(),
+        owner.clone(),
+    ));
+    let models = Arc::new(nod_server::models::Models::new(
+        pool.clone(),
+        owner.clone(),
+        Some(keys.clone()),
+        EventBus::new(),
+        false,
+        "http://127.0.0.1:8080".to_string(),
+    ));
+    models.initialize().await.expect("initialize models");
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let capture = requests.clone();
+    let fixture = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let capture = capture.clone();
+            async move {
+                capture.lock().expect("capture request").push(body);
+                axum::Json(json!({
+                    "choices": [{"message": {"role":"assistant","content":"fixture response"},"finish_reason":"stop"}],
+                    "usage": {"prompt_tokens":9,"completion_tokens":2}
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind fake provider");
+    let base_url = format!(
+        "http://{}/v1",
+        listener.local_addr().expect("fake provider port")
+    );
+    let shutdown = CancellationToken::new();
+    let guard = shutdown.clone().drop_guard();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, fixture)
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+    });
+
+    let conn_id = Uuid::new_v4();
+    let model = json!({
+        "choice": { "id": "model-a" },
+        "spec": {
+            "api": "openai-completions",
+            "baseUrl": &base_url,
+            "reasoning": true,
+            "contextWindow": 32000
+        }
+    });
+    sqlx::query(
+        "INSERT INTO model_connections(id, owner_id, provider, method, label, models, status, managed) \
+         VALUES($1, $2, 'openai', 'api_key', 'OpenAI', $3, 'connected', false)",
+    )
+    .bind(conn_id)
+    .bind(&owner)
+    .bind(json!([model]))
+    .execute(&pool)
+    .await
+    .expect("insert connection");
+    nod_server::vault::grant_put(
+        &pool,
+        &keys,
+        &owner,
+        &conn_id.to_string(),
+        &json!({ "type": "api_key", "key": "fixture-token" }).to_string(),
+    )
+    .await
+    .expect("seal credential");
+    sqlx::query(
+        "INSERT INTO model_settings(owner_id, selection, selection_set) VALUES($1, $2, true) \
+         ON CONFLICT(owner_id) DO UPDATE SET selection=excluded.selection, selection_set=true",
+    )
+    .bind(&owner)
+    .bind(json!({ "connectionId": conn_id, "modelId": "model-a", "effort": "high" }))
+    .execute(&pool)
+    .await
+    .expect("select model-a at high effort");
+    models.reload().await.expect("reload selection");
+
+    let factory = thread::production_agent_factory(Some(models.clone()));
+    let resolved = factory().expect("resolve selected model");
+    let request = TurnRequest {
+        turn_id: Uuid::new_v4(),
+        thread_id: Uuid::new_v4(),
+        session_id: Uuid::new_v4(),
+        fence_token: 1,
+        system_prompt: "fixture".to_string(),
+        history: Vec::new(),
+        user_text: "hello".to_string(),
+        cancel: CancellationToken::new(),
+        tools: Vec::new(),
+        tool_exchange: Vec::new(),
+        steered_messages: Vec::new(),
+        steer_queue: nod_ports::SteerQueue::new(),
+    };
+    let outcome = resolved
+        .agent
+        .run_turn(request)
+        .await
+        .expect("turn step reaches fake provider");
+    assert_eq!(outcome.assistant_text.as_deref(), Some("fixture response"));
+
+    let summarizer = thread::ModelSessionSummarizer { models };
+    let summary = summarizer
+        .summarize(
+            SummarizeRequest {
+                messages: vec![HistoryMessage::user("hello")],
+                previous_summary: None,
+                instructions: "summarize".to_string(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("summarizer reaches fake provider");
+    assert_eq!(summary, "fixture response");
+
+    let actual = requests.lock().expect("requests").clone();
+    assert_eq!(actual.len(), 2, "one turn body and one summary body");
+    for body in &actual {
+        assert_eq!(
+            body.get("reasoning_effort")
+                .and_then(serde_json::Value::as_str),
+            Some("high"),
+            "selected effort must arrive in the wire JSON: {body}"
+        );
+    }
+    drop(guard);
+    server
+        .await
+        .expect("join fake provider")
+        .expect("close fake provider");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn curator_sends_its_configured_effort() {
+    use nod_server::memory::MemoryCurator as _;
+
+    let (pool, owner) = setup("f24-curator-effort").await;
+    let keys = Arc::new(nod_server::vault::CheckedKeyStore::new(
+        Arc::new(nod_server::vault::EnvKeyStore {
+            value: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_string()),
+        }),
+        pool.clone(),
+        owner.clone(),
+    ));
+    let models = Arc::new(nod_server::models::Models::new(
+        pool.clone(),
+        owner.clone(),
+        Some(keys.clone()),
+        EventBus::new(),
+        false,
+        "http://127.0.0.1:8080".to_string(),
+    ));
+    models.initialize().await.expect("initialize models");
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let capture = requests.clone();
+    let fixture = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let capture = capture.clone();
+            async move {
+                capture.lock().expect("capture request").push(body);
+                axum::Json(json!({
+                    "choices": [{"message": {"role":"assistant","content":"{\"answer\":42}"},"finish_reason":"stop"}],
+                    "usage": {"prompt_tokens":9,"completion_tokens":2}
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind fake provider");
+    let base_url = format!(
+        "http://{}/v1",
+        listener.local_addr().expect("fake provider port")
+    );
+    let shutdown = CancellationToken::new();
+    let guard = shutdown.clone().drop_guard();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, fixture)
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+    });
+
+    let conn_id = Uuid::new_v4();
+    let model = json!({
+        "choice": { "id": "model-a" },
+        "spec": {
+            "api": "openai-completions",
+            "baseUrl": &base_url,
+            "reasoning": true,
+            "contextWindow": 32000
+        }
+    });
+    sqlx::query(
+        "INSERT INTO model_connections(id, owner_id, provider, method, label, models, status, managed) \
+         VALUES($1, $2, 'openai', 'api_key', 'OpenAI', $3, 'connected', false)",
+    )
+    .bind(conn_id)
+    .bind(&owner)
+    .bind(json!([model]))
+    .execute(&pool)
+    .await
+    .expect("insert connection");
+    nod_server::vault::grant_put(
+        &pool,
+        &keys,
+        &owner,
+        &conn_id.to_string(),
+        &json!({ "type": "api_key", "key": "fixture-token" }).to_string(),
+    )
+    .await
+    .expect("seal credential");
+    sqlx::query(
+        "INSERT INTO model_settings(owner_id, selection, selection_set) VALUES($1, $2, true) \
+         ON CONFLICT(owner_id) DO UPDATE SET selection=excluded.selection, selection_set=true",
+    )
+    .bind(&owner)
+    .bind(json!({ "connectionId": conn_id, "modelId": "model-a", "effort": "medium" }))
+    .execute(&pool)
+    .await
+    .expect("select model-a at medium effort");
+    models.reload().await.expect("reload selection");
+
+    let curator =
+        nod_server::curator::ModelCurator::new(models.clone(), pool.clone(), owner.clone(), None);
+    let curated = curator
+        .curate("effort-probe", "Answer with JSON.", &json!({ "q": 1 }))
+        .await
+        .expect("curator completes against fake provider");
+    assert_eq!(curated, json!({ "answer": 42 }));
+
+    let actual = requests.lock().expect("requests").clone();
+    assert_eq!(actual.len(), 1, "one curator body");
+    assert_eq!(
+        actual[0]
+            .get("reasoning_effort")
+            .and_then(serde_json::Value::as_str),
+        Some("medium"),
+        "curator effort must arrive in the wire JSON: {}",
+        actual[0]
+    );
+    drop(guard);
+    server
+        .await
+        .expect("join fake provider")
+        .expect("close fake provider");
+}

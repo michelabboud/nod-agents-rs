@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use nod_ports::agent::{
-    SessionEntry, SessionEntryKind, SessionMessage, SummarizeRequest, Summarizer,
+    ModelEffortConfig, SessionEntry, SessionEntryKind, SessionMessage, SummarizeRequest, Summarizer,
 };
 use nod_ports::{
     Agent, AgentError, AgentOutcome, AgentOutcomeStatus, ModelFailure, ModelFailureKind,
@@ -3241,12 +3241,13 @@ impl Summarizer for ModelSessionSummarizer {
             // Relay summarizer (plan G6): same anthropic body the
             // relay agent builds for a text-only turn.
             let prompt = summarize_prompt(&request);
-            let body = serde_json::json!({
+            let mut body = serde_json::json!({
                 "model": access.model_id.clone(),
                 "max_tokens": 16384,
                 "system": request.instructions,
                 "messages": [{ "role": "user", "content": prompt }],
             });
+            apply_relay_summarizer_effort(&mut body, access.effort.as_ref());
             let options = relay_options(config_dir.as_deref(), access.context_window);
             return match nod_providers::claude_relay_complete(&body, &cancel, &options).await {
                 Ok(message) => Ok(relay_message_text(&message)),
@@ -3265,6 +3266,7 @@ impl Summarizer for ModelSessionSummarizer {
             model: access.model_id.clone(),
             schema: None,
             images: Vec::new(),
+            effort: access.effort.clone(),
         };
         match client.complete(&completion).await {
             Ok(response) => Ok(response.text),
@@ -3295,6 +3297,7 @@ struct ChatAccess {
     workspace_id: Option<String>,
     model_id: String,
     context_window: Option<u64>,
+    effort: Option<ModelEffortConfig>,
 }
 
 /// Relay options for a `claude_cli` selection (plan G6): `None`
@@ -3317,17 +3320,23 @@ fn relay_options(
 /// Backup-chain candidates inherit the branch from here.
 fn agent_for_access(access: &ChatAccess) -> Arc<dyn Agent> {
     match &access.kind {
-        ChatKind::ClaudeRelay(config_dir) => Arc::new(nod_providers::ClaudeRelayAgent::new(
-            access.model_id.clone(),
-            relay_options(config_dir.as_deref(), access.context_window),
-        )),
-        ChatKind::Wire => Arc::new(nod_providers::ChatClientAgent::new(
-            &access.api,
-            &access.base_url,
-            &access.api_key,
-            access.workspace_id.clone(),
-            access.model_id.clone(),
-        )),
+        ChatKind::ClaudeRelay(config_dir) => Arc::new(
+            nod_providers::ClaudeRelayAgent::new(
+                access.model_id.clone(),
+                relay_options(config_dir.as_deref(), access.context_window),
+            )
+            .with_effort(access.effort.clone()),
+        ),
+        ChatKind::Wire => Arc::new(
+            nod_providers::ChatClientAgent::new(
+                &access.api,
+                &access.base_url,
+                &access.api_key,
+                access.workspace_id.clone(),
+                access.model_id.clone(),
+            )
+            .with_effort(access.effort.clone()),
+        ),
     }
 }
 
@@ -3348,6 +3357,124 @@ fn relay_message_text(message: &Value) -> String {
     text
 }
 
+/// Resolve the per-selection effort config carried onto chat,
+/// summarizer, curator, and review requests (Plan 01 slice 1C):
+/// the stored selection's canonical effort plus the model spec's
+/// reasoning support, thinking level map, compat object, and
+/// max-token cap. A spec without `reasoning: true` yields
+/// `reasoning: false`, which the provider layer serializes as no
+/// thinking/reasoning fields, matching the pre-effort wire bodies
+/// for non-reasoning models. An unrecognized requested effort
+/// resolves as unset (the provider clamps it to `off`).
+pub fn effort_config_for(selection_effort: &str, spec: &Value) -> ModelEffortConfig {
+    let max_tokens = spec
+        .get("maxTokens")
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_f64().map(|number| number as u64))
+        })
+        .and_then(|value| u32::try_from(value).ok());
+    ModelEffortConfig {
+        effort: nod_shared::is_valid_effort(selection_effort).then(|| selection_effort.to_string()),
+        reasoning: spec
+            .get("reasoning")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        thinking_level_map: spec
+            .get("thinkingLevelMap")
+            .and_then(Value::as_object)
+            .cloned(),
+        compat: spec.get("compat").cloned(),
+        max_tokens,
+    }
+}
+
+/// Serialize effort onto the relay summarizer's text-only
+/// anthropic body. Mirrors the provider layer's anthropic effort
+/// serialization (`apply_anthropic_effort` in `nod-providers`,
+/// crate-private there): clamped-off sets disabled thinking,
+/// adaptive compat merges `output_config.effort`, otherwise
+/// budget thinking raises `max_tokens`. The relay forwards
+/// `thinking`/`output_config.effort` into the Claude CLI call.
+fn apply_relay_summarizer_effort(body: &mut Value, effort: Option<&ModelEffortConfig>) {
+    let Some(config) = effort else {
+        return;
+    };
+    let Some(level) = nod_ports::agent::clamp_thinking_level(
+        config.reasoning,
+        config.thinking_level_map.as_ref(),
+        config.effort.as_deref(),
+    ) else {
+        return;
+    };
+    let off_is_null = matches!(
+        config
+            .thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get("off")),
+        Some(Value::Null)
+    );
+    if level == "off" {
+        if !off_is_null {
+            body["thinking"] = serde_json::json!({ "type": "disabled" });
+        }
+        return;
+    }
+    let adaptive = config
+        .compat
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|compat| compat.get("forceAdaptiveThinking"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if adaptive {
+        body["thinking"] = serde_json::json!({ "type": "adaptive", "display": "summarized" });
+        if !body["output_config"].is_object() {
+            body["output_config"] = serde_json::json!({});
+        }
+        let mapped = match config
+            .thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get(level.as_str()))
+        {
+            Some(Value::String(mapped)) => mapped.clone(),
+            _ => match level.as_str() {
+                "minimal" | "low" => "low".to_string(),
+                "medium" => "medium".to_string(),
+                "xhigh" => "xhigh".to_string(),
+                "max" => "max".to_string(),
+                _ => "high".to_string(),
+            },
+        };
+        body["output_config"]["effort"] = serde_json::json!(mapped);
+        return;
+    }
+    let mut budget: u64 = match level.as_str() {
+        "minimal" => 1024,
+        "low" => 2048,
+        "medium" => 8192,
+        _ => 16384,
+    };
+    let current_max = body
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(16384);
+    let mut new_max = current_max.saturating_add(budget);
+    if let Some(cap) = config.max_tokens {
+        new_max = new_max.min(u64::from(cap));
+    }
+    budget = budget.min(new_max.saturating_sub(1024));
+    body["max_tokens"] = serde_json::json!(new_max);
+    if budget > 0 {
+        body["thinking"] = serde_json::json!({
+            "type": "enabled",
+            "budget_tokens": budget,
+            "display": "summarized",
+        });
+    }
+}
+
 /// Resolve a selection to wire access (the factory/curator
 /// pattern): connected row, model definition, credential, base
 /// URL. Secrets stay inside `nod-server`/`nod-providers`.
@@ -3361,6 +3488,7 @@ fn resolve_chat_access(
     let context_window = spec
         .get("contextWindow")
         .and_then(serde_json::Value::as_u64);
+    let effort = Some(effort_config_for(&selection.effort, spec));
     if credential.get("type").and_then(serde_json::Value::as_str) == Some("claude_cli") {
         // Claude-plan relay has no wire key or base URL.
         return Some(ChatAccess {
@@ -3373,6 +3501,7 @@ fn resolve_chat_access(
             workspace_id: None,
             model_id: definition.id().to_string(),
             context_window,
+            effort,
         });
     }
     Some(ChatAccess {
@@ -3390,6 +3519,7 @@ fn resolve_chat_access(
             .map(str::to_string),
         model_id: definition.id().to_string(),
         context_window,
+        effort,
     })
 }
 
