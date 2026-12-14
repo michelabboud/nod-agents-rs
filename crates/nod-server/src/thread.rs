@@ -9532,8 +9532,10 @@ impl ServerToolRegistry {
                 serde_json::json!({ "ok": true, "reaction": stored }).to_string(),
             ),
             Ok(None) => ToolDispatch::Failed("Message not found.".to_string()),
-            Err(IntakeError::Db(error)) => unknown_write("Saving the reaction", error),
-            Err(error) => ToolDispatch::Failed(error.to_string()),
+            Err(IntakeError::Db(error)) => {
+                db_unknown_write("Saving the reaction", &error, ctx.turn_id)
+            }
+            Err(error) => ToolDispatch::Failed(safe_tool_error(&error.to_string())),
         }
     }
 
@@ -9561,7 +9563,9 @@ impl ServerToolRegistry {
             .await
         {
             Ok(value) => ToolDispatch::Completed(value.to_string()),
-            Err(error) if read_only || error.not_run => ToolDispatch::Failed(error.message),
+            Err(error) if read_only || error.not_run => {
+                ToolDispatch::Failed(safe_tool_error(&error.message))
+            }
             Err(error) => write_service_error("Changing the task", error.status, error.message),
         }
     }
@@ -9595,7 +9599,7 @@ impl ServerToolRegistry {
                 };
                 match result {
                     Ok(value) => ToolDispatch::Completed(value.to_string()),
-                    Err(error) => ToolDispatch::Failed(error.message),
+                    Err(error) => ToolDispatch::Failed(safe_tool_error(&error.message)),
                 }
             }
             "history_search" => {
@@ -9659,7 +9663,7 @@ impl ServerToolRegistry {
                         })
                         .to_string(),
                     ),
-                    Err(message) => ToolDispatch::Failed(message),
+                    Err(message) => ToolDispatch::Failed(safe_tool_error(&message)),
                 }
             }
             "notification_preferences_get" => {
@@ -9674,10 +9678,7 @@ impl ServerToolRegistry {
                     Ok(prefs) => ToolDispatch::Completed(
                         serde_json::to_string(&prefs).unwrap_or_else(|_| "{}".to_string()),
                     ),
-                    Err(error) => ToolDispatch::Failed(format!(
-                        "Reading notification preferences failed: {error}. \
-                         The action did not run."
-                    )),
+                    Err(error) => db_tool_error("Reading notification preferences", &error),
                 }
             }
             "memory_learn" => {
@@ -9820,7 +9821,7 @@ impl ServerToolRegistry {
                     Ok(value) => ToolDispatch::Completed(
                         serde_json::to_string(&value).unwrap_or_else(|_| "[]".to_string()),
                     ),
-                    Err(error) => ToolDispatch::Failed(error.message),
+                    Err(error) => ToolDispatch::Failed(safe_tool_error(&error.message)),
                 }
             }
             "schedule_record_observation" => {
@@ -9858,7 +9859,9 @@ impl ServerToolRegistry {
                 }
                 match schedules.record_observation(ctx.turn_id, &args).await {
                     Ok(value) => ToolDispatch::Completed(value.to_string()),
-                    Err(error) if error.not_run => ToolDispatch::Failed(error.message),
+                    Err(error) if error.not_run => {
+                        ToolDispatch::Failed(safe_tool_error(&error.message))
+                    }
                     Err(error) => write_service_error(
                         "Recording the observation",
                         error.status,
@@ -9876,9 +9879,7 @@ impl ServerToolRegistry {
                 };
                 match crate::ledger::limits_view(pool, owner_id).await {
                     Ok(value) => ToolDispatch::Completed(value.to_string()),
-                    Err(error) => ToolDispatch::Failed(format!(
-                        "Reading usage failed: {error}. The action did not run."
-                    )),
+                    Err(error) => db_tool_error("Reading usage", &error),
                 }
             }
             "model_select" => {
@@ -9975,7 +9976,7 @@ impl ServerToolRegistry {
                         "Nod documentation",
                         &serde_json::to_string(&window).unwrap_or_default(),
                     )),
-                    Err(error) => ToolDispatch::Failed(error),
+                    Err(error) => ToolDispatch::Failed(safe_tool_error(&error)),
                 }
             }
             "channels_get" => self.dispatch_channels_get().await,
@@ -10032,9 +10033,7 @@ impl ServerToolRegistry {
                 let mut tx = match pool.begin().await {
                     Ok(tx) => tx,
                     Err(error) => {
-                        return ToolDispatch::Failed(format!(
-                            "Drafting the bug report failed: {error}. The action did not run."
-                        ));
+                        return db_tool_error("Drafting the bug report", &error);
                     }
                 };
                 let inserted = sqlx::query(
@@ -10048,9 +10047,7 @@ impl ServerToolRegistry {
                 .execute(tx.as_mut())
                 .await;
                 if let Err(error) = inserted {
-                    return ToolDispatch::Failed(format!(
-                        "Drafting the bug report failed: {error}. The action did not run."
-                    ));
+                    return db_tool_error("Drafting the bug report", &error);
                 }
                 match insert_assistant_message_with_presentation_on_conn(
                     tx.as_mut(),
@@ -10070,11 +10067,11 @@ impl ServerToolRegistry {
                              Do not repeat the summary."
                                 .to_string(),
                         ),
-                        Err(error) => unknown_write("Drafting the bug report", error),
+                        Err(error) => {
+                            db_unknown_write("Drafting the bug report", &error, ctx.turn_id)
+                        }
                     },
-                    Err(error) => ToolDispatch::Failed(format!(
-                        "Drafting the bug report failed: {error}. The action did not run."
-                    )),
+                    Err(error) => intake_tool_error("Drafting the bug report", &error),
                 }
             }
             other => ToolDispatch::Failed(format!(
@@ -10112,9 +10109,7 @@ impl ServerToolRegistry {
         {
             Ok(rows) => rows,
             Err(error) => {
-                return ToolDispatch::Failed(format!(
-                    "channels_get failed: {error}. The action did not run."
-                ));
+                return db_tool_error("channels_get", &error);
             }
         };
         let recent: Vec<(String, Option<OffsetDateTime>)> = match sqlx::query_as(
@@ -10127,9 +10122,7 @@ impl ServerToolRegistry {
         {
             Ok(rows) => rows,
             Err(error) => {
-                return ToolDispatch::Failed(format!(
-                    "channels_get failed: {error}. The action did not run."
-                ));
+                return db_tool_error("channels_get", &error);
             }
         };
         let last_by_provider: HashMap<String, Option<OffsetDateTime>> =
@@ -10207,7 +10200,7 @@ impl ServerToolRegistry {
                 let learned = match &self.learned_skills {
                     Some(skills) => match skills.index().await {
                         Ok(index) => index,
-                        Err(error) => return ToolDispatch::Failed(error.message),
+                        Err(error) => return ToolDispatch::Failed(safe_tool_error(&error.message)),
                     },
                     None => Vec::new(),
                 };
@@ -10328,7 +10321,7 @@ impl ServerToolRegistry {
                 };
                 match skills.read(name).await {
                     Ok(value) => ToolDispatch::Completed(value.to_string()),
-                    Err(error) => ToolDispatch::Failed(error.message),
+                    Err(error) => ToolDispatch::Failed(safe_tool_error(&error.message)),
                 }
             }
             "save" | "patch" => {
@@ -10417,7 +10410,7 @@ impl ServerToolRegistry {
                         serde_json::to_string(&filtered).unwrap_or_else(|_| "[]".to_string()),
                     )
                 }
-                Err(error) => ToolDispatch::Failed(error.message),
+                Err(error) => ToolDispatch::Failed(safe_tool_error(&error.message)),
             },
             "discover" => match integrations.catalog().await {
                 Ok(connections) => {
@@ -10436,7 +10429,7 @@ impl ServerToolRegistry {
                         .to_string(),
                     )
                 }
-                Err(error) => ToolDispatch::Failed(error.message),
+                Err(error) => ToolDispatch::Failed(safe_tool_error(&error.message)),
             },
             "connect" => {
                 let service = object
@@ -10546,9 +10539,7 @@ impl ServerToolRegistry {
             {
                 Ok(row) => row,
                 Err(error) => {
-                    return ToolDispatch::Failed(format!(
-                        "Proposing the connection failed: {error}. The action did not run."
-                    ));
+                    return db_tool_error("Proposing the connection", &error);
                 }
             };
             match existing {
@@ -10573,7 +10564,7 @@ impl ServerToolRegistry {
                         .map(str::to_string)
                         .unwrap_or(validated),
                 ),
-                Err(error) => return ToolDispatch::Failed(error.message),
+                Err(error) => return ToolDispatch::Failed(safe_tool_error(&error.message)),
             },
             None => None,
         };
@@ -10594,7 +10585,7 @@ impl ServerToolRegistry {
                         Ok(validated) => {
                             object.insert("endpoint".to_string(), Value::String(validated));
                         }
-                        Err(error) => return ToolDispatch::Failed(error.message),
+                        Err(error) => return ToolDispatch::Failed(safe_tool_error(&error.message)),
                     }
                 }
             }
@@ -10618,11 +10609,9 @@ impl ServerToolRegistry {
         .await;
         if let Err(error) = inserted {
             if !matches!(error, sqlx::Error::Database(_)) {
-                return unknown_write("Proposing the connection", error);
+                return db_unknown_write("Proposing the connection", &error, ctx.turn_id);
             }
-            return ToolDispatch::Failed(format!(
-                "Proposing the connection failed: {error}. The action did not run."
-            ));
+            return db_tool_error("Proposing the connection", &error);
         }
         if name.trim().is_empty() {
             return ToolDispatch::Failed("The app did not provide a sign-in link.".to_string());
@@ -10778,15 +10767,11 @@ impl ServerToolRegistry {
         let mut tx = match pool.begin().await {
             Ok(conn) => conn,
             Err(error) => {
-                return ToolDispatch::Failed(format!(
-                    "Sending the message failed: {error}. The message was not sent."
-                ));
+                return db_tool_error("Sending the message", &error);
             }
         };
         if let Err(error) = lock_thread(&mut tx, owner_id).await {
-            return ToolDispatch::Failed(format!(
-                "Sending the message failed: {error}. The message was not sent."
-            ));
+            return db_tool_error("Sending the message", &error);
         }
         let owns_turn: Result<Option<Uuid>, _> = sqlx::query_scalar(
             "SELECT id FROM turns WHERE id=$1 AND owner_id=$2 AND status='running' \
@@ -10801,9 +10786,7 @@ impl ServerToolRegistry {
             Ok(Some(_)) => {}
             Ok(None) => return ToolDispatch::Failed("This turn is no longer active.".to_string()),
             Err(error) => {
-                return ToolDispatch::Failed(format!(
-                    "Sending the message failed: {error}. The message was not sent."
-                ));
+                return db_tool_error("Sending the message", &error);
             }
         }
         let available =
@@ -10812,9 +10795,7 @@ impl ServerToolRegistry {
             {
                 Ok(available) => available,
                 Err(error) => {
-                    return ToolDispatch::Failed(format!(
-                        "Sending the message failed: {error}. The message was not sent."
-                    ));
+                    return db_tool_error("Sending the message", &error);
                 }
             };
         if available.len() != staged.len() {
@@ -10840,7 +10821,7 @@ impl ServerToolRegistry {
         {
             Ok(_message_id) => {
                 if let Err(error) = tx.commit().await {
-                    return unknown_write("Sending the message", error);
+                    return db_unknown_write("Sending the message", &error, ctx.turn_id);
                 }
                 if !staged.is_empty() {
                     self.staged_artifacts
@@ -10862,9 +10843,7 @@ impl ServerToolRegistry {
                     .to_string(),
                 )
             }
-            Err(error) => ToolDispatch::Failed(format!(
-                "Sending the message failed: {error}. The message was not sent."
-            )),
+            Err(error) => intake_tool_error("Sending the message", &error),
         }
     }
 
@@ -10956,7 +10935,7 @@ impl ServerToolRegistry {
         let resolver = nod_providers::public_web::SystemResolver;
         let (url, address) = match nod_providers::public_web::public_url(raw_url, &resolver).await {
             Ok(resolved) => resolved,
-            Err(message) => return ToolDispatch::Failed(message),
+            Err(message) => return ToolDispatch::Failed(safe_tool_error(&message)),
         };
         let fetched = nod_providers::public_web::fetch_pinned(
             &url,
@@ -10986,7 +10965,7 @@ impl ServerToolRegistry {
                 }
                 ToolDispatch::Completed(String::from_utf8_lossy(&response.body).into_owned())
             }
-            Err(message) => ToolDispatch::Failed(message),
+            Err(message) => ToolDispatch::Failed(safe_tool_error(&message)),
         }
     }
 
@@ -10995,14 +10974,13 @@ impl ServerToolRegistry {
     async fn proactive_catalog(
         pool: &PgPool,
         owner_id: &str,
-    ) -> Result<Vec<(String, String)>, String> {
+    ) -> Result<Vec<(String, String)>, sqlx::Error> {
         sqlx::query_as::<_, (String, String)>(
             "SELECT source_id,revision FROM proactive_sources WHERE owner_id=$1",
         )
         .bind(owner_id)
         .fetch_all(pool)
         .await
-        .map_err(|error| error.to_string())
     }
 
     /// Upstream `list(pool, filter)`: issues whose every cited
@@ -11014,7 +10992,7 @@ impl ServerToolRegistry {
         owner_id: &str,
         filter_id: Option<Uuid>,
         query: Option<&str>,
-    ) -> Result<Vec<ProactiveIssueRow>, String> {
+    ) -> Result<Vec<ProactiveIssueRow>, sqlx::Error> {
         let catalog = Self::proactive_catalog(pool, owner_id).await?;
         let catalog_json = Value::Array(
             catalog
@@ -11040,14 +11018,13 @@ impl ServerToolRegistry {
         .bind(limit)
         .bind(catalog_json)
         .fetch_all(pool)
-        .await
-        .map_err(|error| error.to_string())?;
+        .await?;
         Ok(rows.iter().map(ProactiveIssueRow::from_pgrow).collect())
     }
 
     /// `prepared` index (no id/query): open/offered or feedback
     /// rows, first 30, index field pick (upstream `index`).
-    async fn proactive_index(&self, pool: &PgPool, owner_id: &str) -> Result<Value, String> {
+    async fn proactive_index(&self, pool: &PgPool, owner_id: &str) -> Result<Value, sqlx::Error> {
         let rows = self.proactive_list_rows(pool, owner_id, None, None).await?;
         let picked: Vec<Value> = rows
             .iter()
@@ -11117,9 +11094,7 @@ impl ServerToolRegistry {
                 "prepared work",
                 &serde_json::to_string(&value).unwrap_or_else(|_| "[]".to_string()),
             )),
-            Err(error) => ToolDispatch::Failed(format!(
-                "prepared_list failed: {error}. The action did not run."
-            )),
+            Err(error) => db_tool_error("prepared_list", &error),
         }
     }
 
@@ -11130,7 +11105,7 @@ impl ServerToolRegistry {
         conn: &mut PgConnection,
         owner_id: &str,
         ctx: &ToolDispatchContext,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, sqlx::Error> {
         let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
             "WITH RECURSIVE lineage AS ( \
                SELECT id,parent_turn_id,source,message_id,0 AS depth FROM turns \
@@ -11144,8 +11119,7 @@ impl ServerToolRegistry {
         .bind(owner_id)
         .bind(ctx.thread_id)
         .fetch_optional(&mut *conn)
-        .await
-        .map_err(|error| error.to_string())?;
+        .await?;
         Ok(matches!(row, Some((source, Some(_))) if source == "user"))
     }
 
@@ -11208,15 +11182,11 @@ impl ServerToolRegistry {
         let mut tx = match pool.begin().await {
             Ok(tx) => tx,
             Err(error) => {
-                return ToolDispatch::Failed(format!(
-                    "prepared_update failed: {error}. The action did not run."
-                ));
+                return db_tool_error("prepared_update", &error);
             }
         };
         if let Err(error) = lock_proactivity_on_conn(tx.as_mut(), owner_id).await {
-            return ToolDispatch::Failed(format!(
-                "prepared_update failed: {error}. The action did not run."
-            ));
+            return intake_tool_error("prepared_update", &error);
         }
         match Self::owner_started_on_conn(tx.as_mut(), owner_id, ctx).await {
             Ok(true) => {}
@@ -11226,9 +11196,7 @@ impl ServerToolRegistry {
                 );
             }
             Err(error) => {
-                return ToolDispatch::Failed(format!(
-                    "prepared_update failed: {error}. The action did not run."
-                ));
+                return db_tool_error("prepared_update", &error);
             }
         }
         let updated = sqlx::query(
@@ -11251,14 +11219,12 @@ impl ServerToolRegistry {
                 return ToolDispatch::Failed("This prepared work is unavailable.".to_string());
             }
             Err(error) => {
-                return ToolDispatch::Failed(format!(
-                    "prepared_update failed: {error}. The action did not run."
-                ));
+                return db_tool_error("prepared_update", &error);
             }
         };
         let issue = proactive_public_issue(&ProactiveIssueRow::from_pgrow(&row));
         if let Err(error) = tx.commit().await {
-            return unknown_write("Updating prepared work", error);
+            return db_unknown_write("Updating prepared work", &error, ctx.turn_id);
         }
         ToolDispatch::Completed(
             serde_json::json!({
@@ -11367,9 +11333,7 @@ impl ServerToolRegistry {
         let prefs = match crate::account::read_preferences(pool, owner_id).await {
             Ok(prefs) => prefs,
             Err(error) => {
-                return ToolDispatch::Failed(format!(
-                    "read_source failed: {error}. The action did not run."
-                ));
+                return db_tool_error("read_source", &error);
             }
         };
         if prefs.proactive_paused {
@@ -11485,7 +11449,7 @@ impl ServerToolRegistry {
                         .to_string(),
                     );
                 }
-                Err(message) => return ToolDispatch::Failed(message),
+                Err(message) => return ToolDispatch::Failed(safe_tool_error(&message)),
             }
         }
         let batch = match reader.read(&source_id, query, ctx.cancel.clone()).await {
@@ -11510,13 +11474,12 @@ impl ServerToolRegistry {
                 )
                 .await
                 {
-                    return ToolDispatch::Failed(format!(
-                        "read_source failed: {error}. The action did not run."
-                    ));
+                    return db_tool_error("read_source", &error);
                 }
                 batch
             }
             Err(message) => {
+                let message = safe_tool_error(&message);
                 let mut failed = self.failed_reads.lock().unwrap_or_else(|p| p.into_inner());
                 failed
                     .entry(ctx.turn_id)
@@ -11697,7 +11660,10 @@ impl ServerToolRegistry {
             .bind(resource_id)
             .fetch_optional(&mut *conn)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| {
+                tracing::error!(event = "proactive_evidence_check_failed", %error);
+                "The evidence could not be checked due to an internal storage error.".to_string()
+            })?;
             let Some((
                 source_revision,
                 version,
@@ -11799,9 +11765,7 @@ impl ServerToolRegistry {
         match action.as_str() {
             "list" => match self.proactive_index(pool, owner_id).await {
                 Ok(value) => ToolDispatch::Completed(value.to_string()),
-                Err(error) => fail(format!(
-                    "proactive_issue list failed: {error}. The action did not run."
-                )),
+                Err(error) => db_tool_error("proactive_issue list", &error),
             },
             "read" => {
                 let id = object
@@ -11823,9 +11787,7 @@ impl ServerToolRegistry {
                         Value::Array(rows.iter().map(proactive_public_issue).collect::<Vec<_>>())
                             .to_string(),
                     ),
-                    Err(error) => fail(format!(
-                        "proactive_issue read failed: {error}. The action did not run."
-                    )),
+                    Err(error) => db_tool_error("proactive_issue read", &error),
                 }
             }
             "resolve" => {
@@ -11854,9 +11816,7 @@ impl ServerToolRegistry {
                 let prefs = match crate::account::read_preferences(pool, owner_id).await {
                     Ok(prefs) => prefs,
                     Err(error) => {
-                        return fail(format!(
-                            "proactive_issue resolve failed: {error}. The action did not run."
-                        ));
+                        return db_tool_error("proactive_issue resolve", &error);
                     }
                 };
                 if prefs.proactive_paused {
@@ -11865,15 +11825,11 @@ impl ServerToolRegistry {
                 let mut tx = match pool.begin().await {
                     Ok(tx) => tx,
                     Err(error) => {
-                        return fail(format!(
-                            "proactive_issue resolve failed: {error}. The action did not run."
-                        ));
+                        return db_tool_error("proactive_issue resolve", &error);
                     }
                 };
                 if let Err(error) = lock_proactivity_on_conn(tx.as_mut(), owner_id).await {
-                    return fail(format!(
-                        "proactive_issue resolve failed: {error}. The action did not run."
-                    ));
+                    return intake_tool_error("proactive_issue resolve", &error);
                 }
                 let entries = match Self::proactive_evidence_check(
                     tx.as_mut(),
@@ -11913,7 +11869,7 @@ impl ServerToolRegistry {
                     Ok(Some(row)) => {
                         let issue = proactive_public_issue(&ProactiveIssueRow::from_pgrow(&row));
                         if let Err(error) = tx.commit().await {
-                            return unknown_write("Resolving the issue", error);
+                            return db_unknown_write("Resolving the issue", &error, ctx.turn_id);
                         }
                         ToolDispatch::Completed(
                             serde_json::json!({ "status": "resolved", "issue": issue }).to_string(),
@@ -11922,9 +11878,7 @@ impl ServerToolRegistry {
                     Ok(None) => ToolDispatch::Completed(
                         serde_json::json!({ "status": "unchanged" }).to_string(),
                     ),
-                    Err(error) => fail(format!(
-                        "proactive_issue resolve failed: {error}. The action did not run."
-                    )),
+                    Err(error) => db_tool_error("proactive_issue resolve", &error),
                 }
             }
             "save" => {
@@ -12141,9 +12095,7 @@ impl ServerToolRegistry {
         let prefs = match crate::account::read_preferences(pool, owner_id).await {
             Ok(prefs) => prefs,
             Err(error) => {
-                return fail(format!(
-                    "proactive_issue save failed: {error}. The action did not run."
-                ));
+                return db_tool_error("proactive_issue save", &error);
             }
         };
         if prefs.proactive_paused {
@@ -12152,15 +12104,11 @@ impl ServerToolRegistry {
         let mut tx = match pool.begin().await {
             Ok(tx) => tx,
             Err(error) => {
-                return fail(format!(
-                    "proactive_issue save failed: {error}. The action did not run."
-                ));
+                return db_tool_error("proactive_issue save", &error);
             }
         };
         if let Err(error) = lock_proactivity_on_conn(tx.as_mut(), owner_id).await {
-            return fail(format!(
-                "proactive_issue save failed: {error}. The action did not run."
-            ));
+            return intake_tool_error("proactive_issue save", &error);
         }
         let entries =
             match Self::proactive_evidence_check(tx.as_mut(), owner_id, &refs, ctx.turn_id, true)
@@ -12259,9 +12207,7 @@ impl ServerToolRegistry {
                     out["issue"] = proactive_public_issue(previous);
                 }
                 if let Err(error) = tx.commit().await {
-                    return fail(format!(
-                        "proactive_issue save failed: {error}. The action did not run."
-                    ));
+                    return db_unknown_write("Saving the issue", &error, ctx.turn_id);
                 }
                 return ToolDispatch::Completed(out.to_string());
             }
@@ -12350,9 +12296,7 @@ impl ServerToolRegistry {
         .execute(tx.as_mut())
         .await
         {
-            return fail(format!(
-                "proactive_issue save failed: {error}. The action did not run."
-            ));
+            return db_tool_error("proactive_issue save", &error);
         }
         let versions = fingerprint_value(&source_versions_value(&entries));
         let already_shown = previous
@@ -12414,9 +12358,7 @@ impl ServerToolRegistry {
             {
                 Ok(id) => id,
                 Err(error) => {
-                    return fail(format!(
-                        "proactive_issue save failed: {error}. The action did not run."
-                    ));
+                    return intake_tool_error("proactive_issue save", &error);
                 }
             };
             if let Err(error) = sqlx::query(
@@ -12427,9 +12369,7 @@ impl ServerToolRegistry {
             .execute(tx.as_mut())
             .await
             {
-                return fail(format!(
-                    "proactive_issue save failed: {error}. The action did not run."
-                ));
+                return db_tool_error("proactive_issue save", &error);
             }
             if let Err(error) = sqlx::query(
                 "UPDATE proactive_issues SET state='offered',message_id=$3, \
@@ -12445,9 +12385,7 @@ impl ServerToolRegistry {
             .execute(tx.as_mut())
             .await
             {
-                return fail(format!(
-                    "proactive_issue save failed: {error}. The action did not run."
-                ));
+                return db_tool_error("proactive_issue save", &error);
             }
         } else if let Some(delivery) = delivery_at {
             let pending_check = match deadline_instant {
@@ -12465,9 +12403,7 @@ impl ServerToolRegistry {
             .execute(tx.as_mut())
             .await
             {
-                return fail(format!(
-                    "proactive_issue save failed: {error}. The action did not run."
-                ));
+                return db_tool_error("proactive_issue save", &error);
             }
         } else if previous
             .as_ref()
@@ -12480,9 +12416,7 @@ impl ServerToolRegistry {
             .execute(tx.as_mut())
             .await
         {
-            return fail(format!(
-                "proactive_issue save failed: {error}. The action did not run."
-            ));
+            return db_tool_error("proactive_issue save", &error);
         }
         let row: Option<sqlx::postgres::PgRow> =
             sqlx::query("SELECT * FROM proactive_issues WHERE id=$1 AND owner_id=$2")
@@ -12501,7 +12435,7 @@ impl ServerToolRegistry {
         };
         let issue = proactive_public_issue(&ProactiveIssueRow::from_pgrow(&row));
         if let Err(error) = tx.commit().await {
-            return unknown_write("Saving the issue", error);
+            return db_unknown_write("Saving the issue", &error, ctx.turn_id);
         }
         ToolDispatch::Completed(
             serde_json::json!({
@@ -12539,23 +12473,29 @@ impl ServerToolRegistry {
         use tokio::io::AsyncWriteExt;
         tokio::fs::create_dir_all(&directory)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| {
+                tracing::error!(event = "artifact_store_failed", stage = "create_dir", %error);
+                "the artifact could not be stored due to an internal storage error".to_string()
+            })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             tokio::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| {
+                    tracing::error!(event = "artifact_store_failed", stage = "permissions", %error);
+                    "the artifact could not be stored due to an internal storage error".to_string()
+                })?;
         }
         let location = directory.join(id.to_string());
         let mut options = tokio::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         options.mode(0o600);
-        let mut file = options
-            .open(&location)
-            .await
-            .map_err(|error| error.to_string())?;
+        let mut file = options.open(&location).await.map_err(|error| {
+            tracing::error!(event = "artifact_store_failed", stage = "open", %error);
+            "the artifact could not be stored due to an internal storage error".to_string()
+        })?;
         let written = async {
             file.write_all(bytes).await?;
             file.flush().await
@@ -12566,7 +12506,10 @@ impl ServerToolRegistry {
             if let Err(remove_error) = tokio::fs::remove_file(&location).await {
                 tracing::warn!(event = "artifact_write_cleanup_failed", artifact_id = %id, %remove_error);
             }
-            return Err(error.to_string());
+            tracing::error!(event = "artifact_store_failed", stage = "write", %error);
+            return Err(
+                "the artifact could not be stored due to an internal storage error".to_string(),
+            );
         }
         let (group_id, group_version, title, source_path, artifact_type) = match version {
             Some((group, ver, title, source, kind)) => (
@@ -12604,7 +12547,8 @@ impl ServerToolRegistry {
                 if let Err(remove_error) = tokio::fs::remove_file(&location).await {
                     tracing::warn!(event = "artifact_insert_cleanup_failed", artifact_id = %id, %remove_error);
                 }
-                Err(error.to_string())
+                tracing::error!(event = "artifact_store_failed", stage = "insert", %error);
+                Err("the artifact could not be stored due to an internal storage error".to_string())
             }
         }
     }
@@ -12673,9 +12617,7 @@ impl ServerToolRegistry {
         let mut tx = match pool.begin().await {
             Ok(tx) => tx,
             Err(error) => {
-                return fail(format!(
-                    "Publishing the file failed: {error}. The action did not run."
-                ));
+                return db_tool_error("Publishing the file", &error);
             }
         };
         // `planArtifact` port.
@@ -12729,9 +12671,7 @@ impl ServerToolRegistry {
                 .execute(tx.as_mut())
                 .await
             {
-                return fail(format!(
-                    "Publishing the file failed: {error}. The action did not run."
-                ));
+                return db_tool_error("Publishing the file", &error);
             }
             let latest: Option<sqlx::postgres::PgRow> = sqlx::query(
                 "SELECT * FROM artifacts WHERE owner_id=$1 AND artifact_group_id=$2 \
@@ -12768,9 +12708,7 @@ impl ServerToolRegistry {
                 if unchanged {
                     let view = crate::artifacts::artifact_view(&latest_data);
                     if let Err(error) = tx.commit().await {
-                        return fail(format!(
-                            "Publishing the file failed: {error}. The action did not run."
-                        ));
+                        return db_tool_error("Publishing the file", &error);
                     }
                     let staged_value = serde_json::to_value(&view).unwrap_or(Value::Null);
                     self.staged_artifacts
@@ -12829,12 +12767,13 @@ impl ServerToolRegistry {
             Ok(view) => view,
             Err(error) => {
                 return fail(format!(
-                    "Publishing the file failed: {error}. The action did not run."
+                    "Publishing the file failed: {}. The action did not run.",
+                    safe_tool_error(&error)
                 ));
             }
         };
         if let Err(error) = tx.commit().await {
-            return unknown_write("Publishing the file", error);
+            return db_unknown_write("Publishing the file", &error, ctx.turn_id);
         }
         let staged_value = serde_json::to_value(&view).unwrap_or(Value::Null);
         self.staged_artifacts
@@ -12970,7 +12909,10 @@ impl ServerToolRegistry {
         };
         let Some((reply_to,)) = reply_to else {
             remove_unsaved_audio(data_root, owner_id, view.id).await;
-            return audio_save_failed("This turn is no longer active.");
+            return ToolDispatch::FailedAfterWrite(
+                "The audio was generated but was not saved. This turn is no longer active."
+                    .to_string(),
+            );
         };
         let view_value = serde_json::to_value(&view).expect("artifact view is JSON-serializable");
         let message_id = Uuid::new_v4();
@@ -12995,7 +12937,7 @@ impl ServerToolRegistry {
                 remove_unsaved_audio(data_root, owner_id, view.id).await;
                 return audio_save_failed(&error.to_string());
             }
-            return unknown_write("Publishing the audio", error);
+            return db_unknown_write("Publishing the audio", &error, ctx.turn_id);
         }
         ToolDispatch::Completed(view_value.to_string())
     }
@@ -13076,7 +13018,7 @@ impl ServerToolRegistry {
         }
         let result = match provider.search(request, ctx.cancel.clone()).await {
             Ok(result) => result,
-            Err(message) => return fail(message),
+            Err(message) => return fail(safe_tool_error(&message)),
         };
         let searched_at = result
             .get("searchedAt")
@@ -13506,7 +13448,8 @@ impl ServerToolRegistry {
             Ok(step) => step,
             Err(error) => {
                 return ToolDispatch::Failed(format!(
-                    "Invalid browser action: {error}. The action did not run."
+                    "Invalid browser action: {}. The action did not run.",
+                    safe_tool_error(&error.to_string())
                 ));
             }
         };
@@ -13524,7 +13467,7 @@ impl ServerToolRegistry {
         {
             Ok(page) => page,
             Err(error) => {
-                let message = error.to_string();
+                let message = safe_tool_error(&error.to_string());
                 return ToolDispatch::Failed(if message.contains("did not run") {
                     message
                 } else {
@@ -14080,10 +14023,12 @@ async fn has_unknown_tool_write(
 }
 
 fn audio_save_failed(reason: &str) -> ToolDispatch {
-    ToolDispatch::FailedAfterWrite(format!(
-        "The audio was generated but was not saved. {}",
-        safe_tool_error(reason)
-    ))
+    tracing::error!(event = "audio_save_failed", reason);
+    ToolDispatch::FailedAfterWrite(
+        "The audio was generated but was not saved. \
+         It could not be saved due to an internal storage error."
+            .to_string(),
+    )
 }
 
 async fn remove_unsaved_audio(data_root: &std::path::Path, owner_id: &str, id: Uuid) {
@@ -14120,7 +14065,37 @@ fn write_service_error(action: &str, status: u16, message: String) -> ToolDispat
     if status == 408 || status >= 500 {
         unknown_write(action, message)
     } else {
-        ToolDispatch::Failed(message)
+        ToolDispatch::Failed(safe_tool_error(&message))
+    }
+}
+
+fn db_tool_error(action: &str, error: &sqlx::Error) -> ToolDispatch {
+    tracing::error!(event = "tool_db_error", action, error = %error);
+    ToolDispatch::Failed(format!(
+        "{action} failed due to an internal storage error. The action did not run."
+    ))
+}
+
+fn db_unknown_write(action: &str, error: &sqlx::Error, turn_id: Uuid) -> ToolDispatch {
+    tracing::warn!(
+        event = "tool_write_unconfirmed",
+        action,
+        turn_id = %turn_id,
+        error = %error
+    );
+    ToolDispatch::OutcomeUnknown(format!(
+        "{action} may have completed, but could not be confirmed due to an internal \
+         storage error. Check its result before taking further action."
+    ))
+}
+
+fn intake_tool_error(action: &str, error: &IntakeError) -> ToolDispatch {
+    match error {
+        IntakeError::Db(db_error) => db_tool_error(action, db_error),
+        _ => ToolDispatch::Failed(format!(
+            "{action} failed: {}. The action did not run.",
+            safe_tool_error(&error.to_string())
+        )),
     }
 }
 

@@ -2709,11 +2709,22 @@ impl nod_server::approvals::ConfirmationPresenter for DeterministicPresenter {
             };
             if let Some((limit, formatted)) = chat_message {
                 // Refuse before saving a question the transport cannot deliver whole.
-                if contains_private_link(&question) {
-                    return Err("The HTTP request contains a link that cannot be shown on this channel. The request was not sent.".to_string());
+                // `contains_private_link` only matches markers at a delimiter, so
+                // also check the request URL's path on its own: an absolute URL's
+                // first segment (for example `/approvals/...`) is preceded by the
+                // host inside the formatted question and would slip through.
+                let url_path = url
+                    .split("://")
+                    .nth(1)
+                    .and_then(|rest| rest.find('/').map(|index| &rest[index..]))
+                    .unwrap_or(url);
+                if contains_private_link(&question)
+                    || contains_private_link(&format!(" {url_path}"))
+                {
+                    return Err("The HTTP request contains a link that cannot be shown on this channel. Open the Nod desktop app to approve it there. The request was not sent.".to_string());
                 }
                 if formatted.encode_utf16().count() > limit {
-                    return Err("The HTTP request is too long to show in one confirmation message. The request was not sent.".to_string());
+                    return Err("The HTTP request is too long to show in one confirmation message. Open the Nod desktop app to approve it there. The request was not sent.".to_string());
                 }
             }
             return Ok(nod_server::approvals::Presentation {
@@ -3388,6 +3399,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(error.contains("too long to show in one confirmation message"));
+            assert!(error.contains("desktop app"));
             assert!(error.contains("request was not sent"));
         }
 
@@ -3439,6 +3451,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(error.contains("a link that cannot be shown on this channel"));
+            assert!(error.contains("desktop app"));
         }
     }
 

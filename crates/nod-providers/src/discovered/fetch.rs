@@ -195,6 +195,15 @@ impl SafeRemoteFetch {
                         .to_string(),
                 );
             }
+            if !same_origin(&next, &url)
+                && (!matches!(method.as_str(), "GET" | "HEAD") || body.is_some())
+            {
+                return Err(
+                    "The server redirected a request with a body or a changing method \
+                     to another address, which this connection does not allow."
+                        .to_string(),
+                );
+            }
             if !same_origin(&next, &url) {
                 headers.retain(|(name, _)| {
                     matches!(
@@ -454,5 +463,197 @@ mod tests {
             idle_message(Duration::from_secs(300)),
             "The remote request did not finish within an hour."
         );
+    }
+
+    use std::sync::Mutex;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn loopback_fetch() -> SafeRemoteFetch {
+        SafeRemoteFetch {
+            validate: Arc::new(|value: String| {
+                Box::pin(async move {
+                    Url::parse(&value)
+                        .map(|url| (url, "127.0.0.1".to_string()))
+                        .map_err(|_| "invalid test url".to_string())
+                })
+            }),
+            plain_http: true,
+        }
+    }
+
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
+    }
+
+    async fn read_http_request(stream: &mut TcpStream) -> String {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(header_end) = find_subslice(&buf, b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let content_length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            value.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= header_end + 4 + content_length {
+                    break;
+                }
+            }
+            match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    async fn canned_server(
+        responses: Vec<String>,
+    ) -> (u16, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let port = listener.local_addr().expect("local addr").port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let handle = tokio::spawn(async move {
+            let mut responses = responses.into_iter();
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some(response) = responses.next() else {
+                    break;
+                };
+                let request = read_http_request(&mut stream).await;
+                recorded.lock().expect("requests lock").push(request);
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (port, requests, handle)
+    }
+
+    fn redirect_response(status: u16, port: u16) -> String {
+        format!(
+            "HTTP/1.1 {status} Redirect\r\nlocation: http://127.0.0.1:{port}/target\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )
+    }
+
+    fn ok_response() -> String {
+        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok".to_string()
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_with_body_is_refused() {
+        for status in [307u16, 308] {
+            let (target_port, target_requests, target_handle) =
+                canned_server(vec![ok_response()]).await;
+            let (origin_port, origin_requests, origin_handle) =
+                canned_server(vec![redirect_response(status, target_port)]).await;
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                loopback_fetch().fetch(
+                    &format!("http://127.0.0.1:{origin_port}/submit"),
+                    "POST",
+                    &[("authorization".to_string(), "Bearer secret".to_string())],
+                    Some(b"payload".to_vec()),
+                    None,
+                    false,
+                ),
+            )
+            .await
+            .expect("fetch timed out");
+            let error = result.expect_err("cross-origin redirect with a body must be refused");
+            assert!(
+                error.contains("redirected a request with a body"),
+                "{error}"
+            );
+            assert_eq!(origin_requests.lock().expect("lock").len(), 1);
+            assert!(
+                target_requests.lock().expect("lock").is_empty(),
+                "refused redirect must not reach the second origin"
+            );
+            origin_handle.abort();
+            target_handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn same_origin_redirect_with_body_succeeds() {
+        let redirect = "HTTP/1.1 307 Temporary Redirect\r\nlocation: /target\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string();
+        let (port, requests, handle) = canned_server(vec![redirect, ok_response()]).await;
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            loopback_fetch().fetch(
+                &format!("http://127.0.0.1:{port}/submit"),
+                "POST",
+                &[("authorization".to_string(), "Bearer secret".to_string())],
+                Some(b"payload".to_vec()),
+                None,
+                false,
+            ),
+        )
+        .await
+        .expect("fetch timed out")
+        .expect("same-origin redirect with a body succeeds");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"ok");
+        let recorded = requests.lock().expect("lock").clone();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[1].starts_with("POST "), "{}", recorded[1]);
+        assert!(recorded[1].ends_with("payload"), "{}", recorded[1]);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cross_origin_get_redirect_strips_credentials() {
+        let (target_port, target_requests, target_handle) =
+            canned_server(vec![ok_response()]).await;
+        let (origin_port, _origin_requests, origin_handle) =
+            canned_server(vec![redirect_response(302, target_port)]).await;
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            loopback_fetch().fetch(
+                &format!("http://127.0.0.1:{origin_port}/start"),
+                "GET",
+                &[
+                    ("authorization".to_string(), "Bearer secret".to_string()),
+                    ("cookie".to_string(), "session=secret".to_string()),
+                    ("accept".to_string(), "application/json".to_string()),
+                ],
+                None,
+                None,
+                false,
+            ),
+        )
+        .await
+        .expect("fetch timed out")
+        .expect("cross-origin GET redirect succeeds");
+        assert_eq!(response.status, 200);
+        let recorded = target_requests.lock().expect("lock").clone();
+        assert_eq!(recorded.len(), 1);
+        let lowered = recorded[0].to_ascii_lowercase();
+        assert!(lowered.starts_with("get "), "{}", recorded[0]);
+        assert!(!lowered.contains("authorization"), "{}", recorded[0]);
+        assert!(!lowered.contains("cookie"), "{}", recorded[0]);
+        assert!(
+            lowered.contains("accept: application/json"),
+            "{}",
+            recorded[0]
+        );
+        origin_handle.abort();
+        target_handle.abort();
     }
 }
