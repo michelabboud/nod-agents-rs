@@ -80,6 +80,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use time::OffsetDateTime;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub use access::{AccessError, AuthConfig};
@@ -95,6 +96,13 @@ pub struct AppState {
     pub burst_coalesce_ms: u64,
     pub auth: AuthConfig,
     pub events: EventBus,
+    /// Shared shutdown token (Plan 03 slice 3A): cancelled the
+    /// moment SIGTERM/SIGINT is handled in `main`, so open SSE
+    /// (`/api/events`) and browser-handoff streams end immediately
+    /// instead of holding graceful drain until SIGKILL. Clones
+    /// share one cancellation state; cancelling a child token
+    /// (a handoff stream) never cancels this parent.
+    pub shutdown_token: CancellationToken,
     pub wake: Arc<Notify>,
     pub privacy_notice: Option<String>,
     pub rate_limiter: Arc<access::RateLimiter>,
@@ -155,6 +163,7 @@ impl AppState {
             burst_coalesce_ms: 900,
             auth: AuthConfig::default(),
             events: EventBus::new(),
+            shutdown_token: CancellationToken::new(),
             wake: Arc::new(Notify::new()),
             privacy_notice: None,
             rate_limiter: Arc::new(access::RateLimiter::new()),
@@ -1513,6 +1522,10 @@ struct EventStream {
     receiver: tokio::sync::mpsc::Receiver<events::ServerEvent>,
     owner_id: String,
     send_immediate: bool,
+    /// Resolves when the shared server shutdown token is cancelled
+    /// (Plan 03 slice 3A); polled in `poll_next` so cancelling the
+    /// token wakes and ends this stream immediately.
+    shutdown: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
 }
 
 impl tokio_stream::Stream for EventStream {
@@ -1522,6 +1535,13 @@ impl tokio_stream::Stream for EventStream {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
+        // Shutdown race (Plan 03 slice 3A): poll the token future
+        // first so its waker is registered alongside the receiver;
+        // a cancel wakes this stream and ends it immediately.
+        use std::future::Future as _;
+        if self.shutdown.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
         if self.send_immediate {
             self.send_immediate = false;
             return std::task::Poll::Ready(Some(Ok(Event::default().event("refresh").data(""))));
@@ -1546,10 +1566,12 @@ impl tokio_stream::Stream for EventStream {
 async fn events_stream(
     State(state): State<AppState>,
 ) -> Sse<axum::response::sse::KeepAliveStream<EventStream>> {
+    let shutdown_token = state.shutdown_token.clone();
     Sse::new(EventStream {
         receiver: state.events.subscribe(),
         owner_id: state.owner_id.clone(),
         send_immediate: true,
+        shutdown: Box::pin(async move { shutdown_token.cancelled().await }),
     })
     .keep_alive(
         KeepAlive::new()

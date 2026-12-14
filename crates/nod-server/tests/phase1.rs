@@ -6626,3 +6626,83 @@ async fn welcome_without_usable_model_writes_no_greeting() {
             .unwrap();
     assert_eq!(messages, 0, "no greeting without a usable model");
 }
+
+/// Plan 03 slice 3A: cancelling the shared shutdown token ends an
+/// open `GET /api/events` SSE stream and lets `axum::serve` exit
+/// within 2s instead of hanging open connections until SIGKILL.
+/// The stream handler needs no database; it runs under `--ignored`
+/// with the other disposable-Postgres phase1 tests.
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn sse_closes_on_shutdown() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let state = nod_server::AppState::new(
+        None,
+        nod_shared::Configuration::default(),
+        std::path::PathBuf::from("dist/web"),
+    );
+    let shutdown_token = state.shutdown_token.clone();
+    let app = nod_server::router(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind shutdown test server");
+    let addr = listener.local_addr().expect("test server addr");
+    let serve_token = shutdown_token.clone();
+    let serve = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { serve_token.cancelled().await })
+            .await
+    });
+
+    let mut socket = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect to /api/events");
+    socket
+        .write_all(
+            format!(
+                "GET /api/events HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write SSE request");
+
+    // Read until the immediate `refresh` event arrives: the SSE
+    // stream is open and its socket is held.
+    let mut received = Vec::new();
+    let mut chunk = [0u8; 1024];
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !String::from_utf8_lossy(&received).contains("refresh") {
+            let read = socket.read(&mut chunk).await.expect("read SSE event");
+            assert!(read > 0, "SSE stream closed before the refresh event");
+            received.extend_from_slice(&chunk[..read]);
+        }
+    })
+    .await
+    .expect("refresh event within 2s");
+
+    shutdown_token.cancel();
+
+    // The open SSE socket must reach EOF promptly once settled
+    // (any final chunk bytes are drained first).
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            match socket.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) => panic!("read SSE after shutdown: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("SSE stream closes within 2s of shutdown");
+
+    // Graceful serve must exit within 2s as well.
+    tokio::time::timeout(std::time::Duration::from_secs(2), serve)
+        .await
+        .expect("serve exits within 2s of shutdown")
+        .expect("serve task finished")
+        .expect("serve HTTP");
+}

@@ -1528,6 +1528,9 @@ async fn run() -> anyhow::Result<()> {
     // Slice 7 audio pause(): keep a handle for shutdown, after
     // `state` moves into the router.
     let speech_service = state.speech.clone();
+    // Plan 03 slice 3A: keep the shared shutdown token so the
+    // signal task can end SSE/handoff streams immediately.
+    let shutdown_token = state.shutdown_token.clone();
     // Phase 5 slice 1 Part B mount: static serving is mounted
     // inside `router()` as its fallback service, last, over
     // `state.web_root` (from `NOD_WEB_ROOT` above) with
@@ -1548,9 +1551,44 @@ async fn run() -> anyhow::Result<()> {
     }
     tracing::info!(%origin, "listening");
 
-    let served = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
+    // Bounded graceful shutdown (Plan 03 slice 3A): when the
+    // signal arrives, stop streams/loops immediately (token
+    // cancel ends SSE/handoff streams, the flag stops workers,
+    // speech pauses, turns cancel), then bound axum's drain at
+    // 10s — well under docker-compose's 15s stop_grace_period.
+    // The post-serve cleanup below repeats these idempotent
+    // actions so final cleanup still runs if drain is forced.
+    let served = {
+        let signal_shutdown = shutdown.clone();
+        let signal_token = shutdown_token.clone();
+        let signal_speech = speech_service.clone();
+        let signal_registry = turn_registry.clone();
+        let graceful = async move {
+            shutdown_signal().await;
+            signal_token.cancel();
+            signal_shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(speech) = &signal_speech {
+                speech.pause();
+            }
+            if let Some(registry) = &signal_registry {
+                registry.cancel_all();
+            }
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            axum::serve(listener, app).with_graceful_shutdown(graceful),
+        )
+        .await
+    };
+    let served = match served {
+        Ok(result) => Some(result),
+        Err(_) => {
+            tracing::warn!(
+                "graceful shutdown drain exceeded 10s; forcing exit after final cleanup"
+            );
+            None
+        }
+    };
     // Shutdown (plan §3.3, pin 12): signal every loop to stop and
     // cancel all registered turn tokens. An executor that has not
     // settled by process exit is abandoned here and failed as
@@ -1565,7 +1603,9 @@ async fn run() -> anyhow::Result<()> {
     if let Some(registry) = &turn_registry {
         registry.cancel_all();
     }
-    served.context("serve HTTP")?;
+    if let Some(result) = served {
+        result.context("serve HTTP")?;
+    }
     Ok(())
 }
 

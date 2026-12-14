@@ -892,7 +892,10 @@ async fn handoff_stream(
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| api_error(StatusCode::LOCKED, HANDOFF_CLOSED))?;
-    let cancel = CancellationToken::new();
+    // Plan 03 slice 3A: derive from the shared server shutdown
+    // token so an active handoff stream stops when the server
+    // shuts down; cancelling this child never cancels the parent.
+    let cancel = state.shutdown_token.child_token();
     let guard = CancelOnDrop(cancel.clone());
     let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<BrowserViewFrame>();
     let producer = spawn_view_producer(
