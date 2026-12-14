@@ -523,6 +523,15 @@ struct PendingOAuthRefresh {
     replacement: Value,
 }
 
+/// Outcome of immediately persisting a rotated refresh credential.
+enum RefreshPersist {
+    /// The vault now holds the replacement credential.
+    Stored,
+    /// A different credential is stored (or the grant is gone);
+    /// it must never be overwritten by the stale replacement.
+    Superseded(Option<Value>),
+}
+
 #[derive(Clone)]
 pub struct Models {
     pool: PgPool,
@@ -532,6 +541,7 @@ pub struct Models {
     cache: Arc<RwLock<Cached>>,
     next_generation: Arc<std::sync::atomic::AtomicU64>,
     pending_oauth_refreshes: Arc<Mutex<HashMap<Uuid, Arc<PendingOAuthRefresh>>>>,
+    oauth_refresh_locks: Arc<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
     oauth_attempts: Arc<OAuthAttempts>,
     oauth_start_lock: Arc<tokio::sync::Mutex<()>>,
     oauth: nod_providers::ModelOAuth,
@@ -579,6 +589,7 @@ impl Models {
             cache: Arc::new(RwLock::new(Cached::default())),
             next_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             pending_oauth_refreshes: Arc::new(Mutex::new(HashMap::new())),
+            oauth_refresh_locks: Arc::new(Mutex::new(HashMap::new())),
             oauth_attempts: Arc::new(OAuthAttempts::new()),
             oauth_start_lock: Arc::new(tokio::sync::Mutex::new(())),
             oauth,
@@ -867,6 +878,147 @@ impl Models {
             .get(&id)
             .filter(|pending| credential == Some(&pending.original))
             .cloned()
+    }
+
+    /// Snapshot read of one connection on a pooled connection, with
+    /// no model transaction or owner lock held open across it.
+    async fn short_read_connection(&self, id: Uuid) -> ServiceResult<Option<ModelRecord>> {
+        let mut conn = self.pool.acquire().await?;
+        let (state, _) = self.read_state(&mut *conn).await?;
+        Ok(state.connections.into_iter().find(|row| row.id == id))
+    }
+
+    /// Per-connection singleflight lock serializing refresh-token
+    /// exchanges so concurrent readers never consume the same
+    /// single-use refresh token twice.
+    fn refresh_lock(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        self.oauth_refresh_locks
+            .lock()
+            .unwrap()
+            .entry(id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn clear_pending_refresh(&self, id: Uuid, pending: &Arc<PendingOAuthRefresh>) {
+        let mut pending_map = self.pending_oauth_refreshes.lock().unwrap();
+        if pending_map
+            .get(&id)
+            .is_some_and(|current| Arc::ptr_eq(current, pending))
+        {
+            pending_map.remove(&id);
+        }
+    }
+
+    /// Persist a rotated credential in a dedicated minimal
+    /// transaction, re-checking the stored grant under the owner
+    /// lock so a credential changed concurrently during the
+    /// network exchange is never overwritten.
+    async fn persist_refreshed_credential(
+        &self,
+        id: Uuid,
+        original: &Value,
+        replacement: &Value,
+    ) -> ServiceResult<RefreshPersist> {
+        let Some(keys) = &self.keys else {
+            return Err(ServiceError::internal(
+                "The credential store is not configured.",
+            ));
+        };
+        let mut tx = self.begin_model_transaction().await?;
+        let stored =
+            vault::grant_read_versioned_on(tx.as_mut(), keys, &self.owner_id, &id.to_string())
+                .await
+                .map_err(|error| ServiceError::internal(&error.to_string()))?;
+        let Some((text, _version)) = stored else {
+            tx.rollback().await.ok();
+            return Ok(RefreshPersist::Superseded(None));
+        };
+        let current: Value = serde_json::from_str(&text).map_err(|error| {
+            tracing::error!(
+                connection_id = %id,
+                error = %error,
+                "stored model credential is not valid JSON"
+            );
+            ServiceError::internal("The model credential store could not be read.")
+        })?;
+        if current == *replacement {
+            tx.commit().await?;
+            return Ok(RefreshPersist::Stored);
+        }
+        if current != *original {
+            tx.rollback().await.ok();
+            return Ok(RefreshPersist::Superseded(Some(current)));
+        }
+        vault::grant_put_on(
+            tx.as_mut(),
+            keys,
+            &self.owner_id,
+            &id.to_string(),
+            &replacement.to_string(),
+        )
+        .await
+        .map_err(|error| ServiceError::internal(&error.to_string()))?;
+        tx.commit().await?;
+        Ok(RefreshPersist::Stored)
+    }
+
+    /// Commit a pending rotated credential now. The pending entry
+    /// is removed only after the commit succeeds (or a newer
+    /// credential supersedes it); a transient failure keeps the
+    /// replacement in RAM so the next read retries the write
+    /// without re-exchanging the consumed original token. On
+    /// success the cache is reloaded so snapshot readers stop
+    /// seeing the consumed credential.
+    async fn settle_pending_refresh(
+        &self,
+        id: Uuid,
+        pending: &Arc<PendingOAuthRefresh>,
+    ) -> ServiceResult<Option<Value>> {
+        match self
+            .persist_refreshed_credential(id, &pending.original, &pending.replacement)
+            .await?
+        {
+            RefreshPersist::Stored => {
+                self.clear_pending_refresh(id, pending);
+                if let Err(error) = self.reload().await {
+                    tracing::warn!(
+                        connection_id = %id,
+                        status = error.status,
+                        "model cache reload after OAuth refresh failed"
+                    );
+                }
+                Ok(Some(pending.replacement.clone()))
+            }
+            RefreshPersist::Superseded(current) => {
+                self.clear_pending_refresh(id, pending);
+                Ok(current)
+            }
+        }
+    }
+
+    /// Mark a connection `reconnect` only if its credential is
+    /// still `expected`; a credential changed concurrently during
+    /// the exchange is preserved and returned instead. Returns
+    /// `(marked, current_credential)`.
+    async fn mark_reconnect_if_unchanged(
+        &self,
+        id: Uuid,
+        expected: &Value,
+    ) -> ServiceResult<(bool, Option<Value>)> {
+        let expected = expected.clone();
+        self.change(async move |state| {
+            let Some(row) = state.connections.iter_mut().find(|row| row.id == id) else {
+                return Ok((false, None));
+            };
+            if row.credential.as_ref() == Some(&expected) {
+                row.status = "reconnect".to_string();
+                Ok((true, row.credential.clone()))
+            } else {
+                Ok((false, row.credential.clone()))
+            }
+        })
+        .await
     }
 
     fn build_cached(state: ModelStateRaw, generation: u64) -> Cached {
@@ -3615,6 +3767,19 @@ fn claude_refresh_due(checked_at_ms: Option<i64>, now_ms: i64) -> bool {
     checked_at_ms.is_none_or(|checked| checked <= now_ms - REFRESH_CLAUDE_CHECK_MS)
 }
 
+/// Whether an `oauth`/`claude_cli` credential is due for refresh;
+/// `Err(())` means the stored credential cannot be parsed.
+fn refresh_due(kind: &str, credential: &Value, now_ms: i64) -> Result<bool, ()> {
+    match kind {
+        "oauth" => nod_providers::oauth::parse_chatgpt_credential(credential)
+            .map(|parsed| oauth_refresh_due(parsed.expires, now_ms))
+            .map_err(|_| ()),
+        _ => nod_providers::claude_cli::parse_claude_cli_credential(credential)
+            .map(|parsed| claude_refresh_due(parsed.checked_at_ms, now_ms))
+            .map_err(|_| ()),
+    }
+}
+
 /// `attention()` (upstream `models.ts:309-321`) as a `ServiceError`.
 fn attention_error(provider: &str, method: &str, managed: bool, status: &str) -> ServiceError {
     let name = format!("the {} connection", model_source(provider, method));
@@ -4620,92 +4785,117 @@ impl Models {
     }
 
     async fn read_and_refresh(&self, id: Uuid) -> ServiceResult<Option<Value>> {
-        enum ReadOutcome {
-            Value(Option<Value>),
-            Reconnect(Box<ModelRecord>),
-        }
-        // The model transaction serializes exchanges and commits reconnect
-        // status before returning an attention error to the caller.
-        let outcome = self
-            .change(async move |state| {
-                let now = now_ms();
-                let Some(row) = state.connections.iter_mut().find(|row| row.id == id) else {
-                    return Ok(ReadOutcome::Value(None));
-                };
-                if let Some(pending) = self.pending_oauth_refresh(id, row.credential.as_ref()) {
-                    row.credential = Some(pending.replacement.clone());
-                    return Ok(if row.status == "reconnect" {
-                        ReadOutcome::Reconnect(Box::new(row.clone()))
-                    } else {
-                        ReadOutcome::Value(row.credential.clone())
-                    });
-                }
-                if row.status == "reconnect" {
-                    return Ok(ReadOutcome::Reconnect(Box::new(row.clone())));
-                }
-                let Some(current) = row.credential.clone() else {
-                    return Ok(ReadOutcome::Value(None));
-                };
-                let kind = current.get("type").and_then(Value::as_str).unwrap_or("");
-                if kind != "oauth" && kind != "claude_cli" {
-                    return Ok(ReadOutcome::Value(Some(current)));
-                }
-                let due = match kind {
-                    "oauth" => nod_providers::oauth::parse_chatgpt_credential(&current)
-                        .map(|parsed| oauth_refresh_due(parsed.expires, now))
-                        .map_err(|_| ()),
-                    _ => nod_providers::claude_cli::parse_claude_cli_credential(&current)
-                        .map(|parsed| claude_refresh_due(parsed.checked_at_ms, now))
-                        .map_err(|_| ()),
-                };
-                let Ok(due) = due else {
-                    row.status = "reconnect".to_string();
-                    return Ok(ReadOutcome::Reconnect(Box::new(row.clone())));
-                };
-                if !due {
-                    return Ok(ReadOutcome::Value(Some(current)));
-                }
-                let refreshed = if kind == "oauth" {
-                    self.oauth.openai_refresh(&current).await
+        // The exchange runs outside any model transaction, serialized
+        // per connection, and a rotated credential is committed to
+        // the vault in its own minimal transaction immediately after
+        // the exchange — before any other state work — so a crash
+        // after the provider consumed the single-use refresh token
+        // cannot lose its replacement. A transient commit failure
+        // keeps the replacement in `pending_oauth_refreshes` for
+        // retry without re-exchanging the consumed original.
+        let refresh_lock = self.refresh_lock(id);
+        let mut refresh_guard: Option<tokio::sync::MutexGuard<'_, ()>> = None;
+        for _ in 0..2 {
+            let Some(row) = self.short_read_connection(id).await? else {
+                return Ok(None);
+            };
+            if let Some(pending) = self.pending_oauth_refresh(id, row.credential.as_ref()) {
+                let value = self.settle_pending_refresh(id, &pending).await?;
+                return if row.status == "reconnect" {
+                    Err(attention_error(
+                        &row.provider,
+                        &row.method,
+                        row.managed,
+                        &row.status,
+                    ))
                 } else {
-                    nod_providers::claude_cli::claude_refresh(&current).await
+                    Ok(value)
                 };
-                match refreshed {
-                    Ok(next) => {
-                        if kind == "oauth" && next.get("refresh") != current.get("refresh") {
-                            // Keep a rotated token available for the next read if this write
-                            // fails. A process crash before commit can still require reconnect.
-                            self.pending_oauth_refreshes.lock().unwrap().insert(
-                                id,
-                                Arc::new(PendingOAuthRefresh {
-                                    original: current,
-                                    replacement: next.clone(),
-                                }),
-                            );
-                        }
-                        row.credential = Some(next.clone());
-                        Ok(ReadOutcome::Value(Some(next)))
-                    }
-                    Err(RefreshError::Reconnect(message)) => {
-                        tracing::debug!(connection_id = %id, error = %message, "model credential needs reconnect");
-                        row.status = "reconnect".to_string();
-                        Ok(ReadOutcome::Reconnect(Box::new(row.clone())))
-                    }
-                    Err(RefreshError::Unavailable(message)) => {
-                        Err(failure_error(&message, "unavailable"))
+            }
+            if row.status == "reconnect" {
+                return Err(attention_error(
+                    &row.provider,
+                    &row.method,
+                    row.managed,
+                    &row.status,
+                ));
+            }
+            let Some(current) = row.credential.clone() else {
+                return Ok(None);
+            };
+            let kind = current.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind != "oauth" && kind != "claude_cli" {
+                return Ok(Some(current));
+            }
+            let due = match refresh_due(kind, &current, now_ms()) {
+                Ok(due) => due,
+                Err(()) => {
+                    let (marked, value) = self.mark_reconnect_if_unchanged(id, &current).await?;
+                    return if marked {
+                        Err(attention_error(
+                            &row.provider,
+                            &row.method,
+                            row.managed,
+                            "reconnect",
+                        ))
+                    } else {
+                        Ok(value)
+                    };
+                }
+            };
+            if !due {
+                return Ok(Some(current));
+            }
+            if refresh_guard.is_none() {
+                // Singleflight: peers wait here, then re-read and
+                // reuse the winner's persisted replacement instead
+                // of exchanging the consumed token again.
+                refresh_guard = Some(refresh_lock.lock().await);
+                continue;
+            }
+            let refreshed = if kind == "oauth" {
+                self.oauth.openai_refresh(&current).await
+            } else {
+                nod_providers::claude_cli::claude_refresh(&current).await
+            };
+            return match refreshed {
+                Ok(next) => {
+                    if next == current {
+                        Ok(Some(next))
+                    } else {
+                        let pending = Arc::new(PendingOAuthRefresh {
+                            original: current,
+                            replacement: next,
+                        });
+                        self.pending_oauth_refreshes
+                            .lock()
+                            .unwrap()
+                            .insert(id, Arc::clone(&pending));
+                        self.settle_pending_refresh(id, &pending).await
                     }
                 }
-            })
-            .await?;
-        match outcome {
-            ReadOutcome::Reconnect(row) => Err(attention_error(
-                &row.provider,
-                &row.method,
-                row.managed,
-                &row.status,
-            )),
-            ReadOutcome::Value(value) => Ok(value),
+                Err(RefreshError::Reconnect(message)) => {
+                    tracing::debug!(connection_id = %id, error = %message, "model credential needs reconnect");
+                    let (marked, value) = self.mark_reconnect_if_unchanged(id, &current).await?;
+                    if marked {
+                        Err(attention_error(
+                            &row.provider,
+                            &row.method,
+                            row.managed,
+                            "reconnect",
+                        ))
+                    } else {
+                        Ok(value)
+                    }
+                }
+                Err(RefreshError::Unavailable(message)) => {
+                    Err(failure_error(&message, "unavailable"))
+                }
+            };
         }
+        Err(ServiceError::internal(
+            "The model credential could not be read.",
+        ))
     }
 
     /// Credential persistence step of `finish()` (§2.3 step 3):
@@ -6855,6 +7045,228 @@ mod tests {
             assert!(!models.credential_needs_refresh(id));
             assert_eq!(models.read(id).await.unwrap().as_ref(), Some(&saved));
             assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+        };
+        tokio::select! {
+            _ = test => {}
+            result = axum::serve(listener, router) => panic!("mock token server stopped: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn rotated_token_committed_to_vault_immediately_despite_downstream_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let exchanges = Arc::new(AtomicUsize::new(0));
+        let router = axum::Router::new().route(
+            "/token",
+            axum::routing::post({
+                let counter = exchanges.clone();
+                move || {
+                    let first_exchange = counter.fetch_add(1, Ordering::SeqCst) == 0;
+                    async move {
+                        if first_exchange {
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(json!({
+                                    "access_token": "test-access-rotated",
+                                    "refresh_token": "test-refresh-rotated",
+                                    "expires_in": 3600.0005,
+                                    "scope": nod_providers::oauth::OPENAI_PLAN_SCOPE,
+                                })),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                axum::Json(json!({"error": "invalid_grant"})),
+                            )
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let models = postgres_models(
+            pool.clone(),
+            nod_providers::ModelOAuth::new().with_openai_token_url(token_url),
+        )
+        .await;
+        let test = async {
+            let original = chatgpt_credential(1.0);
+            let id = models
+                .save_connection("openai", "subscription", original.clone(), vec![])
+                .await
+                .unwrap();
+            let saved = models.read(id).await.unwrap().unwrap();
+            assert_eq!(saved["refresh"], "test-refresh-rotated");
+            assert_eq!(saved["access"], "test-access-rotated");
+            // The rotated credential is already durable in the vault
+            // the moment the exchange returns, before any downstream
+            // catalog/settings work runs.
+            let persisted = vault::grant_read_versioned(
+                &pool,
+                models.keys.as_ref().unwrap(),
+                &models.owner_id,
+                &id.to_string(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+            assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap(), saved);
+            assert!(!models.credential_needs_refresh(id));
+
+            // A downstream operation that then fails (vault write
+            // blocked past lock_timeout) must not lose or alter the
+            // already-committed rotated token.
+            let mut blocker = pool.begin().await.unwrap();
+            sqlx::query("SELECT id FROM vault_app_grants WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_one(blocker.as_mut())
+                .await
+                .unwrap();
+            let worker_pool = sqlx::postgres::PgPoolOptions::new()
+                .after_connect(|connection, _| {
+                    Box::pin(async move {
+                        sqlx::query("SET lock_timeout = '250ms'")
+                            .execute(connection)
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+                .await
+                .unwrap();
+            let models = Models::new_with_oauth_client(
+                worker_pool,
+                models.owner_id.clone(),
+                models.keys.clone(),
+                EventBus::new(),
+                false,
+                "http://localhost".into(),
+                models.oauth.clone(),
+            );
+            let error = models
+                .change(async |state| {
+                    let row = state
+                        .connections
+                        .iter_mut()
+                        .find(|row| row.id == id)
+                        .unwrap();
+                    row.credential = Some(original.clone());
+                    row.status = "loading".into();
+                    Ok(())
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.status, 500);
+            assert!(error.message.contains("lock timeout"), "{}", error.message);
+            blocker.rollback().await.unwrap();
+
+            let persisted = vault::grant_read_versioned(
+                &pool,
+                models.keys.as_ref().unwrap(),
+                &models.owner_id,
+                &id.to_string(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+            assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap(), saved);
+            assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+        };
+        tokio::select! {
+            _ = test => {}
+            result = axum::serve(listener, router) => panic!("mock token server stopped: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn rotated_token_concurrent_reads_trigger_single_exchange() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let exchanges = Arc::new(AtomicUsize::new(0));
+        let router = axum::Router::new().route(
+            "/token",
+            axum::routing::post({
+                let counter = exchanges.clone();
+                move || {
+                    let first_exchange = counter.fetch_add(1, Ordering::SeqCst) == 0;
+                    async move {
+                        // Hold the exchange open so concurrent readers overlap it.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        if first_exchange {
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(json!({
+                                    "access_token": "test-access-rotated",
+                                    "refresh_token": "test-refresh-rotated",
+                                    "expires_in": 3600.0005,
+                                    "scope": nod_providers::oauth::OPENAI_PLAN_SCOPE,
+                                })),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                axum::Json(json!({"error": "invalid_grant"})),
+                            )
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let models = postgres_models(
+            pool.clone(),
+            nod_providers::ModelOAuth::new().with_openai_token_url(token_url),
+        )
+        .await;
+        let test = async {
+            let original = chatgpt_credential(1.0);
+            let id = models
+                .save_connection("openai", "subscription", original.clone(), vec![])
+                .await
+                .unwrap();
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let models = models.clone();
+                handles.push(tokio::spawn(async move { models.read(id).await }));
+            }
+            let mut saved_values = Vec::new();
+            for handle in handles {
+                let saved = handle.await.unwrap().unwrap().unwrap();
+                assert_eq!(saved["refresh"], "test-refresh-rotated");
+                assert_eq!(saved["access"], "test-access-rotated");
+                saved_values.push(saved);
+            }
+            assert!(saved_values.windows(2).all(|pair| pair[0] == pair[1]));
+            assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+            let persisted = vault::grant_read_versioned(
+                &pool,
+                models.keys.as_ref().unwrap(),
+                &models.owner_id,
+                &id.to_string(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+            assert_eq!(
+                serde_json::from_str::<Value>(&persisted).unwrap(),
+                saved_values[0]
+            );
+            assert!(!models.credential_needs_refresh(id));
         };
         tokio::select! {
             _ = test => {}
