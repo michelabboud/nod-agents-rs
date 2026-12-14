@@ -1920,10 +1920,7 @@ impl Schedules {
             tx.commit().await?;
             cancelled
         };
-        self.runtime.abort_turns(&cancelled.ids);
-        for session in &cancelled.browsers {
-            let _ = self.runtime.clear_browser(*session).await;
-        }
+        self.finish_waiting_run_cancellation(cancelled).await;
         self.refresh();
         Ok(json!({ "ok": true }))
     }
@@ -2006,11 +2003,36 @@ impl Schedules {
 
     async fn finish_waiting_run_cancellation(&self, cancelled: CancelledTurns) {
         self.runtime.abort_turns(&cancelled.ids);
-        for session in &cancelled.browsers {
-            if let Err(error) = self.runtime.clear_browser(*session).await {
-                tracing::warn!(%session, %error, "could not clear browser for cancelled schedule run");
-            }
+        if cancelled.browsers.is_empty() {
+            return;
         }
+        // The cancellation is already committed, so browser cleanup must
+        // survive the caller future being dropped (claim loss or shutdown
+        // racing the handler in jobs::process_one). Run it in a detached
+        // spawned task, bounded per browser so a wedged clear cannot leak
+        // a forever-stuck task. Non-cancellable callers still await the
+        // handle below, preserving the wait-for-cleanup behavior.
+        let runtime = Arc::clone(&self.runtime);
+        let browsers = cancelled.browsers;
+        let cleanup = tokio::spawn(async move {
+            for session in &browsers {
+                let cleared = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    runtime.clear_browser(*session),
+                )
+                .await;
+                match cleared {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%session, %error, "could not clear browser for cancelled schedule run");
+                    }
+                    Err(_) => {
+                        tracing::warn!(%session, "timed out clearing browser for cancelled schedule run");
+                    }
+                }
+            }
+        });
+        let _ = cleanup.await;
     }
 
     fn current(&self, row: &ScheduleRow, job: &Job) -> bool {
@@ -4217,5 +4239,126 @@ mod tests {
                 .unwrap();
             assert_eq!(status, "cancelled", "owner can still cancel a waiting run");
         }
+    }
+
+    /// Runtime whose `clear_browser` blocks on a barrier so a test can
+    /// drop the caller future mid-cleanup.
+    struct BarrierRuntime {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        finished: Arc<Notify>,
+        aborted: Mutex<Vec<Uuid>>,
+        cleared: Mutex<Vec<Uuid>>,
+    }
+
+    #[async_trait]
+    impl TaskRuntime for BarrierRuntime {
+        async fn enqueue_turn(
+            &self,
+            _conn: &mut PgConnection,
+            _prompt: &str,
+            _options: &EnqueueOptions,
+        ) -> ServiceResult<Uuid> {
+            Err(ServiceError::unavailable_runtime())
+        }
+        async fn cancel_turns(
+            &self,
+            _conn: &mut PgConnection,
+            _thread_id: Uuid,
+            _scope: &CancelScope,
+            _actor: &str,
+        ) -> ServiceResult<CancelledTurns> {
+            Err(ServiceError::unavailable_runtime())
+        }
+        async fn insert_assistant_message(
+            &self,
+            _conn: &mut PgConnection,
+            _turn: &crate::tasks::TurnRef,
+            _text: &str,
+            _reply_to: Option<Uuid>,
+        ) -> ServiceResult<Uuid> {
+            Err(ServiceError::unavailable_runtime())
+        }
+        async fn resume_turn(
+            &self,
+            _conn: &mut PgConnection,
+            _turn_id: Uuid,
+            _source_id: &str,
+            _prompt: &str,
+            _proactive: bool,
+        ) -> ServiceResult<()> {
+            Err(ServiceError::unavailable_runtime())
+        }
+        async fn wake_thread_at(
+            &self,
+            _conn: &mut PgConnection,
+            _at: OffsetDateTime,
+        ) -> ServiceResult<()> {
+            Err(ServiceError::unavailable_runtime())
+        }
+        async fn clear_chat_context(
+            &self,
+            _conn: &mut PgConnection,
+            _thread_id: Uuid,
+        ) -> ServiceResult<()> {
+            Err(ServiceError::unavailable_runtime())
+        }
+        fn abort_turns(&self, ids: &[Uuid]) {
+            self.aborted.lock().unwrap().extend(ids.iter().copied());
+        }
+        async fn clear_browser(&self, session_id: Uuid) -> ServiceResult<()> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.cleared.lock().unwrap().push(session_id);
+            self.finished.notify_one();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_cleanup_survives_caller_drop_after_commit() {
+        let runtime = Arc::new(BarrierRuntime {
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+            finished: Arc::new(Notify::new()),
+            aborted: Mutex::new(Vec::new()),
+            cleared: Mutex::new(Vec::new()),
+        });
+        let pool = PgPool::connect_lazy("postgres://nod:nod@127.0.0.1:1/nod").expect("lazy pool");
+        let schedules = Schedules::new(pool, "owner-test".into(), runtime.clone(), EventBus::new());
+        let turn = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let caller = tokio::spawn(async move {
+            schedules
+                .finish_waiting_run_cancellation(CancelledTurns {
+                    tasks: Vec::new(),
+                    ids: vec![turn],
+                    browsers: vec![session],
+                })
+                .await;
+        });
+
+        // Cleanup is under way in the detached task, and the turn abort
+        // ran synchronously before it.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            runtime.entered.notified(),
+        )
+        .await
+        .expect("browser cleanup starts");
+        assert_eq!(*runtime.aborted.lock().unwrap(), vec![turn]);
+
+        // Dropping the caller future (claim loss or shutdown after the
+        // commit) must not abort the cleanup.
+        caller.abort();
+        let _ = caller.await;
+        runtime.release.notify_one();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            runtime.finished.notified(),
+        )
+        .await
+        .expect("browser cleanup completes after caller drop");
+        assert_eq!(*runtime.cleared.lock().unwrap(), vec![session]);
     }
 }
