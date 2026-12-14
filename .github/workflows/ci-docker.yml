@@ -3,6 +3,21 @@ name: CI Docker
 on:
   push:
     branches: [main]
+  # Docker CI also runs on pull requests that can change an image
+  # build input (BACKLOG.md:38), instead of only after merge to main.
+  pull_request:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - docker-compose.yml
+      - docker-compose.yaml
+      - deployment/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - VERSION
+      - .github/workflows/ci-docker.yml
+      - crates/**
   workflow_dispatch:
 
 permissions:
@@ -31,7 +46,7 @@ jobs:
           docker compose --env-file /dev/null -f docker-compose.yaml config --quiet
           sh deployment/self-host/compose.sh --env-file /dev/null config --quiet
           sh deployment/self-host/compose.sh --env-file /dev/null --profile https config --quiet
-      - name: Build and inspect the Compose app image
+      - name: Build and inspect the Compose app and browser images
         run: |
           fixture=$(mktemp -d "$RUNNER_TEMP/nod-web-fixture.XXXXXX")
           mkdir -p "$fixture/web/assets" "$fixture/http"
@@ -48,15 +63,53 @@ jobs:
           curl -fsS --retry 15 --retry-connrefused --retry-delay 1 --max-time 5 \
             http://127.0.0.1:18099/web-assets.tar.gz >/dev/null
 
+          # Synthetic nod-browser bundle (BACKLOG.md:39): the smallest
+          # tarball deployment/self-host/Dockerfile.browser accepts —
+          # an executable xvfb.sh stub and a worker.mjs that serves
+          # /data/control.sock and exits cleanly on SIGTERM. Serving it
+          # pinned by SHA-256 over the same local HTTP server exercises
+          # the Dockerfile.browser build, its SHA-256 check, and the
+          # healthcheck socket wiring; full Chromium rendering remains
+          # an owner manual check.
+          browser_fixture="$fixture/browser"
+          mkdir -p "$browser_fixture/src/providers/container-browser"
+          printf '#!/bin/sh\n# CI synthetic bundle stub: delegate to the real Xvfb installed by Dockerfile.browser.\nexec /usr/bin/Xvfb "$@"\n' \
+            > "$browser_fixture/src/providers/container-browser/xvfb.sh"
+          chmod +x "$browser_fixture/src/providers/container-browser/xvfb.sh"
+          cat > "$browser_fixture/worker.mjs" <<'MJS'
+          import { createServer } from "node:net";
+          import { rmSync } from "node:fs";
+
+          const socketPath = "/data/control.sock";
+          rmSync(socketPath, { force: true });
+          const server = createServer((connection) => connection.end());
+          server.listen(socketPath);
+
+          const shutdown = () => {
+            server.close(() => process.exit(0));
+            setTimeout(() => process.exit(0), 5000).unref();
+          };
+          process.on("SIGTERM", shutdown);
+          process.on("SIGINT", shutdown);
+          MJS
+          tar -czf "$fixture/http/browser-bundle.tar.gz" -C "$browser_fixture" .
+          NOD_BROWSER_BUNDLE_URL=http://host.docker.internal:18099/browser-bundle.tar.gz
+          NOD_BROWSER_BUNDLE_SHA256=$(sha256sum "$fixture/http/browser-bundle.tar.gz" | cut -d' ' -f1)
+          export NOD_BROWSER_BUNDLE_URL NOD_BROWSER_BUNDLE_SHA256
+
           cat > "$RUNNER_TEMP/nod-ci-build.yml" <<'YAML'
           services:
             app:
               build:
                 extra_hosts:
                   - "host.docker.internal:host-gateway"
+            browser:
+              build:
+                extra_hosts:
+                  - "host.docker.internal:host-gateway"
           YAML
           # The self-host launcher supplies VERSION to the image tag and build argument.
-          sh deployment/self-host/compose.sh --env-file /dev/null -f "$RUNNER_TEMP/nod-ci-build.yml" build --pull app
+          sh deployment/self-host/compose.sh --env-file /dev/null -f "$RUNNER_TEMP/nod-ci-build.yml" build --pull app browser
 
           version=$(cat VERSION)
           image="nod-agents-rs:$version"
@@ -68,6 +121,12 @@ jobs:
             test -f /app/dist/web/assets/index-0123abcd.js
             grep -q /assets/index-0123abcd.js /app/dist/web/index.html
           '
+          browser_image="nod-browser:$version"
+          test "$(docker image inspect --format '{{json .Config.Cmd}}' "$browser_image")" = '["node","/app/worker.mjs"]'
+          docker run --rm --entrypoint /bin/sh "$browser_image" -ec '
+            test -f /app/worker.mjs
+            test -x /usr/local/bin/Xvfb
+          '
       - name: Smoke-test authenticated chat and persistence
         run: |
           compose() {
@@ -77,9 +136,16 @@ jobs:
           auth=(-H "Authorization: Bearer $NOD_AUTH_TOKEN")
           text="Compose persistence smoke $COMPOSE_PROJECT_NAME"
 
-          # Exercise the production app and database services with their Compose
-          # volumes and hardening. Browser tooling requires its own pinned bundle.
-          compose up -d --wait --wait-timeout 180 postgres
+          # Exercise the production app, database, and browser services
+          # with their Compose volumes and hardening. The browser runs
+          # the synthetic pinned bundle from the build step, so starting
+          # it here verifies the service_healthy /data/control.sock
+          # wiring (BACKLOG.md:39); full Chromium rendering remains an
+          # owner manual check.
+          compose up -d --no-build --wait --wait-timeout 180 postgres browser
+          browser_cid=$(compose ps -q browser)
+          test -n "$browser_cid"
+          test "$(docker inspect --format '{{.State.Health.Status}}' "$browser_cid")" = healthy
           compose up -d --no-deps --no-build --pull never --wait --wait-timeout 180 app
           curl -fsS --max-time 15 "$origin/api/health" | jq -e '.ok == true'
           test "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$origin/api/configuration")" = 401
