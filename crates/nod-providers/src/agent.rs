@@ -29,6 +29,7 @@
 //! is pinned by the tests below.
 
 use async_trait::async_trait;
+use nod_ports::agent::ModelEffortConfig;
 use nod_ports::{
     Agent, AgentError, AgentOutcome, ModelFailure, ModelFailureKind, ToolCall, ToolDef,
     ToolExchange, TurnRequest, Usage,
@@ -47,6 +48,7 @@ use crate::llm::{
 pub struct ChatClientAgent {
     client: ChatClient,
     model: String,
+    effort: Option<ModelEffortConfig>,
 }
 
 impl ChatClientAgent {
@@ -60,11 +62,23 @@ impl ChatClientAgent {
         Self {
             client: ChatClient::new(api, base_url, api_key, workspace_id),
             model,
+            effort: None,
         }
     }
 
     pub fn with_client(client: ChatClient, model: String) -> Self {
-        Self { client, model }
+        Self {
+            client,
+            model,
+            effort: None,
+        }
+    }
+
+    /// Attach the resolved per-turn effort config; `None` keeps
+    /// the pre-effort wire bodies unchanged.
+    pub fn with_effort(mut self, effort: Option<ModelEffortConfig>) -> Self {
+        self.effort = effort;
+        self
     }
 
     pub fn model(&self) -> &str {
@@ -105,6 +119,7 @@ pub fn build_completion_request(request: &TurnRequest, model: &str) -> Completio
         model: model.to_string(),
         schema: None,
         images: Vec::new(),
+        effort: None,
     }
 }
 
@@ -262,6 +277,7 @@ pub fn build_chat_completion_request(request: &TurnRequest, model: &str) -> Chat
         model: model.to_string(),
         tools: port_tools_to_wire(&direct),
         tool_choice: ToolChoice::Auto,
+        effort: None,
     }
 }
 
@@ -400,7 +416,8 @@ impl Agent for ChatClientAgent {
             return Err(AgentError::Cancelled);
         }
         if step_needs_tools(&request) {
-            let completion = build_chat_completion_request(&request, &self.model);
+            let mut completion = build_chat_completion_request(&request, &self.model);
+            completion.effort = self.effort.clone();
             let result = tokio::select! {
                 biased;
                 _ = request.cancel.cancelled() => {
@@ -413,7 +430,8 @@ impl Agent for ChatClientAgent {
                 Err(error) => Err(agent_error_for_tools(error)),
             };
         }
-        let completion = build_completion_request(&request, &self.model);
+        let mut completion = build_completion_request(&request, &self.model);
+        completion.effort = self.effort.clone();
         let result = tokio::select! {
             biased;
             _ = request.cancel.cancelled() => {
@@ -445,11 +463,23 @@ impl Agent for ChatClientAgent {
 pub struct ClaudeRelayAgent {
     model: String,
     options: crate::claude_relay::ClaudeRelayOptions,
+    effort: Option<ModelEffortConfig>,
 }
 
 impl ClaudeRelayAgent {
     pub fn new(model: String, options: crate::claude_relay::ClaudeRelayOptions) -> Self {
-        Self { model, options }
+        Self {
+            model,
+            options,
+            effort: None,
+        }
+    }
+
+    /// Attach the resolved per-turn effort config; the relay
+    /// forwards the resulting thinking/output_config body fields.
+    pub fn with_effort(mut self, effort: Option<ModelEffortConfig>) -> Self {
+        self.effort = effort;
+        self
     }
 
     pub fn model(&self) -> &str {
@@ -465,16 +495,20 @@ impl Agent for ClaudeRelayAgent {
         }
         let tools_step = step_needs_tools(&request);
         let body = if tools_step {
-            let completion = build_chat_completion_request(&request, &self.model);
+            let mut completion = build_chat_completion_request(&request, &self.model);
+            completion.effort = self.effort.clone();
             crate::llm::anthropic_tools_body(&completion)
         } else {
-            let completion = build_completion_request(&request, &self.model);
-            json!({
+            let mut completion = build_completion_request(&request, &self.model);
+            completion.effort = self.effort.clone();
+            let mut body = json!({
                 "model": completion.model,
                 "max_tokens": 16384,
                 "system": completion.system,
                 "messages": [{ "role": "user", "content": completion.prompt }],
-            })
+            });
+            crate::llm::apply_anthropic_effort(&mut body, completion.effort.as_ref());
+            body
         };
         let result =
             crate::claude_relay::claude_relay_complete(&body, &request.cancel, &self.options).await;

@@ -25,6 +25,7 @@
 //! names/values come from Pi's `getIdentityHeaders`, which is
 //! not pinned in this tree, so none are invented here.
 
+use nod_ports::agent::{ModelEffortConfig, clamp_thinking_level};
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -46,6 +47,11 @@ pub struct CompletionRequest {
     /// Optional JSON Schema for structured output.
     pub schema: Option<Value>,
     pub images: Vec<AgentImage>,
+    /// Canonical effort + model thinking metadata, resolved by
+    /// the caller from the stored selection and model spec.
+    /// `None` (or a non-reasoning config) emits no
+    /// thinking/reasoning wire fields.
+    pub effort: Option<ModelEffortConfig>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -291,6 +297,9 @@ pub struct ChatCompletionRequest {
     pub model: String,
     pub tools: Vec<ToolDef>,
     pub tool_choice: ToolChoice,
+    /// Canonical effort + model thinking metadata; see
+    /// `CompletionRequest::effort`.
+    pub effort: Option<ModelEffortConfig>,
 }
 
 /// Response of one model step: final text and/or tool calls.
@@ -427,6 +436,735 @@ fn arguments_to_string(arguments: &Value) -> String {
     }
 }
 
+/// Resolved effort for one request: the clamped canonical level
+/// plus the originating config. `None` (no config, or a
+/// non-reasoning model) means the wire body must carry no
+/// thinking/reasoning fields at all.
+struct ResolvedEffort<'a> {
+    level: String,
+    config: &'a ModelEffortConfig,
+}
+
+fn resolve_effort(effort: Option<&ModelEffortConfig>) -> Option<ResolvedEffort<'_>> {
+    let config = effort?;
+    let level = clamp_thinking_level(
+        config.reasoning,
+        config.thinking_level_map.as_ref(),
+        config.effort.as_deref(),
+    )?;
+    Some(ResolvedEffort { level, config })
+}
+
+/// Whether the requested level (before clamping) is the canonical
+/// `off`: an absent or unrecognized request resolves as `off`,
+/// and clamping may lift it to the lowest supported level, which
+/// the off-shaped Google branches must still honor.
+fn requested_is_off(config: &ModelEffortConfig) -> bool {
+    match config.effort.as_deref() {
+        Some(level) if nod_shared::EFFORT_LEVELS.contains(&level) => level == "off",
+        _ => true,
+    }
+}
+
+fn compat_object(config: &ModelEffortConfig) -> Option<&Map<String, Value>> {
+    config.compat.as_ref().and_then(Value::as_object)
+}
+
+fn compat_bool(config: &ModelEffortConfig, key: &str) -> Option<bool> {
+    compat_object(config)
+        .and_then(|compat| compat.get(key))
+        .and_then(Value::as_bool)
+}
+
+fn compat_str<'a>(config: &'a ModelEffortConfig, key: &str) -> Option<&'a str> {
+    compat_object(config)
+        .and_then(|compat| compat.get(key))
+        .and_then(Value::as_str)
+}
+
+/// The mapped wire value for one level: the thinkingLevelMap
+/// entry when present and non-null, else the canonical level.
+fn mapped_level_value(config: &ModelEffortConfig, level: &str) -> Value {
+    config
+        .thinking_level_map
+        .as_ref()
+        .and_then(|map| map.get(level))
+        .filter(|value| !value.is_null())
+        .cloned()
+        .unwrap_or_else(|| Value::String(level.to_string()))
+}
+
+fn mapped_level_string(config: &ModelEffortConfig, level: &str) -> Option<String> {
+    match mapped_level_value(config, level) {
+        Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// Whether the map explicitly disables `off` with a null entry
+/// (upstream `thinkingLevelMap?.off !== null` guard, inverted).
+fn off_is_null(config: &ModelEffortConfig) -> bool {
+    matches!(
+        config
+            .thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get("off")),
+        Some(Value::Null)
+    )
+}
+
+/// The off wire value: the map's off entry when present and
+/// non-null, else `fallback`.
+fn off_level_value(config: &ModelEffortConfig, fallback: &str) -> Value {
+    config
+        .thinking_level_map
+        .as_ref()
+        .and_then(|map| map.get("off"))
+        .filter(|value| !value.is_null())
+        .cloned()
+        .unwrap_or_else(|| Value::String(fallback.to_string()))
+}
+
+/// Default thinking token budget per canonical level (upstream
+/// `DEFAULT_THINKING_BUDGETS`; xhigh/max share the high budget).
+fn thinking_budget_for_level(level: &str) -> u64 {
+    match level {
+        "minimal" => 1024,
+        "low" => 2048,
+        "medium" => 8192,
+        _ => 16384,
+    }
+}
+
+/// Anthropic adaptive effort mapping: the thinkingLevelMap string
+/// when present, else the canonical ladder with minimal folding
+/// into low.
+fn anthropic_mapped_effort(config: &ModelEffortConfig, level: &str) -> String {
+    if let Some(Value::String(mapped)) = config
+        .thinking_level_map
+        .as_ref()
+        .and_then(|map| map.get(level))
+    {
+        return mapped.clone();
+    }
+    match level {
+        "minimal" | "low" => "low".to_string(),
+        "medium" => "medium".to_string(),
+        "high" => "high".to_string(),
+        "xhigh" => "xhigh".to_string(),
+        "max" => "max".to_string(),
+        _ => "high".to_string(),
+    }
+}
+
+fn remove_temperature(body: &mut Value) {
+    if let Some(object) = body.as_object_mut() {
+        object.remove("temperature");
+    }
+}
+
+/// Serialize effort onto an anthropic-messages body
+/// (`anthropic_tools_body`, `complete_anthropic`, and the
+/// `claude_cli` relay text body, whose consumer forwards
+/// `thinking`/`output_config.effort`): disabled thinking for
+/// clamped-off, adaptive thinking with a merged
+/// `output_config.effort` when `compat.forceAdaptiveThinking`,
+/// else budget thinking with `max_tokens` raised by the budget.
+pub(crate) fn apply_anthropic_effort(body: &mut Value, effort: Option<&ModelEffortConfig>) {
+    let Some(resolved) = resolve_effort(effort) else {
+        return;
+    };
+    let config = resolved.config;
+    let level = resolved.level.as_str();
+    if level == "off" {
+        if !off_is_null(config) {
+            body["thinking"] = serde_json::json!({ "type": "disabled" });
+        }
+        return;
+    }
+    if compat_bool(config, "forceAdaptiveThinking") == Some(true) {
+        body["thinking"] = serde_json::json!({ "type": "adaptive", "display": "summarized" });
+        // Merge into output_config so a schema format the caller
+        // already set survives.
+        if !body["output_config"].is_object() {
+            body["output_config"] = serde_json::json!({});
+        }
+        body["output_config"]["effort"] = serde_json::json!(anthropic_mapped_effort(config, level));
+        remove_temperature(body);
+        return;
+    }
+    // Budget-based thinking for older Claude models: raise
+    // max_tokens by the budget (capped at the model cap when
+    // known), then clamp the budget to leave answer room.
+    let mut budget = thinking_budget_for_level(level);
+    let current_max = body
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(16384);
+    let mut new_max = current_max.saturating_add(budget);
+    if let Some(cap) = config.max_tokens {
+        new_max = new_max.min(u64::from(cap));
+    }
+    budget = budget.min(new_max.saturating_sub(1024));
+    body["max_tokens"] = serde_json::json!(new_max);
+    if budget > 0 {
+        body["thinking"] = serde_json::json!({
+            "type": "enabled",
+            "budget_tokens": budget,
+            "display": "summarized",
+        });
+        remove_temperature(body);
+    }
+}
+
+/// Serialize effort onto OpenAI Responses bodies (both wire APIs
+/// share the shape): `reasoning.effort` plus the encrypted-content
+/// include when enabled; the mapped off value when off, except on
+/// github-copilot which rejects it.
+fn apply_responses_effort(body: &mut Value, effort: Option<&ModelEffortConfig>, provider: &str) {
+    let Some(resolved) = resolve_effort(effort) else {
+        return;
+    };
+    let config = resolved.config;
+    if resolved.level == "off" {
+        if !off_is_null(config) && provider != "github-copilot" {
+            body["reasoning"] = serde_json::json!({ "effort": off_level_value(config, "none") });
+        }
+        return;
+    }
+    body["reasoning"] = serde_json::json!({
+        "effort": mapped_level_value(config, &resolved.level),
+        "summary": "auto",
+    });
+    match body.get_mut("include") {
+        Some(Value::Array(items)) => {
+            if !items
+                .iter()
+                .any(|item| item.as_str() == Some("reasoning.encrypted_content"))
+            {
+                items.push(serde_json::json!("reasoning.encrypted_content"));
+            }
+        }
+        Some(slot) => *slot = serde_json::json!(["reasoning.encrypted_content"]),
+        None => body["include"] = serde_json::json!(["reasoning.encrypted_content"]),
+    }
+}
+
+/// The clamped thinking-token budget for openai-completions:
+/// the level budget capped to leave answer room under the
+/// body's token ceiling (the model cap when the body sets none).
+fn clamped_thinking_budget(config: &ModelEffortConfig, level: &str, body: &Value) -> Option<u64> {
+    let budget = thinking_budget_for_level(level);
+    let ceiling = body
+        .get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| config.max_tokens.map(u64::from));
+    let budget = match ceiling {
+        Some(ceiling) => budget.min(ceiling.saturating_sub(1024)),
+        None => budget,
+    };
+    (budget > 0).then_some(budget)
+}
+
+/// Merge fields into an object field, creating it when absent.
+fn merge_object_field(body: &mut Value, key: &str, fields: Value) {
+    if !body[key].is_object() {
+        body[key] = serde_json::json!({});
+    }
+    if let (Some(slot), Some(fields)) = (
+        body.get_mut(key).and_then(Value::as_object_mut),
+        fields.as_object(),
+    ) {
+        for (field, value) in fields {
+            slot.insert(field.clone(), value.clone());
+        }
+    }
+}
+
+fn resolve_chat_template_value(
+    config: &ModelEffortConfig,
+    value: &Value,
+    level: &str,
+    enabled: bool,
+    thinking_budget: Option<u64>,
+) -> Option<Value> {
+    if !value.is_object() {
+        return Some(value.clone());
+    }
+    if !enabled && value.get("omitWhenOff").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    match value.get("$var").and_then(Value::as_str) {
+        Some("thinking.enabled") => Some(Value::Bool(enabled)),
+        Some("thinking.budget") => thinking_budget.map(|budget| serde_json::json!(budget)),
+        _ => {
+            let mapped = if enabled {
+                config
+                    .thinking_level_map
+                    .as_ref()
+                    .and_then(|map| map.get(level))
+            } else {
+                config
+                    .thinking_level_map
+                    .as_ref()
+                    .and_then(|map| map.get("off"))
+            };
+            match mapped {
+                None => {
+                    if enabled {
+                        Some(Value::String(level.to_string()))
+                    } else {
+                        None
+                    }
+                }
+                Some(Value::String(text)) => Some(Value::String(text.clone())),
+                Some(_) => None,
+            }
+        }
+    }
+}
+
+fn resolve_chat_template_values(
+    config: &ModelEffortConfig,
+    values: Option<&Value>,
+    level: &str,
+    enabled: bool,
+    thinking_budget: Option<u64>,
+) -> Option<Value> {
+    let object = values?.as_object()?;
+    let mut resolved = Map::new();
+    for (key, value) in object {
+        if let Some(value) =
+            resolve_chat_template_value(config, value, level, enabled, thinking_budget)
+        {
+            resolved.insert(key.clone(), value);
+        }
+    }
+    (!resolved.is_empty()).then(|| Value::Object(resolved))
+}
+
+/// Serialize effort onto openai-completions bodies. The thinking
+/// format resolves from `compat.thinkingFormat` (with `ant-ling`
+/// folding into `deepseek`, upstream), else from provider/base
+/// detection; `supportsReasoningEffort` likewise falls back to
+/// the detected default (false for xAI, ZAI, Moonshot, Together,
+/// Nvidia, Ant-Ling, and Cloudflare AI Gateway).
+fn apply_openai_completions_effort(
+    body: &mut Value,
+    effort: Option<&ModelEffortConfig>,
+    provider: &str,
+    base_url: &str,
+) {
+    let Some(resolved) = resolve_effort(effort) else {
+        return;
+    };
+    let config = resolved.config;
+    let level = resolved.level.as_str();
+    let enabled = level != "off";
+    let base_lower = base_url.to_lowercase();
+    let is_zai = provider == "zai"
+        || provider == "zai-coding-cn"
+        || base_url.contains("api.z.ai")
+        || base_url.contains("open.bigmodel.cn");
+    let is_together = provider == "together"
+        || base_url.contains("api.together.ai")
+        || base_url.contains("api.together.xyz");
+    let is_openrouter = provider == "openrouter" || base_url.contains("openrouter.ai");
+    let is_deepseek = provider == "deepseek" || base_lower.contains("deepseek.com");
+    let is_ant_ling = provider == "ant-ling" || base_url.contains("api.ant-ling.com");
+    let is_grok = provider == "xai" || base_url.contains("api.x.ai");
+    let is_moonshot = provider == "moonshotai"
+        || provider == "moonshotai-cn"
+        || base_url.contains("api.moonshot.");
+    let is_cloudflare_gateway =
+        provider == "cloudflare-ai-gateway" || base_url.contains("gateway.ai.cloudflare.com");
+    let is_nvidia = provider == "nvidia" || base_url.contains("integrate.api.nvidia.com");
+    let detected_supports = !(is_grok
+        || is_zai
+        || is_moonshot
+        || is_together
+        || is_cloudflare_gateway
+        || is_nvidia
+        || is_ant_ling);
+    let supports = compat_bool(config, "supportsReasoningEffort").unwrap_or(detected_supports);
+    let mut format = compat_str(config, "thinkingFormat")
+        .unwrap_or("")
+        .to_string();
+    if format == "ant-ling" {
+        format = "deepseek".to_string();
+    }
+    if format.is_empty() {
+        format = if is_deepseek || is_ant_ling {
+            "deepseek"
+        } else if is_zai {
+            "zai"
+        } else if is_together {
+            "together"
+        } else if is_openrouter {
+            "openrouter"
+        } else {
+            "openai"
+        }
+        .to_string();
+    }
+    let mapped = mapped_level_value(config, level);
+    let budget_field = compat_str(config, "thinkingTokenBudgetField")
+        .map(str::to_string)
+        .or_else(|| {
+            (compat_bool(config, "supportsThinkingTokenBudget") == Some(true))
+                .then(|| "thinking_token_budget".to_string())
+        });
+    let thinking_budget = if enabled {
+        clamped_thinking_budget(config, level, body)
+    } else {
+        None
+    };
+    match format.as_str() {
+        "openrouter" => {
+            if enabled {
+                body["reasoning"] = serde_json::json!({ "effort": mapped });
+            } else if !off_is_null(config) {
+                body["reasoning"] =
+                    serde_json::json!({ "effort": off_level_value(config, "none") });
+            }
+        }
+        "deepseek" => {
+            if enabled {
+                body["thinking"] = serde_json::json!({ "type": "enabled" });
+                if supports {
+                    body["reasoning_effort"] = mapped;
+                }
+            } else if !off_is_null(config) {
+                body["thinking"] = serde_json::json!({ "type": "disabled" });
+            }
+        }
+        "zai" => {
+            if enabled {
+                body["thinking"] =
+                    serde_json::json!({ "type": "enabled", "clear_thinking": false });
+                if supports && mapped.is_string() {
+                    body["reasoning_effort"] = mapped;
+                }
+            } else {
+                body["thinking"] = serde_json::json!({ "type": "disabled" });
+            }
+        }
+        "together" => {
+            body["reasoning"] = serde_json::json!({ "enabled": enabled });
+            if enabled && supports {
+                body["reasoning_effort"] = mapped;
+            }
+        }
+        "qwen" => {
+            body["enable_thinking"] = serde_json::json!(enabled);
+            if enabled && supports && mapped.is_string() {
+                body["reasoning_effort"] = mapped;
+            }
+        }
+        "qwen-chat-template" => {
+            merge_object_field(
+                body,
+                "chat_template_kwargs",
+                serde_json::json!({
+                    "enable_thinking": enabled,
+                    "preserve_thinking": true,
+                }),
+            );
+        }
+        "string-thinking" => {
+            if enabled {
+                body["thinking"] = mapped;
+            } else if !off_is_null(config) {
+                body["thinking"] = off_level_value(config, "none");
+            }
+        }
+        "chat-template" => {
+            let values = compat_object(config).and_then(|compat| compat.get("chatTemplateKwargs"));
+            if let Some(kwargs) =
+                resolve_chat_template_values(config, values, level, enabled, thinking_budget)
+            {
+                body["chat_template_kwargs"] = kwargs;
+            }
+        }
+        "baseten" => {
+            let values = compat_object(config).and_then(|compat| compat.get("chatTemplateArgs"));
+            if let Some(args) =
+                resolve_chat_template_values(config, values, level, enabled, thinking_budget)
+            {
+                body["chat_template_args"] = args;
+            }
+            if supports {
+                let off_value = config
+                    .thinking_level_map
+                    .as_ref()
+                    .and_then(|map| map.get("off"));
+                let candidate = if enabled { Some(&mapped) } else { off_value };
+                if let Some(Value::String(text)) = candidate {
+                    body["reasoning_effort"] = serde_json::json!(text);
+                }
+            }
+        }
+        _ => {
+            if enabled {
+                if supports {
+                    body["reasoning_effort"] = mapped;
+                }
+            } else if supports {
+                if let Some(Value::String(text)) = config
+                    .thinking_level_map
+                    .as_ref()
+                    .and_then(|map| map.get("off"))
+                {
+                    body["reasoning_effort"] = serde_json::json!(text);
+                }
+            }
+        }
+    }
+    if let (Some(field), Some(budget)) = (budget_field, thinking_budget) {
+        body[field] = serde_json::json!(budget);
+    }
+}
+
+/// Whether a Google model id uses the discrete `thinkingLevel`
+/// control instead of `thinkingBudget` (upstream
+/// `usesGoogleThinkingLevel`): Gemini 3 Pro/Flash (with or
+/// without minor version), Gemini 4+, the flash-latest aliases,
+/// and Gemma 4 in either spelling.
+fn google_uses_thinking_level(model: &str) -> bool {
+    let id = model.to_lowercase();
+    if id == "gemini-flash-latest"
+        || id == "gemini-flash-lite-latest"
+        || id.contains("gemma4")
+        || id.contains("gemma-4")
+    {
+        return true;
+    }
+    let mut search_from = 0;
+    while let Some(found) = id[search_from..].find("gemini-3") {
+        let rest = &id[search_from + found + "gemini-3".len()..];
+        let after_minor = if let Some(minor) = rest.strip_prefix('.') {
+            let digits = minor.chars().take_while(|ch| ch.is_ascii_digit()).count();
+            if digits == 0 {
+                search_from += found + 1;
+                continue;
+            }
+            &minor[digits..]
+        } else {
+            rest
+        };
+        if after_minor.starts_with("-pro") || after_minor.starts_with("-flash") {
+            return true;
+        }
+        search_from += found + 1;
+    }
+    if let Some(start) = id.find("gemini-") {
+        let digits: String = id[start + "gemini-".len()..]
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        if let Ok(major) = digits.parse::<u32>() {
+            return major >= 4;
+        }
+    }
+    false
+}
+
+/// Per-model `thinkingBudget` defaults (upstream
+/// `getGoogleBudget`): budgets stop at high, so xhigh/max share
+/// the high budget; unrecognized models get the dynamic `-1`.
+fn google_thinking_budget(model: &str, level: &str) -> i64 {
+    let level = if level == "xhigh" || level == "max" {
+        "high"
+    } else {
+        level
+    };
+    let budgets: [&str; 4] = if model.contains("2.5-pro") {
+        ["128", "2048", "8192", "32768"]
+    } else if model.contains("2.5-flash-lite") {
+        ["512", "2048", "8192", "24576"]
+    } else if model.contains("2.5-flash") {
+        ["128", "2048", "8192", "24576"]
+    } else {
+        return -1;
+    };
+    let index = match level {
+        "minimal" => 0,
+        "low" => 1,
+        "medium" => 2,
+        _ => 3,
+    };
+    budgets[index].parse().unwrap_or(-1)
+}
+
+/// Serialize effort onto Google generateContent bodies: a merged
+/// `generationConfig.thinkingConfig` that is either the discrete
+/// `thinkingLevel` form or the `thinkingBudget` form, with the
+/// off shapes upstream sends for a requested-off level.
+fn apply_google_effort(body: &mut Value, effort: Option<&ModelEffortConfig>, model: &str) {
+    let Some(resolved) = resolve_effort(effort) else {
+        return;
+    };
+    let config = resolved.config;
+    let level = resolved.level.as_str();
+    let discrete = google_uses_thinking_level(model);
+    let thinking_config = if level == "off" {
+        serde_json::json!({ "thinkingBudget": 0 })
+    } else if requested_is_off(config) {
+        if discrete {
+            serde_json::json!({ "thinkingLevel": level.to_ascii_uppercase() })
+        } else {
+            serde_json::json!({ "thinkingBudget": 0 })
+        }
+    } else if discrete {
+        let mapped = mapped_level_string(config, level).unwrap_or_else(|| level.to_string());
+        serde_json::json!({
+            "includeThoughts": true,
+            "thinkingLevel": mapped.to_ascii_uppercase(),
+        })
+    } else {
+        serde_json::json!({
+            "includeThoughts": true,
+            "thinkingBudget": google_thinking_budget(model, level),
+        })
+    };
+    if !body["generationConfig"].is_object() {
+        body["generationConfig"] = serde_json::json!({});
+    }
+    body["generationConfig"]["thinkingConfig"] = thinking_config;
+}
+
+/// Models with native adaptive thinking on Bedrock Converse
+/// (upstream `supportsAdaptiveThinking`; matched on the model
+/// id, the only identity the wire request carries).
+fn bedrock_supports_adaptive(model: &str) -> bool {
+    let id = model.to_lowercase();
+    [
+        "opus-4-6",
+        "opus-4-7",
+        "opus-4-8",
+        "opus-5",
+        "sonnet-4-6",
+        "sonnet-5",
+        "haiku-5",
+        "fable-5",
+    ]
+    .iter()
+    .any(|needle| id.contains(needle))
+}
+
+/// Serialize effort onto Bedrock Converse bodies as
+/// `additionalModelRequestFields`: adaptive or budget Claude
+/// thinking (display omitted on GovCloud targets), flat
+/// `reasoning_effort` for gpt-oss and map-driven families, and
+/// nested `reasoning.effort` for other GPT models. Claude/GPT
+/// off sends nothing; other families send their mapped off
+/// string when the map defines one.
+fn apply_bedrock_effort(body: &mut Value, effort: Option<&ModelEffortConfig>, model: &str) {
+    let Some(resolved) = resolve_effort(effort) else {
+        return;
+    };
+    let config = resolved.config;
+    let level = resolved.level.as_str();
+    let id = model.to_lowercase();
+    let is_claude = id.contains("claude");
+    let is_gpt = id.contains("gpt-");
+    if !is_claude && !is_gpt {
+        if let Some(Value::String(text)) = config
+            .thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get(level))
+        {
+            body["additionalModelRequestFields"] = serde_json::json!({ "reasoning_effort": text });
+        }
+        return;
+    }
+    if level == "off" {
+        return;
+    }
+    if is_claude {
+        let gov_cloud = id.starts_with("us-gov.") || id.contains("arn:aws-us-gov:");
+        let mut thinking = Map::new();
+        if bedrock_supports_adaptive(model) {
+            thinking.insert("type".into(), Value::String("adaptive".to_string()));
+            if !gov_cloud {
+                thinking.insert("display".into(), Value::String("summarized".to_string()));
+            }
+            body["additionalModelRequestFields"] = serde_json::json!({
+                "thinking": Value::Object(thinking),
+                "output_config": { "effort": anthropic_mapped_effort(config, level) },
+            });
+        } else {
+            thinking.insert("type".into(), Value::String("enabled".to_string()));
+            thinking.insert(
+                "budget_tokens".into(),
+                serde_json::json!(thinking_budget_for_level(level)),
+            );
+            if !gov_cloud {
+                thinking.insert("display".into(), Value::String("summarized".to_string()));
+            }
+            body["additionalModelRequestFields"] = serde_json::json!({
+                "thinking": Value::Object(thinking),
+                "anthropic_beta": ["interleaved-thinking-2025-05-14"],
+            });
+        }
+        return;
+    }
+    if id.contains("gpt-oss") {
+        let effort_str = match level {
+            "minimal" | "low" => "low",
+            "medium" => "medium",
+            _ => "high",
+        };
+        body["additionalModelRequestFields"] =
+            serde_json::json!({ "reasoning_effort": effort_str });
+        return;
+    }
+    let mapped = match config
+        .thinking_level_map
+        .as_ref()
+        .and_then(|map| map.get(level))
+    {
+        Some(Value::String(text)) => text.clone(),
+        _ => match level {
+            "minimal" | "low" => "low".to_string(),
+            "medium" => "medium".to_string(),
+            "high" => "high".to_string(),
+            "xhigh" => "xhigh".to_string(),
+            "max" => "max".to_string(),
+            _ => "low".to_string(),
+        },
+    };
+    body["additionalModelRequestFields"] = serde_json::json!({ "reasoning": { "effort": mapped } });
+}
+
+/// Serialize effort onto Mistral bodies: `reasoning_effort` from
+/// the thinkingLevelMap when the model has one (default `high`
+/// when enabled, the mapped off value when off), else
+/// `prompt_mode = "reasoning"` when enabled.
+fn apply_mistral_effort(body: &mut Value, effort: Option<&ModelEffortConfig>) {
+    let Some(resolved) = resolve_effort(effort) else {
+        return;
+    };
+    let config = resolved.config;
+    let level = resolved.level.as_str();
+    if let Some(map) = &config.thinking_level_map {
+        if level == "off" {
+            if let Some(value) = map.get("off").filter(|value| !value.is_null()) {
+                body["reasoning_effort"] = value.clone();
+            }
+        } else {
+            body["reasoning_effort"] = map
+                .get(level)
+                .filter(|value| !value.is_null())
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!("high"));
+        }
+    } else if level != "off" {
+        body["prompt_mode"] = serde_json::json!("reasoning");
+    }
+}
+
 pub(crate) fn anthropic_tools_body(request: &ChatCompletionRequest) -> Value {
     let mut messages: Vec<Value> = Vec::new();
     let mut pending_results: Vec<Value> = Vec::new();
@@ -511,6 +1249,7 @@ pub(crate) fn anthropic_tools_body(request: &ChatCompletionRequest) -> Value {
             ToolChoice::Named(name) => serde_json::json!({ "type": "tool", "name": name }),
         };
     }
+    apply_anthropic_effort(&mut body, request.effort.as_ref());
     body
 }
 
@@ -567,7 +1306,13 @@ pub(crate) fn parse_anthropic_tools_response(parsed: &Value) -> ChatCompletionRe
     }
 }
 
-fn chat_tools_body(request: &ChatCompletionRequest) -> Value {
+fn chat_tools_body(request: &ChatCompletionRequest, provider: &str, base_url: &str) -> Value {
+    let mut body = chat_tools_body_base(request);
+    apply_openai_completions_effort(&mut body, request.effort.as_ref(), provider, base_url);
+    body
+}
+
+fn chat_tools_body_base(request: &ChatCompletionRequest) -> Value {
     let mut messages: Vec<Value> =
         vec![serde_json::json!({ "role": "system", "content": request.system })];
     for message in &request.messages {
@@ -732,7 +1477,7 @@ fn parse_chat_tools_response(parsed: &Value) -> Result<ChatCompletionResponse, P
     })
 }
 
-fn responses_tools_body(request: &ChatCompletionRequest) -> Value {
+fn responses_tools_body(request: &ChatCompletionRequest, provider: &str) -> Value {
     let mut input: Vec<Value> = Vec::new();
     for message in &request.messages {
         match message {
@@ -800,6 +1545,7 @@ fn responses_tools_body(request: &ChatCompletionRequest) -> Value {
             }),
         };
     }
+    apply_responses_effort(&mut body, request.effort.as_ref(), provider);
     body
 }
 
@@ -938,6 +1684,7 @@ fn google_tools_body(request: &ChatCompletionRequest) -> Value {
         }
         body["toolConfig"] = serde_json::json!({ "functionConfig": function_config });
     }
+    apply_google_effort(&mut body, request.effort.as_ref(), &request.model);
     body
 }
 
@@ -1096,6 +1843,7 @@ fn bedrock_tools_body(request: &ChatCompletionRequest) -> Value {
             },
         });
     }
+    apply_bedrock_effort(&mut body, request.effort.as_ref(), &request.model);
     body
 }
 
@@ -1157,7 +1905,7 @@ fn parse_bedrock_tools_response(parsed: &Value) -> ChatCompletionResponse {
 /// (plan G5); this mirrors Mistral's documented native shape and
 /// the parse side accepts both object and string arguments.
 fn mistral_tools_body(request: &ChatCompletionRequest) -> Value {
-    let mut body = chat_tools_body(request);
+    let mut body = chat_tools_body_base(request);
     if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
         for message in messages {
             if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
@@ -1174,6 +1922,7 @@ fn mistral_tools_body(request: &ChatCompletionRequest) -> Value {
             }
         }
     }
+    apply_mistral_effort(&mut body, request.effort.as_ref());
     body
 }
 
@@ -1458,6 +2207,7 @@ impl ChatClient {
                     model: request.model.clone(),
                     tools: request.tools.clone(),
                     tool_choice: request.tool_choice.clone(),
+                    effort: request.effort.clone(),
                     messages: request
                         .messages
                         .iter()
@@ -1484,7 +2234,7 @@ impl ChatClient {
                 }
                 request
             };
-        let body = chat_tools_body(effective);
+        let body = chat_tools_body(effective, self.provider_id(), &self.base_url);
         let parsed = self
             .send_json(
                 self.http
@@ -1530,7 +2280,7 @@ impl ChatClient {
         url: String,
         header: (&str, String),
     ) -> Result<ChatCompletionResponse, ProviderError> {
-        let body = responses_tools_body(request);
+        let body = responses_tools_body(request, self.provider_id());
         let parsed = self
             .send_json(self.http.post(url).header(header.0, header.1).json(&body))
             .await?;
@@ -1608,6 +2358,7 @@ impl ChatClient {
                 "format": { "type": "json_schema", "schema": schema },
             });
         }
+        apply_anthropic_effort(&mut body, request.effort.as_ref());
         let mut builder = self
             .http
             .post(format!("{}/v1/messages", self.base_url))
@@ -1679,6 +2430,7 @@ impl ChatClient {
         if !request.system.is_empty() {
             body["system"] = serde_json::json!([{ "text": request.system }]);
         }
+        apply_bedrock_effort(&mut body, request.effort.as_ref(), &request.model);
         let parsed = self
             .send_json(
                 self.http
@@ -1698,7 +2450,7 @@ impl ChatClient {
         &self,
         request: &CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        self.complete_chat_at(request, self.mistral_chat_url())
+        self.complete_chat_at(request, self.mistral_chat_url(), true)
             .await
     }
 
@@ -1706,14 +2458,19 @@ impl ChatClient {
         &self,
         request: &CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        self.complete_chat_at(request, format!("{}/chat/completions", self.base_url))
-            .await
+        self.complete_chat_at(
+            request,
+            format!("{}/chat/completions", self.base_url),
+            false,
+        )
+        .await
     }
 
     async fn complete_chat_at(
         &self,
         request: &CompletionRequest,
         url: String,
+        mistral: bool,
     ) -> Result<CompletionResponse, ProviderError> {
         let mut user_content: Vec<Value> = vec![serde_json::json!({
             "type": "text",
@@ -1742,6 +2499,16 @@ impl ChatClient {
                 "type": "json_schema",
                 "json_schema": { "name": "nod_response", "schema": schema, "strict": true },
             });
+        }
+        if mistral {
+            apply_mistral_effort(&mut body, request.effort.as_ref());
+        } else {
+            apply_openai_completions_effort(
+                &mut body,
+                request.effort.as_ref(),
+                self.provider_id(),
+                &self.base_url,
+            );
         }
         let parsed = self
             .send_json(
@@ -1835,6 +2602,7 @@ impl ChatClient {
                 },
             });
         }
+        apply_responses_effort(&mut body, request.effort.as_ref(), self.provider_id());
         let parsed = self
             .send_json(self.http.post(url).header(header.0, header.1).json(&body))
             .await?;
@@ -1893,11 +2661,12 @@ impl ChatClient {
                 request.schema.clone().expect("schema checked"),
             );
         }
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "systemInstruction": { "parts": [{ "text": request.system }] },
             "contents": [{ "parts": parts }],
             "generationConfig": Value::Object(generation_config),
         });
+        apply_google_effort(&mut body, request.effort.as_ref(), &request.model);
         let url = self.google_generate_url(&request.model);
         let parsed = self
             .send_json(
@@ -3723,6 +4492,7 @@ mod tests {
                 model: "m1".into(),
                 schema: None,
                 images: vec![],
+                effort: None,
             })
             .await
             .unwrap();
@@ -4076,6 +4846,7 @@ mod tests {
                 json!({ "type": "object", "properties": { "city": { "type": "string" } } }),
             )],
             tool_choice: ToolChoice::Auto,
+            effort: None,
         }
     }
 
@@ -4137,13 +4908,14 @@ mod tests {
             model: "gpt-audio-1.5".into(),
             tools: vec![],
             tool_choice: ToolChoice::Auto,
+            effort: None,
             messages: vec![ChatMessage::user_audio(
                 "transcript caption",
                 "fallback transcript",
                 vec![AudioFileData::new("QUJD")],
             )],
         };
-        let body = chat_tools_body(&request);
+        let body = chat_tools_body(&request, "", "");
         let content = body["messages"][1]["content"].as_array().unwrap();
         assert_eq!(
             content[0],
@@ -4166,10 +4938,11 @@ mod tests {
                 model: "gpt-audio-1.5".into(),
                 tools: vec![],
                 tool_choice: ToolChoice::Auto,
+                effort: None,
                 messages: vec![],
             }
         };
-        let body = chat_tools_body(&degraded);
+        let body = chat_tools_body(&degraded, "", "");
         assert_eq!(body["messages"][1]["content"], json!("fallback transcript"));
         assert!(body.get("modalities").is_none());
         // Non-chat wires degrade to fallback text.
@@ -4214,6 +4987,7 @@ mod tests {
             model: model.to_string(),
             tools: vec![],
             tool_choice: ToolChoice::Auto,
+            effort: None,
             messages: vec![ChatMessage::user_audio(
                 "caption",
                 "fallback transcript",
@@ -4252,7 +5026,7 @@ mod tests {
 
     #[test]
     fn chat_tools_body_and_parse_round_trip() {
-        let body = chat_tools_body(&sample_tools_request());
+        let body = chat_tools_body(&sample_tools_request(), "", "");
         assert_eq!(body["tools"][0]["function"]["name"], "get_weather");
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages[2]["tool_calls"][0]["id"], "call_1");
@@ -4293,7 +5067,7 @@ mod tests {
 
     #[test]
     fn responses_tools_body_and_parse_round_trip() {
-        let body = responses_tools_body(&sample_tools_request());
+        let body = responses_tools_body(&sample_tools_request(), "");
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["input"][1]["type"], "function_call");
         assert_eq!(body["input"][2]["type"], "function_call_output");
@@ -4495,6 +5269,501 @@ mod tests {
         assert_eq!(parsed.tool_calls[0].id, "tu_9");
         assert_eq!(parsed.tool_calls[0].arguments, json!({ "city": "Rome" }));
         assert_eq!(parsed.usage.input_tokens, 11);
+    }
+
+    fn effort_cfg(level: &str) -> ModelEffortConfig {
+        ModelEffortConfig {
+            effort: Some(level.to_string()),
+            reasoning: true,
+            thinking_level_map: None,
+            compat: None,
+            max_tokens: None,
+        }
+    }
+
+    fn effort_cfg_map(level: &str, map: Value) -> ModelEffortConfig {
+        let thinking_level_map = match map {
+            Value::Object(map) => Some(map),
+            other => panic!("thinkingLevelMap fixture must be an object, got {other}"),
+        };
+        ModelEffortConfig {
+            effort: Some(level.to_string()),
+            reasoning: true,
+            thinking_level_map,
+            compat: None,
+            max_tokens: None,
+        }
+    }
+
+    fn effort_cfg_compat(level: &str, compat: Value) -> ModelEffortConfig {
+        ModelEffortConfig {
+            effort: Some(level.to_string()),
+            reasoning: true,
+            thinking_level_map: None,
+            compat: Some(compat),
+            max_tokens: None,
+        }
+    }
+
+    fn tools_request(model: &str, effort: Option<ModelEffortConfig>) -> ChatCompletionRequest {
+        let mut request = sample_tools_request();
+        request.model = model.to_string();
+        request.effort = effort;
+        request
+    }
+
+    #[test]
+    fn anthropic_effort_serialization() {
+        // Adaptive thinking merges output_config.effort and omits
+        // temperature; minimal folds into low without a map entry.
+        let adaptive = effort_cfg_compat("xhigh", json!({ "forceAdaptiveThinking": true }));
+        let mut adaptive = adaptive;
+        adaptive.thinking_level_map = Some(match json!({ "xhigh": "xhigh" }) {
+            Value::Object(map) => map,
+            other => panic!("fixture map must be an object, got {other}"),
+        });
+        let body = anthropic_tools_body(&tools_request("claude-x", Some(adaptive)));
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["thinking"]["display"], "summarized");
+        assert_eq!(body["output_config"]["effort"], "xhigh");
+        assert!(body.get("temperature").is_none());
+
+        let folded = anthropic_tools_body(&tools_request(
+            "claude-x",
+            Some(effort_cfg_compat(
+                "minimal",
+                json!({ "forceAdaptiveThinking": true }),
+            )),
+        ));
+        assert_eq!(folded["output_config"]["effort"], "low");
+
+        // A schema format in output_config survives the merge.
+        let mut merged_body = json!({
+            "model": "claude-x",
+            "max_tokens": 16384,
+            "temperature": 0.5,
+            "output_config": { "format": { "type": "json_schema" } },
+        });
+        apply_anthropic_effort(
+            &mut merged_body,
+            Some(&effort_cfg_compat(
+                "medium",
+                json!({ "forceAdaptiveThinking": true }),
+            )),
+        );
+        assert_eq!(merged_body["output_config"]["effort"], "medium");
+        assert_eq!(
+            merged_body["output_config"]["format"],
+            json!({ "type": "json_schema" })
+        );
+        assert!(merged_body.get("temperature").is_none());
+
+        // Budget thinking for older Claude: budget raised
+        // max_tokens (16384 base + 2048 low budget).
+        let budget = anthropic_tools_body(&tools_request("claude-x", Some(effort_cfg("low"))));
+        assert_eq!(budget["thinking"]["type"], "enabled");
+        assert_eq!(budget["thinking"]["budget_tokens"], 2048);
+        assert_eq!(budget["max_tokens"], 18432);
+        assert!(budget.get("output_config").is_none());
+
+        let high = anthropic_tools_body(&tools_request("claude-x", Some(effort_cfg("high"))));
+        assert_eq!(high["thinking"]["budget_tokens"], 16384);
+        assert_eq!(high["max_tokens"], 32768);
+
+        // Off disables thinking (no output_config.effort).
+        let off = anthropic_tools_body(&tools_request("claude-x", Some(effort_cfg("off"))));
+        assert_eq!(off["thinking"], json!({ "type": "disabled" }));
+        assert!(off.get("output_config").is_none());
+
+        // Off mapped to null clamps up to minimal budget thinking.
+        let lifted = anthropic_tools_body(&tools_request(
+            "claude-x",
+            Some(effort_cfg_map("off", json!({ "off": null }))),
+        ));
+        assert_eq!(lifted["thinking"]["type"], "enabled");
+        assert_eq!(lifted["thinking"]["budget_tokens"], 1024);
+
+        // Non-reasoning models emit nothing.
+        let mut non_reasoning = effort_cfg("high");
+        non_reasoning.reasoning = false;
+        let plain = anthropic_tools_body(&tools_request("claude-x", Some(non_reasoning)));
+        assert!(plain.get("thinking").is_none());
+        assert!(plain.get("output_config").is_none());
+        assert_eq!(plain["max_tokens"], 16384);
+    }
+
+    #[test]
+    fn responses_effort_serialization() {
+        let enabled = responses_tools_body(&tools_request("m1", Some(effort_cfg("high"))), "");
+        assert_eq!(enabled["reasoning"]["effort"], "high");
+        assert_eq!(enabled["reasoning"]["summary"], "auto");
+        assert_eq!(enabled["include"], json!(["reasoning.encrypted_content"]));
+
+        let mapped = responses_tools_body(
+            &tools_request(
+                "m1",
+                Some(effort_cfg_map("high", json!({ "high": "custom" }))),
+            ),
+            "",
+        );
+        assert_eq!(mapped["reasoning"]["effort"], "custom");
+
+        let off = responses_tools_body(&tools_request("m1", Some(effort_cfg("off"))), "");
+        assert_eq!(off["reasoning"], json!({ "effort": "none" }));
+        assert!(off.get("include").is_none());
+
+        let copilot_off = responses_tools_body(
+            &tools_request("m1", Some(effort_cfg("off"))),
+            "github-copilot",
+        );
+        assert!(copilot_off.get("reasoning").is_none());
+
+        // Null off mapping clamps the request up to minimal.
+        let lifted = responses_tools_body(
+            &tools_request("m1", Some(effort_cfg_map("off", json!({ "off": null })))),
+            "",
+        );
+        assert_eq!(lifted["reasoning"]["effort"], "minimal");
+
+        let mut non_reasoning = effort_cfg("high");
+        non_reasoning.reasoning = false;
+        let plain = responses_tools_body(&tools_request("m1", Some(non_reasoning)), "");
+        assert!(plain.get("reasoning").is_none());
+        assert!(plain.get("include").is_none());
+    }
+
+    #[test]
+    fn chat_completions_effort_formats() {
+        // OpenRouter nested reasoning object.
+        let openrouter = |level: &str| {
+            chat_tools_body(
+                &tools_request(
+                    "m1",
+                    Some(effort_cfg_compat(
+                        level,
+                        json!({ "thinkingFormat": "openrouter" }),
+                    )),
+                ),
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+            )
+        };
+        assert_eq!(openrouter("medium")["reasoning"]["effort"], "medium");
+        assert_eq!(openrouter("off")["reasoning"]["effort"], "none");
+
+        // DeepSeek detection from provider: thinking object plus
+        // reasoning_effort (supported by default there).
+        let deepseek = chat_tools_body(
+            &tools_request("deepseek-chat", Some(effort_cfg("high"))),
+            "deepseek",
+            "https://api.deepseek.com",
+        );
+        assert_eq!(deepseek["thinking"]["type"], "enabled");
+        assert_eq!(deepseek["reasoning_effort"], "high");
+        let deepseek_off = chat_tools_body(
+            &tools_request("deepseek-chat", Some(effort_cfg("off"))),
+            "deepseek",
+            "https://api.deepseek.com",
+        );
+        assert_eq!(deepseek_off["thinking"]["type"], "disabled");
+
+        // ZAI: clear_thinking false, and no reasoning_effort
+        // unless compat opts in (detection defaults it off).
+        let zai = chat_tools_body(
+            &tools_request("glm-x", Some(effort_cfg("high"))),
+            "zai",
+            "https://api.z.ai/api/paas/v4",
+        );
+        assert_eq!(zai["thinking"]["clear_thinking"], false);
+        assert!(zai.get("reasoning_effort").is_none());
+        let zai_supported = chat_tools_body(
+            &tools_request(
+                "glm-x",
+                Some(effort_cfg_compat(
+                    "high",
+                    json!({ "supportsReasoningEffort": true }),
+                )),
+            ),
+            "zai",
+            "https://api.z.ai/api/paas/v4",
+        );
+        assert_eq!(zai_supported["reasoning_effort"], "high");
+
+        // Qwen toggle, Together reasoning object, string thinking.
+        let qwen = chat_tools_body(
+            &tools_request(
+                "qwen-x",
+                Some(effort_cfg_compat(
+                    "low",
+                    json!({ "thinkingFormat": "qwen" }),
+                )),
+            ),
+            "",
+            "",
+        );
+        assert_eq!(qwen["enable_thinking"], true);
+        let together = chat_tools_body(
+            &tools_request(
+                "m1",
+                Some(effort_cfg_compat(
+                    "high",
+                    json!({ "thinkingFormat": "together" }),
+                )),
+            ),
+            "",
+            "",
+        );
+        assert_eq!(together["reasoning"]["enabled"], true);
+        let string_thinking = chat_tools_body(
+            &tools_request(
+                "m1",
+                Some(effort_cfg_compat(
+                    "medium",
+                    json!({ "thinkingFormat": "string-thinking" }),
+                )),
+            ),
+            "",
+            "",
+        );
+        assert_eq!(string_thinking["thinking"], "medium");
+
+        // Default OpenAI reasoning_effort; xAI detection turns the
+        // support default off, so nothing is emitted there.
+        let openai = chat_tools_body(
+            &tools_request("gpt-x", Some(effort_cfg("xhigh"))),
+            "openai",
+            "https://api.openai.com/v1",
+        );
+        // xhigh without a map entry clamps down to high.
+        assert_eq!(openai["reasoning_effort"], "high");
+        let grok = chat_tools_body(
+            &tools_request("grok-x", Some(effort_cfg("high"))),
+            "xai",
+            "https://api.x.ai/v1",
+        );
+        assert!(grok.get("reasoning_effort").is_none());
+        let openai_off = chat_tools_body(
+            &tools_request(
+                "gpt-x",
+                Some(effort_cfg_map("off", json!({ "off": "none" }))),
+            ),
+            "openai",
+            "https://api.openai.com/v1",
+        );
+        assert_eq!(openai_off["reasoning_effort"], "none");
+
+        // Thinking-token budget field rides alongside the format.
+        let budgeted = chat_tools_body(
+            &tools_request(
+                "deepseek-chat",
+                Some(effort_cfg_compat(
+                    "medium",
+                    json!({
+                        "thinkingFormat": "deepseek",
+                        "thinkingTokenBudgetField": "thinking_token_budget",
+                    }),
+                )),
+            ),
+            "deepseek",
+            "https://api.deepseek.com",
+        );
+        assert_eq!(budgeted["thinking_token_budget"], 8192);
+        assert_eq!(budgeted["thinking"]["type"], "enabled");
+
+        // Chat-template vars resolve from compat.
+        let templated = chat_tools_body(
+            &tools_request(
+                "m1",
+                Some(effort_cfg_compat(
+                    "low",
+                    json!({
+                        "thinkingFormat": "chat-template",
+                        "chatTemplateKwargs": {
+                            "enable_thinking": { "$var": "thinking.enabled" },
+                            "thinking_budget": { "$var": "thinking.budget" },
+                        },
+                    }),
+                )),
+            ),
+            "",
+            "",
+        );
+        assert_eq!(templated["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(templated["chat_template_kwargs"]["thinking_budget"], 2048);
+
+        // Non-reasoning models emit no thinking fields at all.
+        let mut non_reasoning = effort_cfg("high");
+        non_reasoning.reasoning = false;
+        let plain = chat_tools_body(
+            &tools_request("gpt-x", Some(non_reasoning)),
+            "openai",
+            "https://api.openai.com/v1",
+        );
+        assert!(plain.get("reasoning_effort").is_none());
+        assert!(plain.get("thinking").is_none());
+        assert!(plain.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn google_effort_serialization() {
+        // Discrete thinkingLevel model (Gemini 3 Pro).
+        let discrete = google_tools_body(&tools_request(
+            "gemini-3-pro-preview",
+            Some(effort_cfg("high")),
+        ));
+        assert_eq!(
+            discrete["generationConfig"]["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingLevel": "HIGH" })
+        );
+        let discrete_off = google_tools_body(&tools_request(
+            "gemini-3-pro-preview",
+            Some(effort_cfg("off")),
+        ));
+        assert_eq!(
+            discrete_off["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingBudget": 0 })
+        );
+        // Requested off clamped up (off mapped to null) sends the
+        // clamped discrete level without includeThoughts.
+        let lifted = google_tools_body(&tools_request(
+            "gemini-3.1-flash-preview",
+            Some(effort_cfg_map("off", json!({ "off": null }))),
+        ));
+        assert_eq!(
+            lifted["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "MINIMAL" })
+        );
+
+        // Token-budget model (2.5 Flash): per-model budget table.
+        let budgeted =
+            google_tools_body(&tools_request("gemini-2.5-flash", Some(effort_cfg("low"))));
+        assert_eq!(
+            budgeted["generationConfig"]["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingBudget": 2048 })
+        );
+        let pro_high =
+            google_tools_body(&tools_request("gemini-2.5-pro", Some(effort_cfg("high"))));
+        assert_eq!(
+            pro_high["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            32768
+        );
+        let budgeted_off =
+            google_tools_body(&tools_request("gemini-2.5-flash", Some(effort_cfg("off"))));
+        assert_eq!(
+            budgeted_off["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingBudget": 0 })
+        );
+
+        // Non-reasoning models create no generationConfig.
+        let mut non_reasoning = effort_cfg("high");
+        non_reasoning.reasoning = false;
+        let plain = google_tools_body(&tools_request("gemini-2.5-flash", Some(non_reasoning)));
+        assert!(plain.get("generationConfig").is_none());
+    }
+
+    #[test]
+    fn bedrock_effort_serialization() {
+        // Adaptive Claude (Opus 4.6): adaptive thinking + effort.
+        let adaptive = bedrock_tools_body(&tools_request(
+            "anthropic.claude-opus-4-6",
+            Some(effort_cfg("medium")),
+        ));
+        let fields = &adaptive["additionalModelRequestFields"];
+        assert_eq!(fields["thinking"]["type"], "adaptive");
+        assert_eq!(fields["thinking"]["display"], "summarized");
+        assert_eq!(fields["output_config"]["effort"], "medium");
+
+        // GovCloud adaptive omits display.
+        let gov = bedrock_tools_body(&tools_request(
+            "us-gov.anthropic.claude-opus-4-6",
+            Some(effort_cfg("medium")),
+        ));
+        assert!(
+            gov["additionalModelRequestFields"]["thinking"]
+                .get("display")
+                .is_none()
+        );
+
+        // Older Claude: budget thinking + interleaved beta.
+        let older = bedrock_tools_body(&tools_request(
+            "anthropic.claude-3-5-sonnet-20241022-v2:0",
+            Some(effort_cfg("low")),
+        ));
+        let fields = &older["additionalModelRequestFields"];
+        assert_eq!(fields["thinking"]["type"], "enabled");
+        assert_eq!(fields["thinking"]["budget_tokens"], 2048);
+        assert_eq!(
+            fields["anthropic_beta"],
+            json!(["interleaved-thinking-2025-05-14"])
+        );
+
+        // Claude off sends no additional fields.
+        let off = bedrock_tools_body(&tools_request(
+            "anthropic.claude-opus-4-6",
+            Some(effort_cfg("off")),
+        ));
+        assert!(off.get("additionalModelRequestFields").is_none());
+
+        // gpt-oss takes the flat low/medium/high ladder (max
+        // folds to high once the map makes max supported).
+        let gpt_oss = bedrock_tools_body(&tools_request(
+            "openai.gpt-oss-120b",
+            Some(effort_cfg_map("max", json!({ "max": "max" }))),
+        ));
+        assert_eq!(
+            gpt_oss["additionalModelRequestFields"]["reasoning_effort"],
+            "high"
+        );
+
+        // Other GPT models take nested reasoning.effort.
+        let gpt = bedrock_tools_body(&tools_request("openai.gpt-5", Some(effort_cfg("medium"))));
+        assert_eq!(
+            gpt["additionalModelRequestFields"]["reasoning"]["effort"],
+            "medium"
+        );
+
+        // Other families only send map-listed string values.
+        let mapped = bedrock_tools_body(&tools_request(
+            "moonshot.kimi-k2",
+            Some(effort_cfg_map("high", json!({ "high": "high" }))),
+        ));
+        assert_eq!(
+            mapped["additionalModelRequestFields"]["reasoning_effort"],
+            "high"
+        );
+        let unmapped =
+            bedrock_tools_body(&tools_request("moonshot.kimi-k2", Some(effort_cfg("high"))));
+        assert!(unmapped.get("additionalModelRequestFields").is_none());
+    }
+
+    #[test]
+    fn mistral_effort_serialization() {
+        // No level map: prompt_mode when enabled, nothing when off.
+        let enabled = mistral_tools_body(&tools_request("mistral-large", Some(effort_cfg("high"))));
+        assert_eq!(enabled["prompt_mode"], "reasoning");
+        assert!(enabled.get("reasoning_effort").is_none());
+        let off = mistral_tools_body(&tools_request("mistral-large", Some(effort_cfg("off"))));
+        assert!(off.get("prompt_mode").is_none());
+        assert!(off.get("reasoning_effort").is_none());
+
+        // With a level map: reasoning_effort from the map.
+        let mapped = mistral_tools_body(&tools_request(
+            "mistral-large",
+            Some(effort_cfg_map(
+                "high",
+                json!({ "high": "high", "off": "none" }),
+            )),
+        ));
+        assert_eq!(mapped["reasoning_effort"], "high");
+        assert!(mapped.get("prompt_mode").is_none());
+        let mapped_off = mistral_tools_body(&tools_request(
+            "mistral-large",
+            Some(effort_cfg_map(
+                "off",
+                json!({ "high": "high", "off": "none" }),
+            )),
+        ));
+        assert_eq!(mapped_off["reasoning_effort"], "none");
     }
 
     #[tokio::test]
@@ -4798,6 +6067,7 @@ mod tests {
                     model: "m".into(),
                     schema: None,
                     images: vec![],
+                    effort: None,
                 })
                 .await
                 .unwrap_err();
