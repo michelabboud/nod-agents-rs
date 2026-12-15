@@ -1155,6 +1155,21 @@ async fn run() -> anyhow::Result<()> {
     };
 
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Pre-bind signal watch (3A minor): a signal during the long
+    // startup before `TcpListener::bind` cancels the token and
+    // sets the flag instead of default-terminating or being
+    // lost. Once bound, the serve task's graceful-shutdown
+    // future observes the cancelled token and ends promptly;
+    // the post-serve cleanup repeats the idempotent stops.
+    let early_signal = {
+        let early_shutdown = shutdown.clone();
+        let early_token = state.shutdown_token.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            early_token.cancel();
+            early_shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+    };
     // Phase 4 Slice 1 turn registry: one `Arc` shared by the drain
     // worker, the lease sweep, and the stop endpoint (`AppState`).
     let mut turn_registry: Option<std::sync::Arc<nod_runtime::registry::TurnRegistry>> = None;
@@ -1751,6 +1766,7 @@ async fn run() -> anyhow::Result<()> {
         std::time::Duration::from_secs(10),
     )
     .await;
+    early_signal.abort();
     // Shutdown (plan §3.3, pin 12): signal every loop to stop and
     // cancel all registered turn tokens. An executor that has not
     // settled by process exit is abandoned here and failed as
@@ -1823,14 +1839,26 @@ async fn wait_for_server(
         return finished;
     }
     on_signal();
-    match tokio::time::timeout(drain, &mut server).await {
-        Ok(Ok(result)) => Some(result),
-        Ok(Err(error)) => Some(Err(std::io::Error::other(error.to_string()))),
-        Err(_) => {
-            tracing::warn!(
-                "graceful shutdown drain exceeded {:?}; forcing exit after final cleanup",
-                drain
-            );
+    // A second signal during the drain forces exit immediately
+    // instead of waiting out the remaining budget (3A minor):
+    // the operator has explicitly asked twice.
+    tokio::select! {
+        result = tokio::time::timeout(drain, &mut server) => {
+            match result {
+                Ok(Ok(result)) => Some(result),
+                Ok(Err(error)) => Some(Err(std::io::Error::other(error.to_string()))),
+                Err(_) => {
+                    tracing::warn!(
+                        "graceful shutdown drain exceeded {:?}; forcing exit after final cleanup",
+                        drain
+                    );
+                    server.abort();
+                    None
+                }
+            }
+        }
+        _ = shutdown_signal() => {
+            tracing::warn!("second shutdown signal during drain; forcing exit");
             server.abort();
             None
         }
