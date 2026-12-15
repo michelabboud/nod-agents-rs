@@ -736,8 +736,16 @@ fn spawn_view_producer(
 
 type OutSender = mpsc::Sender<Result<Bytes, std::convert::Infallible>>;
 
-async fn send_chunk(out_tx: &OutSender, chunk: Bytes) -> bool {
-    out_tx.send(Ok(chunk)).await.is_ok()
+async fn send_chunk(out_tx: &OutSender, chunk: Bytes, cancel: &CancellationToken) -> bool {
+    // Race the send with cancellation: a frozen client that stops
+    // reading fills the bounded out channel, and the writer must
+    // still end promptly on shutdown instead of pending until the
+    // drain abort.
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        result = out_tx.send(Ok(chunk)) => result.is_ok(),
+    }
 }
 
 fn remove_ack(acks: &FrameAcks, view: &str) {
@@ -767,10 +775,10 @@ async fn run_handoff_stream(
 ) {
     'outer: loop {
         let len = u32::try_from(current.image.len()).unwrap_or(u32::MAX);
-        if !send_chunk(&out_tx, Bytes::copy_from_slice(&len.to_be_bytes())).await {
+        if !send_chunk(&out_tx, Bytes::copy_from_slice(&len.to_be_bytes()), &cancel).await {
             break;
         }
-        if !send_chunk(&out_tx, Bytes::from(current.image.clone())).await {
+        if !send_chunk(&out_tx, Bytes::from(current.image.clone()), &cancel).await {
             break;
         }
         if let Some(view) = &view_id {
@@ -801,7 +809,7 @@ async fn run_handoff_stream(
                             remove_ack(&acks, view);
                             break 'outer;
                         }
-                        if !send_chunk(&out_tx, Bytes::from_static(&[0, 0, 0, 0])).await {
+                        if !send_chunk(&out_tx, Bytes::from_static(&[0, 0, 0, 0]), &cancel).await {
                             remove_ack(&acks, view);
                             break 'outer;
                         }
@@ -904,10 +912,33 @@ async fn handoff_stream(
         cancel.clone(),
         frame_tx,
     );
-    let first = tokio::time::timeout(Duration::from_secs(10), frame_rx.recv()).await;
+    enum FirstFrame {
+        Frame(BrowserViewFrame),
+        Closed,
+        Cancelled,
+    }
+    // Race the first-frame wait with cancellation: a shutdown
+    // during this phase must end the handler promptly, not after
+    // the full 10 s wait (which would consume the drain budget
+    // and only then answer).
+    let first = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => FirstFrame::Cancelled,
+            frame = frame_rx.recv() => match frame {
+                Some(frame) => FirstFrame::Frame(frame),
+                None => FirstFrame::Closed,
+            },
+        }
+    })
+    .await;
     let first = match first {
-        Ok(Some(frame)) => frame,
-        Ok(None) => {
+        Ok(FirstFrame::Frame(frame)) => frame,
+        Ok(FirstFrame::Cancelled) => {
+            producer.abort();
+            return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, HANDOFF_CLOSED));
+        }
+        Ok(FirstFrame::Closed) => {
             cancel.cancel();
             producer.abort();
             if !handoff_still_open(&pool, &state.owner_id, turn_id, &browser_id).await {

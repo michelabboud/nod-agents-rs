@@ -1555,10 +1555,11 @@ pub async fn computer_use_status() -> ApiResult<Value> {
 }
 
 /// `PATCH /api/computer-use` (computer-use.ts): the no-desktop
-/// branch answers 503. Slice 5A puts the shared empty-or-`{}`
-/// guard in front, so a body with fields is a 400 while the
-/// normal empty/`{}` calls still reach the 503 branch.
-pub async fn computer_use_patch(_: crate::EmptyOrEmptyObject) -> ApiResult<Value> {
+/// branch answers 503 BEFORE any body validation (upstream
+/// checks `if (!desktop)` ahead of the strict parse), so the
+/// body is never inspected on this hosted shape: a fielded body
+/// gets the same 503, not a 400.
+pub async fn computer_use_patch(_body: axum::body::Bytes) -> ApiResult<Value> {
     Err(ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "Computer use works only in the Nod desktop app.",
@@ -1566,8 +1567,8 @@ pub async fn computer_use_patch(_: crate::EmptyOrEmptyObject) -> ApiResult<Value
 }
 
 /// `POST /api/computer-use/permission` (computer-use.ts): same
-/// no-desktop 503 branch (behind the slice 5A body guard).
-pub async fn computer_use_permission(_: crate::EmptyOrEmptyObject) -> ApiResult<Value> {
+/// no-desktop 503-before-validation branch as the PATCH.
+pub async fn computer_use_permission(_body: axum::body::Bytes) -> ApiResult<Value> {
     Err(ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "Computer use works only in the Nod desktop app.",
@@ -1575,8 +1576,8 @@ pub async fn computer_use_permission(_: crate::EmptyOrEmptyObject) -> ApiResult<
 }
 
 /// `DELETE /api/computer-use/keep-out` (computer-use.ts): same
-/// no-desktop 503 branch (behind the slice 5A body guard).
-pub async fn computer_use_keep_out_delete(_: crate::EmptyOrEmptyObject) -> ApiResult<Value> {
+/// no-desktop 503-before-validation branch as the PATCH.
+pub async fn computer_use_keep_out_delete(_body: axum::body::Bytes) -> ApiResult<Value> {
     Err(ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "Computer use works only in the Nod desktop app.",

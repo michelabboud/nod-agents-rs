@@ -572,21 +572,6 @@ async fn route_strictness_suite() {
             "/api/sleep-notice".to_string(),
             Some(StatusCode::OK),
         ),
-        (
-            Method::PATCH,
-            "/api/computer-use".to_string(),
-            Some(StatusCode::SERVICE_UNAVAILABLE),
-        ),
-        (
-            Method::POST,
-            "/api/computer-use/permission".to_string(),
-            Some(StatusCode::SERVICE_UNAVAILABLE),
-        ),
-        (
-            Method::DELETE,
-            "/api/computer-use/keep-out".to_string(),
-            Some(StatusCode::SERVICE_UNAVAILABLE),
-        ),
         (Method::DELETE, format!("/api/artifacts/{random_id}"), None),
         (Method::DELETE, format!("/api/vault/{random_id}"), None),
         (Method::POST, format!("/api/tasks/{random_id}/stop"), None),
@@ -646,6 +631,30 @@ async fn route_strictness_suite() {
             }
         }
     }
+    // Computer-use routes answer the no-desktop 503 before any
+    // body validation (upstream checks `!desktop` ahead of the
+    // strict parse), so even a fielded body gets 503 here, never
+    // the bodyless guard's 400.
+    for (method, uri) in [
+        (Method::PATCH, "/api/computer-use"),
+        (Method::POST, "/api/computer-use/permission"),
+        (Method::DELETE, "/api/computer-use/keep-out"),
+    ] {
+        for body in [
+            Some(r#"{"x":1}"#),
+            Some(r#"{"enabled":true}"#),
+            Some("{}"),
+            None,
+        ] {
+            let (status, _) = call(&app, method.clone(), uri, body).await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "computer-use {method} {uri} answers 503 before validation"
+            );
+        }
+    }
+
     // OAuth cancel answers its own shape 400s for malformed
     // attempts, so only the guard rejection is pinned here.
     let (status, _) = call(

@@ -2389,6 +2389,13 @@ impl Trust {
         args: &Value,
         schema: &Value,
     ) -> Result<bool, String> {
+        // Deterministic shell guard: no judge verdict can make a
+        // compound or writing shell construct read-only.
+        if let Some(command) = args.get("command").and_then(Value::as_str)
+            && bash_command_has_write_construct(command)
+        {
+            return Ok(false);
+        }
         let current_rules = || {
             let pool = self.pool.clone();
             let owner = self.owner_id.clone();
@@ -2593,9 +2600,105 @@ impl Trust {
     }
 }
 
+/// Whether a shell command string uses a construct that can write
+/// or run a second command: redirection, substitution, chaining,
+/// piping, backgrounding, or find/tee write actions. Single-quoted
+/// spans are literal; double-quoted spans still substitute, so
+/// `$(` and backticks count there too. Fail-closed by design:
+/// plain read-only invocations (ls, cat, grep without pipes) pass.
+fn bash_command_has_write_construct(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut outside = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\\' if !in_single => {
+                i += 2;
+                continue;
+            }
+            b'\'' if !in_double => {
+                in_single = !in_single;
+                i += 1;
+                continue;
+            }
+            b'"' if !in_single => {
+                in_double = !in_double;
+                i += 1;
+                continue;
+            }
+            b'$' if !in_single && bytes.get(i + 1) == Some(&b'(') => return true,
+            b'`' if !in_single => return true,
+            b'>' | b';' | b'|' | b'&' | b'\n' if !in_single && !in_double => return true,
+            b'<' if !in_single && !in_double && bytes.get(i + 1) == Some(&b'(') => return true,
+            _ => {}
+        }
+        if !in_single && !in_double {
+            outside.push(b as char);
+        }
+        i += 1;
+    }
+    outside.split_whitespace().any(|word| {
+        matches!(
+            word,
+            "tee"
+                | "-exec"
+                | "-execdir"
+                | "-delete"
+                | "-fprint"
+                | "-fprint0"
+                | "-fls"
+                | "-fprintf"
+                | "eval"
+                | "exec"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bash_guard_rejects_write_and_compound_constructs() {
+        for command in [
+            "ls > out.txt",
+            "cat f >> log",
+            "echo x $(rm -rf build)",
+            "find . -exec rm {} +",
+            "ls; git clean -fd",
+            "grep -r x . | tee found.txt",
+            "ls && rm x",
+            "cat <(rm x)",
+            "echo `id`",
+            "find . -delete",
+            "ls\nrm x",
+        ] {
+            assert!(
+                bash_command_has_write_construct(command),
+                "must reject: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bash_guard_allows_plain_reads_and_quoted_literals() {
+        for command in [
+            "ls -la",
+            "cat README.md",
+            "grep -rn TODO src",
+            "echo 'a > b; still literal'",
+            "git log --oneline -5",
+            "ls < input.txt",
+        ] {
+            assert!(
+                !bash_command_has_write_construct(command),
+                "must allow: {command:?}"
+            );
+        }
+    }
 
     fn words() -> TrustWords {
         TrustWords {
