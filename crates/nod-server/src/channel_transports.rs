@@ -343,18 +343,7 @@ pub fn contains_private_link(text: &str) -> bool {
             .find(|ch: char| {
                 matches!(
                     ch,
-                    '/' | '?'
-                        | '#'
-                        | '"'
-                        | '\''
-                        | '<'
-                        | '>'
-                        | '('
-                        | ')'
-                        | '['
-                        | ']'
-                        | ','
-                        | ';'
+                    '/' | '?' | '#' | '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';'
                 ) || ch.is_whitespace()
             })
             .unwrap_or(rest.len());
@@ -373,9 +362,10 @@ pub fn contains_private_link(text: &str) -> bool {
             for marker in MARKERS {
                 if path.starts_with(marker) {
                     let after_ok = marker != "/browser"
-                        || path[marker.len()..].chars().next().is_none_or(|ch| {
-                            !(ch.is_alphanumeric() || matches!(ch, '_' | '-'))
-                        });
+                        || path[marker.len()..]
+                            .chars()
+                            .next()
+                            .is_none_or(|ch| !(ch.is_alphanumeric() || matches!(ch, '_' | '-')));
                     if after_ok {
                         return true;
                     }
@@ -2918,7 +2908,9 @@ mod tests {
         assert!(contains_private_link(
             "[x](https://my-nod.example.com/trust)"
         ));
-        assert!(!contains_private_link("see https://example.com/app/browser"));
+        assert!(!contains_private_link(
+            "see https://example.com/app/browser"
+        ));
         assert!(!contains_private_link(
             "see https://example.com/exports/payments/march.csv"
         ));
