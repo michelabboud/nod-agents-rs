@@ -191,7 +191,9 @@ impl SafeRemoteFetch {
             if redirect_error && !same_origin(&next, &url) {
                 return Err(
                     "The server redirected the request to another address, which this \
-                     connection does not allow."
+                     connection does not allow. The original request was already sent \
+                     to the first server, so its outcome is unknown; check its \
+                     result before retrying."
                         .to_string(),
                 );
             }
@@ -200,7 +202,9 @@ impl SafeRemoteFetch {
             {
                 return Err(
                     "The server redirected a request with a body or a changing method \
-                     to another address, which this connection does not allow."
+                     to another address, which this connection does not allow. The \
+                     original request was already sent to the first server, so its \
+                     outcome is unknown; check its result before retrying."
                         .to_string(),
                 );
             }
