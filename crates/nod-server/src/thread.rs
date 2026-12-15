@@ -846,7 +846,8 @@ async fn submit_core_on_conn(
     options: &SubmitUserMessageOptions,
     burst_coalesce_ms: u64,
 ) -> Result<SubmitOutcome, IntakeError> {
-    if text.trim().is_empty() {
+    let has_attachments = !options.attachments.is_empty() || options.prepare_attachments.is_some();
+    if text.trim().is_empty() && !has_attachments {
         return Err(IntakeError::BadRequest(
             "Message text is required.".to_string(),
         ));
@@ -858,7 +859,6 @@ async fn submit_core_on_conn(
     }
     validate_source(options.source_id.as_deref(), options.channel.as_deref())?;
     let channel = options.channel.as_deref().unwrap_or("web");
-    let has_attachments = !options.attachments.is_empty() || options.prepare_attachments.is_some();
     if options.approval_answer.is_some()
         && (options.question_answer.is_some()
             || options.reply_to_message_id.is_none()

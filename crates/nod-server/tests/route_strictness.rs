@@ -91,7 +91,14 @@ async fn route_strictness_suite() {
         )),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "web payload shape: {body}");
+    // A presented verificationRequestId with no matching waiting
+    // request takes upstream's no-match branch (409 from
+    // verification.accept), never an ordinary submit.
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "verificationRequestId no-match conflicts: {body}"
+    );
 
     for (label, payload, want) in [
         (
@@ -152,6 +159,25 @@ async fn route_strictness_suite() {
             ),
             StatusCode::BAD_REQUEST,
         ),
+        (
+            "approvalAnswer with verificationRequestId is a 400",
+            format!(
+                r#"{{"text":"x","replyToMessageId":"{seed_message_id}","approvalAnswer":{{"approvalId":"{}","approved":true}},"verificationRequestId":"{}"}}"#,
+                Uuid::new_v4(),
+                Uuid::new_v4()
+            ),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "attachment-only empty text passes refinement then conflicts",
+            format!(r#"{{"text":"","attachmentIds":["{}"]}}"#, Uuid::new_v4()),
+            StatusCode::CONFLICT,
+        ),
+        (
+            "empty text without attachments is a 400",
+            r#"{"text":"   "}"#.to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
     ] {
         let (status, body) = call(&app, Method::POST, "/api/messages", Some(&payload)).await;
         assert_eq!(status, want, "{label}: {body}");
@@ -159,6 +185,18 @@ async fn route_strictness_suite() {
     let long_quote = format!(r#"{{"text":"x","replyQuote":"{}"}}"#, "q".repeat(4001));
     let (status, _) = call(&app, Method::POST, "/api/messages", Some(&long_quote)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "replyQuote over 4000");
+    // Upstream text/displayText length bounds (UTF-16 units).
+    let long_text = format!(r#"{{"text":"{}"}}"#, "x".repeat(100_001));
+    let (status, _) = call(&app, Method::POST, "/api/messages", Some(&long_text)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "text over 100000");
+    let long_display = format!(
+        r#"{{"text":"x","displayText":"{}"}}"#,
+        "x".repeat(1_000_001)
+    );
+    let (status, _) = call(&app, Method::POST, "/api/messages", Some(&long_display)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "displayText over 1000000");
+    // cardChoice requires a reply target and excludes the other
+    // answer kinds (upstream refinement).
     let (status, _) = call(
         &app,
         Method::POST,
@@ -169,10 +207,25 @@ async fn route_strictness_suite() {
         )),
     )
     .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "cardChoice without replyToMessageId is a 400"
+    );
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/messages",
+        Some(&format!(
+            r#"{{"text":"pick","cardChoice":true,"replyToMessageId":"{seed_message_id}","clientMessageId":"{}"}}"#,
+            Uuid::new_v4()
+        )),
+    )
+    .await;
     assert_ne!(
         status,
         StatusCode::BAD_REQUEST,
-        "cardChoice true passes schema validation"
+        "cardChoice with replyToMessageId passes refinements"
     );
 
     // --- access / reaction / reset / restart-context / select -----

@@ -1336,12 +1336,25 @@ async fn submit_message(
             "Reply quote is too long.",
         ));
     }
-    // `verificationRequestId` parity (slice 5A): accepted and typed
-    // as upstream so the web client is not rejected; the upstream
-    // verification-code pre-submit acceptance has no Rust owner on
-    // this route (the same documented gap as the audio route in
-    // speech.rs), so the id is not otherwise consumed here.
-    let _ = body.verification_request_id;
+    // Upstream schema bounds (audio-messages.ts messageInput):
+    // text at most 100,000 UTF-16 units (pre-transform length),
+    // displayText at most 1,000,000.
+    if body.text.encode_utf16().count() > 100_000 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "This message is over the 100,000-character limit. Shorten it or attach the content as a file.",
+        ));
+    }
+    if body
+        .display_text
+        .as_deref()
+        .is_some_and(|text| text.encode_utf16().count() > 1_000_000)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Display text is too long.",
+        ));
+    }
     // Bot chats have no `/clear` (upstream app.ts): clearing resets
     // only the main Nod conversation.
     if body.bot_id.is_some() && text.trim() == "/clear" {
@@ -1418,15 +1431,50 @@ async fn submit_message(
         ));
     }
     let has_attachments = !requested_attachment_ids.is_empty();
+    // Upstream messageInput refinements (app.ts POST /api/messages):
+    // content presence, then the answer-kind mutual exclusions.
+    if text.is_empty() && !has_attachments {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid message."));
+    }
+    if body.question_answer.is_some()
+        && (body.reply_to_message_id.is_none() || body.verification_request_id.is_some())
+    {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid message."));
+    }
     if body.approval_answer.is_some()
-        && (body.question_answer.is_some()
-            || body.reply_to_message_id.is_none()
-            || text.trim().is_empty()
+        && (body.reply_to_message_id.is_none()
+            || body.question_answer.is_some()
+            || body.verification_request_id.is_some()
             || has_attachments)
     {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "Answer the approval with the button you chose.",
+        ));
+    }
+    if body.card_choice == Some(true)
+        && (body.reply_to_message_id.is_none()
+            || body.question_answer.is_some()
+            || body.approval_answer.is_some()
+            || body.verification_request_id.is_some()
+            || has_attachments)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Invalid card choice.",
+        ));
+    }
+    // Upstream verification acceptance (`verification.accept`) has
+    // no Rust owner on this route (the same documented gap as the
+    // audio route in speech.rs): it never matches here, so a
+    // presented verificationRequestId takes upstream's no-match
+    // branch and answers 409 instead of submitting the text as an
+    // ordinary message. The masked-accept leg (code-bearing text
+    // matched to a waiting request) stays unwired.
+    if body.verification_request_id.is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "This verification request is no longer available.",
         ));
     }
 
@@ -1478,6 +1526,28 @@ async fn submit_message(
             thread::lock_thread(&mut tx, &state.owner_id)
                 .await
                 .map_err(|e| ApiError::internal("submit_lock", e))?;
+            // Upstream messageIntakeSignal: a stale chatClearedAt
+            // 409s before approval acceptance, on this fast path
+            // exactly as on the main submit path (thread.rs pin).
+            if let Some(expected_cleared) = body.chat_cleared_at {
+                let current: (bool,) = sqlx::query_as(
+                    "SELECT chat_cleared_at IS NOT DISTINCT FROM $2::timestamptz \
+                     FROM threads WHERE id = $1 AND owner_id = $3",
+                )
+                .bind(active_thread_id)
+                .bind(expected_cleared)
+                .bind(&state.owner_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| ApiError::internal("submit_cleared", e))?;
+                if !current.0 {
+                    tx.rollback().await.ok();
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "This message was cancelled when the chat was cleared.",
+                    ));
+                }
+            }
             let accepted = service
                 .accept_chat(&mut tx, &input)
                 .await

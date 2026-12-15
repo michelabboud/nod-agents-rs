@@ -2522,6 +2522,11 @@ fn build_definitions(
         if let Some(context) = context_window {
             choice["contextWindow"] = js_num(context as f64);
         }
+        // No thinkingLevelMap is stamped: no built-in catalog
+        // source (models.dev snapshot, live discovery) carries
+        // one, so clamping falls back to the canonical ladder.
+        // Specs that do carry a map (custom connections) are
+        // honored by thread::effort_config_for.
         let mut spec = json!({
             "id": model.id,
             "name": name,
