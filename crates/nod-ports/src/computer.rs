@@ -24,6 +24,7 @@ use std::fmt;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 /// Host->worker request cap (upstream `browserRequestBytes`,
 /// `ports/computer.ts:74`).
@@ -1176,6 +1177,52 @@ pub fn is_local_files_action(value: &str) -> bool {
     LocalFilesAction::from_wire_str(value).is_some()
 }
 
+/// Unix group every bot workspace user runs under (upstream
+/// `botGroup`, `docker/command.ts`): the shared `team/` folder
+/// is group-writable so bots can read each other's notes while
+/// only the owning uid can write its own.
+pub const BOT_GROUP: u32 = 1003;
+
+/// Lowest assignable bot uid (upstream `botAccount` range
+/// `100_000..=1_000_000_000`; the `bots.uid` column assigns from
+/// `100000` upward per owner).
+pub const BOT_UID_MIN: u32 = 100_000;
+
+/// Highest assignable bot uid (upstream `botAccount` ceiling).
+pub const BOT_UID_MAX: u32 = 1_000_000_000;
+
+/// One bot's workspace identity (upstream `BotAccount` in
+/// `docker/command.ts`, carried on `Workspace.open`'s optional
+/// `bot` and on `Workspace.retireBot`). The `id` is the bot row
+/// uuid (upstream `botIdentity` shape); the `uid` is the
+/// per-owner sequence the `bots` table assigned at creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BotAccount {
+    pub id: Uuid,
+    pub uid: u32,
+}
+
+impl BotAccount {
+    /// Validate the uid range (upstream `botAccount` throws
+    /// `Invalid bot user.` outside it). Returns `self` so call
+    /// sites can validate-and-keep in one expression.
+    pub fn validate(self) -> WorkspaceResult<Self> {
+        if !(BOT_UID_MIN..=BOT_UID_MAX).contains(&self.uid) {
+            return Err(WorkspaceError::not_run(
+                WorkspaceErrorCode::InvalidRequest,
+                "Invalid bot user.",
+            ));
+        }
+        Ok(self)
+    }
+
+    /// The `docker exec --user` value for this bot
+    /// (`<uid>:1003`, upstream `launcher`).
+    pub fn user(&self) -> String {
+        format!("{}:{BOT_GROUP}", self.uid)
+    }
+}
+
 /// One task workspace inside the container (upstream
 /// `WorkspaceSession`). `path` is the in-container absolute path
 /// (`/workspace/<threadId>`). Implementations are fail-closed and
@@ -1226,6 +1273,50 @@ pub trait Workspace: Send + Sync {
         workspace_path: &std::path::Path,
         signal: CancellationToken,
     ) -> WorkspaceResult<std::sync::Arc<dyn WorkspaceSession>>;
+
+    /// Open a session, optionally as one bot (upstream
+    /// `Workspace.open`'s optional `bot` input; plan 06 slice
+    /// 6G drift note: the Rust trait keeps `open`'s frozen
+    /// three-argument shape for its non-owned callers
+    /// (`approvals.rs`) and carries the bot here instead).
+    /// `None` is exactly [`Workspace::open`]. The default
+    /// fails closed for `Some(bot)`: a bot session must never
+    /// silently run as the shared `node` user, so a workspace
+    /// without bot support refuses rather than degrades.
+    async fn open_bot(
+        &self,
+        thread_id: &str,
+        workspace_path: &std::path::Path,
+        signal: CancellationToken,
+        bot: Option<BotAccount>,
+    ) -> WorkspaceResult<std::sync::Arc<dyn WorkspaceSession>> {
+        match bot {
+            None => self.open(thread_id, workspace_path, signal).await,
+            Some(bot) => {
+                let _ = bot.validate()?;
+                Err(WorkspaceError::unavailable(
+                    "bot workspaces are not available in this workspace",
+                ))
+            }
+        }
+    }
+
+    /// Retire one bot's workspace footprint (upstream optional
+    /// `Workspace.retireBot`): stop the bot user's processes
+    /// and remove its `team/<botId>.md` note. The default
+    /// fails closed (unavailable) so callers never mistake an
+    /// unretired workspace for a cleaned one.
+    async fn retire_bot(
+        &self,
+        _thread_id: &str,
+        bot: BotAccount,
+        _signal: CancellationToken,
+    ) -> WorkspaceResult<()> {
+        let _ = bot.validate()?;
+        Err(WorkspaceError::unavailable(
+            "bot workspace retirement is not available in this workspace",
+        ))
+    }
 
     async fn read_artifact(
         &self,

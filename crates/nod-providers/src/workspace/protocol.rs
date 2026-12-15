@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use nod_ports::computer::{
-    CLI_INSTALL_TIMEOUT_MS, WORKSPACE_REQUEST_BYTES, WorkspaceError, WorkspaceErrorCode,
-    WorkspaceResult,
+    BOT_GROUP, BotAccount, CLI_INSTALL_TIMEOUT_MS, WORKSPACE_REQUEST_BYTES, WorkspaceError,
+    WorkspaceErrorCode, WorkspaceResult,
 };
 
 /// Host rejects chunk frames whose base64 `data` is longer than
@@ -68,6 +68,45 @@ pub fn container_workspace_path(thread_id: &str) -> WorkspaceResult<String> {
         ));
     }
     Ok(format!("/workspace/{thread_id}"))
+}
+
+/// In-container bot workspace path: `/workspace/<threadId>/bots/<botId>`
+/// (upstream session `path` for a bot session). The bot owns this
+/// folder as its uid; `team/` is symlinked inside it at prepare
+/// time so the shared notes stay readable.
+pub fn bot_workspace_path(thread_id: &str, bot: BotAccount) -> WorkspaceResult<String> {
+    let root = container_workspace_path(thread_id)?;
+    Ok(format!("{root}/bots/{}", bot.id))
+}
+
+/// The bot's isolated home inside its folder
+/// (`/workspace/<threadId>/bots/<botId>/.home`, upstream
+/// `botEnvironment` base): npm/pipx installs land under it so
+/// they never touch the shared `node` home.
+pub fn bot_home(thread_id: &str, bot: BotAccount) -> WorkspaceResult<String> {
+    Ok(format!("{}/.home", bot_workspace_path(thread_id, bot)?))
+}
+
+/// The exact `docker exec --env` entries for a bot command
+/// (upstream `botEnvironment` in `command.ts`): isolated
+/// `HOME`/`NPM_CONFIG_PREFIX`/`PIPX_HOME`/`PIPX_BIN_DIR` under the
+/// bot home plus the fixed PATH. The self-host docker proxy
+/// allowlists precisely this shape (b75a6e00).
+pub fn bot_environment(home: &str) -> Vec<String> {
+    vec![
+        format!("HOME={home}"),
+        format!("NPM_CONFIG_PREFIX={home}/.local"),
+        format!("PIPX_HOME={home}/.local/pipx"),
+        format!("PIPX_BIN_DIR={home}/.local/bin"),
+        format!(
+            "PATH={home}/.local/bin:/opt/nod-artifacts/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        ),
+    ]
+}
+
+/// The bot's `docker exec --user` value (`<uid>:1003`).
+pub fn bot_user(bot: BotAccount) -> String {
+    format!("{}:{BOT_GROUP}", bot.uid)
 }
 
 /// Host-side confinement (upstream `workspaceFile`): reject empty,
@@ -417,6 +456,8 @@ pub fn parse_frame(line: &str) -> Option<SupervisorFrame> {
 
 #[cfg(test)]
 mod tests {
+    use nod_ports::computer::{BOT_UID_MAX, BOT_UID_MIN};
+
     use super::*;
 
     #[test]
@@ -560,5 +601,56 @@ mod tests {
         assert_eq!(byte_size(2 * 1024 * 1024), "2 MB");
         assert_eq!(byte_size(3 * 1024), "3 KB");
         assert_eq!(byte_size(7), "7-byte");
+    }
+
+    #[test]
+    fn bot_paths_environment_and_user_match_upstream() {
+        let bot = BotAccount {
+            id: uuid::Uuid::from_u128(0x12345678_9abc_def0_1234_56789abcdef0),
+            uid: 100_000,
+        };
+        let thread = "12345678-1234-1234-1234-123456789abc";
+        assert_eq!(
+            bot_workspace_path(thread, bot).expect("bot path"),
+            "/workspace/12345678-1234-1234-1234-123456789abc/bots/12345678-9abc-def0-1234-56789abcdef0"
+        );
+        let home = bot_home(thread, bot).expect("bot home");
+        assert_eq!(
+            home,
+            "/workspace/12345678-1234-1234-1234-123456789abc/bots/12345678-9abc-def0-1234-56789abcdef0/.home"
+        );
+        assert_eq!(
+            bot_environment(&home),
+            vec![
+                format!("HOME={home}"),
+                format!("NPM_CONFIG_PREFIX={home}/.local"),
+                format!("PIPX_HOME={home}/.local/pipx"),
+                format!("PIPX_BIN_DIR={home}/.local/bin"),
+                format!(
+                    "PATH={home}/.local/bin:/opt/nod-artifacts/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                ),
+            ]
+        );
+        assert_eq!(bot_user(bot), "100000:1003");
+        assert_eq!(bot.user(), "100000:1003");
+        // Invalid thread ids stay rejected for bot paths too.
+        assert!(bot_workspace_path("bad/thread", bot).is_err());
+        assert!(bot_home("", bot).is_err());
+    }
+
+    #[test]
+    fn bot_account_uid_bounds_match_upstream() {
+        let id = uuid::Uuid::nil();
+        for uid in [BOT_UID_MIN, 100_001, BOT_UID_MAX] {
+            assert!(
+                BotAccount { id, uid }.validate().is_ok(),
+                "uid {uid} must validate"
+            );
+        }
+        for uid in [0, BOT_UID_MIN - 1, BOT_UID_MAX + 1, u32::MAX] {
+            let err = BotAccount { id, uid }.validate().expect_err("must reject");
+            assert!(err.not_run, "uid {uid} rejection is not-run");
+            assert_eq!(err.code, WorkspaceErrorCode::InvalidRequest);
+        }
     }
 }

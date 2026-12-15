@@ -664,6 +664,40 @@ pub enum ToolLoopEvent {
     },
 }
 
+/// The bot owning the current chat, when the turn runs in a bot
+/// chat (upstream `RuntimeContext.bot`, `ports/agent.ts`:
+/// `{id, uid, name, job, instructions}`; slice 6G drift note:
+/// Rust has no single `RuntimeContext` type — this rides the
+/// server-side prompt assembly (`SystemPromptOptions`) instead,
+/// while the workspace-only `{id, uid}` pair travels as
+/// `computer::BotAccount`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotContextInfo {
+    pub id: Uuid,
+    pub uid: u32,
+    pub name: String,
+    pub job: String,
+    pub instructions: String,
+}
+
+impl BotContextInfo {
+    pub fn account(&self) -> crate::computer::BotAccount {
+        crate::computer::BotAccount {
+            id: self.id,
+            uid: self.uid,
+        }
+    }
+}
+
+/// One entry of the owner's bot list as the model sees it
+/// (upstream `RuntimeContext.bots`: `{id, name, job}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub job: String,
+}
+
 /// Everything one turn execution needs. `fence_token` is the token the
 /// turn was claimed with; every DB write the caller makes on behalf of
 /// this request must still match it (see `TurnFence` in `nod-runtime`).

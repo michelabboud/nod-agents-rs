@@ -166,7 +166,9 @@ finally:
 "##;
 
 /// Artifact writer (upstream `artifactWriteProgram`): chunked
-/// appends under a `.nod-upload-*` temp (mode 0600), size-checked
+/// appends under a `.nod-upload-*` temp (mode 0644, b75a6e00:
+/// staged files stay readable by the bot uid that must read
+/// them; parent dirs are mode 0755 under a 022 umask), size-checked
 /// per call, finished with fsync + `os.replace` + dir fsync.
 /// `{..., remove:true}` deletes the temp (cleanup path). Errno
 /// values map to the failure tokens in `artifacts`.
@@ -177,6 +179,7 @@ def fail(reason):
  sys.stderr.write(reason)
  sys.exit(1)
 try:
+ os.umask(0o022)
  parts=r['path'].split('/')
  if not parts or any(p in ['', '.', '..'] for p in parts): raise ValueError()
  temporary=r['temporary']
@@ -185,7 +188,7 @@ try:
  except FileNotFoundError: fail('missing_base')
  fds.append(fd)
  for part in parts[:-1]:
-  try: os.mkdir(part,mode=0o700,dir_fd=fd)
+  try: os.mkdir(part,mode=0o755,dir_fd=fd)
   except FileExistsError: pass
   fd=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
   fds.append(fd)
@@ -198,7 +201,7 @@ try:
   if offset<0 or len(data)>524288: raise ValueError()
   flags=os.O_WRONLY|os.O_NOFOLLOW|os.O_NONBLOCK
   flags=flags|(os.O_CREAT|os.O_EXCL if offset==0 else os.O_APPEND)
-  file=os.open(temporary,flags,mode=0o600,dir_fd=fd)
+  file=os.open(temporary,flags,mode=0o644,dir_fd=fd)
   fds.append(file)
   info=os.fstat(file)
   if not stat.S_ISREG(info.st_mode) or info.st_size!=offset: raise ValueError()
@@ -447,7 +450,12 @@ mod tests {
         assert!(ARTIFACT_READ_PROGRAM.contains("min(8388608"));
         assert!(ARTIFACT_WRITE_PROGRAM.contains("os.replace"));
         assert!(ARTIFACT_WRITE_PROGRAM.contains("os.fsync"));
-        assert!(ARTIFACT_WRITE_PROGRAM.contains("0o600"));
+        // b75a6e00: staged files are bot-readable (0644 files in
+        // 0755 dirs under a 022 umask) instead of owner-only 0600.
+        assert!(ARTIFACT_WRITE_PROGRAM.contains("os.umask(0o022)"));
+        assert!(ARTIFACT_WRITE_PROGRAM.contains("mode=0o755"));
+        assert!(ARTIFACT_WRITE_PROGRAM.contains("mode=0o644"));
+        assert!(!ARTIFACT_WRITE_PROGRAM.contains("os.open(temporary,flags,mode=0o600"));
         assert!(COMMAND_STOP_PROGRAM.contains("deadline=time.monotonic()+10"));
     }
 }

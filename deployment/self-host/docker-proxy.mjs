@@ -42,6 +42,10 @@ export function createRuntimeProxy({
       } else if (method === 'POST' && create && [workspace, browser].includes(create[1])) {
         if (executions.size >= 4096) return response.writeHead(503).end();
         body = await readJson(await source);
+        const emptyEnv =
+          body.Env === undefined ||
+          body.Env === null ||
+          (Array.isArray(body.Env) && !body.Env.length);
         const allowed = new Set([
           'User',
           'WorkingDir',
@@ -60,9 +64,6 @@ export function createRuntimeProxy({
           (body.Privileged !== undefined && body.Privileged !== false) ||
           (body.Detach !== undefined && body.Detach !== false) ||
           (body.Tty !== undefined && body.Tty !== false) ||
-          (body.Env !== undefined &&
-            body.Env !== null &&
-            !(Array.isArray(body.Env) && !body.Env.length)) ||
           (body.DetachKeys !== undefined && body.DetachKeys !== '') ||
           body.AttachStdin !== true ||
           body.AttachStdout !== true ||
@@ -75,6 +76,7 @@ export function createRuntimeProxy({
         if (create[1] === browser) {
           const cmd = JSON.stringify(body.Cmd);
           if (
+            !emptyEnv ||
             body.User !== 'node' ||
             (body.WorkingDir !== undefined && body.WorkingDir !== '') ||
             (cmd !== JSON.stringify(['node', '/app/bridge.mjs']) &&
@@ -83,11 +85,14 @@ export function createRuntimeProxy({
             return denied(response);
         } else if (body.User === 'node') {
           if (
-            body.WorkingDir !== '/var/tmp' &&
-            !/^\/workspace\/[0-9a-f-]{36}$/.test(body.WorkingDir || '')
+            !emptyEnv ||
+            (body.WorkingDir !== '/var/tmp' &&
+              !/^\/workspace\/[0-9a-f-]{36}$/.test(body.WorkingDir || ''))
           )
             return denied(response);
-        } else if (!/^[2-5]\d{4}:1002$/.test(body.User || '') || body.WorkingDir !== '/var/tmp')
+        } else if (/^[2-5]\d{4}:1002$/.test(body.User || '')) {
+          if (!emptyEnv || body.WorkingDir !== '/var/tmp') return denied(response);
+        } else if (!isBotUser(body.User) || !allowedBotEnv(body.Env, body.WorkingDir))
           return denied(response);
         creating = true;
       } else if (execute && executions.has(execute[1])) {
@@ -193,6 +198,33 @@ export function createRuntimeProxy({
   gateway.requestTimeout = 30_000;
   gateway.maxHeadersCount = 32;
   return gateway;
+}
+
+// Bot workspace users (b75a6e00): uid in
+// 100_000..=1_000_000_000 under group 1003, with exactly the
+// isolated-home env the workspace launcher emits and a
+// thread-root or /var/tmp workdir. Anything else is refused.
+function isBotUser(user) {
+  const match = /^([1-9]\d{5,9}):1003$/.exec(user || '');
+  if (!match) return false;
+  const uid = Number(match[1]);
+  return Number.isSafeInteger(uid) && uid >= 100_000 && uid <= 1_000_000_000;
+}
+
+function allowedBotEnv(env, workdir) {
+  if (!Array.isArray(env) || env.length !== 5 || env.some((value) => typeof value !== 'string'))
+    return false;
+  const match = /^HOME=(\/workspace\/([0-9a-f-]{36})\/bots\/[0-9a-f-]{36}\/\.home)$/.exec(env[0]);
+  if (!match) return false;
+  const [, home, thread] = match;
+  if (workdir !== '/var/tmp' && workdir !== `/workspace/${thread}`) return false;
+  return (
+    env[1] === `NPM_CONFIG_PREFIX=${home}/.local` &&
+    env[2] === `PIPX_HOME=${home}/.local/pipx` &&
+    env[3] === `PIPX_BIN_DIR=${home}/.local/bin` &&
+    env[4] ===
+      `PATH=${home}/.local/bin:/opt/nod-artifacts/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`
+  );
 }
 
 function upgradeBody(request, socket, head) {

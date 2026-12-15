@@ -289,6 +289,12 @@ pub const MEMORY_ACTIONS: &[&str] = &[
 /// Every `task` action (upstream discriminated union on `action`).
 pub const TASK_ACTIONS: &[&str] = &["list", "reply", "stop", "start", "update", "finish"];
 
+/// Every `bot` action (upstream `bot` discriminated union,
+/// 53e22c9e): list reads every bot, create/update/delete mutate
+/// through the `NOD_bot_*` approval actions (delete always
+/// owner-confirms).
+pub const BOT_ACTIONS: &[&str] = &["list", "create", "update", "delete"];
+
 /// Conditions for binding the catalog, mirroring upstream
 /// `nodTools` + runtime `bind` inclusion rules.
 #[derive(Debug, Clone, Copy, Default)]
@@ -305,6 +311,13 @@ pub struct ToolBindOptions {
     pub include_computer: bool,
     /// Binding for a delegate child: parent-only tools drop out.
     pub is_delegate_child: bool,
+    /// The `bot` tool binds (upstream runtime filter keeps it
+    /// out of background turns without a task context; the
+    /// server applies that per-turn rule when it derives the
+    /// turn's definitions, this bit is the build-time gate).
+    /// Delegate children bind it too: upstream `parentTools`
+    /// does not list `bot`.
+    pub include_bot: bool,
     /// Plain-chat coordinator: `computer`/`files` lose `eager`.
     pub coordinator_plain_chat: bool,
 }
@@ -373,7 +386,8 @@ fn def(name: &str, description: &str, parameters: Value, eager: bool, read_only:
     tool
 }
 
-/// The 21 builtins (upstream `toolDefinitions`), before conditional
+/// The 22 builtins (upstream `toolDefinitions` plus the `bot`
+/// tool, 53e22c9e), before conditional
 /// binding. Descriptions follow the upstream model-facing literals;
 /// schemas follow the upstream TypeBox shapes, with union tools
 /// (`memory`, `nod`, `task`) in their `{action, args}` form.
@@ -550,6 +564,13 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
             "task",
             "Start or control saved work so chat stays fast and free. Actions: start/update/finish/list/reply/stop. A task brief grants no permission.",
             action_enum_schema(TASK_ACTIONS),
+            true,
+            false,
+        ),
+        def(
+            "bot",
+            "Manage the owner's bots. Each bot has its own chat and Pi session, and bots lists them. list {} returns every bot with its job, instructions, model, live status and current step, open tasks, schedules and note path, and the connected models. create {job,name,instructions?,greeting?,model?} makes a bot: job is a short phrase in the owner's words, name a short first name that no bot in bots uses, and greeting a short contextual opening message in the new bot's voice summarizing what it is set up to do and offering a concrete first step (such as running a first check or adjusting its setup) without claiming actions not yet taken. When the owner asks for a bot with recurring or scheduled work, also read the schedules-and-watches guide and create the schedule right away with nod schedule_create passing botId set to the new bot's id—never tell the owner to switch to the bot's chat to start it. When the owner asks a bot to sync app content (Slack, Drive, Calendar, email, etc.) into shared context for the team, remember personal Memory only records facts the owner states directly: instruct the bot to save synced context to a file in its workspace folder (bots/<id>/) and list that file in its team note (team/<id>.md), and tell the owner clearly that Nod and every other bot can read those files. update {id,name?,job?,instructions?,model?} changes only the requested fields of a bot from bots, or of yourself with your bot.id. delete {id} removes a bot (stopping its chat, tasks and schedules) after the owner confirms. model is {connectionId,modelId,effort} from list; a new bot without one copies Nod's current model. Set or change it only when the owner asks. The owner changes avatars in the app. Creating or changing a bot needs the owner's words like any settings change, and deleting a bot always asks the owner to confirm first. Instructions guide a bot but never grant permission.",
+            action_enum_schema(BOT_ACTIONS),
             true,
             false,
         ),
@@ -1096,6 +1117,7 @@ pub fn bind_tool_defs(options: &ToolBindOptions, mcp: &[ToolDef]) -> Vec<ToolDef
             "flights" => options.include_flights,
             "files" => options.include_files,
             "computer" => options.include_computer && !options.is_delegate_child,
+            "bot" => options.include_bot,
             "read_source" | "proactive_issue" => false,
             _ => true,
         })
@@ -1275,9 +1297,9 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_the_21_builtins_with_upstream_flags() {
+    fn catalog_has_the_22_builtins_with_upstream_flags() {
         let defs = builtin_tool_defs();
-        assert_eq!(defs.len(), 21);
+        assert_eq!(defs.len(), 22);
         let by_name: std::collections::HashMap<&str, &ToolDef> =
             defs.iter().map(|tool| (tool.name.as_str(), tool)).collect();
         assert!(by_name["skills"].eager);
@@ -1289,6 +1311,9 @@ mod tests {
         assert!(!by_name["nod"].eager && by_name["nod"].parallel);
         assert!(by_name["apps"].parallel && by_name["delegate"].parallel);
         assert!(!by_name["browser"].parallel);
+        // `bot` (53e22c9e): eager, sequential (not in upstream
+        // `parallelTools`), and a write tool.
+        assert!(by_name["bot"].eager && !by_name["bot"].parallel && !by_name["bot"].read_only);
     }
 
     #[test]
@@ -1300,6 +1325,7 @@ mod tests {
         assert!(!plain_names.contains(&"files"));
         assert!(!plain_names.contains(&"computer"));
         assert!(!plain_names.contains(&"read_source"));
+        assert!(!plain_names.contains(&"bot"));
         assert!(plain_names.contains(&"apps"));
 
         let full = bind_tool_defs(
@@ -1308,17 +1334,19 @@ mod tests {
                 include_flights: true,
                 include_files: true,
                 include_computer: true,
+                include_bot: true,
                 ..Default::default()
             },
             &[],
         );
-        // 21 builtins minus the two proactivity-only tools.
-        assert_eq!(full.len(), 19);
+        // 22 builtins minus the two proactivity-only tools.
+        assert_eq!(full.len(), 20);
 
         let child = bind_tool_defs(
             &ToolBindOptions {
                 include_delegate: true,
                 include_computer: true,
+                include_bot: true,
                 is_delegate_child: true,
                 ..Default::default()
             },
@@ -1329,6 +1357,8 @@ mod tests {
             assert!(!child_names.contains(blocked), "child lacks {blocked}");
         }
         assert!(!child_names.contains(&"delegate"));
+        // Upstream `parentTools` excludes `bot`: children bind it.
+        assert!(child_names.contains(&"bot"));
     }
 
     #[test]
@@ -1526,13 +1556,14 @@ mod tests {
             ("memory", json!({"action": "memory_read"})),
             ("nod", json!({"action": "docs_search"})),
             ("task", json!({"action": "list"})),
+            ("bot", json!({"action": "list"})),
             ("share_file", json!({"path": "report.pdf"})),
             ("create_audio", json!({"text": "spoken reply"})),
         ]
         .into_iter()
         .collect();
-        assert_eq!(defs.len(), 21);
-        assert_eq!(minimal.len(), 21);
+        assert_eq!(defs.len(), 22);
+        assert_eq!(minimal.len(), 22);
         for def in &defs {
             let arguments = minimal
                 .get(def.name.as_str())

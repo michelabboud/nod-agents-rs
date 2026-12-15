@@ -1814,12 +1814,28 @@ pub fn confine_workspace_path(base: &str, path: &str) -> Result<String, String> 
 /// publishing stays server-side). With no workspace wired,
 /// `read` fails closed and committing tools still delegate,
 /// mirroring `BrowserToolRegistry`.
+/// Resolves a bot chat's workspace account from its session id
+/// (slice 6G: bot turns run under `session_id = bot.id`, so the
+/// sandbox `read` path recovers the bot's uid here and opens the
+/// bot session instead of the shared `node` one). Production
+/// wiring backs this with the `bots` table; `Ok(None)` means the
+/// session is not a bot chat (main chat or delegate child).
+#[async_trait::async_trait]
+pub trait BotAccountResolver: Send + Sync {
+    async fn bot_account(
+        &self,
+        session_id: uuid::Uuid,
+        cancel: CancellationToken,
+    ) -> nod_ports::computer::WorkspaceResult<Option<nod_ports::computer::BotAccount>>;
+}
+
 pub struct WorkspaceToolRegistry {
     pub inner: Arc<dyn ToolRegistry>,
     pub workspace: Option<Arc<dyn nod_ports::Workspace>>,
     /// Host workspace root (`<data_root>/workspaces`); `open`
     /// requires the exact `<root>/<threadId>` binding (Part A).
     pub workspace_root: std::path::PathBuf,
+    bot_resolver: Option<Arc<dyn BotAccountResolver>>,
 }
 
 impl WorkspaceToolRegistry {
@@ -1832,6 +1848,36 @@ impl WorkspaceToolRegistry {
             inner,
             workspace,
             workspace_root,
+            bot_resolver: None,
+        }
+    }
+
+    /// Wire the bot-account resolver (server composition does
+    /// this with the `bots`-table lookup; without it bot chats
+    /// read through the shared session and lose uid isolation).
+    pub fn with_bot_resolver(mut self, resolver: Arc<dyn BotAccountResolver>) -> Self {
+        self.bot_resolver = Some(resolver);
+        self
+    }
+
+    /// The bot account for this dispatch when the turn runs in
+    /// a bot chat (`session_id = bot.id`, distinct from the
+    /// thread session). Resolver errors fail closed: a bot read
+    /// must never silently fall back to the `node` user.
+    async fn resolve_bot(
+        &self,
+        ctx: &ToolDispatchContext,
+    ) -> nod_ports::computer::WorkspaceResult<Option<nod_ports::computer::BotAccount>> {
+        if ctx.session_id == ctx.thread_id {
+            return Ok(None);
+        }
+        match &self.bot_resolver {
+            Some(resolver) => {
+                resolver
+                    .bot_account(ctx.session_id, ctx.cancel.clone())
+                    .await
+            }
+            None => Ok(None),
         }
     }
 
@@ -1855,8 +1901,14 @@ impl WorkspaceToolRegistry {
         };
         let thread_id = ctx.thread_id.to_string();
         let workspace_path = self.workspace_root.join(&thread_id);
+        // Bot chats read through their own uid-owned session
+        // (slice 6G); main/delegate sessions keep `open`.
+        let bot = match self.resolve_bot(ctx).await {
+            Ok(bot) => bot,
+            Err(error) => return workspace_engine_failed(&error),
+        };
         let session = match workspace
-            .open(&thread_id, &workspace_path, ctx.cancel.clone())
+            .open_bot(&thread_id, &workspace_path, ctx.cancel.clone(), bot)
             .await
         {
             Ok(session) => session,

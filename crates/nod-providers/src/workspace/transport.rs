@@ -19,15 +19,21 @@ use nod_ports::computer::{WorkspaceError, WorkspaceResult};
 
 use crate::workspace::protocol::service_environment;
 
-/// What one `docker exec` spawn needs. `user` is `node` normally
-/// or `<uid>:1002` for a connected CLI; `workdir` is
-/// `/workspace/<threadId>`, `/var/tmp` for CLIs and the stop-check.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What one `docker exec` spawn needs. `user` is `node` normally,
+/// `<uid>:1002` for a connected CLI, or `<uid>:1003` for a bot
+/// (slice 6G); `workdir` is `/workspace/<threadId>` (the bot
+/// folder for bot sessions), `/var/tmp` for CLIs and the
+/// stop-check. `env` carries whole `KEY=value` entries passed as
+/// `docker exec --env` flags (upstream `botEnvironment`): empty
+/// for every non-bot command, in which case no `--env` flag is
+/// emitted and the spawn is byte-identical to before.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TransportSpec {
     pub container: String,
     pub user: String,
     pub workdir: String,
     pub program: String,
+    pub env: Vec<String>,
 }
 
 /// One command process's stdio lines (without trailing newlines).
@@ -105,21 +111,26 @@ pub struct DockerExecWorkspaceTransport {
 impl DockerExecWorkspaceTransport {
     pub async fn spawn(spec: &TransportSpec) -> WorkspaceResult<Self> {
         let mut command = Command::new("docker");
+        // Upstream flag order: `--user`, bot `--env` entries,
+        // `--workdir`, container (b75a6e00 proxy allowlist keys
+        // on this exact shape).
+        let mut argv: Vec<&str> = vec!["exec", "-i", "--user", spec.user.as_str()];
+        for entry in &spec.env {
+            argv.push("--env");
+            argv.push(entry.as_str());
+        }
+        argv.extend([
+            "--workdir",
+            spec.workdir.as_str(),
+            spec.container.as_str(),
+            "/usr/bin/python3",
+            "-I",
+            "-u",
+            "-c",
+            spec.program.as_str(),
+        ]);
         command
-            .args([
-                "exec",
-                "-i",
-                "--user",
-                spec.user.as_str(),
-                "--workdir",
-                spec.workdir.as_str(),
-                spec.container.as_str(),
-                "/usr/bin/python3",
-                "-I",
-                "-u",
-                "-c",
-                spec.program.as_str(),
-            ])
+            .args(&argv)
             .env_clear()
             .envs(service_environment())
             .stdin(std::process::Stdio::piped())
@@ -271,6 +282,7 @@ mod tests {
             user: "node".into(),
             workdir: "/workspace/t1".into(),
             program: "pass".into(),
+            env: Vec::new(),
         };
         let err = factory.spawn(&spec).await.err().expect("spawn must fail");
         assert_eq!(

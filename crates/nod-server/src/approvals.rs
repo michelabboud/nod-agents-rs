@@ -464,6 +464,36 @@ async fn write_workspace_bytes(
 /// until the personal-service slice wires `manage` (upstream
 /// semantics for those families are not pinned to Rust
 /// services in this slice's research).
+/// Parse the server-stamped bot snapshot (`{id, uid}`) off a
+/// workspace-command approval (slice 6G): absent/null is the
+/// shared-node replay; anything malformed (bad uuid, uid out
+/// of range, wrong types) refuses the replay as not-run.
+fn bot_account_arg(
+    value: Option<&Value>,
+) -> Result<Option<nod_ports::computer::BotAccount>, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let invalid = || "Invalid bot in approval snapshot. The action did not run.".to_string();
+    let Some(object) = value.as_object() else {
+        return Err(invalid());
+    };
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok())
+        .ok_or_else(invalid)?;
+    let uid = object
+        .get("uid")
+        .and_then(Value::as_u64)
+        .and_then(|uid| u32::try_from(uid).ok())
+        .ok_or_else(invalid)?;
+    nod_ports::computer::BotAccount { id, uid }
+        .validate()
+        .map(Some)
+        .map_err(|_| invalid())
+}
+
 pub struct WorkspaceApprovalExecutor {
     pub workspace: Arc<dyn nod_ports::Workspace>,
     /// Host workspace root (`<data_root>/workspaces`); `open`
@@ -496,12 +526,22 @@ impl ActionExecutor for WorkspaceApprovalExecutor {
         if !matches!(tool, "bash" | "write" | "edit") {
             return Err(not_run("workspace command tool"));
         }
+        // Owning bot (slice 6G drift substitution: this executor
+        // is the real home of the committing workspace `open`;
+        // the server stamps the validated `{id, uid}` snapshot
+        // at dispatch, the replay re-validates it here and
+        // opens the bot's uid-owned session — malformed values
+        // fail closed as not-run, never as the `node` user).
+        let bot = match bot_account_arg(args.get("bot")) {
+            Ok(bot) => bot,
+            Err(message) => return Err(ExecFailure::NotRun(message)),
+        };
         let cancel = CancellationToken::new();
         let thread_id = context.thread_id.to_string();
         let workspace_path = self.workspace_root.join(&thread_id);
         let session = self
             .workspace
-            .open(&thread_id, &workspace_path, cancel.clone())
+            .open_bot(&thread_id, &workspace_path, cancel.clone(), bot)
             .await
             .map_err(workspace_exec_error)?;
         let base = session.path().to_string();
@@ -751,6 +791,9 @@ const NOD_ACTIONS: &[(&str, &str)] = &[
     ("NOD_schedule_cancel", "Pause a schedule"),
     ("NOD_schedule_create", "Create a schedule"),
     ("NOD_schedule_", "Change a schedule"),
+    ("NOD_bot_create", "Add a bot"),
+    ("NOD_bot_update", "Change a bot"),
+    ("NOD_bot_delete", "Delete a bot"),
     ("NOD_memory_", "Change memory"),
     ("NOD_rules", "Change your rules"),
     ("NOD_", "Change a Nod setting"),

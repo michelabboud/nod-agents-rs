@@ -36,8 +36,8 @@ use nod_runtime::compaction::{
     estimate_tokens_text,
 };
 use nod_runtime::executor::{
-    BrowserToolRegistry, DelegateToolRegistry, ExecutorDelegateSpawner, HISTORY_LIMIT,
-    MINIMAL_SYSTEM_PROMPT, SANDBOX_TOOLS, SettleStatus, TurnContext, TurnExecutor,
+    BotAccountResolver, BrowserToolRegistry, DelegateToolRegistry, ExecutorDelegateSpawner,
+    HISTORY_LIMIT, MINIMAL_SYSTEM_PROMPT, SANDBOX_TOOLS, SettleStatus, TurnContext, TurnExecutor,
     WorkspaceToolRegistry, browser_is_committing_action, terminal_turn_event,
 };
 use nod_runtime::prompt::{
@@ -292,7 +292,7 @@ async fn lock_thread_on_conn(conn: &mut PgConnection, owner_id: &str) -> Result<
     Ok(())
 }
 
-pub(crate) async fn lock_thread(
+pub async fn lock_thread(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: &str,
 ) -> Result<(), sqlx::Error> {
@@ -301,7 +301,7 @@ pub(crate) async fn lock_thread(
 
 /// Resolve (creating when absent) the owner's active thread on a
 /// caller-owned connection/transaction (upstream `activeThread`).
-pub(crate) async fn active_thread_on_conn(
+pub async fn active_thread_on_conn(
     conn: &mut PgConnection,
     owner_id: &str,
 ) -> Result<Uuid, sqlx::Error> {
@@ -5278,6 +5278,15 @@ pub struct PromptContext {
     /// the device-access signal at prompt assembly (see the
     /// `SystemPromptOptions` wiring in `execute_claimed_registered`).
     pub local_files_enabled: bool,
+    /// Bot owning this chat when the turn runs in one (upstream
+    /// `RuntimeContext.bot`): rides the request data as `bot`
+    /// and the system prompt's team guide. Filled per turn in
+    /// `execute_claimed_registered` (slice 6G).
+    pub bot: Option<nod_ports::agent::BotContextInfo>,
+    /// The owner's bots for the request data (`bots`) and the
+    /// team guide; cleared for background turns without a task
+    /// (upstream `requestParts` background exclusion).
+    pub bots: Vec<nod_ports::agent::BotSummary>,
 }
 
 type PromptPrefsRow = Option<(String, String, Option<String>, Option<String>, Option<bool>)>;
@@ -5391,7 +5400,57 @@ pub async fn load_prompt_context(
         session_resumed: false,
         learned_skills: learned,
         local_files_enabled,
+        // Filled per turn by the caller (needs the turn's bot).
+        bot: None,
+        bots: Vec::new(),
     })
+}
+
+/// The bot owning this turn's chat (upstream `context.bot`):
+/// fail-soft `None` on any miss — prompt assembly must never
+/// fail the turn over a roster read (slice 6G).
+pub async fn load_turn_bot(
+    pool: &PgPool,
+    owner_id: &str,
+    turn_id: Uuid,
+) -> Option<nod_ports::agent::BotContextInfo> {
+    let row: Option<(Uuid, i32, String, String, String)> = sqlx::query_as(
+        "SELECT b.id,b.uid,b.name,b.job,b.instructions FROM bots b \\
+         JOIN turns t ON t.bot_id=b.id \\
+         WHERE t.id=$1 AND t.owner_id=$2 AND b.owner_id=$2 AND b.archived_at IS NULL",
+    )
+    .bind(turn_id)
+    .bind(owner_id)
+    .fetch_optional(pool)
+    .await
+    .ok()?;
+    let (id, uid, name, job, instructions) = row?;
+    Some(nod_ports::agent::BotContextInfo {
+        id,
+        uid: uid.max(0) as u32,
+        name,
+        job,
+        instructions,
+    })
+}
+
+/// The owner's active bots as prompt summaries (upstream
+/// `context.bots`): fail-soft empty on error.
+pub async fn load_bot_summaries(
+    pool: &PgPool,
+    owner_id: &str,
+) -> Vec<nod_ports::agent::BotSummary> {
+    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT id,name,job FROM bots WHERE owner_id=$1 AND archived_at IS NULL \\
+         ORDER BY created_at,id",
+    )
+    .bind(owner_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    rows.into_iter()
+        .map(|(id, name, job)| nod_ports::agent::BotSummary { id, name, job })
+        .collect()
 }
 
 /// The layer-3 request-data object for this turn (upstream
@@ -5450,6 +5509,39 @@ pub fn prompt_context_data(prompt: &PromptContext) -> Value {
         data.insert(
             "learnedSkills".to_string(),
             Value::Array(prompt.learned_skills.clone()),
+        );
+    }
+    // Bot identity + roster (upstream `requestParts` data:
+    // `bot` whenever this chat is a bot's, `bots` outside
+    // background turns — the caller clears `bots` there).
+    if let Some(bot) = &prompt.bot {
+        data.insert(
+            "bot".to_string(),
+            serde_json::json!({
+                "id": bot.id,
+                "uid": bot.uid,
+                "name": bot.name,
+                "job": bot.job,
+                "instructions": bot.instructions,
+            }),
+        );
+    }
+    if !prompt.bots.is_empty() {
+        data.insert(
+            "bots".to_string(),
+            Value::Array(
+                prompt
+                    .bots
+                    .iter()
+                    .map(|bot| {
+                        serde_json::json!({
+                            "id": bot.id,
+                            "name": bot.name,
+                            "job": bot.job,
+                        })
+                    })
+                    .collect(),
+            ),
         );
     }
     Value::Object(data)
@@ -5666,6 +5758,48 @@ pub fn tool_dispatch_from_request_outcome(
             ToolDispatch::Completed("{}".to_string())
         }
         crate::approvals::RequestOutcome::Pending { .. } => ToolDispatch::AppConfirmation,
+    }
+}
+
+/// `bots`-table-backed [`nod_runtime::executor::BotAccountResolver`]
+/// (slice 6G): a bot chat's session id is the bot id, so the
+/// workspace uid resolves from the owner's active bot row.
+/// Cancelled lookups surface as workspace errors (fail-closed);
+/// a missing/archived row is `Ok(None)` (not a bot session).
+pub struct DbBotAccountResolver {
+    pub pool: PgPool,
+    pub owner_id: String,
+}
+
+#[async_trait::async_trait]
+impl nod_runtime::executor::BotAccountResolver for DbBotAccountResolver {
+    async fn bot_account(
+        &self,
+        session_id: Uuid,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> nod_ports::computer::WorkspaceResult<Option<nod_ports::computer::BotAccount>> {
+        if cancel.is_cancelled() {
+            return Err(nod_ports::computer::WorkspaceError::cancelled(
+                "Task cancelled.",
+            ));
+        }
+        let row: Option<(i32,)> = sqlx::query_as(
+            "SELECT uid FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL",
+        )
+        .bind(session_id)
+        .bind(&self.owner_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| {
+            nod_ports::computer::WorkspaceError::with_detail(
+                nod_ports::computer::WorkspaceErrorCode::Failed,
+                format!("bot account lookup failed: {error}"),
+            )
+        })?;
+        Ok(row.map(|(uid,)| nod_ports::computer::BotAccount {
+            id: session_id,
+            uid: uid.max(0) as u32,
+        }))
     }
 }
 
@@ -10639,6 +10773,215 @@ impl ServerToolRegistry {
         }
     }
 
+    /// `bot` (slice 6G; upstream `bot` tool, 53e22c9e): `list`
+    /// reads the roster directly (untrusted data block with
+    /// live status, open work, note paths and connected
+    /// models); `create`/`update` route through the
+    /// trust-gated `NOD_bot_*` approval actions; `delete`
+    /// always owner-confirms first (`allowed: false`).
+    async fn dispatch_bot(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
+        let (action, nested) = match Self::action_args(call) {
+            Ok(parsed) => parsed,
+            Err(message) => return ToolDispatch::Failed(message),
+        };
+        // Accept both wire shapes: the bound def is the
+        // `{action, args}` union (nested wins), while direct
+        // flat `{action, ...fields}` calls (tests, harnesses)
+        // merge their fields underneath.
+        let mut merged = call
+            .arguments
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        merged.remove("action");
+        merged.remove("args");
+        if let Some(object) = nested.as_object() {
+            for (key, value) in object {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+        let args = Value::Object(merged);
+        let failed = |message: String| ToolDispatch::Failed(message);
+        match action.as_str() {
+            "list" => {
+                let (Some(pool), Some(owner_id)) = (&self.pool, &self.owner_id) else {
+                    return failed(
+                        "bot list is unavailable: the turn store is not wired in this \
+                         build. The action did not run."
+                            .to_string(),
+                    );
+                };
+                let bots = match crate::bots::list_bots(pool, owner_id, None).await {
+                    Ok(bots) => bots,
+                    Err(error) => return db_tool_error("Listing bots", &error),
+                };
+                // Open work per bot (upstream `bots.work()`):
+                // open tasks and enabled schedules.
+                let work_rows: Vec<(Uuid, String, Uuid, String, Option<OffsetDateTime>)> =
+                    sqlx::query_as(
+                        "SELECT bot_id,'task',id,title,NULL::timestamptz FROM tasks \\
+                         WHERE owner_id=$1 AND bot_id IS NOT NULL AND state='open' \\
+                         UNION ALL \\
+                         SELECT bot_id,'schedule',id,title,next_run_at FROM schedules \\
+                         WHERE owner_id=$1 AND bot_id IS NOT NULL AND enabled",
+                    )
+                    .bind(owner_id)
+                    .fetch_all(pool)
+                    .await
+                    .unwrap_or_default();
+                let mut entries: Vec<Value> = Vec::with_capacity(bots.len());
+                for bot in &bots {
+                    let mut entry = serde_json::to_value(bot).unwrap_or(Value::Null);
+                    if let Some(object) = entry.as_object_mut() {
+                        // Upstream strips avatar/latestReply/
+                        // lastMessage, then adds live step, note
+                        // path and owned work.
+                        object.remove("avatar");
+                        object.remove("latestReply");
+                        object.remove("lastMessage");
+                        // Live-step divergence: upstream reads the
+                        // activity current step; the Rust roster
+                        // carries the pending question instead.
+                        let now = match &bot.question {
+                            Some(question) => Value::String(question.clone()),
+                            None => Value::Null,
+                        };
+                        object.insert("now".to_string(), now);
+                        object.insert(
+                            "note".to_string(),
+                            Value::String(format!("team/{}.md", bot.id)),
+                        );
+                        let open_tasks: Vec<Value> = work_rows
+                            .iter()
+                            .filter(|(bot_id, kind, ..)| bot_id.to_string() == bot.id && kind == "task")
+                            .map(|(_, _, id, title, _)| {
+                                serde_json::json!({ "id": id, "title": title })
+                            })
+                            .collect();
+                        let schedules: Vec<Value> = work_rows
+                            .iter()
+                            .filter(|(bot_id, kind, ..)| {
+                                bot_id.to_string() == bot.id && kind == "schedule"
+                            })
+                            .map(|(_, _, id, title, next)| {
+                                serde_json::json!({
+                                    "id": id,
+                                    "title": title,
+                                    "nextRun": next.map(|at| at.format(&time::format_description::well_known::Rfc3339).unwrap_or_default()),
+                                })
+                            })
+                            .collect();
+                        object.insert("openTasks".to_string(), Value::Array(open_tasks));
+                        object.insert("schedules".to_string(), Value::Array(schedules));
+                    }
+                    entries.push(entry);
+                }
+                let (models, nod_model) = match &self.models {
+                    Some(models) => {
+                        let cache = models.snapshot();
+                        let list: Vec<Value> = cache
+                            .rows
+                            .iter()
+                            .filter(|row| row.record.status == "connected")
+                            .flat_map(|row| {
+                                row.record.models.iter().filter(|model| !model.audio()).map(
+                                    |model| {
+                                        serde_json::json!({
+                                            "connectionId": row.record.id,
+                                            "modelId": model.id(),
+                                            "name": model.name(),
+                                            "efforts": model.efforts(),
+                                        })
+                                    },
+                                )
+                            })
+                            .collect();
+                        (
+                            list,
+                            cache
+                                .selection
+                                .as_ref()
+                                .map(|selection| selection.to_value())
+                                .unwrap_or(Value::Null),
+                        )
+                    }
+                    None => (Vec::new(), Value::Null),
+                };
+                ToolDispatch::Completed(untrusted_block(
+                    "bot list",
+                    &serde_json::json!({
+                        "bots": entries,
+                        "models": models,
+                        "nodModel": nod_model,
+                    })
+                    .to_string(),
+                ))
+            }
+            "create" => {
+                let Some(snapshot) = bot_create_snapshot(&args) else {
+                    return failed(
+                        "bot create needs a name (1 to 24 characters) and a short job \
+                         phrase (1 to 80 characters). The action did not run."
+                            .to_string(),
+                    );
+                };
+                self.dispatch_approval_with_verdict("NOD_bot_create", snapshot, ctx, None)
+                    .await
+            }
+            "update" => {
+                let Some(snapshot) = bot_update_snapshot(&args) else {
+                    return failed(
+                        "bot update needs the bot id and only fields that fit the bot \
+                         limits (name 24, job 80, instructions 2000 characters). \
+                         The action did not run."
+                            .to_string(),
+                    );
+                };
+                self.dispatch_approval_with_verdict("NOD_bot_update", snapshot, ctx, None)
+                    .await
+            }
+            "delete" => {
+                let Some(id) = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|text| Uuid::parse_str(text).ok())
+                else {
+                    return failed(
+                        "bot delete needs the bot id. The action did not run.".to_string(),
+                    );
+                };
+                let (Some(pool), Some(owner_id)) = (&self.pool, &self.owner_id) else {
+                    return failed(
+                        "bot delete is unavailable: the turn store is not wired in this \
+                         build. The action did not run."
+                            .to_string(),
+                    );
+                };
+                match crate::bots::get_bot(pool, owner_id, id).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return failed(
+                            "This bot was already removed. The action did not run.".to_string(),
+                        );
+                    }
+                    Err(error) => return db_tool_error("Deleting the bot", &error),
+                }
+                // Deleting a bot always asks the owner first
+                // (upstream `allowed: false`).
+                self.dispatch_approval_with_verdict(
+                    "NOD_bot_delete",
+                    serde_json::json!({ "id": id }),
+                    ctx,
+                    Some(false),
+                )
+                .await
+            }
+            other => failed(format!(
+                "Unknown bot action '{other}'. The action did not run."
+            )),
+        }
+    }
+
     /// `manage_apps` (Phase 5 slice 2): `list`/`discover` read
     /// the integrations service directly (query = all-words
     /// match over slug, name, and description, upstream parity);
@@ -13885,12 +14228,62 @@ impl ServerToolRegistry {
             ));
         };
         args.insert("tool".to_string(), Value::String(call.name.clone()));
+        // Bot snapshot (slice 6G): the owning bot rides the
+        // approval args so the confirmed replay opens the bot's
+        // uid-owned session. Server-derived from the turn's
+        // session — any model-supplied `bot` key is stripped,
+        // never trusted. Resolver failure fails closed here so
+        // a bot write can never degrade to the `node` user.
+        if ctx.session_id != ctx.thread_id {
+            match self
+                .bot_account_for_session(ctx.session_id, ctx.cancel.clone())
+                .await
+            {
+                Ok(Some(account)) => {
+                    args.insert(
+                        "bot".to_string(),
+                        serde_json::json!({ "id": account.id, "uid": account.uid }),
+                    );
+                }
+                Ok(None) => {
+                    args.remove("bot");
+                }
+                Err(error) => {
+                    return ToolDispatch::Failed(format!(
+                        "The bot workspace could not be resolved ({error}). \
+                         The action did not run."
+                    ));
+                }
+            }
+        } else {
+            args.remove("bot");
+        }
         self.dispatch_approval_with_verdict(
             "NOD_workspace_command",
             Value::Object(args),
             ctx,
             read_only,
         )
+        .await
+    }
+
+    /// Resolve the workspace bot account for a dispatch session
+    /// (slice 6G): bot chats run under `session_id = bot.id`.
+    /// `Ok(None)` when the registry carries no store or the
+    /// session is not an active bot chat.
+    async fn bot_account_for_session(
+        &self,
+        session_id: Uuid,
+        cancel: CancellationToken,
+    ) -> nod_ports::computer::WorkspaceResult<Option<nod_ports::computer::BotAccount>> {
+        let (Some(pool), Some(owner_id)) = (&self.pool, &self.owner_id) else {
+            return Ok(None);
+        };
+        DbBotAccountResolver {
+            pool: pool.clone(),
+            owner_id: owner_id.clone(),
+        }
+        .bot_account(session_id, cancel)
         .await
     }
 
@@ -14172,6 +14565,7 @@ impl ToolRegistry for ServerToolRegistry {
                 Some("list" | "read")
             )),
             "manage_apps" => Some(matches!(action, "list" | "discover")),
+            "bot" => Some(action == "list"),
             "skills" => Some(matches!(action, "list" | "read")),
             "memory" => Some(matches!(
                 action,
@@ -14303,6 +14697,7 @@ impl ToolRegistry for ServerToolRegistry {
             "task" => self.dispatch_task(call, ctx).await,
             "memory" => self.dispatch_memory(call, ctx).await,
             "nod" => self.dispatch_nod(call, ctx).await,
+            "bot" => self.dispatch_bot(call, ctx).await,
             "skills" => self.dispatch_skills(call, ctx).await,
             "manage_apps" => self.dispatch_manage_apps(call, ctx).await,
             "send_message" => self.dispatch_send_message(call, ctx).await,
@@ -14329,6 +14724,102 @@ impl ToolRegistry for ServerToolRegistry {
 // `ExecutorDelegateSpawner`); the builder below composes it
 // around the browser/workspace/server chain with the
 // child-bound definitions computed there.
+
+/// Validated approval snapshot for a `bot create` call (slice
+/// 6G): name/job required within the shared bot limits,
+/// instructions/greeting capped, model shape-checked
+/// (availability is re-validated at execute time). `None`
+/// rejects the call before any approval exists.
+fn bot_create_snapshot(args: &Value) -> Option<Value> {
+    let object = args.as_object()?;
+    let name = object.get("name")?.as_str()?.trim();
+    let job = object.get("job")?.as_str()?.trim();
+    if name.is_empty()
+        || name.chars().count() > nod_shared::BOT_NAME_LIMIT
+        || job.is_empty()
+        || job.chars().count() > nod_shared::BOT_JOB_LIMIT
+    {
+        return None;
+    }
+    let mut snapshot = serde_json::Map::new();
+    snapshot.insert("name".to_string(), Value::String(name.to_string()));
+    snapshot.insert("job".to_string(), Value::String(job.to_string()));
+    for (key, limit) in [
+        ("instructions", nod_shared::BOT_INSTRUCTIONS_LIMIT),
+        ("greeting", nod_shared::BOT_GREETING_LIMIT),
+    ] {
+        match object.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(text)) => {
+                if text.chars().count() > limit {
+                    return None;
+                }
+                snapshot.insert(key.to_string(), Value::String(text.trim().to_string()));
+            }
+            Some(_) => return None,
+        }
+    }
+    if let Some(model) = object.get("model").filter(|m| !m.is_null()) {
+        if bot_model_shape(model).is_none() {
+            return None;
+        }
+        snapshot.insert("model".to_string(), model.clone());
+    }
+    Some(Value::Object(snapshot))
+}
+
+/// Validated approval snapshot for a `bot update` call (slice
+/// 6G): id required, changed fields within the shared limits.
+fn bot_update_snapshot(args: &Value) -> Option<Value> {
+    let object = args.as_object()?;
+    let id = object.get("id")?.as_str()?;
+    Uuid::parse_str(id).ok()?;
+    let mut snapshot = serde_json::Map::new();
+    snapshot.insert("id".to_string(), Value::String(id.to_string()));
+    for (key, limit) in [
+        ("name", nod_shared::BOT_NAME_LIMIT),
+        ("job", nod_shared::BOT_JOB_LIMIT),
+        ("instructions", nod_shared::BOT_INSTRUCTIONS_LIMIT),
+    ] {
+        match object.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(text)) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() || trimmed.chars().count() > limit {
+                    return None;
+                }
+                snapshot.insert(key.to_string(), Value::String(trimmed.to_string()));
+            }
+            Some(_) => return None,
+        }
+    }
+    if let Some(model) = object.get("model").filter(|m| !m.is_null()) {
+        if bot_model_shape(model).is_none() {
+            return None;
+        }
+        snapshot.insert("model".to_string(), model.clone());
+    }
+    Some(Value::Object(snapshot))
+}
+
+/// Shape check for a bot `model` choice (upstream schema:
+/// `{connectionId: uuid, modelId: 1..200, effort: 1..20}`).
+/// Availability against connected models is enforced at
+/// execute time via `Models::validate_choice`.
+fn bot_model_shape(model: &Value) -> Option<(Uuid, String, String)> {
+    let object = model.as_object()?;
+    let connection_id = Uuid::parse_str(object.get("connectionId")?.as_str()?).ok()?;
+    let model_id = object.get("modelId")?.as_str()?;
+    let effort = object.get("effort")?.as_str()?;
+    if model_id.is_empty()
+        || model_id.chars().count() > 200
+        || effort.is_empty()
+        || effort.chars().count() > 20
+    {
+        return None;
+    }
+    Some((connection_id, model_id.to_string(), effort.to_string()))
+}
 
 /// Precise label for one journaled tool call, stored in the
 /// `command` JSONB alongside the fence token so interrupted-turn
@@ -14397,7 +14888,7 @@ fn tool_write_label(call: &ToolCall) -> Option<String> {
                 .and_then(Value::as_str)?;
             action_label("proactive_issue", action)
         }
-        "files" | "task" | "browser" | "memory" | "nod" | "skills" | "manage_apps" => {
+        "files" | "task" | "browser" | "memory" | "nod" | "skills" | "manage_apps" | "bot" => {
             let action = call.arguments.get("action").and_then(Value::as_str)?;
             action_label(&call.name, action)
         }
@@ -14819,6 +15310,10 @@ pub async fn build_tool_registry_with_services(
             .integrations
             .as_ref()
             .is_some_and(|integrations| integrations.local_files().is_some()),
+        // Bots tool binds for chat/task turns; the per-turn
+        // background filter in `execute_claimed_registered`
+        // drops it for background turns without a task.
+        include_bot: true,
         coordinator_plain_chat: true,
         ..ToolBindOptions::default()
     };
@@ -14835,6 +15330,8 @@ pub async fn build_tool_registry_with_services(
         &ToolBindOptions {
             is_delegate_child: true,
             include_flights: services.flights.is_some(),
+            // Upstream `parentTools` excludes `bot`: children bind it.
+            include_bot: true,
             coordinator_plain_chat: true,
             ..ToolBindOptions::default()
         },
@@ -14878,11 +15375,14 @@ pub async fn build_tool_registry_with_services(
     // closed when not; committing actions delegate to the inner
     // server registry's approvals chain.
     let with_browser: Arc<dyn ToolRegistry> = Arc::new(BrowserToolRegistry::new(server, browser));
-    let composed: Arc<dyn ToolRegistry> = Arc::new(WorkspaceToolRegistry::new(
-        with_browser,
-        workspace,
-        workspace_root,
-    ));
+    let composed: Arc<dyn ToolRegistry> = Arc::new(
+        WorkspaceToolRegistry::new(with_browser, workspace, workspace_root).with_bot_resolver(
+            Arc::new(DbBotAccountResolver {
+                pool: pool.clone(),
+                owner_id: owner_id.to_string(),
+            }),
+        ),
+    );
     // `delegate` wraps the whole composition so child turns run
     // over the same browser/workspace/server chain as the parent.
     // The runtime spawner holds one concrete agent, resolved from
@@ -15458,8 +15958,31 @@ async fn execute_claimed_registered(
     // claim). Proactive turns bind only `PROACTIVITY_TOOLS`
     // with memory narrowed; normal turns keep the built defs.
     let turn_proactive = resolve_turn_proactive(pool, owner_id, claimed).await;
+    // Turn role (Gap-4 row 2 tail selection), derived once:
+    // task-linked turns take the task tail, background or
+    // proactive turns the background tail, all else chat.
+    let turn_role = if claimed.task_id.is_some() {
+        PromptRole::Task
+    } else if turn_proactive || claimed.background {
+        PromptRole::Background
+    } else {
+        PromptRole::Chat
+    };
     let turn_defs: Option<Vec<ToolDef>> = if turn_proactive {
         Some(proactivity_tool_defs())
+    } else if claimed.background && claimed.task_id.is_none() {
+        // Upstream runtime bind filter (53e22c9e): the `bot`
+        // tool stays out of background turns without a task
+        // context (scheduled bot work goes through the bot's
+        // own chat turns, never a background mutation).
+        tools.as_ref().map(|built| {
+            built
+                .defs
+                .iter()
+                .filter(|def| def.name != "bot")
+                .cloned()
+                .collect()
+        })
     } else {
         None
     };
@@ -15549,6 +16072,15 @@ async fn execute_claimed_registered(
                     prompt.memory_index = compact_memory_index(&prompt.memory_index);
                     ctx.history = compact_history(&ctx.history);
                 }
+                // Bot roster for request data + team guide
+                // (slice 6G; fail-soft like the rest of layer 3).
+                // Background turns keep `bot` identity but drop
+                // the roster, matching upstream `requestParts`.
+                prompt.bot = load_turn_bot(pool, owner_id, claimed.id).await;
+                prompt.bots = load_bot_summaries(pool, owner_id).await;
+                if turn_role == PromptRole::Background {
+                    prompt.bots.clear();
+                }
                 apply_prompt_context(&mut ctx, &prompt);
                 // Layer 1 (+ layer-2 appendix): the real system
                 // prompt for every step of this turn. Defaults to
@@ -15566,18 +16098,8 @@ async fn execute_claimed_registered(
                     .collect();
                 let effective_defs = turn_defs.as_deref().unwrap_or(&built.defs);
                 ctx.system_prompt = system_prompt(&SystemPromptOptions {
-                    // Role derivation (Gap-4 row 2, upstream
-                    // `systemPrompt` tail selection): task-linked
-                    // turns take the task tail, background or
-                    // proactive turns the background tail, all
-                    // else chat.
-                    role: if claimed.task_id.is_some() {
-                        PromptRole::Task
-                    } else if turn_proactive || claimed.background {
-                        PromptRole::Background
-                    } else {
-                        PromptRole::Chat
-                    },
+                    // Role derivation above (`turn_role`).
+                    role: turn_role,
                     compact: compact_prompt,
                     workspace_instructions: nod_providers::workspace::client::DEFAULT_INSTRUCTIONS
                         .to_string(),
@@ -15603,6 +16125,10 @@ async fn execute_claimed_registered(
                     local_files: prompt.local_files_enabled,
                     computer_use: false,
                     computer_use_off: false,
+                    // Upstream `RuntimeContext.{bot,bots}` (slice
+                    // 6G): identity + roster filled above.
+                    bot: prompt.bot.clone(),
+                    bots: prompt.bots.clone(),
                 });
             }
             Err(error) => {
@@ -17409,6 +17935,16 @@ mod tests {
                 ][..],
             ),
             (
+                "bot",
+                "/properties/action",
+                &[
+                    ("list", read),
+                    ("create", write),
+                    ("update", write),
+                    ("delete", write),
+                ][..],
+            ),
+            (
                 "skills",
                 "/properties/action",
                 &[
@@ -17416,6 +17952,7 @@ mod tests {
                     ("read", read),
                     ("save", write),
                     ("patch", write),
+                    ("add", write),
                 ][..],
             ),
             (
@@ -19631,5 +20168,199 @@ mod tests {
         assert!(!models.credential_needs_refresh(fresh_oauth));
         assert!(models.credential_needs_refresh(stale_claude));
         assert!(!models.credential_needs_refresh(api_key_id));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn bot_tool_list_and_mutations_are_confirmation_gated() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("bot-tool-test-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let scout = crate::bots::create_bot(
+            &mut conn,
+            &owner,
+            &crate::bots::BotProfile {
+                name: "Scout".to_string(),
+                job: "Checks prices.".to_string(),
+                model: Some(crate::models::Selection {
+                    connection_id: Uuid::new_v4(),
+                    model_id: "test-model".to_string(),
+                    effort: "high".to_string(),
+                }),
+                ..crate::bots::BotProfile::default()
+            },
+        )
+        .await
+        .unwrap();
+        let thread_id = active_thread_on_conn(&mut conn, &owner).await.unwrap();
+        let turn_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,fence_token,lease_expires_at) \
+             VALUES($1,$2,$3,$3,'user','make a bot','running',1,clock_timestamp()+interval '60 seconds')",
+        )
+        .bind(turn_id)
+        .bind(&owner)
+        .bind(thread_id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        // Approvals provenance: the turn must chain to a direct
+        // owner message (`turns.message_id` -> user message).
+        let message_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) \
+             VALUES($1,$2,'user','make a bot',$3,$4)",
+        )
+        .bind(message_id)
+        .bind(&owner)
+        .bind(thread_id)
+        .bind(turn_id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE turns SET message_id=$1 WHERE id=$2")
+            .bind(message_id)
+            .bind(turn_id)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+
+        let mut registry = bare_registry();
+        registry.pool = Some(pool.clone());
+        registry.owner_id = Some(owner.clone());
+        let mut ctx = dispatch_ctx();
+        ctx.turn_id = turn_id;
+        ctx.thread_id = thread_id;
+        ctx.session_id = thread_id;
+        ctx.fence_token = 1;
+
+        let call = |name: &str, arguments: Value| ToolCall {
+            id: Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            arguments,
+        };
+        // list: roster with note path + open work, no avatar.
+        match registry
+            .dispatch(&call("bot", serde_json::json!({ "action": "list" })), &ctx)
+            .await
+        {
+            ToolDispatch::Completed(text) => {
+                assert!(text.contains("Scout"), "{text}");
+                assert!(text.contains(&format!("team/{scout}.md")), "{text}");
+                assert!(text.contains("\"openTasks\":[]"), "{text}");
+                assert!(!text.contains("\"avatar\""), "{text}");
+            }
+            other => panic!("bot list must complete: {other:?}"),
+        }
+        // Without approvals wired, mutations fail closed and
+        // nothing changes.
+        match registry
+            .dispatch(
+                &call(
+                    "bot",
+                    serde_json::json!({ "action": "delete", "id": scout }),
+                ),
+                &ctx,
+            )
+            .await
+        {
+            ToolDispatch::Failed(message) => assert!(message.contains("did not run"), "{message}"),
+            other => panic!("unwired delete must fail closed: {other:?}"),
+        }
+        assert!(
+            crate::bots::get_bot(&pool, &owner, scout)
+                .await
+                .unwrap()
+                .is_some(),
+            "bot survives unwired delete"
+        );
+
+        // With approvals wired but no trust allow, create and
+        // delete both park as owner confirmations: no mutation
+        // lands before the owner answers.
+        registry.approvals = Some(Arc::new(crate::approvals::Approvals::new(
+            pool.clone(),
+            owner.clone(),
+        )));
+        match registry
+            .dispatch(
+                &call(
+                    "bot",
+                    serde_json::json!({
+                        "action": "create",
+                        "name": "Fern",
+                        "job": "Plant care",
+                    }),
+                ),
+                &ctx,
+            )
+            .await
+        {
+            ToolDispatch::AppConfirmation => {}
+            other => panic!("untrusted create must ask first: {other:?}"),
+        }
+        let fern: Vec<(String,)> =
+            sqlx::query_as("SELECT name FROM bots WHERE owner_id=$1 AND lower(name)=lower('Fern')")
+                .bind(&owner)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(fern.is_empty(), "create must not land before confirmation");
+        match registry
+            .dispatch(
+                &call(
+                    "bot",
+                    serde_json::json!({ "action": "delete", "id": scout }),
+                ),
+                &ctx,
+            )
+            .await
+        {
+            ToolDispatch::AppConfirmation => {}
+            other => panic!("delete must always ask first: {other:?}"),
+        }
+        assert!(
+            crate::bots::get_bot(&pool, &owner, scout)
+                .await
+                .unwrap()
+                .is_some(),
+            "bot survives unconfirmed delete"
+        );
+        let pending: Vec<(String,)> = sqlx::query_as(
+            "SELECT action FROM approvals WHERE owner_id=$1 AND status='pending' ORDER BY created_at",
+        )
+        .bind(&owner)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            pending,
+            vec![
+                ("NOD_bot_create".to_string(),),
+                ("NOD_bot_delete".to_string(),)
+            ]
+        );
+        // Invalid create shape never reaches approvals.
+        match registry
+            .dispatch(
+                &call(
+                    "bot",
+                    serde_json::json!({
+                        "action": "create",
+                        "name": "ThisNameIsFarTooLongForBots",
+                        "job": "x",
+                    }),
+                ),
+                &ctx,
+            )
+            .await
+        {
+            ToolDispatch::Failed(message) => assert!(message.contains("did not run"), "{message}"),
+            other => panic!("overlong name must be rejected: {other:?}"),
+        }
     }
 }

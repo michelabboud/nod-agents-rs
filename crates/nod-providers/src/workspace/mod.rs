@@ -41,7 +41,8 @@ pub mod transport;
 
 pub use client::{DaemonReady, DockerWorkspace, WorkspaceConfig};
 pub use protocol::{
-    connected_user, valid_workspace_container_name, workspace_file, workspace_relative,
+    bot_environment, bot_home, bot_user, bot_workspace_path, connected_user,
+    valid_workspace_container_name, workspace_file, workspace_relative,
 };
 pub use transport::{
     DockerExecTransportFactory, FailClosedTransportFactory, TransportSpec, WorkspaceTransport,

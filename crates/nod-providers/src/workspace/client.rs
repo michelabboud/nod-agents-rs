@@ -34,11 +34,11 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use nod_ports::computer::{
-    ARTIFACT_CHUNK_BYTES, ARTIFACT_WRITE_CHUNK_BYTES, ArtifactPurpose, CLI_INSTALL_TIMEOUT_MS,
-    CONNECTED_CLI_DEFAULT_TIMEOUT_SECONDS, ConnectedCli, ConnectedCliResult,
-    WORKSPACE_DEFAULT_MAX_BYTES, WORKSPACE_DEFAULT_TIMEOUT_MS, WORKSPACE_MIN_TIMEOUT_MS, Workspace,
-    WorkspaceDataSink, WorkspaceError, WorkspaceErrorCode, WorkspaceExecOptions,
-    WorkspaceExecResult, WorkspaceResult, WorkspaceSession,
+    ARTIFACT_CHUNK_BYTES, ARTIFACT_WRITE_CHUNK_BYTES, ArtifactPurpose, BotAccount,
+    CLI_INSTALL_TIMEOUT_MS, CONNECTED_CLI_DEFAULT_TIMEOUT_SECONDS, ConnectedCli,
+    ConnectedCliResult, WORKSPACE_DEFAULT_MAX_BYTES, WORKSPACE_DEFAULT_TIMEOUT_MS,
+    WORKSPACE_MIN_TIMEOUT_MS, Workspace, WorkspaceDataSink, WorkspaceError, WorkspaceErrorCode,
+    WorkspaceExecOptions, WorkspaceExecResult, WorkspaceResult, WorkspaceSession,
 };
 
 use crate::workspace::artifacts::{artifact_failure, check_identity_header};
@@ -47,9 +47,9 @@ use crate::workspace::programs::{
 };
 use crate::workspace::protocol::{
     CANCEL_LINE, ExitReason, MAX_PARTIAL_LINE_BYTES, SupervisorFrame, absolutize_lexical,
-    byte_size, connected_user, container_workspace_path, encode_request, parse_frame,
-    request_value, valid_environment_name, valid_thread_id, valid_workspace_container_name,
-    workspace_relative,
+    bot_environment, bot_home, bot_user, bot_workspace_path, byte_size, connected_user,
+    container_workspace_path, encode_request, parse_frame, request_value, valid_environment_name,
+    valid_thread_id, valid_workspace_container_name, workspace_relative,
 };
 use crate::workspace::transport::{
     DockerExecTransportFactory, FailClosedTransportFactory, TransportSpec, WorkspaceTransport,
@@ -131,11 +131,17 @@ pub struct CommandResult {
 }
 
 /// Internal failure split: certain errors propagate unchanged;
-/// uncertain errors carry the stop-check Unix user (the supervisor
-/// was running as `node` or `<uid>:1002`).
+/// uncertain errors carry the stop-check identity (the supervisor
+/// was running as `node`, `<uid>:1002`, or a bot's `<uid>:1003`
+/// with its `docker exec --env` entries — the stop-check must
+/// replay the exact launch shape the proxy allowlists).
 enum CommandFailure {
     Certain(WorkspaceError),
-    Uncertain { message: String, user: String },
+    Uncertain {
+        message: String,
+        user: String,
+        env: Vec<String>,
+    },
 }
 
 /// Raw one-shot command parameters for the host driver.
@@ -144,6 +150,9 @@ struct RawCommand {
     input: String,
     environment: BTreeMap<String, String>,
     cli: Option<ConnectedCli>,
+    /// `KEY=value` entries for `docker exec --env` (bot sessions
+    /// only; empty otherwise, upstream `botEnvironment`).
+    env: Vec<String>,
     timeout_ms: u64,
     max_bytes: usize,
     on_data: Option<WorkspaceDataSink>,
@@ -316,6 +325,7 @@ impl Inner {
             user: user.to_string(),
             workdir: workdir.to_string(),
             program: workspace_command_program().to_string(),
+            env: cmd.env.clone(),
         };
         let transport: Arc<dyn WorkspaceTransport> = match self.factory.spawn(&spec).await {
             Ok(transport) => transport,
@@ -330,6 +340,7 @@ impl Inner {
                             "The workspace is unavailable. Start its container and restart Nod."
                                 .to_string(),
                         user: user.to_string(),
+                        env: cmd.env.clone(),
                     }
                 });
             }
@@ -337,6 +348,7 @@ impl Inner {
         let uncertain = |message: String| CommandFailure::Uncertain {
             message,
             user: user.to_string(),
+            env: cmd.env.clone(),
         };
         if let Err(err) = transport.send_line(&request).await {
             transport.kill().await;
@@ -638,8 +650,8 @@ impl Inner {
         match result {
             Ok(ok) => Ok(ok),
             Err(CommandFailure::Certain(err)) => Err(err),
-            Err(CommandFailure::Uncertain { message, user }) => {
-                match self.recover(message.clone(), user).await {
+            Err(CommandFailure::Uncertain { message, user, env }) => {
+                match self.recover(message.clone(), &user, &env).await {
                     Some(latch) => Err(WorkspaceError {
                         code: WorkspaceErrorCode::Uncertain,
                         detail: Some(latch),
@@ -662,7 +674,7 @@ impl Inner {
     /// Recovery (upstream `recover`): abort the lifecycle, drain
     /// pending operations, run the stop-check, then either install
     /// a fresh lifecycle or latch unavailable forever.
-    async fn recover(&self, message: String, user: String) -> Option<String> {
+    async fn recover(&self, message: String, user: &str, env: &[String]) -> Option<String> {
         let _gate = self.recovery_gate.lock().await;
         if let Some(existing) = self
             .state
@@ -677,7 +689,7 @@ impl Inner {
         while self.pending.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        match self.stop_check_with_retry(&user).await {
+        match self.stop_check_with_retry(user, env).await {
             Ok(()) => {
                 *self.lifecycle.lock().expect("workspace lifecycle lock") =
                     CancellationToken::new();
@@ -696,11 +708,11 @@ impl Inner {
         }
     }
 
-    async fn stop_check_with_retry(&self, user: &str) -> Result<(), String> {
+    async fn stop_check_with_retry(&self, user: &str, env: &[String]) -> Result<(), String> {
         let deadline = std::time::Instant::now() + self.config.recovery_timeout;
         let mut wait = self.config.recovery_interval;
         loop {
-            match self.run_stop_check(user).await {
+            match self.run_stop_check(user, env).await {
                 Ok(()) => return Ok(()),
                 Err(cause) => {
                     if self.shutdown.is_cancelled()
@@ -732,7 +744,7 @@ impl Inner {
         }
     }
 
-    async fn run_stop_check(&self, user: &str) -> Result<(), String> {
+    async fn run_stop_check(&self, user: &str, env: &[String]) -> Result<(), String> {
         let cmd = RawCommand {
             args: vec![
                 "/usr/bin/python3".to_string(),
@@ -744,6 +756,7 @@ impl Inner {
             input: String::new(),
             environment: BTreeMap::new(),
             cli: None,
+            env: env.to_vec(),
             timeout_ms: 30_000,
             max_bytes: 4096,
             on_data: None,
@@ -798,6 +811,7 @@ impl Inner {
             input,
             environment: BTreeMap::new(),
             cli: None,
+            env: Vec::new(),
             timeout_ms: WORKSPACE_DEFAULT_TIMEOUT_MS,
             max_bytes,
             on_data: None,
@@ -1031,10 +1045,136 @@ fn validate_connected_cli_host(
 
 struct DockerWorkspaceSession {
     inner: Arc<Inner>,
-    #[allow(dead_code)]
     thread_id: String,
     path: String,
     open_signal: CancellationToken,
+    /// Owning bot for bot sessions (upstream `input.bot`):
+    /// exec runs as `<uid>:1003` in `bots/<botId>/` with the
+    /// isolated-home env; `None` keeps the shared `node` shape.
+    bot: Option<BotAccount>,
+    /// Memoized folder preparation (upstream `ready` promise):
+    /// the in-flight cell is shared by concurrent first execs
+    /// and cleared on failure so the next exec retries.
+    prepare_cell: std::sync::Mutex<Option<Arc<tokio::sync::OnceCell<Result<(), String>>>>>,
+}
+
+impl DockerWorkspaceSession {
+    fn bot_env(&self) -> Vec<String> {
+        match self.bot {
+            Some(bot) => match bot_home(&self.thread_id, bot) {
+                Ok(home) => bot_environment(&home),
+                Err(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        }
+    }
+
+    fn exec_user(&self) -> String {
+        match self.bot {
+            Some(bot) => bot_user(bot),
+            None => "node".to_string(),
+        }
+    }
+
+    /// One prepare step as `node` or as the bot (upstream
+    /// `step`): a non-zero exit fails the whole preparation
+    /// with the stderr tail, never a half-prepared folder.
+    async fn prepare_step(&self, script: String, as_bot: bool) -> Result<(), String> {
+        let (user, env) = if as_bot {
+            (self.exec_user(), self.bot_env())
+        } else {
+            ("node".to_string(), Vec::new())
+        };
+        let root = container_workspace_path(&self.thread_id).map_err(|error| error.to_string())?;
+        let cmd = RawCommand {
+            args: vec!["/bin/sh".to_string(), "-c".to_string(), script],
+            input: String::new(),
+            environment: BTreeMap::new(),
+            cli: None,
+            env,
+            timeout_ms: 30_000,
+            max_bytes: WORKSPACE_DEFAULT_MAX_BYTES,
+            on_data: None,
+        };
+        let result = self
+            .inner
+            .supervise(&user, &root, cmd, vec![self.open_signal.clone()])
+            .await
+            .map_err(|error| error.to_string())?;
+        if result.exit_code != 0 {
+            let stderr = String::from_utf8_lossy(&result.stderr).trim().to_string();
+            return Err(format!(
+                "The bot folders could not be prepared: {}",
+                if stderr.is_empty() {
+                    format!("exit code {}", result.exit_code)
+                } else {
+                    stderr
+                }
+            ));
+        }
+        Ok(())
+    }
+
+    /// Prepare the shared/team layout (upstream `prepare`):
+    /// thread root `755`, `team/` + `bots/` `1777` (sticky,
+    /// group-writable), any foreign-owned bot folder or team
+    /// note moved aside as `.taken-*`, then the bot's own
+    /// folder home with the `team/` symlink — verified owned
+    /// by the bot uid before linking.
+    async fn prepare_inner(&self) -> Result<(), String> {
+        let Some(bot) = self.bot else {
+            return Ok(());
+        };
+        let root = container_workspace_path(&self.thread_id).map_err(|error| error.to_string())?;
+        let path = self.path.clone();
+        self.prepare_step(
+            format!(
+                "chmod 755 {root} && mkdir -p {root}/team {root}/bots && chmod 1777 {root}/team {root}/bots && cd {root} && for p in bots/{bot_id} team/{bot_id}.md; do if [ -e \"$p\" ] || [ -L \"$p\" ]; then [ \"$(stat -c %u \"$p\")\" = {uid} ] || mv -- \"$p\" \"$(dirname \"$p\")/.taken-$(date +%s%N)-$(basename \"$p\")\"; fi; done",
+                bot_id = bot.id,
+                uid = bot.uid,
+            ),
+            false,
+        )
+        .await?;
+        self.prepare_step(
+            format!(
+                "mkdir -p {path}/.home && [ \"$(stat -c %u {path})\" = \"$(id -u)\" ] && ln -sfn ../../team {path}/team"
+            ),
+            true,
+        )
+        .await
+    }
+
+    async fn prepare(&self) -> WorkspaceResult<()> {
+        if self.bot.is_none() {
+            return Ok(());
+        }
+        let cell = {
+            let mut guard = self.prepare_cell.lock().expect("bot prepare cell lock");
+            guard
+                .get_or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                .clone()
+        };
+        let result = cell
+            .get_or_init(|| async { self.prepare_inner().await })
+            .await;
+        match result {
+            Ok(()) => Ok(()),
+            Err(detail) => {
+                let mut guard = self.prepare_cell.lock().expect("bot prepare cell lock");
+                if guard
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &cell))
+                {
+                    *guard = None;
+                }
+                Err(WorkspaceError::with_detail(
+                    WorkspaceErrorCode::Failed,
+                    detail.clone(),
+                ))
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -1058,6 +1198,10 @@ impl WorkspaceSession for DockerWorkspaceSession {
         signal: CancellationToken,
     ) -> WorkspaceResult<WorkspaceExecResult> {
         self.inner.ready_gate(&signal).await?;
+        // Bot sessions prepare their folders on first exec
+        // (upstream memoized `prepare()`), then run as the bot
+        // uid with the isolated-home env in the bot folder.
+        self.prepare().await?;
         let timeout_ms = options
             .timeout_ms
             .unwrap_or(WORKSPACE_DEFAULT_TIMEOUT_MS)
@@ -1067,18 +1211,25 @@ impl WorkspaceSession for DockerWorkspaceSession {
             input: options.input.clone().unwrap_or_default(),
             environment: BTreeMap::new(),
             cli: None,
+            env: self.bot_env(),
             timeout_ms,
             max_bytes: options.max_bytes.unwrap_or(WORKSPACE_DEFAULT_MAX_BYTES),
             on_data: options.on_data.clone(),
         };
+        let user = self.exec_user();
+        // Upstream launcher parity: bot commands also launch
+        // with the THREAD root as workdir (the session path is
+        // the bot folder for confined absolute paths and the
+        // approvals `cd` default); the self-host docker proxy
+        // allowlists exactly root-or-/var/tmp for bot users.
+        let workdir = if self.bot.is_some() {
+            container_workspace_path(&self.thread_id)?
+        } else {
+            self.path.clone()
+        };
         let result = self
             .inner
-            .supervise(
-                "node",
-                &self.path,
-                cmd,
-                vec![signal, self.open_signal.clone()],
-            )
+            .supervise(&user, &workdir, cmd, vec![signal, self.open_signal.clone()])
             .await?;
         Ok(WorkspaceExecResult {
             exit_code: result.exit_code,
@@ -1110,6 +1261,7 @@ impl WorkspaceSession for DockerWorkspaceSession {
             input: String::new(),
             environment: environment.clone(),
             cli: Some(cli.clone()),
+            env: Vec::new(),
             timeout_ms,
             max_bytes: WORKSPACE_DEFAULT_MAX_BYTES,
             on_data: None,
@@ -1168,7 +1320,103 @@ impl Workspace for DockerWorkspace {
             thread_id: thread_id.to_string(),
             path: container_workspace_path(thread_id)?,
             open_signal: signal,
+            bot: None,
+            prepare_cell: std::sync::Mutex::new(None),
         }))
+    }
+
+    async fn open_bot(
+        &self,
+        thread_id: &str,
+        workspace_path: &Path,
+        signal: CancellationToken,
+        bot: Option<BotAccount>,
+    ) -> WorkspaceResult<Arc<dyn WorkspaceSession>> {
+        let Some(bot) = bot else {
+            return self.open(thread_id, workspace_path, signal).await;
+        };
+        if !valid_thread_id(thread_id) {
+            return Err(WorkspaceError::not_run(
+                WorkspaceErrorCode::InvalidThread,
+                "Invalid thread identifier.",
+            ));
+        }
+        let bot = bot.validate()?;
+        let expected = absolutize_lexical(&self.inner.config.workspace_root.join(thread_id));
+        if absolutize_lexical(workspace_path) != expected {
+            return Err(WorkspaceError::not_run(
+                WorkspaceErrorCode::Failed,
+                "The task workspace does not match its configured root.",
+            ));
+        }
+        Ok(Arc::new(DockerWorkspaceSession {
+            inner: Arc::clone(&self.inner),
+            thread_id: thread_id.to_string(),
+            path: bot_workspace_path(thread_id, bot)?,
+            open_signal: signal,
+            bot: Some(bot),
+            prepare_cell: std::sync::Mutex::new(None),
+        }))
+    }
+
+    async fn retire_bot(
+        &self,
+        thread_id: &str,
+        bot: BotAccount,
+        signal: CancellationToken,
+    ) -> WorkspaceResult<()> {
+        if !valid_thread_id(thread_id) {
+            return Err(WorkspaceError::not_run(
+                WorkspaceErrorCode::InvalidThread,
+                "Invalid thread identifier.",
+            ));
+        }
+        let bot = bot.validate()?;
+        self.inner.ready_gate(&signal).await?;
+        // Upstream `retireWorkspaceBot`: stop the bot user's
+        // processes first (stop-check as `<uid>:1003` with the
+        // bot env), then remove the team note as `node`.
+        let home = bot_home(thread_id, bot)?;
+        let env = bot_environment(&home);
+        self.inner
+            .run_stop_check(&bot_user(bot), &env)
+            .await
+            .map_err(|cause| WorkspaceError::with_detail(WorkspaceErrorCode::Failed, cause))?;
+        let note = format!("/workspace/{thread_id}/team/{}.md", bot.id);
+        let cmd = RawCommand {
+            args: vec![
+                "/bin/rm".to_string(),
+                "-f".to_string(),
+                "--".to_string(),
+                note,
+            ],
+            input: String::new(),
+            environment: BTreeMap::new(),
+            cli: None,
+            env: Vec::new(),
+            timeout_ms: 30_000,
+            max_bytes: 4096,
+            on_data: None,
+        };
+        let result = self
+            .inner
+            .supervise("node", "/var/tmp", cmd, vec![signal])
+            .await?;
+        if result.exit_code != 0 {
+            let stderr = String::from_utf8_lossy(&result.stderr).trim().to_string();
+            return Err(WorkspaceError::with_detail(
+                WorkspaceErrorCode::Failed,
+                format!(
+                    "The bot's team note could not be removed: {}",
+                    if stderr.is_empty() {
+                        format!("exit code {}", result.exit_code)
+                    } else {
+                        stderr
+                    }
+                ),
+            ));
+        }
+        Ok(())
     }
 
     async fn read_artifact(
@@ -1690,5 +1938,152 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, WorkspaceErrorCode::InvalidRequest);
         assert!(err.not_run);
+    }
+
+    fn test_bot() -> BotAccount {
+        BotAccount {
+            id: Uuid::from_u128(0x12345678_9abc_def0_1234_56789abcdef0),
+            uid: 100_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn bot_session_prepares_folders_then_execs_as_bot_user() {
+        let step1 = FakeTransport::new(vec![exit_frame(0, None)]);
+        let step2 = FakeTransport::new(vec![exit_frame(0, None)]);
+        let exec = FakeTransport::new(vec![out_frame("stdout", b"done"), exit_frame(0, None)]);
+        let (workspace, factory) = test_workspace(vec![step1.clone(), step2.clone(), exec.clone()]);
+        let bot = test_bot();
+        let session = workspace
+            .open_bot(
+                "t1",
+                Path::new("/tmp/nod-ws-root/t1"),
+                CancellationToken::new(),
+                Some(bot),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            session.path(),
+            "/workspace/t1/bots/12345678-9abc-def0-1234-56789abcdef0"
+        );
+        let result = session
+            .exec("pwd", &WorkspaceExecOptions::default(), token())
+            .await
+            .unwrap();
+        assert_eq!(result.stdout, b"done");
+        let specs = factory.spawned.lock().unwrap();
+        assert_eq!(specs.len(), 3, "prepare x2 + exec");
+        // Step 1 (node): shared layout at the thread root.
+        assert_eq!(specs[0].user, "node");
+        assert_eq!(specs[0].workdir, "/workspace/t1");
+        assert!(specs[0].env.is_empty());
+        let step1_sent = step1.sent_json();
+        let script1 = step1_sent[0]["args"][2].as_str().unwrap();
+        assert!(script1.contains("chmod 755 /workspace/t1"), "{script1}");
+        assert!(
+            script1.contains("chmod 1777 /workspace/t1/team /workspace/t1/bots"),
+            "{script1}"
+        );
+        assert!(
+            script1.contains("bots/12345678-9abc-def0-1234-56789abcdef0"),
+            "{script1}"
+        );
+        assert!(
+            script1.contains("team/12345678-9abc-def0-1234-56789abcdef0.md"),
+            "{script1}"
+        );
+        assert!(script1.contains(".taken-"), "{script1}");
+        // Step 2 (bot): home inside its own folder + team symlink.
+        assert_eq!(specs[1].user, "100000:1003");
+        assert_eq!(specs[1].env.len(), 5);
+        let step2_sent = step2.sent_json();
+        let script2 = step2_sent[0]["args"][2].as_str().unwrap();
+        assert!(
+            script2
+                .contains("mkdir -p /workspace/t1/bots/12345678-9abc-def0-1234-56789abcdef0/.home"),
+            "{script2}"
+        );
+        assert!(script2.contains("ln -sfn ../../team"), "{script2}");
+        // Exec: bot user, bot env, thread-root workdir
+        // (upstream launcher + docker-proxy parity).
+        assert_eq!(specs[2].user, "100000:1003");
+        assert_eq!(specs[2].workdir, "/workspace/t1");
+        let home = "/workspace/t1/bots/12345678-9abc-def0-1234-56789abcdef0/.home";
+        assert_eq!(
+            specs[2].env,
+            vec![
+                format!("HOME={home}"),
+                format!("NPM_CONFIG_PREFIX={home}/.local"),
+                format!("PIPX_HOME={home}/.local/pipx"),
+                format!("PIPX_BIN_DIR={home}/.local/bin"),
+                format!(
+                    "PATH={home}/.local/bin:/opt/nod-artifacts/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                ),
+            ]
+        );
+        drop(specs);
+        // Second exec reuses the memoized preparation (no new
+        // prepare spawns): one more spawn for the exec itself.
+        let exec2 = FakeTransport::new(vec![exit_frame(0, None)]);
+        let mut scripts = factory.scripts.lock().unwrap();
+        scripts.push_back(exec2);
+        drop(scripts);
+        session
+            .exec("true", &WorkspaceExecOptions::default(), token())
+            .await
+            .unwrap();
+        assert_eq!(factory.spawned.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn bot_open_rejects_invalid_uid_before_spawn() {
+        let (workspace, factory) = test_workspace(vec![]);
+        let bad = BotAccount {
+            uid: 99_999,
+            ..test_bot()
+        };
+        let err = match workspace
+            .open_bot(
+                "t1",
+                Path::new("/tmp/nod-ws-root/t1"),
+                CancellationToken::new(),
+                Some(bad),
+            )
+            .await
+        {
+            Ok(_) => panic!("invalid bot uid must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(err.code, WorkspaceErrorCode::InvalidRequest);
+        assert!(factory.spawned.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn retire_bot_stops_bot_user_then_removes_team_note() {
+        let stop = FakeTransport::new(vec![exit_frame(0, None)]);
+        let rm = FakeTransport::new(vec![exit_frame(0, None)]);
+        let (workspace, factory) = test_workspace(vec![stop.clone(), rm.clone()]);
+        workspace
+            .retire_bot("t1", test_bot(), token())
+            .await
+            .unwrap();
+        let specs = factory.spawned.lock().unwrap();
+        assert_eq!(specs.len(), 2);
+        // Stop-check runs as the bot user with the bot env.
+        assert_eq!(specs[0].user, "100000:1003");
+        assert_eq!(specs[0].workdir, "/var/tmp");
+        assert_eq!(specs[0].env.len(), 5);
+        // Team-note removal runs as node from /var/tmp.
+        assert_eq!(specs[1].user, "node");
+        assert_eq!(specs[1].workdir, "/var/tmp");
+        assert!(specs[1].env.is_empty());
+        drop(specs);
+        let sent = rm.sent_json();
+        assert_eq!(sent[0]["args"][0], "/bin/rm");
+        assert_eq!(
+            sent[0]["args"][3],
+            "/workspace/t1/team/12345678-9abc-def0-1234-56789abcdef0.md"
+        );
     }
 }

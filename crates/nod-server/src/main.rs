@@ -3214,6 +3214,288 @@ impl PersonalApprovalExecutor {
         }
         Ok(out)
     }
+
+    /// Bot model resolution for the `NOD_bot_*` replays (slice
+    /// 6G drift substitution: `PersonalApprovalExecutor` in
+    /// this composition root is the real home of the confirmed
+    /// `NOD_bot_create/update` execution, upstream
+    /// `composition.ts` manage arm). An explicit choice is
+    /// validated against connected models; absent copies the
+    /// current (light) selection like the HTTP create handler.
+    async fn bot_selection(
+        &self,
+        action: &str,
+        args: &serde_json::Value,
+        default_to_light: bool,
+    ) -> Result<Option<nod_server::models::Selection>, nod_server::approvals::ExecFailure> {
+        use nod_server::approvals::ExecFailure;
+        let model = args.get("model").filter(|model| !model.is_null());
+        let Some(model) = model else {
+            // Create copies the current model; update with no
+            // choice leaves the bot's model untouched (`None`).
+            return Ok(if default_to_light {
+                self.models
+                    .as_ref()
+                    .and_then(|models| models.light_selection_now())
+            } else {
+                None
+            });
+        };
+        let Some(models) = &self.models else {
+            return Err(personal_not_wired(action));
+        };
+        let parsed = models
+            .validate_choice(model)
+            .await
+            .map_err(|error| ExecFailure::Failed(error.message))?;
+        nod_server::models::Selection::from_value(&parsed)
+            .map(Some)
+            .ok_or_else(|| {
+                ExecFailure::Failed(
+                    "Choose an available model and effort from models_get. The action did not run."
+                        .to_string(),
+                )
+            })
+    }
+
+    fn bot_exec_error(error: nod_server::bots::BotError) -> nod_server::approvals::ExecFailure {
+        use nod_server::approvals::ExecFailure;
+        match error {
+            nod_server::bots::BotError::BadRequest(message)
+            | nod_server::bots::BotError::NotFound(message) => {
+                ExecFailure::NotRun(format!("{message} The action did not run."))
+            }
+            nod_server::bots::BotError::Conflict(message, _) => {
+                ExecFailure::NotRun(format!("{message} The action did not run."))
+            }
+            nod_server::bots::BotError::Db(error) => ExecFailure::Failed(error.to_string()),
+        }
+    }
+
+    /// Instruction-conversation guard for bot writes (upstream
+    /// `lockThread` provenance check): the confirmed replay
+    /// only lands while its turn's thread is still active.
+    async fn bot_thread_active(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        context: &nod_server::approvals::ExecContext,
+    ) -> Result<(), nod_server::approvals::ExecFailure> {
+        use nod_server::approvals::ExecFailure;
+        let active = nod_server::thread::active_thread_on_conn(tx.as_mut(), &self.owner_id)
+            .await
+            .map_err(|error| ExecFailure::Failed(error.to_string()))?;
+        if active != context.thread_id {
+            return Err(ExecFailure::NotRun(
+                "The instruction conversation is no longer active. The action did not run."
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn exec_bot_create(
+        &self,
+        action: &str,
+        args: &serde_json::Value,
+        context: &nod_server::approvals::ExecContext,
+    ) -> Result<serde_json::Value, nod_server::approvals::ExecFailure> {
+        use nod_server::approvals::ExecFailure;
+        let failed = |message: &str| ExecFailure::Failed(message.to_string());
+        let Some(object) = args.as_object() else {
+            return Err(failed(
+                "bot_create arguments must be a JSON object. The action did not run.",
+            ));
+        };
+        let text = |key: &str| {
+            object
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let (name, job, instructions, greeting) = (
+            text("name"),
+            text("job"),
+            text("instructions"),
+            text("greeting"),
+        );
+        if name.is_empty()
+            || name.chars().count() > nod_shared::BOT_NAME_LIMIT
+            || job.is_empty()
+            || job.chars().count() > nod_shared::BOT_JOB_LIMIT
+            || instructions.chars().count() > nod_shared::BOT_INSTRUCTIONS_LIMIT
+            || greeting.chars().count() > nod_shared::BOT_GREETING_LIMIT
+        {
+            return Err(failed(
+                "Create the bot with a name and job inside the bot limits. The action did not run.",
+            ));
+        }
+        let model = self.bot_selection(action, args, true).await?;
+        let Some(model) = model else {
+            return Err(ExecFailure::NotRun(
+                "Connect a model in Settings before you add a bot. The action did not run."
+                    .to_string(),
+            ));
+        };
+        let profile = nod_server::bots::BotProfile {
+            name,
+            job,
+            instructions,
+            greeting,
+            avatar: None,
+            model: Some(model),
+        };
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| ExecFailure::Failed(error.to_string()))?;
+        nod_server::thread::lock_thread(&mut tx, &self.owner_id)
+            .await
+            .map_err(|error| ExecFailure::Failed(error.to_string()))?;
+        self.bot_thread_active(&mut tx, context).await?;
+        let id = nod_server::bots::create_bot(tx.as_mut(), &self.owner_id, &profile)
+            .await
+            .map_err(Self::bot_exec_error)?;
+        tx.commit()
+            .await
+            .map_err(|error| ExecFailure::Failed(error.to_string()))?;
+        let bot = nod_server::bots::get_bot(&self.pool, &self.owner_id, id)
+            .await
+            .map_err(|error| ExecFailure::Failed(error.to_string()))?
+            .ok_or_else(|| {
+                ExecFailure::Failed("The bot was removed. The action did not run.".to_string())
+            })?;
+        Ok(serde_json::json!({ "id": id, "name": bot.name }))
+    }
+
+    async fn exec_bot_update(
+        &self,
+        action: &str,
+        args: &serde_json::Value,
+        context: &nod_server::approvals::ExecContext,
+    ) -> Result<serde_json::Value, nod_server::approvals::ExecFailure> {
+        use nod_server::approvals::ExecFailure;
+        let failed = |message: &str| ExecFailure::Failed(message.to_string());
+        let Some(object) = args.as_object() else {
+            return Err(failed(
+                "bot_update arguments must be a JSON object. The action did not run.",
+            ));
+        };
+        let Some(id) = object
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| uuid::Uuid::parse_str(text).ok())
+        else {
+            return Err(failed(
+                "bot_update needs the bot id. The action did not run.",
+            ));
+        };
+        let bounded = |key: &str, limit: usize| -> Result<Option<String>, ExecFailure> {
+            match object.get(key).filter(|value| !value.is_null()) {
+                None => Ok(None),
+                Some(serde_json::Value::String(text)) => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() || trimmed.chars().count() > limit {
+                        return Err(failed(
+                            "Change the bot with fields inside the bot limits. The action did not run.",
+                        ));
+                    }
+                    Ok(Some(trimmed.to_string()))
+                }
+                Some(_) => Err(failed(
+                    "Change the bot with text fields. The action did not run.",
+                )),
+            }
+        };
+        let change = nod_server::bots::BotChange {
+            name: bounded("name", nod_shared::BOT_NAME_LIMIT)?,
+            job: bounded("job", nod_shared::BOT_JOB_LIMIT)?,
+            instructions: bounded("instructions", nod_shared::BOT_INSTRUCTIONS_LIMIT)?,
+            avatar: None,
+            model: self.bot_selection(action, args, false).await?,
+        };
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| ExecFailure::Failed(error.to_string()))?;
+        nod_server::thread::lock_thread(&mut tx, &self.owner_id)
+            .await
+            .map_err(|error| ExecFailure::Failed(error.to_string()))?;
+        self.bot_thread_active(&mut tx, context).await?;
+        nod_server::bots::update_bot(tx.as_mut(), &self.owner_id, id, &change)
+            .await
+            .map_err(Self::bot_exec_error)?;
+        tx.commit()
+            .await
+            .map_err(|error| ExecFailure::Failed(error.to_string()))?;
+        let bot = nod_server::bots::get_bot(&self.pool, &self.owner_id, id)
+            .await
+            .map_err(|error| ExecFailure::Failed(error.to_string()))?
+            .ok_or_else(|| {
+                ExecFailure::NotRun("This bot was removed. The action did not run.".to_string())
+            })?;
+        let mut value =
+            serde_json::to_value(&bot).map_err(|error| ExecFailure::Failed(error.to_string()))?;
+        if let Some(object) = value.as_object_mut() {
+            object.remove("avatar");
+        }
+        Ok(value)
+    }
+
+    async fn exec_bot_delete(
+        &self,
+        action: &str,
+        args: &serde_json::Value,
+        context: &nod_server::approvals::ExecContext,
+    ) -> Result<serde_json::Value, nod_server::approvals::ExecFailure> {
+        use nod_server::approvals::ExecFailure;
+        let _ = action;
+        let failed = |message: &str| ExecFailure::Failed(message.to_string());
+        let Some(id) = args
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| uuid::Uuid::parse_str(text).ok())
+        else {
+            return Err(failed(
+                "bot_delete needs the bot id. The action did not run.",
+            ));
+        };
+        let bot = nod_server::bots::get_bot(&self.pool, &self.owner_id, id)
+            .await
+            .map_err(|error| ExecFailure::Failed(error.to_string()))?
+            .ok_or_else(|| {
+                ExecFailure::NotRun(
+                    "This bot was already removed. The action did not run.".to_string(),
+                )
+            })?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| ExecFailure::Failed(error.to_string()))?;
+        // Serialize with schedule runs touching this bot
+        // (upstream `NOD_bot_delete` transaction).
+        sqlx::query("SELECT 1 FROM schedules WHERE owner_id=$1 AND bot_id=$2 FOR UPDATE")
+            .bind(&self.owner_id)
+            .bind(id)
+            .execute(tx.as_mut())
+            .await
+            .map_err(|error| ExecFailure::Failed(error.to_string()))?;
+        nod_server::thread::lock_thread(&mut tx, &self.owner_id)
+            .await
+            .map_err(|error| ExecFailure::Failed(error.to_string()))?;
+        self.bot_thread_active(&mut tx, context).await?;
+        nod_server::bots::remove_bot(tx.as_mut(), &self.owner_id, id)
+            .await
+            .map_err(Self::bot_exec_error)?;
+        tx.commit()
+            .await
+            .map_err(|error| ExecFailure::Failed(error.to_string()))?;
+        Ok(serde_json::json!({ "id": id, "name": bot.name, "deleted": true }))
+    }
 }
 
 #[async_trait::async_trait]
@@ -3295,6 +3577,9 @@ impl nod_server::approvals::ActionExecutor for PersonalApprovalExecutor {
                     .await
                     .map_err(personal_service_failed)
             }
+            "NOD_bot_create" => self.exec_bot_create(action, args, context).await,
+            "NOD_bot_update" => self.exec_bot_update(action, args, context).await,
+            "NOD_bot_delete" => self.exec_bot_delete(action, args, context).await,
             "NOD_skill_add" => {
                 let Some(added) = self.added_skills() else {
                     return Err(personal_not_wired(action));

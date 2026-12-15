@@ -713,20 +713,31 @@ pub type RetireHook = std::sync::Arc<
     dyn Fn(Uuid) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
 >;
 
+/// Workspace-retirement hook (slice 6G drift substitution:
+/// upstream order is schedules -> workspace -> browser ->
+/// stamp; the workspace leg needs the bot's assigned uid).
+/// Best-effort like the other hooks.
+pub type RetireWorkspaceHook = std::sync::Arc<
+    dyn Fn(Uuid, u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub async fn retire_pending(
     pool: &PgPool,
     owner_id: &str,
     remove_schedule: Option<&RetireHook>,
+    retire_workspace: Option<&RetireWorkspaceHook>,
     clear_browser: Option<&RetireHook>,
 ) -> Result<(), sqlx::Error> {
-    let pending: Vec<(Uuid,)> = sqlx::query_as(
-        "SELECT id FROM bots WHERE owner_id=$1 AND archived_at IS NOT NULL AND retired_at IS NULL \
+    let pending: Vec<(Uuid, i32)> = sqlx::query_as(
+        "SELECT id,uid FROM bots WHERE owner_id=$1 AND archived_at IS NOT NULL AND retired_at IS NULL \
          ORDER BY archived_at,id",
     )
     .bind(owner_id)
     .fetch_all(pool)
     .await?;
-    for (bot_id,) in pending {
+    for (bot_id, uid) in pending {
         if let Some(remove) = remove_schedule {
             let schedule_ids: Vec<(Uuid,)> = sqlx::query_as(
                 "SELECT id FROM schedules WHERE owner_id=$1 AND bot_id=$2 ORDER BY created_at,id",
@@ -739,6 +750,9 @@ pub async fn retire_pending(
             for (schedule_id,) in schedule_ids {
                 remove(schedule_id).await;
             }
+        }
+        if let Some(retire) = retire_workspace {
+            retire(bot_id, uid.max(0) as u32).await;
         }
         if let Some(clear) = clear_browser {
             clear(bot_id).await;
@@ -835,10 +849,17 @@ pub async fn remove_bot_handler(
                     as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
             }) as RetireHook
         });
+        // Slice 6G: the workspace-retirement hook stays `None`
+        // here — `AppState` carries no `Workspace` handle in
+        // this build (composition wiring is outside this
+        // slice's owned files); `Workspace::retire_bot` itself
+        // is implemented and unit-tested, and the sweep calls
+        // the hook whenever composition supplies one.
         let _ = retire_pending(
             &pool,
             &state.owner_id,
             remove_schedule.as_ref(),
+            None,
             clear_browser.as_ref(),
         )
         .await;
@@ -1516,11 +1537,29 @@ mod tests {
                     as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
             })
         };
-        retire_pending(&pool, &owner, Some(&removed_hook), Some(&cleared_hook))
-            .await
-            .unwrap();
+        // Slice 6G: the workspace hook receives (bot id, uid)
+        // between schedule removal and browser clear.
+        let retired_ws = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let workspace_hook: RetireWorkspaceHook = {
+            let retired_ws = retired_ws.clone();
+            std::sync::Arc::new(move |id: Uuid, uid: u32| {
+                retired_ws.lock().unwrap().push((id, uid));
+                Box::pin(async {})
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            })
+        };
+        retire_pending(
+            &pool,
+            &owner,
+            Some(&removed_hook),
+            Some(&workspace_hook),
+            Some(&cleared_hook),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(*removed.lock().unwrap(), vec![schedule_id]);
+        assert_eq!(*retired_ws.lock().unwrap(), vec![(bot, 100_000)]);
         assert_eq!(*cleared.lock().unwrap(), vec![bot]);
         let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM schedules WHERE id=$1")
             .bind(schedule_id)
@@ -1537,10 +1576,17 @@ mod tests {
         assert!(retired.is_some(), "retired_at stamped");
 
         // Second sweep is a no-op: the bot is already retired.
-        retire_pending(&pool, &owner, Some(&removed_hook), Some(&cleared_hook))
-            .await
-            .unwrap();
+        retire_pending(
+            &pool,
+            &owner,
+            Some(&removed_hook),
+            Some(&workspace_hook),
+            Some(&cleared_hook),
+        )
+        .await
+        .unwrap();
         assert_eq!(removed.lock().unwrap().len(), 1);
+        assert_eq!(retired_ws.lock().unwrap().len(), 1);
         assert_eq!(cleared.lock().unwrap().len(), 1);
     }
 }
