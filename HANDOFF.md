@@ -1,8 +1,7 @@
 # Handoff
 
-Current: [docs/handoffs/2026-12-13-1.36.6-review-fixes-done.md](docs/handoffs/2026-12-13-1.36.6-review-fixes-done.md) (2026-12-13)
+Current: [docs/handoffs/2026-12-15-plans-01-06-done.md](docs/handoffs/2026-12-15-plans-01-06-done.md) (2026-12-15)
 
-- All findings of the 1.36.6 review are fixed and released as 1.36.8.
-- 1.36.9 (2026-12-14) fixes the end of onboarding, which never opened the chat.
+- Plans 01–06 are done and released as 1.36.10 (`checkpoint/1.36.10`).
 - Nothing is in progress.
-- Next: send the effort setting to the model providers ([BACKLOG.md](BACKLOG.md)).
+- Next: the preparation reserve port and the verification-code acceptance port ([BACKLOG.md](BACKLOG.md)).

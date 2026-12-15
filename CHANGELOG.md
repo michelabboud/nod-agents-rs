@@ -2,6 +2,27 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.10 — 2026-12-15
+
+Plans 01–06 from [PLAN.md](PLAN.md), executed as slices with independent reviews after each wave. Follow-ups that remain open are in [BACKLOG.md](BACKLOG.md).
+
+### Added
+- **Bots.** Named bots with their own chats, memory, schedules, and workspace folders (`/api/bots`), including pass cards between chats and screened starter themes. Bot work runs as its own workspace user, and bot replies never leak into the owner's channels or main chat.
+- **Skills management.** Learned skills can be previewed, saved, restored, and forgotten from settings, with private links hidden in previews.
+- **The effort setting works.** The level picked per model is clamped to what the model supports and sent on every provider request format, including the Claude CLI summarizer and the background curator.
+
+### Fixed
+- **The server stops cleanly.** On SIGTERM/ctrl-c it stops streams and running work at once, waits at most 10 seconds for requests to finish, and a second signal forces exit; a signal during startup is no longer lost.
+- **Keyless local model servers** (Ollama, LM Studio, llama.cpp) connect and can be selected without a key, and a saved key can be cleared without deleting the connection.
+- **Token refreshes are kept immediately.** A rotated sign-in token is saved before anything else happens, so a crash no longer loses it (a crash inside that single save can still need a new sign-in).
+- **Housekeeping runs itself:** expired uploads are swept on a schedule, old session copies are pruned (newest five, 30 days), stray `.nod-*.tmp` files are cleaned, and a cancelled schedule run's browser session is cleared even if the caller or the process dies in between (durable outbox + retry sweep).
+- **Safer tool use:** reading commands run after an action with an unknown result (a deterministic shell guard decides what "reading" means); database and service errors no longer reach the model in their original wording; speech and browser failures with unknown outcome say so; a dismissed question is recorded for the next turn; a waiting turn is logged once; nothing is appended to a cleared chat; a confirmed cross-origin redirect carrying a body is refused and says the first request already ran; interrupted-action notices name the actual app and action; refusals from chat apps say the desktop can approve.
+- **Strict request fields:** the three broken web routes (message attachments, onboarding profile, phone offer) work again, and mutating routes refuse unknown fields instead of ignoring them. Message text is capped at 100,000 characters, uploads refuse extra form fields, and a stale cleared-chat stamp now also stops the approval fast path.
+
+### Changed
+- Docker CI runs on pull requests and smoke-tests the app and browser images with synthetic bundles.
+- The development stage is declared `mvp` in [PLAN.md](PLAN.md), with graduation criteria in [docs/release-checklist.md](docs/release-checklist.md).
+
 ## 1.36.9 — 2026-12-14
 
 ### Fixed

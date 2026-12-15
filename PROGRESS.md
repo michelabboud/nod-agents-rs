@@ -6,5 +6,6 @@
 | Full code review of 1.36.6 | Done 2026-12-12: 26 findings, [docs/code-review-1.36.6.md](docs/code-review-1.36.6.md) |
 | Fixes for that review, three rounds | Done 2026-12-13 in 1.36.8, see [CHANGELOG.md](CHANGELOG.md) |
 | Onboarding finishes into the chat | Done 2026-12-14 in 1.36.9, see [CHANGELOG.md](CHANGELOG.md) |
+| Plans 01–06: effort wiring, onboarding follow-ups, server ops, runtime safety, strict routes/CI, upstream catch-up with bots | Done 2026-12-15 in 1.36.10, see [CHANGELOG.md](CHANGELOG.md) |
 
-**Next:** choose from [BACKLOG.md](BACKLOG.md). The first candidate is the effort setting, which has no effect yet.
+**Next:** choose from [BACKLOG.md](BACKLOG.md). Open follow-ups include the preparation reserve port and the verification-code acceptance port.

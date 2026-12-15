@@ -7,7 +7,7 @@ recorded in the sign-off template (§4). The checks follow
 [docs/qa-plan.md](qa-plan.md) (§4 release evidence, §6 flake policy,
 §7 live-model policy, §8 desktop release smoke) and
 [docs/evals.md](evals.md). Backlog origin:
-[BACKLOG.md](../BACKLOG.md) lines 40, 41, 45, and 46.
+[BACKLOG.md](../BACKLOG.md) (Verification gaps and Ideas).
 
 Apply this checklist to every `v*` release candidate. `checkpoint/*` tags
 do not require the §2 review gate; they still record the §4 candidate
@@ -30,7 +30,7 @@ Rules for every section:
 - Keep raw reports, keys, and private data out of the repository. Commit
   only summary lines and evidence locations.
 
-## 1. Owner-only manual checks (BACKLOG.md:40)
+## 1. Owner-only manual checks (BACKLOG.md, Verification gaps)
 
 ### 1.1 Live-model evals
 
@@ -131,10 +131,10 @@ rendering with the real pinned bundle is this manual check.
 
 Record the bundle version or digest, the date, and the result in §4.
 
-## 2. Pre-`v*` high deep review gate (BACKLOG.md:41)
+## 2. Pre-`v*` high deep review gate (BACKLOG.md, Verification gaps)
 
 Before cutting any `v*` release tag, run a high deep review of everything
-since the port ([BACKLOG.md](../BACKLOG.md) line 41). `checkpoint/*` tags
+since the port ([BACKLOG.md](../BACKLOG.md), Verification gaps). `checkpoint/*` tags
 do not require this gate.
 
 **Scope.** The whole candidate surface, with no sampling-only pass:
@@ -176,7 +176,7 @@ commit:
 Any failure means: fix, re-review the changed scope, and re-run the
 affected §1 rows before tagging.
 
-## 3. Owner GitHub repository settings (BACKLOG.md:45)
+## 3. Owner GitHub repository settings (BACKLOG.md, Ideas)
 
 - [ ] Enable **Settings → Code security → Private vulnerability
   reporting** on `github.com/michelabboud/nod-agents-rs` (repository
@@ -222,7 +222,7 @@ Release decision:
 with a reason; blocker-severity security findings are never waived to
 obtain a release.
 
-## 5. Development stage (BACKLOG.md:46)
+## 5. Development stage (declared in PLAN.md)
 
 The project development stage is `mvp`. It is declared in
 [README.md](../README.md) and [PLAN.md](../PLAN.md); reviews assume
@@ -250,7 +250,7 @@ Until every criterion holds, the declared stage stays `mvp`.
 ## Related documents
 
 - [SECURITY.md](../SECURITY.md) — reporting path and supported versions
-- [BACKLOG.md](../BACKLOG.md) — lines 40, 41, 45, 46 belong to this runbook
+- [BACKLOG.md](../BACKLOG.md) — the manual-QA, deep-review, and governance items belong to this runbook
 - [docs/qa-plan.md](qa-plan.md) — §4 release evidence, §6 flake policy,
   §7 live-model policy, §8 desktop release smoke
 - [docs/evals.md](evals.md) — owner-run live-model gate
