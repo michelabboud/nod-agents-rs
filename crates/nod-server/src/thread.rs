@@ -7943,6 +7943,7 @@ struct DocSection {
     content: String,
     terms: HashMap<String, usize>,
     labels: std::collections::HashSet<String>,
+    heading_words: std::collections::HashSet<String>,
     title_phrase: String,
     heading_phrase: String,
     length: usize,
@@ -8130,6 +8131,11 @@ impl Documentation {
                 .unwrap_or(file.as_path())
                 .to_string_lossy()
                 .replace('\\', "/");
+            // Upstream excludes the contributor guide tree from
+            // the searchable corpus.
+            if relative.starts_with("contribute/") {
+                continue;
+            }
             let mut path = relative
                 .strip_suffix(".mdx")
                 .or_else(|| relative.strip_suffix(".md"))
@@ -8237,6 +8243,9 @@ impl Documentation {
                     content: section_content.to_string(),
                     terms,
                     labels,
+                    heading_words: doc_tokens(&format!("{title} {heading}"))
+                        .into_iter()
+                        .collect(),
                     title_phrase: doc_phrase(&title),
                     heading_phrase: doc_phrase(heading),
                     length: tokens.len().max(1),
@@ -8270,6 +8279,12 @@ impl Documentation {
         terms.sort();
         terms.dedup();
         let query_phrase = doc_phrase(query);
+        let query_words: Vec<String> = {
+            let mut words = doc_tokens(query);
+            words.sort();
+            words.dedup();
+            words
+        };
         let total = self.sections.len() as f64;
         let weights: HashMap<String, f64> = terms
             .iter()
@@ -8287,22 +8302,38 @@ impl Documentation {
             } else {
                 0
             };
-            let score: f64 = terms
-                .iter()
-                .map(|word| {
-                    let frequency = section.terms.get(word).copied().unwrap_or(0) as f64;
-                    let normalized = (frequency * 2.2)
-                        / (frequency
-                            + 1.2 * (0.25 + 0.75 * section.length as f64 / self.average_length));
-                    weights[word]
-                        * normalized
-                        * if section.labels.contains(word) {
-                            2.0
-                        } else {
-                            1.0
-                        }
-                })
-                .sum();
+            // Upstream headingMatch fallback: a stopword-only
+            // query has no BM25 terms, so sections rank by how
+            // much of the raw query appears in title+heading.
+            let score: f64 = if terms.is_empty() {
+                let matched = query_words
+                    .iter()
+                    .filter(|word| section.heading_words.contains(word.as_str()))
+                    .count();
+                if matched >= query_words.len().min(2) && !section.heading_words.is_empty() {
+                    matched as f64 / section.heading_words.len() as f64
+                } else {
+                    0.0
+                }
+            } else {
+                terms
+                    .iter()
+                    .map(|word| {
+                        let frequency = section.terms.get(word).copied().unwrap_or(0) as f64;
+                        let normalized = (frequency * 2.2)
+                            / (frequency
+                                + 1.2
+                                    * (0.25 + 0.75 * section.length as f64 / self.average_length));
+                        weights[word]
+                            * normalized
+                            * if section.labels.contains(word) {
+                                2.0
+                            } else {
+                                1.0
+                            }
+                    })
+                    .sum()
+            };
             if score > 0.0 || priority > 0 {
                 scored.push((priority, score, section));
             }
@@ -14858,15 +14889,27 @@ fn tool_write_label(call: &ToolCall) -> Option<String> {
                 .and_then(Value::as_str)
                 .or_else(|| args.get("url").and_then(Value::as_str))
                 .unwrap_or_default();
-            // Strip any query/fragment (may carry secrets) and any
-            // scheme prefix, leaving host/path or the relative path.
+            // Strip any query/fragment (may carry secrets), any
+            // scheme prefix, and any authority userinfo
+            // (user:password@host), leaving host/path or the
+            // relative path. The persisted label must never carry
+            // credentials.
             let without_query = raw_path.split(['?', '#']).next().unwrap_or_default();
-            let host_path = without_query
-                .split_once("://")
-                .map(|(_, rest)| rest)
-                .unwrap_or(without_query)
-                .trim();
-            let path = clean(host_path);
+            let host_path = match without_query.split_once("://") {
+                Some((_, rest)) => {
+                    let (authority, tail) = match rest.split_once('/') {
+                        Some((authority, tail)) => (authority, Some(tail)),
+                        None => (rest, None),
+                    };
+                    let host = authority.rsplit('@').next().unwrap_or(authority);
+                    match tail {
+                        Some(tail) => format!("{host}/{tail}"),
+                        None => host.to_string(),
+                    }
+                }
+                None => without_query.to_string(),
+            };
+            let path = clean(host_path.trim());
             Some(match (method, path.is_empty()) {
                 (Some(method), false) => {
                     format!("apps (CONNECTED_HTTP {method} {path})")
@@ -16106,19 +16149,21 @@ async fn execute_claimed_registered(
                     has_browser_tool: effective_defs.iter().any(|def| def.name == "browser"),
                     has_deferred_tools: effective_defs.iter().any(|def| def.is_deferred()),
                     // Device access (e5a00989): the local-files
-                    // capability bit lived on the integrations
-                    // handle consumed at registry build, so the
-                    // owner's toggle is the signal available at
-                    // assembly (desktop toggle-off therefore
-                    // reads as unreachable — recorded divergence
-                    // from upstream's capability flag). Computer
-                    // use capability is unwired in the Rust
-                    // runtime (desktop helper seam at the binding
-                    // gates), so upstream's
-                    // `computerUse = capability && preference` and
-                    // `computerUseOff = capability && !preference`
-                    // both stay false until the helper wires.
-                    local_files: prompt.local_files_enabled,
+                    // bit is the CAPABILITY (upstream
+                    // `dependencies.localFiles`): the files tool
+                    // bound in this turn's defs. The owner's
+                    // toggle only gates tool calls, so a wired
+                    // tool with the toggle off still reads as
+                    // reachable ("the files tool asks the owner
+                    // to turn access on"), and an unwired tool
+                    // never claims reach. Computer use capability
+                    // is unwired in the Rust runtime (desktop
+                    // helper seam at the binding gates), so
+                    // upstream's `computerUse = capability &&
+                    // preference` and `computerUseOff =
+                    // capability && !preference` both stay false
+                    // until the helper wires.
+                    local_files: effective_defs.iter().any(|def| def.name == "files"),
                     computer_use: false,
                     computer_use_off: false,
                     // Upstream `RuntimeContext.{bot,bots}` (slice
@@ -18088,6 +18133,14 @@ mod tests {
             ),
             Some("apps (CONNECTED_HTTP POST /items/42)".to_string())
         );
+        // URL userinfo never reaches the persisted label.
+        assert_eq!(
+            label(
+                "apps",
+                serde_json::json!({"action": "CONNECTED_HTTP", "args": {"method": "GET", "url": "https://user:hunter2@api.example.com/items?token=secret"}})
+            ),
+            Some("apps (CONNECTED_HTTP GET api.example.com/items)".to_string())
+        );
         assert_eq!(
             label("files", serde_json::json!({"action": "read"})),
             Some("files (read)".to_string())
@@ -18709,6 +18762,17 @@ mod tests {
         )
         .expect("fixture coffee");
         std::fs::write(
+            root.join("gmail.md"),
+            "---\ntitle: Mail\n---\n# How do I connect Gmail\n\nConnect your mailbox.\n",
+        )
+        .expect("fixture gmail");
+        std::fs::create_dir_all(root.join("contribute")).expect("fixture contribute dir");
+        std::fs::write(
+            root.join("contribute/skip.md"),
+            "---\ntitle: Hidden\n---\n# Secret\n\nHidden contributing content.\n",
+        )
+        .expect("fixture contribute");
+        std::fs::write(
             root.join("long.md"),
             format!("---\ntitle: Long Page\n---\n# Long\n\n{}", "x".repeat(9000)),
         )
@@ -18729,6 +18793,24 @@ mod tests {
                 .search("the and of")
                 .as_array()
                 .is_some_and(|hits| hits.is_empty())
+        );
+        // Stopword-only queries fall back to heading matching
+        // (upstream headingMatch); contribute/ files are excluded
+        // from the corpus entirely.
+        let fallback = documentation.search("how do i");
+        let fallback = fallback.as_array().expect("fallback array");
+        assert!(
+            fallback
+                .iter()
+                .any(|hit| hit["id"].as_str().is_some_and(|id| id.starts_with("gmail"))),
+            "heading fallback finds gmail: {fallback:?}"
+        );
+        assert!(
+            documentation
+                .search("hidden secret")
+                .as_array()
+                .is_some_and(|hits| hits.is_empty()),
+            "contribute corpus excluded"
         );
 
         let window = documentation.read("tea#brewing", 0).expect("read window");
