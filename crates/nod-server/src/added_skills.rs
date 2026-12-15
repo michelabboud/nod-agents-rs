@@ -64,7 +64,7 @@ fn grouped(count: usize) -> String {
     let bytes = digits.as_bytes();
     let mut out = String::new();
     for (index, byte) in bytes.iter().enumerate() {
-        if index > 0 && (bytes.len() - index) % 3 == 0 {
+        if index > 0 && (bytes.len() - index).is_multiple_of(3) {
             out.push(',');
         }
         out.push(*byte as char);
@@ -472,16 +472,12 @@ fn find_inline_shell(text: &str) -> Option<(usize, usize)> {
     while let Some(at) = text[search_from..].find("!`") {
         let start = search_from + at;
         let after = &text[start + 2..];
-        match after.find('`') {
-            Some(end_rel) => {
-                let inner = &after[..end_rel];
-                if !inner.contains('\n') {
-                    return Some((start, start + 2 + end_rel + 1));
-                }
-                search_from = start + 2;
-            }
-            None => return None,
+        let end_rel = after.find('`')?;
+        let inner = &after[..end_rel];
+        if !inner.contains('\n') {
+            return Some((start, start + 2 + end_rel + 1));
         }
+        search_from = start + 2;
     }
     None
 }
@@ -684,10 +680,12 @@ fn plain_markdown(value: &str) -> String {
     let text = public_link_re().replace_all(&redacted, "[private link]");
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
-        if c != '\u{200C}' && c != '\u{200D}' && c.is_control() && !matches!(c, '\t' | '\n' | '\r')
+        if (c != '\u{200C}'
+            && c != '\u{200D}'
+            && c.is_control()
+            && !matches!(c, '\t' | '\n' | '\r'))
+            || ((c as u32) >= 0x7F && c.is_control())
         {
-            escaped.push_str(&format!("\\u{{{:x}}}", c as u32));
-        } else if (c as u32) >= 0x7F && c.is_control() {
             escaped.push_str(&format!("\\u{{{:x}}}", c as u32));
         } else {
             escaped.push(c);
@@ -1333,6 +1331,8 @@ fn strict_keys(object: &serde_json::Map<String, Value>, allowed: &[&str]) -> boo
 /// Owner-added skills service (upstream `createAddedSkills`).
 /// Construction ensures the tables; every method revalidates
 /// against current rows so a stale review can never insert.
+type AnalyticsSink = dyn Fn(&str, &str, &str) + Send + Sync;
+
 pub struct AddedSkills {
     pool: PgPool,
     owner_id: String,
@@ -1340,7 +1340,7 @@ pub struct AddedSkills {
     learned_names: Arc<dyn LearnedNamesProvider>,
     fetch_text: Option<Arc<dyn SkillTextSource>>,
     home: Option<PathBuf>,
-    analytics: Option<Arc<dyn Fn(&str, &str, &str) + Send + Sync>>,
+    analytics: Option<Arc<AnalyticsSink>>,
 }
 
 impl AddedSkills {
@@ -1351,7 +1351,7 @@ impl AddedSkills {
         learned_names: Arc<dyn LearnedNamesProvider>,
         fetch_text: Option<Arc<dyn SkillTextSource>>,
         home: Option<PathBuf>,
-        analytics: Option<Arc<dyn Fn(&str, &str, &str) + Send + Sync>>,
+        analytics: Option<Arc<AnalyticsSink>>,
     ) -> Self {
         Self {
             pool,

@@ -1742,7 +1742,7 @@ fn render_with_archive(
     if !skill_archive.is_empty() {
         root.push((
             "skillArchive".to_string(),
-            J::Arr(skill_archive.iter().map(|s| archived_skill_j(s)).collect()),
+            J::Arr(skill_archive.iter().map(archived_skill_j).collect()),
         ));
     }
     let mut out = String::new();

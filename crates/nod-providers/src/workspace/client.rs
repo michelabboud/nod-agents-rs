@@ -1043,6 +1043,8 @@ fn validate_connected_cli_host(
     Ok(())
 }
 
+type PrepareCell = std::sync::Mutex<Option<Arc<tokio::sync::OnceCell<Result<(), String>>>>>;
+
 struct DockerWorkspaceSession {
     inner: Arc<Inner>,
     thread_id: String,
@@ -1055,7 +1057,7 @@ struct DockerWorkspaceSession {
     /// Memoized folder preparation (upstream `ready` promise):
     /// the in-flight cell is shared by concurrent first execs
     /// and cleared on failure so the next exec retries.
-    prepare_cell: std::sync::Mutex<Option<Arc<tokio::sync::OnceCell<Result<(), String>>>>>,
+    prepare_cell: PrepareCell,
 }
 
 impl DockerWorkspaceSession {
@@ -1972,63 +1974,66 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.stdout, b"done");
-        let specs = factory.spawned.lock().unwrap();
-        assert_eq!(specs.len(), 3, "prepare x2 + exec");
-        // Step 1 (node): shared layout at the thread root.
-        assert_eq!(specs[0].user, "node");
-        assert_eq!(specs[0].workdir, "/workspace/t1");
-        assert!(specs[0].env.is_empty());
-        let step1_sent = step1.sent_json();
-        let script1 = step1_sent[0]["args"][2].as_str().unwrap();
-        assert!(script1.contains("chmod 755 /workspace/t1"), "{script1}");
-        assert!(
-            script1.contains("chmod 1777 /workspace/t1/team /workspace/t1/bots"),
-            "{script1}"
-        );
-        assert!(
-            script1.contains("bots/12345678-9abc-def0-1234-56789abcdef0"),
-            "{script1}"
-        );
-        assert!(
-            script1.contains("team/12345678-9abc-def0-1234-56789abcdef0.md"),
-            "{script1}"
-        );
-        assert!(script1.contains(".taken-"), "{script1}");
-        // Step 2 (bot): home inside its own folder + team symlink.
-        assert_eq!(specs[1].user, "100000:1003");
-        assert_eq!(specs[1].env.len(), 5);
-        let step2_sent = step2.sent_json();
-        let script2 = step2_sent[0]["args"][2].as_str().unwrap();
-        assert!(
-            script2
-                .contains("mkdir -p /workspace/t1/bots/12345678-9abc-def0-1234-56789abcdef0/.home"),
-            "{script2}"
-        );
-        assert!(script2.contains("ln -sfn ../../team"), "{script2}");
-        // Exec: bot user, bot env, thread-root workdir
-        // (upstream launcher + docker-proxy parity).
-        assert_eq!(specs[2].user, "100000:1003");
-        assert_eq!(specs[2].workdir, "/workspace/t1");
-        let home = "/workspace/t1/bots/12345678-9abc-def0-1234-56789abcdef0/.home";
-        assert_eq!(
-            specs[2].env,
-            vec![
-                format!("HOME={home}"),
-                format!("NPM_CONFIG_PREFIX={home}/.local"),
-                format!("PIPX_HOME={home}/.local/pipx"),
-                format!("PIPX_BIN_DIR={home}/.local/bin"),
-                format!(
-                    "PATH={home}/.local/bin:/opt/nod-artifacts/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        {
+            let specs = factory.spawned.lock().unwrap();
+            assert_eq!(specs.len(), 3, "prepare x2 + exec");
+            // Step 1 (node): shared layout at the thread root.
+            assert_eq!(specs[0].user, "node");
+            assert_eq!(specs[0].workdir, "/workspace/t1");
+            assert!(specs[0].env.is_empty());
+            let step1_sent = step1.sent_json();
+            let script1 = step1_sent[0]["args"][2].as_str().unwrap();
+            assert!(script1.contains("chmod 755 /workspace/t1"), "{script1}");
+            assert!(
+                script1.contains("chmod 1777 /workspace/t1/team /workspace/t1/bots"),
+                "{script1}"
+            );
+            assert!(
+                script1.contains("bots/12345678-9abc-def0-1234-56789abcdef0"),
+                "{script1}"
+            );
+            assert!(
+                script1.contains("team/12345678-9abc-def0-1234-56789abcdef0.md"),
+                "{script1}"
+            );
+            assert!(script1.contains(".taken-"), "{script1}");
+            // Step 2 (bot): home inside its own folder + team symlink.
+            assert_eq!(specs[1].user, "100000:1003");
+            assert_eq!(specs[1].env.len(), 5);
+            let step2_sent = step2.sent_json();
+            let script2 = step2_sent[0]["args"][2].as_str().unwrap();
+            assert!(
+                script2.contains(
+                    "mkdir -p /workspace/t1/bots/12345678-9abc-def0-1234-56789abcdef0/.home"
                 ),
-            ]
-        );
-        drop(specs);
+                "{script2}"
+            );
+            assert!(script2.contains("ln -sfn ../../team"), "{script2}");
+            // Exec: bot user, bot env, thread-root workdir
+            // (upstream launcher + docker-proxy parity).
+            assert_eq!(specs[2].user, "100000:1003");
+            assert_eq!(specs[2].workdir, "/workspace/t1");
+            let home = "/workspace/t1/bots/12345678-9abc-def0-1234-56789abcdef0/.home";
+            assert_eq!(
+                specs[2].env,
+                vec![
+                    format!("HOME={home}"),
+                    format!("NPM_CONFIG_PREFIX={home}/.local"),
+                    format!("PIPX_HOME={home}/.local/pipx"),
+                    format!("PIPX_BIN_DIR={home}/.local/bin"),
+                    format!(
+                        "PATH={home}/.local/bin:/opt/nod-artifacts/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                    ),
+                ]
+            );
+        }
         // Second exec reuses the memoized preparation (no new
         // prepare spawns): one more spawn for the exec itself.
         let exec2 = FakeTransport::new(vec![exit_frame(0, None)]);
-        let mut scripts = factory.scripts.lock().unwrap();
-        scripts.push_back(exec2);
-        drop(scripts);
+        {
+            let mut scripts = factory.scripts.lock().unwrap();
+            scripts.push_back(exec2);
+        }
         session
             .exec("true", &WorkspaceExecOptions::default(), token())
             .await

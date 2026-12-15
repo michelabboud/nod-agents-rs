@@ -1471,6 +1471,8 @@ pub async fn enqueue_turn_on_conn(
 /// (upstream thread.ts:1509-1520), and dedupes on
 /// `(owner_id, source_id)`. Always returns `true` when the enqueue
 /// runs, including source-id replays, exactly as upstream.
+type TurnSourceRow = (String, String, bool, String, Uuid, bool, bool, Option<Uuid>);
+
 pub async fn resume_turn_on_conn(
     conn: &mut PgConnection,
     owner_id: &str,
@@ -1481,9 +1483,8 @@ pub async fn resume_turn_on_conn(
 ) -> Result<bool, IntakeError> {
     validate_source(Some(source_id), None)?;
     lock_active_thread_on_conn(conn, owner_id).await?;
-    let source: Option<(String, String, bool, String, Uuid, bool, bool, Option<Uuid>)> =
-        sqlx::query_as(
-            "WITH RECURSIVE copied AS ( \
+    let source: Option<TurnSourceRow> = sqlx::query_as(
+        "WITH RECURSIVE copied AS ( \
            SELECT id,parent_turn_id,session_id,source,withdrawn FROM turns \
            WHERE id=$1 AND owner_id=$2 \
            UNION \
@@ -1495,11 +1496,11 @@ pub async fn resume_turn_on_conn(
            th.archived_at IS NULL AS active, u.bot_id \
          FROM turns u JOIN threads th ON th.id=u.thread_id \
          WHERE u.id=$1 AND u.owner_id=$2",
-        )
-        .bind(turn_id)
-        .bind(owner_id)
-        .fetch_optional(&mut *conn)
-        .await?;
+    )
+    .bind(turn_id)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
     let (channel, background, session_id, effective_prompt, bot_id) = match source {
         Some((
             src_channel,
@@ -5073,22 +5074,26 @@ pub async fn load_turn_context(
 /// the `resumed` flag for prompt-context suppression. `window`
 /// enables pre-request bounding edits when the session model
 /// window is known.
+pub type LoadedTurnContext = Option<(TurnContext, SessionLoad)>;
+
+type ClaimedTurnRow = (
+    Uuid,
+    Uuid,
+    Option<Uuid>,
+    String,
+    i32,
+    String,
+    i32,
+    Option<Uuid>,
+);
+
 pub async fn load_turn_context_detailed(
     pool: &PgPool,
     owner_id: &str,
     claimed: &ClaimedTurn,
     window: Option<u64>,
-) -> Result<Option<(TurnContext, SessionLoad)>, sqlx::Error> {
-    let row: Option<(
-        Uuid,
-        Uuid,
-        Option<Uuid>,
-        String,
-        i32,
-        String,
-        i32,
-        Option<Uuid>,
-    )> = sqlx::query_as(
+) -> Result<LoadedTurnContext, sqlx::Error> {
+    let row: Option<ClaimedTurnRow> = sqlx::query_as(
         "SELECT thread_id, session_id, message_id, prompt, retry_count, status, \
                     fence_token, bot_id \
              FROM turns WHERE id = $1 AND owner_id = $2",
@@ -14914,9 +14919,7 @@ fn bot_create_snapshot(args: &Value) -> Option<Value> {
         }
     }
     if let Some(model) = object.get("model").filter(|m| !m.is_null()) {
-        if bot_model_shape(model).is_none() {
-            return None;
-        }
+        bot_model_shape(model)?;
         snapshot.insert("model".to_string(), model.clone());
     }
     Some(Value::Object(snapshot))
@@ -14948,9 +14951,7 @@ fn bot_update_snapshot(args: &Value) -> Option<Value> {
         }
     }
     if let Some(model) = object.get("model").filter(|m| !m.is_null()) {
-        if bot_model_shape(model).is_none() {
-            return None;
-        }
+        bot_model_shape(model)?;
         snapshot.insert("model".to_string(), model.clone());
     }
     Some(Value::Object(snapshot))

@@ -535,6 +535,8 @@ enum RefreshPersist {
     Superseded(Option<Value>),
 }
 
+type ChoiceChangedHook = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Models {
     pool: PgPool,
@@ -559,7 +561,7 @@ pub struct Models {
     /// routes (upstream `onModelChoiceChanged`, 4a733329): the
     /// composition layer clears the preparation decline so a
     /// differently-priced model is not held to the old refusal.
-    on_choice_changed: Arc<std::sync::RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    on_choice_changed: Arc<std::sync::RwLock<Option<ChoiceChangedHook>>>,
 }
 
 impl Models {

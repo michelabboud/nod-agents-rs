@@ -1052,7 +1052,7 @@ async fn run() -> anyhow::Result<()> {
         added_built_in.push("nod".to_string());
         let memory_for_names = memory_service.clone();
         let memory_for_analytics = memory_service.clone();
-        let added_analytics: std::sync::Arc<dyn Fn(&str, &str, &str) + Send + Sync> =
+        let added_analytics =
             std::sync::Arc::new(move |kind: &str, operation: &str, actor: &str| {
                 memory_for_analytics
                     .analytics()

@@ -2780,6 +2780,7 @@ impl Tasks {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn act(
         &self,
         conn: &mut PgConnection,
@@ -2948,15 +2949,7 @@ impl Tasks {
         conn: &mut PgConnection,
         turn: &TurnRef,
         action: &TaskAction,
-        current: (
-            Option<Uuid>,
-            Uuid,
-            bool,
-            Option<Uuid>,
-            String,
-            Option<String>,
-            Option<Uuid>,
-        ),
+        current: CurrentTurn,
         source_message_id: Option<Uuid>,
         prior_message_id: Option<Uuid>,
         prior_handoff: bool,

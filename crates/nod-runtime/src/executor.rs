@@ -276,11 +276,11 @@ impl SettlePlan {
 /// Every other tool keeps its bare name (browser/computer
 /// action labels ride the server-side write label instead).
 fn event_label(call: &nod_ports::ToolCall) -> String {
-    if call.name == "skills" {
-        match call.arguments.get("action").and_then(|v| v.as_str()) {
-            Some(action @ ("save" | "patch")) => return format!("skills {action}"),
-            _ => {}
-        }
+    if call.name == "skills"
+        && let Some(action @ ("save" | "patch")) =
+            call.arguments.get("action").and_then(|v| v.as_str())
+    {
+        return format!("skills {action}");
     }
     call.name.clone()
 }

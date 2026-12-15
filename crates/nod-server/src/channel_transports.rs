@@ -362,9 +362,9 @@ pub fn contains_private_link(text: &str) -> bool {
             for marker in MARKERS {
                 if path.starts_with(marker) {
                     let after_ok = marker != "/browser"
-                        || path[marker.len()..]
-                            .chars()
-                            .next()
+                        || path
+                            .strip_prefix(marker)
+                            .and_then(|rest| rest.chars().next())
                             .is_none_or(|ch| !(ch.is_alphanumeric() || matches!(ch, '_' | '-')));
                     if after_ok {
                         return true;
