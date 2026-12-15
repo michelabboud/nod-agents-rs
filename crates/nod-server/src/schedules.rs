@@ -2030,6 +2030,20 @@ impl Schedules {
                 "agent",
             )
             .await?;
+        // Durable outbox, same tx as the cancellation commit:
+        // if the caller is dropped during commit or the runtime
+        // dies mid-clear, the pending rows survive and the
+        // sweep retries instead of leaking browser sessions.
+        for session in &cancelled.browsers {
+            sqlx::query(
+                "INSERT INTO browser_cleanup_pending(owner_id, session_id) VALUES($1,$2) \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(&self.owner_id)
+            .bind(session)
+            .execute(&mut *conn)
+            .await?;
+        }
         Ok(Some(cancelled))
     }
 
@@ -2038,13 +2052,19 @@ impl Schedules {
         if cancelled.browsers.is_empty() {
             return;
         }
-        // The cancellation is already committed, so browser cleanup must
-        // survive the caller future being dropped (claim loss or shutdown
-        // racing the handler in jobs::process_one). Run it in a detached
-        // spawned task, bounded per browser so a wedged clear cannot leak
-        // a forever-stuck task. Non-cancellable callers still await the
-        // handle below, preserving the wait-for-cleanup behavior.
+        // The cancellation is already committed (with durable
+        // outbox rows), so browser cleanup must survive the caller
+        // future being dropped (claim loss or shutdown racing the
+        // handler in jobs::process_one). Run it in a detached
+        // spawned task, bounded per browser so a wedged clear
+        // cannot leak a forever-stuck task. Outbox rows are
+        // deleted only after a successful clear; failures stay
+        // for the startup/dispatch sweep. Non-cancellable callers
+        // still await the handle below, preserving the
+        // wait-for-cleanup behavior.
         let runtime = Arc::clone(&self.runtime);
+        let pool = self.pool.clone();
+        let owner_id = self.owner_id.clone();
         let browsers = cancelled.browsers;
         let cleanup = tokio::spawn(async move {
             for session in &browsers {
@@ -2054,17 +2074,71 @@ impl Schedules {
                 )
                 .await;
                 match cleared {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => {
+                        if let Err(error) = sqlx::query(
+                            "DELETE FROM browser_cleanup_pending \
+                             WHERE owner_id = $1 AND session_id = $2",
+                        )
+                        .bind(&owner_id)
+                        .bind(session)
+                        .execute(&pool)
+                        .await
+                        {
+                            tracing::warn!(%session, %error, "browser cleared but outbox delete failed; sweep will retry");
+                        }
+                    }
                     Ok(Err(error)) => {
-                        tracing::warn!(%session, %error, "could not clear browser for cancelled schedule run");
+                        tracing::warn!(%session, %error, "could not clear browser for cancelled schedule run; sweep will retry");
                     }
                     Err(_) => {
-                        tracing::warn!(%session, "timed out clearing browser for cancelled schedule run");
+                        tracing::warn!(%session, "timed out clearing browser for cancelled schedule run; sweep will retry");
                     }
                 }
             }
         });
         let _ = cleanup.await;
+    }
+
+    /// Clear browser sessions whose cancellation committed but
+    /// whose cleanup never finished (caller dropped during the
+    /// commit await, runtime teardown mid-clear, wedged clear).
+    /// Rows delete only after a successful clear, so the sweep
+    /// is idempotent and retries failures on the next pass.
+    /// Runs at startup (`initialize`) and before each dispatch.
+    pub async fn sweep_browser_cleanups(&self) -> ServiceResult<()> {
+        let rows: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT session_id FROM browser_cleanup_pending \
+             WHERE owner_id = $1 ORDER BY created_at LIMIT 64",
+        )
+        .bind(&self.owner_id)
+        .fetch_all(&self.pool)
+        .await?;
+        for (session,) in rows {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                self.runtime.clear_browser(session),
+            )
+            .await
+            {
+                Ok(Ok(())) => {
+                    sqlx::query(
+                        "DELETE FROM browser_cleanup_pending \
+                         WHERE owner_id = $1 AND session_id = $2",
+                    )
+                    .bind(&self.owner_id)
+                    .bind(session)
+                    .execute(&self.pool)
+                    .await?;
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%session, %error, "browser cleanup sweep clear failed; will retry");
+                }
+                Err(_) => {
+                    tracing::warn!(%session, "browser cleanup sweep timed out; will retry");
+                }
+            }
+        }
+        Ok(())
     }
 
     fn current(&self, row: &ScheduleRow, job: &Job) -> bool {
@@ -2097,6 +2171,10 @@ impl Schedules {
                 JobFailure::Failed(error.message)
             }
         };
+        // Periodic outbox sweep before dispatch work.
+        if let Err(error) = self.sweep_browser_cleanups().await {
+            tracing::warn!(%error, "browser cleanup sweep failed");
+        }
         let schedule_id = job
             .data
             .get("scheduleId")
@@ -2371,6 +2449,11 @@ impl Schedules {
             };
             self.enqueue(tx.as_mut(), &row, due, None).await?;
             tx.commit().await?;
+        }
+        // Startup outbox sweep: browser sessions whose clear
+        // never finished (dropped caller, teardown) retry here.
+        if let Err(error) = self.sweep_browser_cleanups().await {
+            tracing::warn!(%error, "browser cleanup startup sweep failed");
         }
         Ok(())
     }
@@ -4409,6 +4492,143 @@ mod tests {
             self.finished.notify_one();
             Ok(())
         }
+    }
+
+    struct RecordingRuntime {
+        cleared: Mutex<Vec<Uuid>>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl TaskRuntime for RecordingRuntime {
+        async fn enqueue_turn(
+            &self,
+            _conn: &mut PgConnection,
+            _prompt: &str,
+            _options: &EnqueueOptions,
+        ) -> ServiceResult<Uuid> {
+            Err(ServiceError::unavailable_runtime())
+        }
+
+        async fn cancel_turns(
+            &self,
+            _conn: &mut PgConnection,
+            _thread_id: Uuid,
+            _scope: &CancelScope,
+            _actor: &str,
+        ) -> ServiceResult<CancelledTurns> {
+            Err(ServiceError::unavailable_runtime())
+        }
+
+        async fn insert_assistant_message(
+            &self,
+            _conn: &mut PgConnection,
+            _turn: &crate::tasks::TurnRef,
+            _text: &str,
+            _reply_to: Option<Uuid>,
+        ) -> ServiceResult<Uuid> {
+            Err(ServiceError::unavailable_runtime())
+        }
+
+        async fn resume_turn(
+            &self,
+            _conn: &mut PgConnection,
+            _turn_id: Uuid,
+            _source_id: &str,
+            _prompt: &str,
+            _proactive: bool,
+        ) -> ServiceResult<()> {
+            Err(ServiceError::unavailable_runtime())
+        }
+
+        async fn wake_thread_at(
+            &self,
+            _conn: &mut PgConnection,
+            _at: OffsetDateTime,
+        ) -> ServiceResult<()> {
+            Err(ServiceError::unavailable_runtime())
+        }
+
+        async fn clear_chat_context(
+            &self,
+            _conn: &mut PgConnection,
+            _thread_id: Uuid,
+        ) -> ServiceResult<()> {
+            Err(ServiceError::unavailable_runtime())
+        }
+
+        async fn clear_browser(&self, session_id: Uuid) -> ServiceResult<()> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ServiceError::unavailable_runtime());
+            }
+            self.cleared.lock().unwrap().push(session_id);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn browser_cleanup_outbox_sweeps_and_retries() {
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+        let pool = PgPool::connect(&url).await.unwrap();
+        let owner = format!("browser-outbox-test-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let runtime = Arc::new(RecordingRuntime {
+            cleared: Mutex::new(Vec::new()),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let schedules = Schedules::new(
+            pool.clone(),
+            owner.clone(),
+            runtime.clone(),
+            EventBus::new(),
+        );
+        let pending = |pool: PgPool, owner: String| async move {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM browser_cleanup_pending WHERE owner_id=$1",
+            )
+            .bind(&owner)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            count
+        };
+        let session_a = Uuid::new_v4();
+        let session_b = Uuid::new_v4();
+        for session in [session_a, session_b] {
+            sqlx::query("INSERT INTO browser_cleanup_pending(owner_id, session_id) VALUES($1,$2)")
+                .bind(&owner)
+                .bind(session)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        schedules.sweep_browser_cleanups().await.unwrap();
+        {
+            let cleared = runtime.cleared.lock().unwrap();
+            assert!(cleared.contains(&session_a) && cleared.contains(&session_b));
+        }
+        assert_eq!(pending(pool.clone(), owner.clone()).await, 0);
+
+        // A failing clear keeps the row for the next sweep.
+        let session_c = Uuid::new_v4();
+        sqlx::query("INSERT INTO browser_cleanup_pending(owner_id, session_id) VALUES($1,$2)")
+            .bind(&owner)
+            .bind(session_c)
+            .execute(&pool)
+            .await
+            .unwrap();
+        runtime
+            .fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        schedules.sweep_browser_cleanups().await.unwrap();
+        assert_eq!(pending(pool.clone(), owner.clone()).await, 1);
+        runtime
+            .fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        schedules.sweep_browser_cleanups().await.unwrap();
+        assert_eq!(pending(pool, owner).await, 0);
+        assert!(runtime.cleared.lock().unwrap().contains(&session_c));
     }
 
     #[tokio::test]

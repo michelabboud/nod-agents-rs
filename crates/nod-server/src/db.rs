@@ -320,6 +320,15 @@ const CORE_STATEMENTS: &[&str] = &[
         context_restarted_at timestamptz, entries bytea NOT NULL
     )",
     "CREATE INDEX IF NOT EXISTS session_appends_pending ON session_appends(owner_id, session_id, id)",
+    // Browser-cleanup outbox (schedules cancellation): rows are
+    // written in the cancellation transaction and deleted only
+    // after the browser session clears, so a dropped caller or
+    // runtime teardown can retry instead of leaking sessions.
+    "CREATE TABLE IF NOT EXISTS browser_cleanup_pending (
+        owner_id text NOT NULL, session_id uuid NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (owner_id, session_id)
+    )",
 ];
 
 /// Every remaining upstream statement, grouped by owning module in

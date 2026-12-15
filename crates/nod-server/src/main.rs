@@ -633,6 +633,26 @@ async fn run() -> anyhow::Result<()> {
             .initialize()
             .await
             .context("initialize models")?;
+        // Model-choice changes clear any recorded preparation
+        // decline (upstream composition wiring, 4a733329): a
+        // differently-priced model must not be held to the old
+        // refusal. Registered after initialize, matching the
+        // models store's own post-initialization firing guard.
+        {
+            let pool = pool.clone();
+            let owner_id = config.owner_id.clone();
+            models_service.set_on_choice_changed(std::sync::Arc::new(move || {
+                let pool = pool.clone();
+                let owner_id = owner_id.clone();
+                tokio::spawn(async move {
+                    if let Err(error) =
+                        nod_server::ledger::clear_preparation_decline(&pool, &owner_id).await
+                    {
+                        tracing::warn!(%error, "clearing preparation decline on model choice change failed");
+                    }
+                });
+            }));
+        }
         state.models = Some(models_service);
         // Analytics + traces + onboarding updates-email (Phase 3c):
         // Owner directive: nothing is sent to n8n / PostHog from this
