@@ -787,6 +787,10 @@ pub async fn upload(
         // Strict: the file field is the only field allowed; any
         // trailing field (including a second file) rejects the
         // upload before anything is stored.
+        // Drop the consumed field first: axum's Multipart keeps
+        // its receiver locked while a Field is alive, so the
+        // trailing-field probe below would otherwise always fail.
+        drop(field);
         if multipart
             .next_field()
             .await

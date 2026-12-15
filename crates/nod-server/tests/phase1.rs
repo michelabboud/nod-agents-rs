@@ -582,6 +582,27 @@ async fn http_artifacts_flow() {
     // Uploads are ungrouped until retained/published: no version ref.
     assert!(view.get("version").is_none());
 
+    // A trailing field after the file part rejects the upload
+    // before anything is stored (strict full-loop check).
+    {
+        let boundary = "nod-test-boundary";
+        let mut body = Vec::new();
+        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"notes.txt\"\r\nContent-Type: text/plain\r\n\r\n").as_bytes());
+        body.extend_from_slice(b"hello artifacts");
+        body.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"extra\"\r\n\r\nsurprise\r\n--{boundary}--\r\n").as_bytes());
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/artifacts/upload")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap();
+        let (status, _, _) = call_raw(&app, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "trailing multipart field");
+    }
+
     // Empty upload is rejected with the upstream size message.
     let (status, _, bytes) = call_raw(&app, upload_request("empty.txt", b"", "text/plain")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
