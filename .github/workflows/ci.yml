@@ -39,8 +39,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install build and test prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             build-essential cmake pkg-config jq python3 postgresql-client \
             libssl-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev \
             libxcb1-dev libwayland-dev libasound2-dev libgtk-3-dev \

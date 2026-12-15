@@ -331,6 +331,58 @@ pub fn contains_private_link(text: &str) -> bool {
             from = index + 1;
         }
     }
+    // Absolute URLs: path markers bind at the FIRST path segment,
+    // so https://my-nod.example.com/vault is private even though
+    // the marker is preceded by the host name, while a later
+    // segment (exports/payments, app/browser) stays ordinary text.
+    // Loopback hosts are private wherever the scheme appears,
+    // including inside markdown link syntax ([x](http://127.…)).
+    for (scheme_end, _) in lowered.match_indices("://") {
+        let rest = &lowered[scheme_end + 3..];
+        let authority_end = rest
+            .find(|ch: char| {
+                matches!(
+                    ch,
+                    '/' | '?'
+                        | '#'
+                        | '"'
+                        | '\''
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | ','
+                        | ';'
+                ) || ch.is_whitespace()
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        if host.starts_with("127.")
+            || host.starts_with("[::1]")
+            || host.starts_with("0.0.0.0")
+            || host == "localhost"
+            || host.starts_with("localhost:")
+        {
+            return true;
+        }
+        let path = &rest[authority_end..];
+        if path.starts_with('/') {
+            for marker in MARKERS {
+                if path.starts_with(marker) {
+                    let after_ok = marker != "/browser"
+                        || path[marker.len()..].chars().next().is_none_or(|ch| {
+                            !(ch.is_alphanumeric() || matches!(ch, '_' | '-'))
+                        });
+                    if after_ok {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     if lowered.contains("localhost") {
         return true;
     }
@@ -2855,6 +2907,27 @@ mod tests {
         assert!(!contains_private_link("open /browser2 settings"));
         assert!(contains_private_link("see /trust?add=login"));
         assert!(contains_private_link("/vault"));
+        // Absolute URLs: markers at the first path segment are
+        // private regardless of the host; later segments are not.
+        assert!(contains_private_link(
+            "open https://my-nod.example.com/vault"
+        ));
+        assert!(contains_private_link(
+            "open https://my-nod.example.com/api/artifacts/abc"
+        ));
+        assert!(contains_private_link(
+            "[x](https://my-nod.example.com/trust)"
+        ));
+        assert!(!contains_private_link("see https://example.com/app/browser"));
+        assert!(!contains_private_link(
+            "see https://example.com/exports/payments/march.csv"
+        ));
+        assert!(!contains_private_link("see https://example.com/browser2"));
+        // Loopback inside markdown link syntax is still loopback.
+        assert!(contains_private_link("[x](http://127.0.0.1:4319/vault)"));
+        assert!(contains_private_link(
+            "open https://user@127.0.0.1:8080/docs"
+        ));
     }
 
     #[test]

@@ -671,7 +671,11 @@ fn de_required_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>,
 where
     D: serde::Deserializer<'de>,
 {
-    Option::<Option<String>>::deserialize(deserializer).map(Some)
+    // Key presence itself is enforced by the derive: with
+    // `deserialize_with` and no `default`, a missing field errors
+    // before this runs. Present null -> None (clear), present
+    // string -> Some(..) (set).
+    Option::<Option<String>>::deserialize(deserializer)
 }
 
 /// `POST /api/messages/{id}/reaction` (upstream app.ts): store the

@@ -288,7 +288,24 @@ const CORE_STATEMENTS: &[&str] = &[
         created_at timestamptz NOT NULL DEFAULT now(),
         PRIMARY KEY (owner_id, object_key)
     )",
-    "ALTER TABLE private_objects ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now()",
+    // One-time migration: adding created_at with DEFAULT now() would
+    // stamp every pre-existing row identically, and archive pruning
+    // would then rank by random object key and could delete the
+    // newest archives on upgraded installs. Restamp existing rows
+    // in physical (ctid) insertion order, one second apart, so the
+    // prune ranking matches true recency. Runs only when the column
+    // is first added; fresh tables already carry the column.
+    "DO $$ BEGIN \
+        IF NOT EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
+            WHERE c.relname = 'private_objects' AND a.attname = 'created_at' AND NOT a.attisdropped) THEN \
+        ALTER TABLE private_objects ADD COLUMN created_at timestamptz NOT NULL DEFAULT now(); \
+        UPDATE private_objects p SET created_at = ranked.stamp \
+        FROM (SELECT ctid, now() - make_interval(secs => \
+            (COUNT(*) OVER () - ROW_NUMBER() OVER (ORDER BY ctid) + 1)::double precision) AS stamp \
+            FROM private_objects) ranked \
+        WHERE p.ctid = ranked.ctid; \
+        END IF; \
+    END $$",
     "CREATE TABLE IF NOT EXISTS session_appends (
         id bigserial PRIMARY KEY, owner_id text NOT NULL, session_id uuid NOT NULL,
         turn_id uuid NOT NULL REFERENCES turns(id) ON DELETE CASCADE,

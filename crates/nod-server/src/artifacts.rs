@@ -784,6 +784,17 @@ pub async fn upload(
                 "Files must be between 1 byte and 90 MB.".to_string(),
             )));
         }
+        // Strict: the file field is the only field allowed; any
+        // trailing field (including a second file) rejects the
+        // upload before anything is stored.
+        if multipart
+            .next_field()
+            .await
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid upload."))?
+            .is_some()
+        {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid upload."));
+        }
         let view = store_upload(
             &pool,
             &state.data_root,

@@ -221,8 +221,8 @@ pub(crate) async fn write_object_in_tx(
             return Err(ObjectStoreError::InvalidKey);
         }
         let archived = sqlx::query(
-            "INSERT INTO private_objects(owner_id, object_key, version, bytes) \
-             SELECT owner_id, $3, version, bytes FROM private_objects \
+            "INSERT INTO private_objects(owner_id, object_key, version, bytes, created_at) \
+             SELECT owner_id, $3, version, bytes, clock_timestamp() FROM private_objects \
              WHERE owner_id = $1 AND object_key = $2 AND version = $4",
         )
         .bind(owner_id)
@@ -237,7 +237,8 @@ pub(crate) async fn write_object_in_tx(
     }
     let affected = match expected {
         ExpectedVersion::Absent => sqlx::query(
-            "INSERT INTO private_objects(owner_id, object_key, version, bytes) VALUES($1,$2,$3,$4) \
+            "INSERT INTO private_objects(owner_id, object_key, version, bytes, created_at) \
+                 VALUES($1,$2,$3,$4, clock_timestamp()) \
                  ON CONFLICT DO NOTHING",
         )
         .bind(owner_id)

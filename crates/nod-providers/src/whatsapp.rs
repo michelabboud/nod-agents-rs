@@ -1296,7 +1296,8 @@ pub mod whatsapp_linked {
     /// Send one text chunk; returns the provider message id.
     /// The id carries this Nod's tag (upstream `nodMessageId`,
     /// 36e61cd9) so another updated Nod drops the echo instead
-    /// of answering it; media sends stay untagged, as upstream.
+    /// of answering it; media sends carry the same tag (upstream
+    /// tags all content through one send path).
     pub async fn send_text(client: &Client, jid: &Jid, text: &str) -> Result<String, String> {
         let message_id = MessageId::new(nod_message_id()).map_err(|error| error.to_string())?;
         let sent = client
@@ -1401,8 +1402,12 @@ pub mod whatsapp_linked {
             }
             media_message_document(upload, opts)
         };
+        let message_id = MessageId::new(nod_message_id()).map_err(|error| error.to_string())?;
         let sent = client
-            .send(SendRequest::new(jid, message))
+            .send(
+                SendRequest::new(jid, message)
+                    .with_options(SendOptions::default().with_message_id(message_id)),
+            )
             .await
             .map_err(|error| error.to_string())?;
         Ok(sent.message_id.to_string())
