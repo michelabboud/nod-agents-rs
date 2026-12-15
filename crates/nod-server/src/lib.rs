@@ -661,7 +661,17 @@ async fn around_message(
 struct ReactionRequest {
     // The `reaction` key must be present (slice 5A): a string sets
     // the reaction, explicit null clears it; a missing key is a 400.
+    // Plain `Option<Option<String>>` would silently default a missing
+    // key to None, so presence is enforced by the deserializer below.
+    #[serde(deserialize_with = "de_required_option")]
     reaction: Option<Option<String>>,
+}
+
+fn de_required_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Option<String>>::deserialize(deserializer).map(Some)
 }
 
 /// `POST /api/messages/{id}/reaction` (upstream app.ts): store the

@@ -5776,8 +5776,8 @@ mod tests {
         assert_eq!(factory().expect("backup agent").context_window, Some(4096));
     }
 
-    #[test]
-    fn keyless_endpoint_credential_is_a_chat_candidate() {
+    #[tokio::test]
+    async fn keyless_endpoint_credential_is_a_chat_candidate() {
         let models = test_models();
         let definition = json!({
             "id": "llama3",
