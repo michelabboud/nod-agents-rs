@@ -1003,6 +1003,13 @@ impl Models {
         {
             RefreshPersist::Stored => {
                 self.clear_pending_refresh(id, pending);
+                if let Err(error) = self.clear_reconnect_status(id).await {
+                    tracing::warn!(
+                        connection_id = %id,
+                        status = error.status,
+                        "clearing reconnect status after OAuth refresh failed"
+                    );
+                }
                 if let Err(error) = self.reload().await {
                     tracing::warn!(
                         connection_id = %id,
@@ -1039,6 +1046,25 @@ impl Models {
             } else {
                 Ok((false, row.credential.clone()))
             }
+        })
+        .await
+    }
+
+    /// Reset a `reconnect` status to `connected` after a
+    /// successful refresh persist proves the stored credential
+    /// is live. Without this, a racing peer that marked the
+    /// connection `reconnect` (its exchange of the same
+    /// single-use original failed) before the winner's persist
+    /// would stick forever: later reads short-circuit on the
+    /// status despite the valid vault credential.
+    async fn clear_reconnect_status(&self, id: Uuid) -> ServiceResult<()> {
+        self.change(async move |state| {
+            if let Some(row) = state.connections.iter_mut().find(|row| row.id == id)
+                && row.status == "reconnect"
+            {
+                row.status = "connected".to_string();
+            }
+            Ok(())
         })
         .await
     }
@@ -4889,9 +4915,13 @@ impl Models {
         // The exchange runs outside any model transaction, serialized
         // per connection, and a rotated credential is committed to
         // the vault in its own minimal transaction immediately after
-        // the exchange — before any other state work — so a crash
-        // after the provider consumed the single-use refresh token
-        // cannot lose its replacement. A transient commit failure
+        // the exchange — before any other state work — narrowing
+        // the loss window after the provider consumed the
+        // single-use refresh token to that one commit. A crash
+        // inside that window still loses the replacement (the
+        // vault commit is the first durable record; nothing is
+        // written before the exchange) and surfaces as a forced
+        // reconnect. A transient commit failure
         // keeps the replacement in `pending_oauth_refreshes` for
         // retry without re-exchanging the consumed original.
         let refresh_lock = self.refresh_lock(id);
@@ -4902,6 +4932,25 @@ impl Models {
             };
             if let Some(pending) = self.pending_oauth_refresh(id, row.credential.as_ref()) {
                 let value = self.settle_pending_refresh(id, &pending).await?;
+                // Re-read after settling: the persist may have
+                // cleared a racing peer's `reconnect` status, and
+                // the pre-settle snapshot would wrongly fail this
+                // read on the stale status.
+                let fresh = self.short_read_connection(id).await?;
+                let status = fresh
+                    .as_ref()
+                    .map_or_else(|| row.status.clone(), |fresh| fresh.status.clone());
+                return if status == "reconnect" {
+                    let (provider, method, managed) = fresh.as_ref().map_or_else(
+                        || (row.provider.clone(), row.method.clone(), row.managed),
+                        |fresh| (fresh.provider.clone(), fresh.method.clone(), fresh.managed),
+                    );
+                    Err(attention_error(&provider, &method, managed, &status))
+                } else {
+                    Ok(value)
+                };
+            }
+            let Some(current) = row.credential.clone() else {
                 return if row.status == "reconnect" {
                     Err(attention_error(
                         &row.provider,
@@ -4910,22 +4959,39 @@ impl Models {
                         &row.status,
                     ))
                 } else {
-                    Ok(value)
+                    Ok(None)
                 };
-            }
-            if row.status == "reconnect" {
-                return Err(attention_error(
-                    &row.provider,
-                    &row.method,
-                    row.managed,
-                    &row.status,
-                ));
-            }
-            let Some(current) = row.credential.clone() else {
-                return Ok(None);
             };
             let kind = current.get("type").and_then(Value::as_str).unwrap_or("");
             if kind != "oauth" && kind != "claude_cli" {
+                if row.status == "reconnect" {
+                    return Err(attention_error(
+                        &row.provider,
+                        &row.method,
+                        row.managed,
+                        &row.status,
+                    ));
+                }
+                return Ok(Some(current));
+            }
+            if row.status == "reconnect"
+                && matches!(refresh_due(kind, &current, now_ms()), Ok(false))
+            {
+                // Self-heal a stuck `reconnect` status: the
+                // stored credential is an OAuth credential that
+                // is not due for refresh, so it was persisted
+                // after the status was marked (a racing peer's
+                // successful refresh). Clearing the status makes
+                // this and later reads honor the live credential
+                // instead of failing forever. A due credential
+                // falls through to the exchange below.
+                if let Err(error) = self.clear_reconnect_status(id).await {
+                    tracing::warn!(
+                        connection_id = %id,
+                        status = error.status,
+                        "clearing stale reconnect status on credential read failed"
+                    );
+                }
                 return Ok(Some(current));
             }
             let due = match refresh_due(kind, &current, now_ms()) {
@@ -7282,6 +7348,88 @@ mod tests {
             .unwrap()
             .0;
             assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap(), saved);
+            assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+        };
+        tokio::select! {
+            _ = test => {}
+            result = axum::serve(listener, router) => panic!("mock token server stopped: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn rotated_token_persist_clears_racing_reconnect_status() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let exchanges = Arc::new(AtomicUsize::new(0));
+        let router = axum::Router::new().route(
+            "/token",
+            axum::routing::post({
+                let counter = exchanges.clone();
+                move || {
+                    let first_exchange = counter.fetch_add(1, Ordering::SeqCst) == 0;
+                    async move {
+                        if first_exchange {
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(json!({
+                                    "access_token": "test-access-rotated",
+                                    "refresh_token": "test-refresh-rotated",
+                                    "expires_in": 3600.0005,
+                                    "scope": nod_providers::oauth::OPENAI_PLAN_SCOPE,
+                                })),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                axum::Json(json!({"error": "invalid_grant"})),
+                            )
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let models = postgres_models(
+            pool.clone(),
+            nod_providers::ModelOAuth::new().with_openai_token_url(token_url),
+        )
+        .await;
+        let test = async {
+            let original = chatgpt_credential(1.0);
+            let id = models
+                .save_connection("openai", "subscription", original.clone(), vec![])
+                .await
+                .unwrap();
+            // Simulate the racing peer sharing this database: its
+            // exchange of the same single-use original failed and
+            // it marked the connection `reconnect` before this
+            // process exchanged and persisted the replacement.
+            models
+                .change(async |state| {
+                    let row = state
+                        .connections
+                        .iter_mut()
+                        .find(|row| row.id == id)
+                        .unwrap();
+                    row.status = "reconnect".into();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let saved = models.read(id).await.unwrap().unwrap();
+            assert_eq!(saved["refresh"], "test-refresh-rotated");
+            // The successful persist clears the stuck status, so
+            // later reads keep working instead of failing with
+            // reconnect forever despite the valid credential.
+            let fresh = models.short_read_connection(id).await.unwrap().unwrap();
+            assert_eq!(fresh.status, "connected");
+            let again = models.read(id).await.unwrap().unwrap();
+            assert_eq!(again["refresh"], "test-refresh-rotated");
             assert_eq!(exchanges.load(Ordering::SeqCst), 1);
         };
         tokio::select! {
