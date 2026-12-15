@@ -845,6 +845,7 @@ async fn run() -> anyhow::Result<()> {
         // same handle is consumed again beside the browser
         // engine below.
         let workspace_engine = build_workspace_engine(config.data_root.clone()).await;
+        state.workspace = workspace_engine.clone();
         // Discovered transports (Phase 4 Slice 3): the
         // SSRF-safe public fetch behind the remote MCP/HTTP
         // transport and OAuth client the integrations
@@ -1234,6 +1235,12 @@ async fn run() -> anyhow::Result<()> {
             .initialize()
             .await
             .context("initialize schedules")?;
+        // Bot retirement startup sweep: bots archived by an
+        // earlier DELETE whose retirement was interrupted
+        // (crash/kill between archive and stamp) finish here.
+        if let Err(error) = nod_server::bots::sweep_pending_retirements(&state).await {
+            tracing::warn!(%error, "bot retirement startup sweep failed");
+        }
         // Phase 5 slice 2 closeout: fill the personal executor's
         // late slots now that tasks/schedules/memory exist (the
         // executor itself was wired at `build_approvals` above;

@@ -119,6 +119,11 @@ pub struct AppState {
     /// browser tools and confirmed `NOD_browser` replays
     /// never touch a page.
     pub browser: Option<Arc<dyn nod_ports::Computer>>,
+    /// Workspace engine retained for bot retirement
+    /// (`Workspace::retire_bot` via the bots DELETE and startup
+    /// sweeps); `None` skips the workspace leg (schedules and
+    /// browser session still retire).
+    pub workspace: Option<Arc<dyn nod_ports::Workspace>>,
     pub memory: Option<Arc<memory::MemoryService>>,
     pub learned_skills: Option<Arc<crate::learned_skills::LearnedSkills>>,
     pub added_skills: Option<Arc<crate::added_skills::AddedSkills>>,
@@ -177,6 +182,7 @@ impl AppState {
             approvals: None,
             payments: None,
             browser: None,
+            workspace: None,
             memory: None,
             learned_skills: None,
             added_skills: None,

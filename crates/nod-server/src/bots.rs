@@ -713,8 +713,8 @@ pub async fn update_bot_handler(
 /// remove its schedules, clear its browser session, then stamp
 /// `retired_at`. Hooks are best-effort (upstream logs and carries
 /// on); hook failures never block retirement. Runs after every
-/// bot DELETE here; the startup call belongs to the composition
-/// root (`main.rs`, outside this slice's owned files).
+/// bot DELETE here and once at startup via
+/// `sweep_pending_retirements` (composition root in `main.rs`).
 /// Best-effort retirement hook (schedule removal / browser
 /// clear), fire-and-forget per upstream composition wiring.
 pub type RetireHook = std::sync::Arc<
@@ -777,6 +777,89 @@ pub async fn retire_pending(
     Ok(())
 }
 
+/// Composition hooks for the retirement sweep, wired from app
+/// state: schedule removal, workspace retirement, and browser
+/// clear. The workspace leg resolves the bot chat's thread
+/// (newest message carrying the bot id; the greeting guarantees
+/// one) and retires the bot workspace under that thread root.
+fn retire_hooks(
+    state: &AppState,
+    pool: &PgPool,
+) -> (
+    Option<RetireHook>,
+    Option<RetireWorkspaceHook>,
+    Option<RetireHook>,
+) {
+    let remove_schedule: Option<RetireHook> = state.schedules.as_ref().map(|service| {
+        let service = service.clone();
+        std::sync::Arc::new(move |schedule_id: Uuid| {
+            let service = service.clone();
+            Box::pin(async move {
+                let _ = service.remove(schedule_id).await;
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        }) as RetireHook
+    });
+    let retire_workspace: Option<RetireWorkspaceHook> = state.workspace.as_ref().map(|workspace| {
+        let workspace = workspace.clone();
+        let pool = pool.clone();
+        let owner_id = state.owner_id.clone();
+        std::sync::Arc::new(move |bot_id: Uuid, uid: u32| {
+            let workspace = workspace.clone();
+            let pool = pool.clone();
+            let owner_id = owner_id.clone();
+            Box::pin(async move {
+                let thread_id: Result<Option<(Uuid,)>, sqlx::Error> = sqlx::query_as(
+                    "SELECT thread_id FROM messages WHERE owner_id=$1 AND bot_id=$2 \
+                     ORDER BY created_at DESC LIMIT 1",
+                )
+                .bind(&owner_id)
+                .bind(bot_id)
+                .fetch_optional(&pool)
+                .await;
+                if let Ok(Some((thread_id,))) = thread_id {
+                    let _ = workspace
+                        .retire_bot(
+                            &thread_id.to_string(),
+                            nod_ports::computer::BotAccount { id: bot_id, uid },
+                            tokio_util::sync::CancellationToken::new(),
+                        )
+                        .await;
+                }
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        }) as RetireWorkspaceHook
+    });
+    let clear_browser: Option<RetireHook> = state.browser.as_ref().map(|computer| {
+        let computer = computer.clone();
+        let token = state.shutdown_token.clone();
+        std::sync::Arc::new(move |bot_id: Uuid| {
+            let computer = computer.clone();
+            let token = token.clone();
+            Box::pin(async move {
+                let _ = computer.clear(&bot_id.to_string(), token).await;
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        }) as RetireHook
+    });
+    (remove_schedule, retire_workspace, clear_browser)
+}
+
+/// Startup retirement sweep (composition root calls this once
+/// after services are wired): finishes bots whose post-DELETE
+/// retirement was interrupted before `retired_at` was stamped.
+pub async fn sweep_pending_retirements(state: &AppState) -> Result<(), sqlx::Error> {
+    let Some(pool) = &state.pool else {
+        return Ok(());
+    };
+    let (remove_schedule, retire_workspace, clear_browser) = retire_hooks(state, pool);
+    retire_pending(
+        pool,
+        &state.owner_id,
+        remove_schedule.as_ref(),
+        retire_workspace.as_ref(),
+        clear_browser.as_ref(),
+    )
+    .await
+}
+
 /// `DELETE /api/bots/{id}` (upstream bots.ts): archives the bot,
 /// cancels its turns/tasks, disables its schedules, and aborts its
 /// in-process executors. Returns `{ok: true}`.
@@ -835,42 +918,18 @@ pub async fn remove_bot_handler(
     // bot browser session cleared, `retired_at` stamped. Failure
     // leaves the bot pending for the next sweep, never fails DELETE.
     {
-        let remove_schedule: Option<RetireHook> = state.schedules.as_ref().map(|service| {
-            let service = service.clone();
-            std::sync::Arc::new(move |schedule_id: Uuid| {
-                let service = service.clone();
-                Box::pin(async move {
-                    let _ = service.remove(schedule_id).await;
-                })
-                    as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-            }) as RetireHook
-        });
-        let clear_browser: Option<RetireHook> = state.browser.as_ref().map(|computer| {
-            let computer = computer.clone();
-            let token = state.shutdown_token.clone();
-            std::sync::Arc::new(move |bot_id: Uuid| {
-                let computer = computer.clone();
-                let token = token.clone();
-                Box::pin(async move {
-                    let _ = computer.clear(&bot_id.to_string(), token).await;
-                })
-                    as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-            }) as RetireHook
-        });
-        // Slice 6G: the workspace-retirement hook stays `None`
-        // here — `AppState` carries no `Workspace` handle in
-        // this build (composition wiring is outside this
-        // slice's owned files); `Workspace::retire_bot` itself
-        // is implemented and unit-tested, and the sweep calls
-        // the hook whenever composition supplies one.
-        let _ = retire_pending(
+        let (remove_schedule, retire_workspace, clear_browser) = retire_hooks(&state, &pool);
+        if let Err(error) = retire_pending(
             &pool,
             &state.owner_id,
             remove_schedule.as_ref(),
-            None,
+            retire_workspace.as_ref(),
             clear_browser.as_ref(),
         )
-        .await;
+        .await
+        {
+            tracing::warn!(%error, "bot retirement sweep failed; startup sweep will retry");
+        }
     }
     state.events.refresh();
     Ok(Json(json!({ "ok": true })))
