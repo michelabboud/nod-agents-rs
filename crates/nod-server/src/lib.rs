@@ -14,6 +14,7 @@ pub mod added_skills;
 pub mod analytics;
 pub mod approvals;
 pub mod artifacts;
+pub mod bot_themes;
 pub mod bots;
 pub mod browser_handoff;
 pub mod channel_settings;
@@ -764,6 +765,214 @@ async fn react_to_message(
     state.events.refresh();
     state.wake.notify_waiters();
     Ok(Json(json!({ "ok": true, "reaction": stored })))
+}
+
+/// `POST /api/messages/{id}/pass` (upstream app.ts, `eb8d0dd5` +
+/// hardening `197b9a86`): send a pass card's body to the target
+/// bot's chat as the owner's message. Idempotent by
+/// `source_id = "pass:<id>"`: replays return the prior submission
+/// with `alreadySent: true` before any target/waiting checks.
+/// Refuses while the target bot waits on a question or a pending
+/// approval (`bot_waiting`, 409) — the owner answers there first.
+async fn pass_message(
+    State(state): State<AppState>,
+    axum::extract::Path(raw_id): axum::extract::Path<String>,
+) -> ApiResult<Value> {
+    let id = Uuid::parse_str(&raw_id)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid message id."))?;
+    if !effective_configuration(&state).llm_ready {
+        return Err(ApiError::with_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Choose a model in Models before sending a message.",
+            "model_required",
+        ));
+    }
+    let pool = state.require_pool()?.clone();
+    let owner_id = state.owner_id.clone();
+    let source_id = format!("pass:{id}");
+    let not_found = || {
+        ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "Message not found.",
+            "pass_not_found",
+        )
+    };
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("pass_tx", e))?;
+    thread::lock_thread(&mut tx, &owner_id)
+        .await
+        .map_err(|e| ApiError::internal("pass_lock", e))?;
+    let thread_id = thread::active_thread_tx(&mut tx, &owner_id)
+        .await
+        .map_err(|e| ApiError::internal("pass_thread", e))?;
+    let found: Option<(Option<Value>, Option<Uuid>, OffsetDateTime)> = sqlx::query_as(
+        "SELECT presentation,bot_id,created_at FROM messages \
+         WHERE id=$1 AND owner_id=$2 AND thread_id=$3 AND role='assistant' AND hidden_at IS NULL",
+    )
+    .bind(id)
+    .bind(&owner_id)
+    .bind(thread_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|e| ApiError::internal("pass_lookup", e))?;
+    let Some((presentation, source_bot, created_at)) = found else {
+        return Err(not_found());
+    };
+    let Some(presentation) = presentation else {
+        return Err(not_found());
+    };
+    let visual = thread::validate_presentation_input(&presentation)
+        .ok()
+        .filter(|value| value.get("type").and_then(Value::as_str) == Some("pass"))
+        .ok_or_else(not_found)?;
+    let target_id = visual
+        .get("botId")
+        .and_then(Value::as_str)
+        .and_then(|raw| Uuid::parse_str(raw).ok())
+        .ok_or_else(not_found)?;
+    let body = visual
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if let Some(source_bot) = source_bot {
+        let active: Option<(i32,)> = sqlx::query_as(
+            "SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL",
+        )
+        .bind(source_bot)
+        .bind(&owner_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|e| ApiError::internal("pass_source_bot", e))?;
+        if active.is_none() {
+            return Err(not_found());
+        }
+    } else {
+        let cleared: Option<(Option<OffsetDateTime>,)> =
+            sqlx::query_as("SELECT chat_cleared_at FROM threads WHERE id=$1 AND owner_id=$2")
+                .bind(thread_id)
+                .bind(&owner_id)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(|e| ApiError::internal("pass_cleared", e))?;
+        let cleared_at = cleared.and_then(|(at,)| at);
+        if cleared_at.is_some_and(|cleared_at| created_at < cleared_at) {
+            return Err(not_found());
+        }
+    }
+    let prior: Option<(Uuid, Option<Uuid>)> =
+        sqlx::query_as("SELECT id,message_id FROM turns WHERE owner_id=$1 AND source_id=$2")
+            .bind(&owner_id)
+            .bind(&source_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|e| ApiError::internal("pass_prior", e))?;
+    if let Some((prior_turn, prior_message)) = prior {
+        let message_id = match prior_message {
+            Some(message_id) => Some(message_id),
+            None => {
+                let latest: Option<(Uuid,)> = sqlx::query_as(
+                    "SELECT id FROM messages WHERE owner_id=$1 AND turn_id=$2 \
+                     AND role='user' ORDER BY created_at DESC, id DESC LIMIT 1",
+                )
+                .bind(&owner_id)
+                .bind(prior_turn)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(|e| ApiError::internal("pass_prior_message", e))?;
+                latest.map(|(message_id,)| message_id)
+            }
+        };
+        return Ok(Json(json!({
+            "botId": target_id,
+            "alreadySent": true,
+            "submitted": {
+                "threadId": thread_id,
+                "turnId": prior_turn,
+                "messageId": message_id,
+            },
+        })));
+    }
+    let target: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT id,name FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL FOR SHARE",
+    )
+    .bind(target_id)
+    .bind(&owner_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|e| ApiError::internal("pass_target", e))?;
+    let Some((target_id, target_name)) = target else {
+        return Err(ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "This bot was removed.",
+            "bot_removed",
+        ));
+    };
+    let waiting_sql = format!(
+        "SELECT 1 FROM turns u \
+         WHERE u.owner_id=$1 AND u.thread_id=$2 AND u.session_id=$3 \
+           AND ((u.status='waiting' AND NOT {}) \
+             OR (u.status IN ('running','waiting') \
+               AND EXISTS (SELECT 1 FROM approvals a WHERE a.owner_id=$1 AND a.turn_id=u.id AND a.status='pending'))) \
+         LIMIT 1",
+        thread::LATER_SUPERSEDING_TURN_SQL
+    );
+    let waiting: Option<(i32,)> = sqlx::query_as(sqlx::AssertSqlSafe(waiting_sql.as_str()))
+        .bind(&owner_id)
+        .bind(thread_id)
+        .bind(target_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|e| ApiError::internal("pass_waiting", e))?;
+    if waiting.is_some() {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            &format!("{target_name} is waiting for your answer in its chat."),
+            "bot_waiting",
+        ));
+    }
+    // Upstream also captures `owner_message_accepted` on insert via
+    // analytics; the Rust capture is the route-table middleware
+    // (analytics.rs, outside this slice), and vendor analytics are
+    // forced off in this build, so no capture happens here.
+    let options = thread::SubmitUserMessageOptions {
+        bot_id: Some(target_id),
+        source_id: Some(source_id),
+        channel: Some("web".to_string()),
+        skip_confirmation: true,
+        ..thread::SubmitUserMessageOptions::default()
+    };
+    let submitted = thread::submit_user_message_on_conn(
+        tx.as_mut(),
+        &owner_id,
+        &body,
+        &options,
+        state.burst_coalesce_ms,
+    )
+    .await
+    .map_err(|error| match error {
+        thread::IntakeError::Conflict(message) => ApiError::new(StatusCode::CONFLICT, &message),
+        thread::IntakeError::BadRequest(message) => {
+            ApiError::new(StatusCode::BAD_REQUEST, &message)
+        }
+        thread::IntakeError::Db(db_error) => ApiError::internal("pass_submit", db_error),
+    })?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("pass_commit", e))?;
+    state.events.refresh();
+    state.wake.notify_waiters();
+    Ok(Json(json!({
+        "botId": target_id,
+        "alreadySent": false,
+        "submitted": {
+            "threadId": submitted.thread_id,
+            "turnId": submitted.turn_id,
+            "messageId": submitted.message_id,
+        },
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2090,6 +2299,7 @@ pub fn router(state: AppState) -> Router {
             "/api/messages/{id}/reaction",
             axum::routing::post(react_to_message),
         )
+        .route("/api/messages/{id}/pass", axum::routing::post(pass_message))
         .route(
             "/api/conversation/reset",
             axum::routing::post(reset_conversation),
@@ -2224,4 +2434,354 @@ pub fn router(state: AppState) -> Router {
         .merge(protected)
         .fallback_service(web::web_router(state.web_root.clone()))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::{Path, Query, State};
+
+    fn test_profile(name: &str) -> bots::BotProfile {
+        bots::BotProfile {
+            name: name.to_string(),
+            job: String::new(),
+            instructions: String::new(),
+            greeting: String::new(),
+            avatar: None,
+            model: Some(models::Selection {
+                connection_id: Uuid::new_v4(),
+                model_id: "test-model".to_string(),
+                effort: "high".to_string(),
+            }),
+        }
+    }
+
+    /// `ApiError` has no `Debug` impl, so test unwraps go through
+    /// this panic with the wire message and code instead.
+    fn ok<T>(result: Result<T, ApiError>, what: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("{what} failed: {} code={:?}", error.message(), error.code),
+        }
+    }
+
+    fn pass_presentation(bot_id: Uuid, body: &str) -> Value {
+        json!({
+            "version": 1,
+            "type": "pass",
+            "title": "Draft hand-off",
+            "sources": [],
+            "botId": bot_id,
+            "body": body,
+        })
+    }
+
+    /// Upstream `eb8d0dd5` e2e pass flow, ported to direct handler
+    /// calls (the Rust suite has no live-model e2e harness): insert
+    /// asserts reject self/unknown targets, one click sends the
+    /// body into the target chat exactly once, replays report
+    /// `alreadySent`, a waiting target refuses with 409, and
+    /// archived source/target bots answer the documented 404s.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn pass_card_sends_once_and_refuses_while_target_waits() {
+        let pool = sqlx::PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("bot-pass-test-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+
+        // The pass route refuses with `model_required` until a chat
+        // model is ready (upstream `llmReady`); seed a connected
+        // test model the way phase1 does so the effective
+        // configuration reports ready.
+        let keys = Arc::new(crate::vault::CheckedKeyStore::new(
+            Arc::new(crate::vault::EnvKeyStore {
+                value: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_string()),
+            }),
+            pool.clone(),
+            owner.clone(),
+        ));
+        let models_service = Arc::new(models::Models::new(
+            pool.clone(),
+            owner.clone(),
+            Some(keys.clone()),
+            crate::events::EventBus::new(),
+            false,
+            "http://127.0.0.1:8080".to_string(),
+        ));
+        models_service.initialize().await.unwrap();
+        let connection_id = Uuid::new_v4();
+        let definitions = json!([{
+            "choice": {"id":"gpt-test","name":"GPT Test","efforts":["low","medium","high"],"images":true},
+            "spec": {"provider":"openai","api":"openai-responses","baseUrl":"https://api.openai.com/v1","cost":{"input":2.5,"output":15,"cacheRead":0.25,"cacheWrite":3}}
+        }]);
+        sqlx::query(
+            "INSERT INTO model_connections(id,owner_id,provider,method,label,status,models,managed) \
+             VALUES($1,$2,'openai','api_key','OpenAI','connected',$3,false)",
+        )
+        .bind(connection_id)
+        .bind(&owner)
+        .bind(definitions)
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::vault::grant_put(
+            &pool,
+            &keys,
+            &owner,
+            &connection_id.to_string(),
+            &json!({"type":"api_key","key":"[REDACTED]"}).to_string(),
+        )
+        .await
+        .unwrap();
+        models_service.reload().await.unwrap();
+        models_service
+            .select(&json!({
+                "connectionId": connection_id.to_string(),
+                "modelId": "gpt-test",
+                "effort": "high",
+            }))
+            .await
+            .unwrap();
+
+        let mut state = AppState::new(
+            Some(pool.clone()),
+            Configuration::default(),
+            PathBuf::from("dist/web"),
+        );
+        state.owner_id = owner.clone();
+        state.models = Some(models_service);
+
+        let mut conn = pool.acquire().await.unwrap();
+        let penny = bots::create_bot(&mut conn, &owner, &test_profile("Penny"))
+            .await
+            .unwrap();
+        let ivy = bots::create_bot(&mut conn, &owner, &test_profile("Ivy"))
+            .await
+            .unwrap();
+        let thread_id = thread::active_thread_on_conn(&mut conn, &owner)
+            .await
+            .unwrap();
+
+        // Insert-time target asserts on a running Ivy turn.
+        let ivy_turn = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,bot_id) \
+             VALUES($1,$2,$3,$4,'user','','running',$4)",
+        )
+        .bind(ivy_turn)
+        .bind(&owner)
+        .bind(thread_id)
+        .bind(ivy)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        let turn_ref = crate::tasks::TurnRef {
+            thread_id,
+            turn_id: ivy_turn,
+            task_message_id: None,
+        };
+        let self_pass = thread::insert_assistant_message_full_on_conn(
+            &mut conn,
+            &owner,
+            &turn_ref,
+            "Draft below.",
+            None,
+            Some(&pass_presentation(ivy, "nope")),
+            &[],
+            None,
+        )
+        .await;
+        assert!(
+            matches!(&self_pass, Err(thread::IntakeError::BadRequest(message)) if message.contains("another bot from bots, not this chat")),
+            "{self_pass:?}"
+        );
+        let unknown_pass = thread::insert_assistant_message_full_on_conn(
+            &mut conn,
+            &owner,
+            &turn_ref,
+            "Draft below.",
+            None,
+            Some(&pass_presentation(Uuid::new_v4(), "nope")),
+            &[],
+            None,
+        )
+        .await;
+        assert!(
+            matches!(&unknown_pass, Err(thread::IntakeError::BadRequest(message)) if message.contains("That bot does not exist")),
+            "{unknown_pass:?}"
+        );
+        let card = thread::insert_assistant_message_full_on_conn(
+            &mut conn,
+            &owner,
+            &turn_ref,
+            "Draft below.",
+            None,
+            Some(&pass_presentation(penny, "Synthetic draft to polish")),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+
+        // A main-chat card to Ivy (for the bot_removed check after
+        // Ivy is archived) and a non-pass assistant message.
+        let main_card = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO messages(id,owner_id,role,text,thread_id,presentation) \
+             VALUES($1,$2,'assistant','For Ivy',$3,$4)",
+        )
+        .bind(main_card)
+        .bind(&owner)
+        .bind(thread_id)
+        .bind(pass_presentation(ivy, "Main-chat draft for Ivy"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        let plain_card = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO messages(id,owner_id,role,text,thread_id,bot_id) \
+             VALUES($1,$2,'assistant','No card here',$3,$4)",
+        )
+        .bind(plain_card)
+        .bind(&owner)
+        .bind(thread_id)
+        .bind(ivy)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        drop(conn);
+
+        // Non-pass messages are not found by the pass route.
+        let plain_err = pass_message(State(state.clone()), Path(plain_card.to_string()))
+            .await
+            .unwrap_err();
+        assert_eq!(plain_err.status, StatusCode::NOT_FOUND);
+        assert_eq!(plain_err.code.as_deref(), Some("pass_not_found"));
+
+        // First pass sends the body into Penny's chat.
+        let first = ok(
+            pass_message(State(state.clone()), Path(card.to_string())).await,
+            "pass",
+        )
+        .0;
+        assert_eq!(first["botId"], json!(penny));
+        assert_eq!(first["alreadySent"], json!(false));
+        let sent_message_id = first["submitted"]["messageId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let in_penny: Vec<(String,)> = sqlx::query_as(
+            "SELECT text FROM messages WHERE owner_id=$1 AND bot_id=$2 AND role='user'",
+        )
+        .bind(&owner)
+        .bind(penny)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(in_penny, vec![("Synthetic draft to polish".to_string(),)]);
+
+        // Replay is idempotent: same submission, no second message.
+        let replay = ok(
+            pass_message(State(state.clone()), Path(card.to_string())).await,
+            "pass replay",
+        )
+        .0;
+        assert_eq!(replay["alreadySent"], json!(true));
+        assert_eq!(
+            replay["submitted"]["messageId"].as_str().unwrap(),
+            sent_message_id
+        );
+        let in_penny: Vec<(String,)> = sqlx::query_as(
+            "SELECT text FROM messages WHERE owner_id=$1 AND bot_id=$2 AND role='user'",
+        )
+        .bind(&owner)
+        .bind(penny)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(in_penny.len(), 1);
+
+        // The card now reports `passed` in its bot chat view.
+        let query: bots::BotMessagesQuery = serde_json::from_value(json!({})).unwrap();
+        let ivy_messages = ok(
+            bots::bot_messages(State(state.clone()), Path(ivy.to_string()), Query(query)).await,
+            "bot messages",
+        )
+        .0;
+        let card_view = ivy_messages
+            .messages
+            .iter()
+            .find(|message| message.id == card)
+            .expect("card in Ivy chat");
+        assert!(card_view.passed, "passed card must report passed=true");
+        let passed_wire = serde_json::to_value(card_view).unwrap();
+        assert_eq!(passed_wire["passed"], json!(true));
+
+        // While Penny waits on a question, a new pass refuses 409.
+        let mut conn = pool.acquire().await.unwrap();
+        let second_card = thread::insert_assistant_message_full_on_conn(
+            &mut conn,
+            &owner,
+            &turn_ref,
+            "Second draft below.",
+            None,
+            Some(&pass_presentation(penny, "Second synthetic draft")),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        let waiting_turn = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,waiting_reason,bot_id) \
+             VALUES($1,$2,$3,$4,'user','','waiting','question',$4)",
+        )
+        .bind(waiting_turn)
+        .bind(&owner)
+        .bind(thread_id)
+        .bind(penny)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        drop(conn);
+        let waiting_err = pass_message(State(state.clone()), Path(second_card.to_string()))
+            .await
+            .unwrap_err();
+        assert_eq!(waiting_err.status, StatusCode::CONFLICT);
+        assert_eq!(waiting_err.code.as_deref(), Some("bot_waiting"));
+        assert!(waiting_err.message.contains("Penny is waiting"));
+        let in_penny: Vec<(String,)> = sqlx::query_as(
+            "SELECT text FROM messages WHERE owner_id=$1 AND bot_id=$2 AND role='user'",
+        )
+        .bind(&owner)
+        .bind(penny)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(in_penny.len(), 1, "refused pass must not deliver");
+
+        // Clear the waiting turn and archive Ivy: her cards then
+        // 404 as not found (source bot gone), and the main-chat
+        // card to her 404s as bot_removed.
+        sqlx::query("UPDATE turns SET status='cancelled' WHERE id=$1")
+            .bind(waiting_turn)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        bots::remove_bot(&mut conn, &owner, ivy).await.unwrap();
+        drop(conn);
+        let archived_source = pass_message(State(state.clone()), Path(card.to_string()))
+            .await
+            .unwrap_err();
+        assert_eq!(archived_source.status, StatusCode::NOT_FOUND);
+        assert_eq!(archived_source.code.as_deref(), Some("pass_not_found"));
+        let removed_target = pass_message(State(state.clone()), Path(main_card.to_string()))
+            .await
+            .unwrap_err();
+        assert_eq!(removed_target.status, StatusCode::NOT_FOUND);
+        assert_eq!(removed_target.code.as_deref(), Some("bot_removed"));
+    }
 }

@@ -277,6 +277,11 @@ pub struct MessageView {
     /// Owning bot chat (upstream `botId`): `None` is the main chat.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "botId")]
     pub bot_id: Option<Uuid>,
+    /// True when this pass card was already sent to its target bot
+    /// (upstream `passed`, `eb8d0dd5`): a `pass:<message_id>` turn
+    /// exists. Only ever `true` on assistant pass cards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passed: bool,
 }
 
 async fn lock_thread_on_conn(conn: &mut PgConnection, owner_id: &str) -> Result<(), sqlx::Error> {
@@ -450,6 +455,12 @@ pub struct SubmitUserMessageOptions {
     /// under `session_id = bot.id` with `bot_id` stamped on the
     /// turn and message. `None` is the main Nod chat.
     pub bot_id: Option<Uuid>,
+    /// Skip the confirmation/waiting-question intake (upstream
+    /// `skipConfirmation`, `eb8d0dd5` pass cards): the submission
+    /// starts a fresh turn in the target bot's chat instead of
+    /// answering that bot's waiting question, and no approval
+    /// classifier answer is read for it.
+    pub skip_confirmation: bool,
 }
 
 /// Burst-debounce gate (upstream thread.ts:1065-1072): all conditions
@@ -706,7 +717,7 @@ pub(crate) fn parse_answer_choices(
 
 /// Later-superseding-turn fragment (upstream turn-chain.ts:19-22),
 /// alias `u` bound by the enclosing query.
-const LATER_SUPERSEDING_TURN_SQL: &str = "EXISTS(SELECT 1 FROM turns n WHERE n.owner_id=u.owner_id \
+pub(crate) const LATER_SUPERSEDING_TURN_SQL: &str = "EXISTS(SELECT 1 FROM turns n WHERE n.owner_id=u.owner_id \
      AND n.session_id=u.session_id AND (n.created_at,n.id)>(u.created_at,u.id) \
      AND NOT (n.status='succeeded' AND n.started_at IS NULL AND n.message_id IS NOT NULL \
        AND n.source IN ('user','task')))";
@@ -1119,7 +1130,10 @@ async fn submit_core_on_conn(
     .await?;
 
     let mut question = choice_question;
-    if live && question.is_none() {
+    // `skipConfirmation` (pass cards, `eb8d0dd5`): never capture the
+    // target chat's waiting question; the submission is a new owner
+    // message in that chat, not an answer to its question.
+    if live && question.is_none() && !options.skip_confirmation {
         let sql = format!(
             "SELECT u.id,u.session_id,u.background FROM turns u \
              JOIN messages m ON m.turn_id=u.id AND m.owner_id=u.owner_id \
@@ -2621,6 +2635,47 @@ pub async fn insert_assistant_message_on_conn(
     .await
 }
 
+/// Pass-card target check (upstream `assertPassTarget`,
+/// `eb8d0dd5`): a pass card must name another active bot from
+/// `bots`, never the sending chat itself. Runs at insert time so
+/// every persisted pass card is sendable by the pass route.
+async fn assert_pass_target_on_conn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    chat: Option<Uuid>,
+    presentation: Option<&Value>,
+) -> Result<(), IntakeError> {
+    let target_raw = presentation
+        .and_then(|value| value.get("botId"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let target = Uuid::parse_str(target_raw).ok();
+    if let (Some(target), Some(chat)) = (target, chat)
+        && target == chat
+    {
+        return Err(IntakeError::BadRequest(
+            "A pass card names another bot from bots, not this chat.".to_string(),
+        ));
+    }
+    let Some(target) = target else {
+        return Err(IntakeError::BadRequest(
+            "A pass card names a bot from bots. That bot does not exist.".to_string(),
+        ));
+    };
+    let found: Option<(i32,)> =
+        sqlx::query_as("SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL")
+            .bind(target)
+            .bind(owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if found.is_none() {
+        return Err(IntakeError::BadRequest(
+            "A pass card names a bot from bots. That bot does not exist.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// [`insert_assistant_message_on_conn`] with presentation and
 /// attachments persisted atomically in the same `INSERT`. Empty text
 /// is accepted when a presentation or attachment rides along.
@@ -2662,6 +2717,9 @@ pub async fn insert_assistant_message_full_on_conn(
         ));
     }
     let effective_reply = reply_to.or(turn.task_message_id);
+    if presentation.is_some_and(|value| value.get("type").and_then(Value::as_str) == Some("pass")) {
+        assert_pass_target_on_conn(conn, owner_id, bot_id, presentation).await?;
+    }
     assert_reply_target_on_conn(
         conn,
         owner_id,
@@ -2897,7 +2955,16 @@ type PublicMessageRow = (
     Option<Uuid>,
     OffsetDateTime,
     Option<Uuid>,
+    bool,
 );
+
+/// `passed` column fragment (upstream app.ts messageFields,
+/// `eb8d0dd5`): an assistant pass card whose `pass:<id>` turn
+/// already exists in the owner's turns. The enclosing query reads
+/// `messages` unaliased.
+const PASSED_SQL: &str = "(role='assistant' AND presentation->>'type'='pass' AND EXISTS \
+    (SELECT 1 FROM turns pt WHERE pt.owner_id=messages.owner_id \
+     AND pt.source_id='pass:' || messages.id::text)) AS passed";
 
 async fn message_rows(
     pool: &PgPool,
@@ -2908,22 +2975,23 @@ async fn message_rows(
 ) -> Result<Vec<MessageView>, sqlx::Error> {
     let before_ts = before.map(|(ts, _)| ts);
     let before_id = before.and_then(|(_, id)| id);
-    let rows: Vec<PublicMessageRow> = sqlx::query_as(
+    let rows_sql = format!(
         "SELECT id, role, text, display_text, reply_to_message_id, presentation, \
-                attachments, turn_id, created_at, bot_id \
+                attachments, turn_id, created_at, bot_id, {PASSED_SQL} \
          FROM messages \
          WHERE owner_id = $1 AND thread_id = $2 AND hidden_at IS NULL AND bot_id IS NULL \
            AND ($3::timestamptz IS NULL OR created_at < $3 \
                 OR ($4::uuid IS NOT NULL AND created_at = $3 AND id < $4)) \
-         ORDER BY created_at DESC, id DESC LIMIT $5",
-    )
-    .bind(owner_id)
-    .bind(thread_id)
-    .bind(before_ts)
-    .bind(before_id)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
+         ORDER BY created_at DESC, id DESC LIMIT $5"
+    );
+    let rows: Vec<PublicMessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(rows_sql.as_str()))
+        .bind(owner_id)
+        .bind(thread_id)
+        .bind(before_ts)
+        .bind(before_id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
     let chronological: Vec<PublicMessageRow> = rows.into_iter().rev().collect();
     row_views(pool, owner_id, chronological).await
 }
@@ -2980,6 +3048,7 @@ async fn row_views(
         turn_id,
         created_at,
         bot_id,
+        passed,
     ) in rows
     {
         let approval = if role == "assistant" {
@@ -3003,6 +3072,7 @@ async fn row_views(
                 .format(&time::format_description::well_known::Rfc3339)
                 .unwrap_or_default(),
             bot_id,
+            passed,
         });
     }
     Ok(views)
@@ -3032,11 +3102,15 @@ pub async fn search_messages(
         OffsetDateTime,
         Option<Uuid>,
         String,
+        bool,
     )> = sqlx::query_as(
         "SELECT id, role, text, display_text, reply_to_message_id, presentation, \
                 attachments, turn_id, created_at, bot_id, \
              ts_headline('english', text, websearch_to_tsquery('english', $3), \
-               'StartSel=\"\", StopSel=\"\", MaxWords=35, MinWords=15, ShortWord=0') AS snippet \
+               'StartSel=\"\", StopSel=\"\", MaxWords=35, MinWords=15, ShortWord=0') AS snippet, \
+             (role='assistant' AND presentation->>'type'='pass' AND EXISTS \
+               (SELECT 1 FROM turns pt WHERE pt.owner_id=messages.owner_id \
+                AND pt.source_id='pass:' || messages.id::text)) AS passed \
              FROM messages \
              WHERE owner_id = $1 AND thread_id = $2 AND hidden_at IS NULL \
                AND bot_id IS NOT DISTINCT FROM $4::uuid AND (\
@@ -3055,7 +3129,7 @@ pub async fn search_messages(
         .into_iter()
         .map(|row| {
             (
-                row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
+                row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.11,
             )
         })
         .collect();
@@ -3088,23 +3162,24 @@ pub async fn around_messages(
     let Some((hit_at, hit_bot)) = hit else {
         return Ok(None);
     };
-    let rows: Vec<PublicMessageRow> = sqlx::query_as(
+    let rows_sql = format!(
         "SELECT id, role, text, display_text, reply_to_message_id, presentation, \
-                attachments, turn_id, created_at, bot_id FROM messages \
+                attachments, turn_id, created_at, bot_id, {PASSED_SQL} FROM messages \
          WHERE owner_id = $1 AND thread_id = $2 AND hidden_at IS NULL \
            AND bot_id IS NOT DISTINCT FROM $5::uuid \
            AND created_at BETWEEN $3::timestamptz - interval '1 day' \
              AND $3::timestamptz + interval '1 day' \
          ORDER BY (id = $4) DESC, abs(extract(epoch FROM created_at - $3::timestamptz)), id \
-         LIMIT 60",
-    )
-    .bind(owner_id)
-    .bind(thread_id)
-    .bind(hit_at)
-    .bind(id)
-    .bind(hit_bot)
-    .fetch_all(pool)
-    .await?;
+         LIMIT 60"
+    );
+    let rows: Vec<PublicMessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(rows_sql.as_str()))
+        .bind(owner_id)
+        .bind(thread_id)
+        .bind(hit_at)
+        .bind(id)
+        .bind(hit_bot)
+        .fetch_all(pool)
+        .await?;
     Ok(Some(row_views(pool, owner_id, rows).await?))
 }
 
@@ -7311,7 +7386,7 @@ fn pres_unique(values: &[String]) -> bool {
 /// (upstream `presentationInputSchema.parse(normalize(...))` plus
 /// the `presentationCore` refinements that apply to writable
 /// types). Returns the normalized value to persist.
-fn validate_presentation_input(value: &Value) -> Result<Value, String> {
+pub(crate) fn validate_presentation_input(value: &Value) -> Result<Value, String> {
     if !value.is_object() {
         return Err(pres_err("presentation must be an object"));
     }
@@ -7359,6 +7434,7 @@ fn validate_presentation_input(value: &Value) -> Result<Value, String> {
             | "facts"
             | "compare"
             | "draft"
+            | "pass"
             | "image"
             | "seats"
             | "apps"
@@ -7650,6 +7726,21 @@ fn validate_presentation_input(value: &Value) -> Result<Value, String> {
                     ));
                 }
             }
+        }
+        "pass" => {
+            // Upstream `passPresentation` (`eb8d0dd5`): common fields
+            // plus the target bot from `bots` and the full text to
+            // hand over. The target's existence and difference from
+            // the sending chat are DB checks at insert time
+            // (`assert_pass_target_on_conn`).
+            let mut allowed = common_keys.to_vec();
+            allowed.extend(["botId", "body"]);
+            pres_strict_keys(&object, &allowed, "presentation")?;
+            match object.get("botId") {
+                Some(id) => pres_check_uuid(id, "presentation.botId")?,
+                None => return Err(pres_err("presentation.botId is required")),
+            }
+            pres_field_text(&object, "body", 8000, true, "presentation")?;
         }
         "image" => {
             let mut allowed = common_keys.to_vec();
@@ -18497,6 +18588,57 @@ mod tests {
             registry.dispatch(&bad_card, &ctx).await,
             ToolDispatch::Failed(_)
         ));
+    }
+
+    #[test]
+    fn pass_presentation_validates_and_rejects_bad_shapes() {
+        // Upstream `passPresentation` (`eb8d0dd5`): botId uuid +
+        // body required, strict keys over the common fields.
+        let pass = serde_json::json!({
+            "version": 1,
+            "type": "pass",
+            "title": "Draft for Penny",
+            "sources": [],
+            "botId": "12345678-1234-1234-1234-123456789abc",
+            "body": "Synthetic draft to polish",
+        });
+        let normalized = validate_presentation_input(&pass).expect("valid pass");
+        assert_eq!(normalized["type"], "pass");
+        assert_eq!(normalized["body"], "Synthetic draft to polish");
+
+        for bad in [
+            // Missing body.
+            serde_json::json!({
+                "version": 1, "type": "pass", "title": "T",
+                "botId": "12345678-1234-1234-1234-123456789abc",
+            }),
+            // Missing botId.
+            serde_json::json!({
+                "version": 1, "type": "pass", "title": "T", "body": "x",
+            }),
+            // Non-uuid botId.
+            serde_json::json!({
+                "version": 1, "type": "pass", "title": "T",
+                "botId": "not-a-bot", "body": "x",
+            }),
+            // Unknown extra key.
+            serde_json::json!({
+                "version": 1, "type": "pass", "title": "T",
+                "botId": "12345678-1234-1234-1234-123456789abc",
+                "body": "x", "extra": true,
+            }),
+            // Body over the 8,000-char cap.
+            serde_json::json!({
+                "version": 1, "type": "pass", "title": "T",
+                "botId": "12345678-1234-1234-1234-123456789abc",
+                "body": "x".repeat(8001),
+            }),
+        ] {
+            assert!(
+                validate_presentation_input(&bad).is_err(),
+                "must reject: {bad}"
+            );
+        }
     }
 
     #[test]

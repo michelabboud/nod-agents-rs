@@ -11,6 +11,9 @@
 # and --build-arg NOD_WEB_ARTIFACT_SHA256; a missing or mismatched
 # artifact fails the build. There is NO placeholder fallback: an
 # API-only image must never silently ship as if it served the SPA.
+# NOD_WEB_VERSION defaults to the upstream n8n-io/nod commit the
+# pinned artifact is built from (6cd4e579, slice 6H); the artifact
+# URL and sha256 above stay required and fail-closed either way.
 # Swap point (W5 stays SEAM-DESIGN): if the frontend source is ever
 # vendored into this repo, this fetch stage becomes a local
 # `vite build` stage (the upstream Dockerfile shape) with no other
@@ -20,7 +23,7 @@
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS web-assets
 ARG NOD_WEB_ARTIFACT_URL=""
 ARG NOD_WEB_ARTIFACT_SHA256=""
-ARG NOD_WEB_VERSION=""
+ARG NOD_WEB_VERSION="6cd4e5791bd30702f39fbd2e9e92258218f80e59"
 RUN apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
  && apt-get install -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
@@ -97,7 +100,7 @@ HEALTHCHECK --interval=10s --timeout=3s --retries=12 --start-period=15s \
 # final stage, because metadata instructions before the first FROM are
 # invalid. Kept last so a version bump does not bust the COPY layers.
 ARG NOD_VERSION
-ARG NOD_WEB_VERSION=""
+ARG NOD_WEB_VERSION="6cd4e5791bd30702f39fbd2e9e92258218f80e59"
 LABEL org.opencontainers.image.title="nod-agents-rs server" \
       org.opencontainers.image.version="${NOD_VERSION}" \
       org.opencontainers.image.source="https://github.com/michelabboud/nod-agents-rs" \

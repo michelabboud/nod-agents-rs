@@ -636,6 +636,14 @@ pub async fn create_bot_handler(
         .await
         .map_err(|e| ApiError::internal("bot_create_commit", e))?;
     state.events.refresh();
+    // Starter ideas (slice 6H, upstream `offerThemes`): fire-and-
+    // forget after commit; the service itself logs and swallows
+    // failures, and stays a no-op without a configured curator.
+    if let Some(themes) = crate::bot_themes::BotThemes::from_state(&state, &pool) {
+        tokio::spawn(async move {
+            themes.offer(id).await;
+        });
+    }
     let bot = get_bot(&pool, &state.owner_id, id)
         .await
         .map_err(|e| ApiError::internal("bot_create_read", e))?
@@ -927,7 +935,10 @@ pub async fn bot_messages(
         None => (None, None),
     };
     let rows = sqlx::query(
-        "SELECT id,role,text,display_text,reply_to_message_id,presentation,attachments,turn_id,created_at,bot_id \
+        "SELECT id,role,text,display_text,reply_to_message_id,presentation,attachments,turn_id,created_at,bot_id, \
+         (role='assistant' AND presentation->>'type'='pass' AND EXISTS \
+           (SELECT 1 FROM turns pt WHERE pt.owner_id=messages.owner_id \
+            AND pt.source_id='pass:' || messages.id::text)) AS passed \
          FROM messages \
          WHERE owner_id=$1 AND thread_id=$2 AND bot_id=$3 AND hidden_at IS NULL \
            AND ($4::timestamptz IS NULL OR (created_at,id) < ($4,$5::uuid)) \
@@ -968,6 +979,7 @@ pub async fn bot_messages(
                 })
                 .unwrap_or_default(),
             bot_id: row.try_get("bot_id").ok().flatten(),
+            passed: row.try_get("passed").unwrap_or(false),
         })
         .collect();
     views.reverse();
