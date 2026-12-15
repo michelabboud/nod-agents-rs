@@ -1122,6 +1122,8 @@ async fn cancel_turns_scopes_withdraw_and_task_close() {
         &CancelScope {
             session_id: None,
             background: true,
+            bot_id: None,
+            all: false,
         },
         "agent",
         Some(&registry),
@@ -1152,6 +1154,8 @@ async fn cancel_turns_scopes_withdraw_and_task_close() {
     let scope = CancelScope {
         session_id: Some(thread_id),
         background: false,
+        bot_id: None,
+        all: false,
     };
     let cancelled = thread::cancel_turns_on_conn(
         &mut conn,
@@ -1231,6 +1235,8 @@ async fn cancel_closes_linked_open_task() {
         &CancelScope {
             session_id: Some(bg_session),
             background: false,
+            bot_id: None,
+            all: false,
         },
         "owner",
         None,
@@ -2217,6 +2223,7 @@ async fn accept_approval(
                 thread_id,
                 reply_to_message_id: Some(confirmation_id),
                 seen_message_id: None,
+                bot_id: None,
                 client_message_id: None,
                 source_id: None,
                 has_attachments: false,
@@ -2421,6 +2428,7 @@ async fn approvals_plain_chat_answer_classifies_with_interpreter() {
         thread_id,
         reply_to_message_id: Some(confirmation_id),
         seen_message_id: None,
+        bot_id: None,
         client_message_id: None,
         source_id: None,
         has_attachments: false,

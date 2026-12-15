@@ -3330,8 +3330,21 @@ impl nod_server::approvals::ActionExecutor for PersonalApprovalExecutor {
                     .get("note")
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string);
+                // Chat-scoped forget (upstream composition.ts passes
+                // `turn.chat`): another chat's note is refused.
+                let chat = {
+                    let mut conn = self
+                        .pool
+                        .acquire()
+                        .await
+                        .map_err(|error| failed(error.to_string()))?;
+                    nod_server::thread::turn_chat(&mut conn, &self.owner_id, Some(context.turn_id))
+                        .await
+                        .map_err(|error| failed(error.to_string()))?
+                        .map(|bot| bot.to_string())
+                };
                 memory
-                    .forget(&serde_json::Value::String(path), expected.as_deref())
+                    .forget_for_chat(&serde_json::Value::String(path), expected.as_deref(), chat)
                     .await
                     .map_err(|error| failed(error.message))
             }
@@ -3339,8 +3352,20 @@ impl nod_server::approvals::ActionExecutor for PersonalApprovalExecutor {
                 let Some(memory) = self.memory() else {
                     return Err(personal_not_wired(action));
                 };
+                // Chat-scoped control (upstream `turn.chat`).
+                let chat = {
+                    let mut conn = self
+                        .pool
+                        .acquire()
+                        .await
+                        .map_err(|error| failed(error.to_string()))?;
+                    nod_server::thread::turn_chat(&mut conn, &self.owner_id, Some(context.turn_id))
+                        .await
+                        .map_err(|error| failed(error.to_string()))?
+                        .map(|bot| bot.to_string())
+                };
                 memory
-                    .control(args)
+                    .control_for_chat(args, chat)
                     .await
                     .map_err(|error| failed(error.message))
             }

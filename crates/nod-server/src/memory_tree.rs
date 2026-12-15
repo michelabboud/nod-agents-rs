@@ -211,6 +211,9 @@ pub struct Entry {
     pub expires: Option<String>,
     pub fact: Option<Fact>,
     pub quote: Option<String>,
+    /// Owning bot chat id (upstream `entry.bot`): `None` is a main
+    /// Nod note. Write-ownership lives in `memory::within`.
+    pub bot: Option<String>,
 }
 
 impl Entry {
@@ -418,6 +421,18 @@ fn parse_entry(value: &Value) -> Option<Entry> {
         .get("quote")
         .and_then(|v| v.as_str())
         .and_then(|text| parse_lines(text, 400));
+    // `bot` is a plain optional uuid upstream: a malformed value
+    // invalidates the entry rather than dropping the field.
+    let bot = match object.get("bot") {
+        None => None,
+        Some(v) => {
+            let text = v.as_str()?;
+            if !valid_uuid(text) {
+                return None;
+            }
+            Some(text.to_string())
+        }
+    };
     let entry = Entry {
         area: area.to_string(),
         slug: slug.to_string(),
@@ -430,6 +445,7 @@ fn parse_entry(value: &Value) -> Option<Entry> {
         expires,
         fact,
         quote,
+        bot,
     };
     entry.evidenced().then_some(entry)
 }
@@ -1142,7 +1158,7 @@ pub fn index_layout(tree: &Tree, tentative: bool) -> Vec<(String, Vec<String>)> 
         let rows: Vec<String> = entries
             .iter()
             .map(|entry| {
-                format!(
+                let mut row = format!(
                     "{}: {}{}",
                     entry.slug,
                     entry.text,
@@ -1151,7 +1167,11 @@ pub fn index_layout(tree: &Tree, tentative: bool) -> Vec<(String, Vec<String>)> 
                     } else {
                         ""
                     }
-                )
+                );
+                if let Some(bot) = &entry.bot {
+                    row.push_str(&format!(" (bot {bot})"));
+                }
+                row
             })
             .collect();
         if !rows.is_empty() {
@@ -1202,11 +1222,15 @@ pub fn find(tree: &Tree, query: &str, within: Option<&str>) -> Vec<Value> {
     hits.iter()
         .take(10)
         .map(|(_, entry)| {
-            json!({
+            let mut out = json!({
                 "path": entry.path(),
                 "abstract": abstract_of(entry),
                 "status": status_of(entry),
-            })
+            });
+            if let Some(bot) = &entry.bot {
+                out["bot"] = json!(bot);
+            }
+            out
         })
         .collect()
 }
@@ -1217,11 +1241,17 @@ pub fn open(tree: &Tree, target: &str) -> Result<Value, String> {
         entries.sort_by(|a, b| a.slug.cmp(&b.slug));
         return Ok(json!({
             "path": target,
-            "entries": entries.iter().map(|entry| json!({
-                "path": entry.path(),
-                "abstract": abstract_of(entry),
-                "status": status_of(entry),
-            })).collect::<Vec<_>>(),
+            "entries": entries.iter().map(|entry| {
+                let mut out = json!({
+                    "path": entry.path(),
+                    "abstract": abstract_of(entry),
+                    "status": status_of(entry),
+                });
+                if let Some(bot) = &entry.bot {
+                    out["bot"] = json!(bot);
+                }
+                out
+            }).collect::<Vec<_>>(),
         }));
     }
     let Some(entry) = locate(tree, target) else {
@@ -1235,6 +1265,9 @@ pub fn open(tree: &Tree, target: &str) -> Result<Value, String> {
         "sources": entry.sources,
         "updated": entry.updated,
     });
+    if let Some(bot) = &entry.bot {
+        out["bot"] = json!(bot);
+    }
     if let Some(fact) = &entry.fact {
         out["fact"] = fact_json(fact);
     }
@@ -1270,6 +1303,11 @@ pub struct MemorySource {
     pub channel: Option<String>,
     pub quote: Option<String>,
     pub can_open: Option<bool>,
+    /// Chat display name the source message belongs to (`"Nod"` for
+    /// the main chat; upstream `chat`).
+    pub chat: Option<String>,
+    /// Bot chat id of the source message, when it is in a bot chat.
+    pub bot_id: Option<String>,
 }
 
 impl MemorySource {
@@ -1285,6 +1323,12 @@ impl MemorySource {
         }
         if let Some(open) = self.can_open {
             out["canOpenInCurrentChat"] = json!(open);
+        }
+        if let Some(chat) = &self.chat {
+            out["chat"] = json!(chat);
+        }
+        if let Some(bot_id) = &self.bot_id {
+            out["botId"] = json!(bot_id);
         }
         out
     }
@@ -1332,6 +1376,9 @@ pub fn view(
             });
             if entry.origin != "email" {
                 out["learnedFrom"] = Value::Null;
+            }
+            if let Some(bot) = &entry.bot {
+                out["bot"] = json!(bot);
             }
             if let Some(fact) = &entry.fact {
                 out["fact"] = fact_json(fact);
@@ -1532,6 +1579,9 @@ fn entry_j(entry: &Entry) -> J {
     }
     if let Some(quote) = &entry.quote {
         pairs.push(("quote".to_string(), J::Str(quote.clone())));
+    }
+    if let Some(bot) = &entry.bot {
+        pairs.push(("bot".to_string(), J::Str(bot.clone())));
     }
     J::Obj(pairs)
 }
@@ -1774,6 +1824,7 @@ mod tests {
             expires: None,
             fact: None,
             quote: None,
+            bot: None,
         }
     }
 

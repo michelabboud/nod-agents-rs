@@ -318,6 +318,7 @@ pub fn apply_ops(
                             expires: add.expires.clone(),
                             fact: add.fact.clone(),
                             quote: kept_quote.clone(),
+                            bot: None,
                         };
                         tree.entries.push(entry.clone());
                         entry
@@ -426,6 +427,7 @@ mod tests {
             expires: None,
             fact: None,
             quote: None,
+            bot: None,
         });
         let messages = vec![msg(ID1, "I moved to Lisbon last year")];
         let ops = vec![

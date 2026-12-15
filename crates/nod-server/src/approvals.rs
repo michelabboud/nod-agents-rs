@@ -1236,15 +1236,18 @@ pub async fn owner_chat_revision(
     tx: &mut Tx<'_>,
     owner_id: &str,
     thread_id: Uuid,
+    same_chat_as: Option<Uuid>,
 ) -> Result<Option<Uuid>, ApprovalError> {
     let row: Option<(Uuid,)> = sqlx::query_as(
         "SELECT m.id FROM messages m WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.role='user' AND m.hidden_at IS NULL \
+         AND m.bot_id IS NOT DISTINCT FROM (SELECT x.bot_id FROM messages x WHERE x.id=$3::uuid AND x.owner_id=$1) \
          AND EXISTS (SELECT 1 FROM turns s WHERE s.owner_id=$1 AND s.thread_id=m.thread_id AND s.source='user' AND (s.message_id=m.id OR s.id=m.turn_id)) \
          AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=$1 AND (u.message_id=m.id OR u.id=m.turn_id) AND to_jsonb(u)->>'task_id' IS NOT NULL) \
          ORDER BY m.created_at DESC,m.id DESC LIMIT 1",
     )
     .bind(owner_id)
     .bind(thread_id)
+    .bind(same_chat_as)
     .fetch_optional(tx.as_mut())
     .await
     .map_err(ApprovalError::db)?;
@@ -1291,7 +1294,9 @@ pub async fn validate_instruction_change(
         let thread_raw = chat.get("threadId").and_then(|v| v.as_str()).unwrap_or("");
         let expected = chat.get("id").and_then(|v| v.as_str()).unwrap_or("");
         if let Ok(thread_id) = Uuid::parse_str(thread_raw) {
-            let revision = owner_chat_revision(tx, owner_id, thread_id).await?;
+            let revision =
+                owner_chat_revision(tx, owner_id, thread_id, Uuid::parse_str(expected).ok())
+                    .await?;
             if revision.map(|id| id.to_string()).as_deref() != Some(expected) {
                 return Err(ApprovalError {
                     status: 500,
@@ -1479,7 +1484,8 @@ impl Approvals {
                 )
             }
             None => {
-                let revision = owner_chat_revision(tx, &self.owner_id, req.thread_id).await?;
+                let revision =
+                    owner_chat_revision(tx, &self.owner_id, req.thread_id, Some(reply_id)).await?;
                 if revision != Some(reply_id) {
                     return Ok(None);
                 }
@@ -2229,14 +2235,22 @@ impl Approvals {
                     }
                     Some(question_text) => {
                         let message_id = Uuid::new_v4();
+                        let bot_id = crate::thread::turn_chat(
+                            tx.as_mut(),
+                            &self.owner_id,
+                            Some(req.turn_id),
+                        )
+                        .await
+                        .map_err(ApprovalError::db)?;
                         sqlx::query(
-                            "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text) VALUES($1,$2,$3,$4,'assistant',$5)",
+                            "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,bot_id) VALUES($1,$2,$3,$4,'assistant',$5,$6)",
                         )
                         .bind(message_id)
                         .bind(&self.owner_id)
                         .bind(req.thread_id)
                         .bind(req.turn_id)
                         .bind(question_text)
+                        .bind(bot_id)
                         .execute(tx.as_mut())
                         .await
                         .map_err(ApprovalError::db)?;
@@ -2368,6 +2382,9 @@ pub struct ChatAnswerInput {
     pub thread_id: Uuid,
     pub reply_to_message_id: Option<Uuid>,
     pub seen_message_id: Option<Uuid>,
+    /// Answering chat (upstream `botId`): confirmations only match
+    /// when the confirmation message belongs to the same chat.
+    pub bot_id: Option<Uuid>,
     pub client_message_id: Option<Uuid>,
     pub source_id: Option<String>,
     pub has_attachments: bool,
@@ -2406,6 +2423,7 @@ fn chat_confirmation_sql(match_sql: &str, delivered: bool) -> String {
            AND a.owner_id=$2 AND u.owner_id=$2 AND a.thread_id=$3 AND u.thread_id=$3 \
            AND ($4='web' OR u.channel=$4 OR a.confirmation_message_id=COALESCE((SELECT m.reply_to_message_id FROM messages m \
              WHERE m.id=$5::uuid AND m.owner_id=$2 AND m.thread_id=$3 AND m.role='assistant' AND m.turn_id IS NULL AND m.hidden_at IS NULL),$5::uuid){delivered_clause}) \
+           AND (SELECT cm.bot_id FROM messages cm WHERE cm.id=a.confirmation_message_id AND cm.owner_id=a.owner_id) IS NOT DISTINCT FROM $6::uuid \
            AND EXISTS (SELECT 1 FROM messages c WHERE c.id=a.confirmation_message_id AND c.owner_id=a.owner_id AND c.hidden_at IS NULL) \
            AND (to_jsonb(u)->>'task_id' IS NULL OR NOT EXISTS ( \
              SELECT 1 FROM turns n WHERE n.owner_id=u.owner_id AND n.session_id=u.session_id AND n.id<>u.id \
@@ -2448,9 +2466,10 @@ impl Approvals {
                 let sql = format!(
                     "SELECT m.id FROM messages m JOIN turns u ON u.id=m.turn_id WHERE m.owner_id=$1 AND u.owner_id=$1 AND m.thread_id=$2 AND m.role='assistant' AND m.hidden_at IS NULL \
                      AND ($3='web' OR u.channel=$3{delivered_sql}) \
+                     AND m.bot_id IS NOT DISTINCT FROM $5::uuid \
                      AND NOT EXISTS (SELECT 1 FROM messages s WHERE s.id=$4 AND s.owner_id=$1 AND s.thread_id=$2 AND date_trunc('milliseconds',s.created_at)<date_trunc('milliseconds',m.created_at)) \
                      AND NOT EXISTS (SELECT 1 FROM messages n WHERE n.owner_id=$1 AND n.thread_id=$2 AND n.role='assistant' AND n.turn_id IS NULL AND ($3='web' OR n.delivered_channel=$3) AND n.hidden_at IS NULL \
-                       AND (n.created_at,n.id)>(m.created_at,m.id) \
+                       AND n.bot_id IS NOT DISTINCT FROM $5::uuid AND (n.created_at,n.id)>(m.created_at,m.id) \
                        AND NOT EXISTS (SELECT 1 FROM messages s WHERE s.id=$4 AND s.owner_id=$1 AND s.thread_id=$2 AND date_trunc('milliseconds',s.created_at)<date_trunc('milliseconds',n.created_at))) \
                      ORDER BY m.created_at DESC,m.id DESC LIMIT 1"
                 );
@@ -2459,6 +2478,7 @@ impl Approvals {
                     .bind(input.thread_id)
                     .bind(&input.channel)
                     .bind(input.seen_message_id)
+                    .bind(input.bot_id)
                     .fetch_optional(tx.as_mut())
                     .await
                     .map_err(ApprovalError::db)?;
@@ -2481,6 +2501,7 @@ impl Approvals {
             .bind(input.thread_id)
             .bind(&input.channel)
             .bind(input.reply_to_message_id)
+            .bind(input.bot_id)
             .fetch_optional(tx.as_mut())
             .await
             .map_err(ApprovalError::db)?;
@@ -2542,6 +2563,7 @@ impl Approvals {
             .bind(input.thread_id)
             .bind(&input.channel)
             .bind(input.reply_to_message_id)
+            .bind(input.bot_id)
             .fetch_optional(tx.as_mut())
             .await
             .map_err(ApprovalError::db)?;
@@ -2600,8 +2622,8 @@ impl Approvals {
         let new_turn_id = Uuid::new_v4();
         let message_id = input.client_message_id.unwrap_or_else(Uuid::new_v4);
         sqlx::query(
-            "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,message_id,prompt,channel,background,parent_turn_id) \
-             VALUES($1,$2,$3,$4,'resume',$5,$6,$7,$8,$9,$10) \
+            "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,message_id,prompt,channel,background,parent_turn_id,bot_id) \
+             VALUES($1,$2,$3,$4,'resume',$5,$6,$7,$8,$9,$10,$11) \
              ON CONFLICT (owner_id, source_id) WHERE source_id IS NOT NULL DO NOTHING RETURNING id",
         )
         .bind(new_turn_id)
@@ -2614,12 +2636,13 @@ impl Approvals {
         .bind(&input.channel)
         .bind(turn_background)
         .bind(row.get::<Uuid, _>("turn_id"))
+        .bind(input.bot_id)
         .fetch_optional(tx.as_mut())
         .await
         .map_err(ApprovalError::db)?;
         sqlx::query(
-            "INSERT INTO messages(id,owner_id,role,text,display_text,thread_id,turn_id,reply_to_message_id,approval_answer) \
-             VALUES($1,$2,'user',$3,$4,$5,$6,$7,$8) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO messages(id,owner_id,role,text,display_text,thread_id,turn_id,reply_to_message_id,approval_answer,bot_id) \
+             VALUES($1,$2,'user',$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(id) DO NOTHING",
         )
         .bind(message_id)
         .bind(&self.owner_id)
@@ -2629,6 +2652,7 @@ impl Approvals {
         .bind(new_turn_id)
         .bind(input.reply_to_message_id)
         .bind(if input.clicked { Some(approved) } else { None })
+        .bind(input.bot_id)
         .execute(tx.as_mut())
         .await
         .map_err(ApprovalError::db)?;
@@ -3050,7 +3074,7 @@ impl Approvals {
             .map_err(ApprovalError::db)?;
         }
         let tasks = sqlx::query(
-            "SELECT t.id,t.turn_id,u.thread_id FROM tasks t \
+            "SELECT t.id,t.turn_id,u.thread_id,u.bot_id FROM tasks t \
              JOIN turns u ON u.id=t.turn_id AND u.owner_id=t.owner_id AND u.task_id=t.id \
              WHERE t.owner_id=$1 AND t.state='open' AND u.id=ANY($2::uuid[]) \
              ORDER BY t.id FOR UPDATE OF t NOWAIT",
@@ -3063,13 +3087,14 @@ impl Approvals {
         for task in &tasks {
             let message_id = Uuid::new_v4();
             sqlx::query(
-                "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,stream_id) VALUES($1,$2,$3,$4,'assistant',$5,'schedule-changed:' || $4::uuid)",
+                "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,stream_id,bot_id) VALUES($1,$2,$3,$4,'assistant',$5,'schedule-changed:' || $4::uuid,$6)",
             )
             .bind(message_id)
             .bind(&self.owner_id)
             .bind(task.get::<Uuid, _>("thread_id"))
             .bind(task.get::<Uuid, _>("turn_id"))
             .bind("The schedule has changed. This task is still open. Reply here if you want to continue it.")
+            .bind(task.get::<Option<Uuid>, _>("bot_id"))
             .execute(tx.as_mut())
             .await
             .map_err(ApprovalError::db)?;

@@ -11,13 +11,44 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerEvent {
     Refresh,
-    Working { owner_id: String },
-    Delta { owner_id: String, channel: String },
-    Activity { owner_id: String },
-    Trace { owner_id: String },
+    Working {
+        owner_id: String,
+    },
+    Delta {
+        owner_id: String,
+        channel: String,
+        /// Owning bot chat (upstream `botId` on delta events):
+        /// `None` for the main chat. Forwarded payloads tag the
+        /// event so clients route streams per chat.
+        bot_id: Option<uuid::Uuid>,
+    },
+    Activity {
+        owner_id: String,
+    },
+    Trace {
+        owner_id: String,
+    },
+}
+
+/// SSE `data` payload for a delta event (upstream app.ts spreads
+/// `botId` onto the wire event when present). The Rust stream
+/// carries no text deltas, so the payload is the bot tag alone;
+/// main-chat deltas keep the empty payload.
+pub fn delta_data(bot_id: Option<uuid::Uuid>) -> String {
+    match bot_id {
+        Some(bot) => format!("{{\"botId\":\"{bot}\"}}"),
+        None => String::new(),
+    }
 }
 
 impl ServerEvent {
+    /// Bot chat tag of a delta event, when the stream must carry one.
+    pub fn delta_bot_id(&self) -> Option<uuid::Uuid> {
+        match self {
+            ServerEvent::Delta { bot_id, .. } => *bot_id,
+            _ => None,
+        }
+    }
     /// SSE event name for this event as seen by `owner_id`, or `None`
     /// when the stream must drop it (upstream forwarding filter).
     pub fn forward_name(&self, owner_id: &str) -> Option<&'static str> {
@@ -27,6 +58,7 @@ impl ServerEvent {
             ServerEvent::Delta {
                 owner_id: event_owner,
                 channel,
+                ..
             } => (event_owner == owner_id && channel == "web").then_some("delta"),
             ServerEvent::Activity {
                 owner_id: event_owner,
@@ -107,13 +139,30 @@ mod tests {
         let delta = ServerEvent::Delta {
             owner_id: "o1".into(),
             channel: "web".into(),
+            bot_id: None,
         };
         assert_eq!(delta.forward_name("o1"), Some("delta"));
 
         let channel_delta = ServerEvent::Delta {
             owner_id: "o1".into(),
             channel: "telegram".into(),
+            bot_id: None,
         };
         assert_eq!(channel_delta.forward_name("o1"), None);
+    }
+
+    #[test]
+    fn delta_payload_tags_bot_chats_only() {
+        let bot = uuid::Uuid::new_v4();
+        assert_eq!(delta_data(None), "");
+        assert_eq!(delta_data(Some(bot)), format!("{{\"botId\":\"{bot}\"}}"));
+        let tagged = ServerEvent::Delta {
+            owner_id: "o1".into(),
+            channel: "web".into(),
+            bot_id: Some(bot),
+        };
+        assert_eq!(tagged.delta_bot_id(), Some(bot));
+        assert_eq!(tagged.forward_name("o1"), Some("delta"));
+        assert_eq!(ServerEvent::Refresh.delta_bot_id(), None);
     }
 }

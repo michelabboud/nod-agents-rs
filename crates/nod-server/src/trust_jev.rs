@@ -54,6 +54,9 @@ const OWN_SETTINGS: &[&str] = &[
     "NOD_memory_forget",
     "NOD_memory_control",
     "NOD_model_select",
+    "NOD_bot_create",
+    "NOD_bot_update",
+    "NOD_bot_delete",
 ];
 
 const SIGN_INS: &[&str] = &["NOD_sign_in", "NOD_vault_allow"];

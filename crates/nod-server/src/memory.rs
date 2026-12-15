@@ -4,7 +4,7 @@
 //! `memory/MEMORY.md` blob, note operations, settings/control, view
 //! with message sources, and the markdown export.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use axum::{
@@ -186,6 +186,91 @@ struct Loaded {
     version: Option<String>,
 }
 
+/// Write-ownership guard (upstream memory.ts `within`): run
+/// `change` but keep every other chat's notes byte-identical.
+/// `chat: None` is the main Nod chat; `Some(bot)` is that bot's
+/// chat. A chat owns entries whose `bot` equals its chat id, plus
+/// retired bots' entries. Editing, archiving, or forgetting
+/// another chat's note fails with "That note was saved in another
+/// chat…". New entries created by a bot chat are stamped with its
+/// id; bot chats cannot change skills.
+pub fn within<T, F>(
+    tree: &mut Tree,
+    chat: Option<&str>,
+    retired: &HashSet<String>,
+    mut change: F,
+) -> MemoryResult<T>
+where
+    F: FnMut(&mut Tree) -> MemoryResult<T>,
+{
+    let mine = |entry: &Entry| {
+        entry.bot.as_deref() == chat || entry.bot.as_ref().is_some_and(|bot| retired.contains(bot))
+    };
+    let others: Vec<Entry> = tree.entries.iter().filter(|e| !mine(e)).cloned().collect();
+    let others_archived: Vec<crate::memory_tree::Archived> = tree
+        .archive
+        .iter()
+        .filter(|item| !mine(&item.entry))
+        .cloned()
+        .collect();
+    let skills = tree.skills.clone();
+    let known: HashSet<String> = tree.entries.iter().map(|e| e.path()).collect();
+    let taken: HashSet<String> = others.iter().map(|e| e.path()).collect();
+    let archived_keys: HashSet<String> = others_archived
+        .iter()
+        .map(|item| format!("{}@{}", item.path(), item.archived))
+        .collect();
+    let before: HashMap<String, Entry> = others
+        .iter()
+        .map(|entry| (entry.path(), entry.clone()))
+        .collect();
+    let filed: HashSet<String> = tree
+        .archive
+        .iter()
+        .map(|item| format!("{}@{}", item.path(), item.archived))
+        .collect();
+    let result = change(tree)?;
+    let edited = tree.entries.iter().any(|entry| {
+        before
+            .get(&entry.path())
+            .is_some_and(|previous| previous != entry)
+    });
+    if edited
+        || tree.archive.iter().any(|item| {
+            before.contains_key(&item.path())
+                && !filed.contains(&format!("{}@{}", item.path(), item.archived))
+        })
+    {
+        return Err(MemoryError::plain(
+            "That note was saved in another chat. You can change only your own notes. Nothing was saved.",
+        ));
+    }
+    let mut entries: Vec<Entry> = others;
+    for mut entry in std::mem::take(&mut tree.entries) {
+        let path = entry.path();
+        if taken.contains(&path) || !(mine(&entry) || !known.contains(&path)) {
+            continue;
+        }
+        if chat.is_some() && entry.bot.is_none() {
+            entry.bot = chat.map(str::to_string);
+        }
+        entries.push(entry);
+    }
+    tree.entries = entries;
+    let mut archive: Vec<crate::memory_tree::Archived> = others_archived;
+    for item in std::mem::take(&mut tree.archive) {
+        let key = format!("{}@{}", item.path(), item.archived);
+        if mine(&item.entry) && !archived_keys.contains(&key) {
+            archive.push(item);
+        }
+    }
+    tree.archive = archive;
+    if chat.is_some() {
+        tree.skills = skills;
+    }
+    Ok(result)
+}
+
 impl MemoryService {
     pub fn new(pool: PgPool, owner_id: String, analytics: Arc<dyn MemoryChangeSink>) -> Self {
         Self {
@@ -283,7 +368,39 @@ impl MemoryService {
     /// CAS edit loop (memory.ts edit): reload mutable each attempt,
     /// skip the write when bytes are unchanged (or the tree is the
     /// empty tree and nothing is stored), retry only on conflict.
-    pub async fn edit<T, F>(&self, allow_disabled: bool, mut change: F) -> MemoryResult<T>
+    pub async fn edit<T, F>(&self, allow_disabled: bool, change: F) -> MemoryResult<T>
+    where
+        F: FnMut(&mut Tree) -> MemoryResult<T>,
+    {
+        self.edit_scoped(allow_disabled, None, change).await
+    }
+
+    /// Chat-scoped CAS edit (upstream `edit(..., { chat, retired })`,
+    /// memory.ts): `chat: None` is the main Nod chat;
+    /// `Some(bot_id)` is that bot's chat. Scoped edits run the
+    /// [`within`] write-ownership guard so a chat can only mutate
+    /// its own notes (or retired bots' notes); all chats can still
+    /// read every note. Legacy unscoped callers use [`Self::edit`].
+    pub async fn edit_for_chat<T, F>(
+        &self,
+        allow_disabled: bool,
+        chat: Option<String>,
+        retired: &HashSet<String>,
+        mut change: F,
+    ) -> MemoryResult<T>
+    where
+        F: FnMut(&mut Tree) -> MemoryResult<T>,
+    {
+        self.edit_scoped(allow_disabled, Some((chat, retired.clone())), &mut change)
+            .await
+    }
+
+    async fn edit_scoped<T, F>(
+        &self,
+        allow_disabled: bool,
+        scoped: Option<(Option<String>, HashSet<String>)>,
+        mut change: F,
+    ) -> MemoryResult<T>
     where
         F: FnMut(&mut Tree) -> MemoryResult<T>,
     {
@@ -293,7 +410,10 @@ impl MemoryService {
             if !tree.enabled && !allow_disabled {
                 return Err(MemoryError::plain("Memory is turned off."));
             }
-            let result = change(&mut tree)?;
+            let result = match &scoped {
+                Some((chat, retired)) => within(&mut tree, chat.as_deref(), retired, &mut change)?,
+                None => change(&mut tree)?,
+            };
             let bytes = memory_tree::render(&tree).map_err(|m| MemoryError::new(400, &m))?;
             let unchanged = match &current.bytes {
                 Some(existing) => *existing == bytes,
@@ -326,6 +446,33 @@ impl MemoryService {
         F: Fn(&mut Tree, &str) -> MemoryResult<T>,
     {
         self.edit(true, |tree| change(tree, &now_iso())).await
+    }
+
+    /// Chat-scoped owned edit (upstream `owned(change, chat)`).
+    pub async fn owned_for_chat<T, F>(
+        &self,
+        chat: Option<String>,
+        retired: &HashSet<String>,
+        change: F,
+    ) -> MemoryResult<T>
+    where
+        F: Fn(&mut Tree, &str) -> MemoryResult<T>,
+    {
+        self.edit_for_chat(true, chat, retired, |tree| change(tree, &now_iso()))
+            .await
+    }
+
+    /// Archived (retired) bot ids for the owner (upstream
+    /// `archivedBots`): their notes become writable by any chat.
+    pub async fn archived_bots(&self) -> MemoryResult<HashSet<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT id::text FROM bots WHERE owner_id=$1 AND archived_at IS NOT NULL",
+        )
+        .bind(&self.owner_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| MemoryError::plain(&e.to_string()))?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
     }
 
     pub async fn context(&self) -> MemoryResult<String> {
@@ -417,7 +564,46 @@ impl MemoryService {
             })
     }
 
+    /// Chat-scoped note read (upstream `noteText(tree, target, chat,
+    /// retired)`): another chat's note reads as missing.
+    fn note_text_in(
+        tree: &Tree,
+        target: &str,
+        chat: Option<&str>,
+        retired: &HashSet<String>,
+    ) -> Option<String> {
+        let owner = match locate(tree, target) {
+            Some(entry) => entry.bot.clone(),
+            None => tree
+                .archive
+                .iter()
+                .find(|item| item.path() == target)
+                .and_then(|item| item.entry.bot.clone()),
+        };
+        let owned =
+            owner.as_deref() == chat || owner.as_ref().is_some_and(|bot| retired.contains(bot));
+        if owned {
+            Self::note_text(tree, target)
+        } else {
+            None
+        }
+    }
+
     pub async fn control(&self, raw: &Value) -> MemoryResult<Value> {
+        self.control_scoped(raw, None).await
+    }
+
+    /// Chat-scoped control (upstream `control(raw, chat)`): memory
+    /// enable/clear run under the write-ownership guard.
+    pub async fn control_for_chat(&self, raw: &Value, chat: Option<String>) -> MemoryResult<Value> {
+        self.control_scoped(raw, Some(chat)).await
+    }
+
+    async fn control_scoped(
+        &self,
+        raw: &Value,
+        chat: Option<Option<String>>,
+    ) -> MemoryResult<Value> {
         let object = raw.as_object().ok_or_else(invalid)?;
         if !object
             .keys()
@@ -440,7 +626,7 @@ impl MemoryService {
         }
         let mark = self.watermark().await?;
         let result = self
-            .edit(true, |tree| {
+            .edit_scoped(true, chat.map(|c| (c, HashSet::new())), |tree| {
                 let before = tree.enabled;
                 let invalidate = clear || enabled.is_some_and(|e| e != tree.enabled);
                 if let Some(e) = enabled {
@@ -518,12 +704,48 @@ impl MemoryService {
     }
 
     pub async fn forget(&self, raw: &Value, expected: Option<&str>) -> MemoryResult<Value> {
+        self.forget_scoped(raw, expected, None).await
+    }
+
+    /// Chat-scoped forget (upstream `forget(raw, expected, chat)`):
+    /// another chat's note is a 403, before the expected-text check.
+    pub async fn forget_for_chat(
+        &self,
+        raw: &Value,
+        expected: Option<&str>,
+        chat: Option<String>,
+    ) -> MemoryResult<Value> {
+        self.forget_scoped(raw, expected, Some(chat)).await
+    }
+
+    async fn forget_scoped(
+        &self,
+        raw: &Value,
+        expected: Option<&str>,
+        chat: Option<Option<String>>,
+    ) -> MemoryResult<Value> {
         let target = raw
             .as_str()
             .filter(|text| memory_tree::valid_path(text))
             .ok_or_else(invalid)?
             .to_string();
-        self.edit(true, |tree| {
+        let retired = match &chat {
+            Some(_) => self.archived_bots().await?,
+            None => HashSet::new(),
+        };
+        if let Some(chat_bot) = &chat {
+            let tree = self.load_tree().await?;
+            if Self::note_text(&tree, &target).is_some()
+                && Self::note_text_in(&tree, &target, chat_bot.as_deref(), &retired).is_none()
+            {
+                return Err(fail(
+                    "That note was saved in another chat. You can forget only your own notes.",
+                    403,
+                ));
+            }
+        }
+        let scoped = chat.map(|c| (c, retired));
+        self.edit_scoped(true, scoped, |tree| {
             if let Some(expected) = expected
                 && Self::note_text(tree, &target).as_deref() != Some(expected)
             {
@@ -561,6 +783,16 @@ impl MemoryService {
     }
 
     pub async fn add(&self, raw: &Value) -> MemoryResult<String> {
+        self.add_scoped(raw, None).await
+    }
+
+    /// Chat-scoped add (upstream `add(raw, chat)`): a bot chat's new
+    /// note is stamped with its bot id by the ownership guard.
+    pub async fn add_for_chat(&self, raw: &Value, chat: Option<String>) -> MemoryResult<String> {
+        self.add_scoped(raw, Some(chat)).await
+    }
+
+    async fn add_scoped(&self, raw: &Value, chat: Option<Option<String>>) -> MemoryResult<String> {
         let object = raw.as_object().ok_or_else(invalid)?;
         if !object
             .keys()
@@ -593,7 +825,10 @@ impl MemoryService {
             }
         };
         Self::safe(Some(&text))?;
-        self.owned(|tree, now| {
+        let scoped = chat.map(|c| (c, HashSet::new()));
+        self.edit_scoped(true, scoped, |tree| {
+            let now = now_iso();
+            let now = now.as_str();
             Self::duplicate(tree, &area, &text, None)?;
             let entry = Entry {
                 area: area.clone(),
@@ -607,6 +842,7 @@ impl MemoryService {
                 expires: expires.clone(),
                 fact: None,
                 quote: None,
+                bot: None,
             };
             let path = entry.path();
             tree.entries.push(entry);
@@ -670,6 +906,7 @@ impl MemoryService {
                     expires: None,
                     fact: None,
                     quote: None,
+                    bot: None,
                 };
                 if !key.is_empty() {
                     known.insert(format!("{area}\n{key}"), tree.entries.len());
@@ -785,6 +1022,7 @@ impl MemoryService {
                     expires: None,
                     fact: None,
                     quote: None,
+                    bot: None,
                 });
             }
             Ok(())
@@ -824,6 +1062,7 @@ impl MemoryService {
                 expires: None,
                 fact: None,
                 quote: None,
+                bot: None,
             });
             Ok(())
         })
@@ -911,6 +1150,7 @@ impl MemoryService {
                 expires: new_expires,
                 fact: if rewritten { None } else { entry.fact.clone() },
                 quote: if rewritten { None } else { entry.quote.clone() },
+                bot: if rewritten { None } else { entry.bot.clone() },
             });
             Ok(true)
         })
@@ -1004,6 +1244,7 @@ impl MemoryService {
                     .filter(|expires| expires.as_str() >= &now[..10]),
                 fact: item.entry.fact.clone(),
                 quote: item.entry.quote.clone(),
+                bot: item.entry.bot.clone(),
             };
             let restored_path = entry.path();
             tree.entries.push(entry);
@@ -1047,7 +1288,7 @@ impl MemoryService {
             return Ok(HashMap::new());
         }
         let rows = sqlx::query(
-            "SELECT m.id::text AS id,m.text,m.created_at,split_part(COALESCE(u.channel,'web'),':',1) AS channel,\n             COALESCE(m.thread_id=(SELECT th.id FROM threads th WHERE th.owner_id=m.owner_id AND th.archived_at IS NULL),false) AS can_open\n             FROM messages m LEFT JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id\n             WHERE m.owner_id=$1 AND m.role='user' AND m.id=ANY($2::uuid[])",
+            "SELECT m.id::text AS id,m.text,m.created_at,split_part(COALESCE(u.channel,'web'),':',1) AS channel,\n             (COALESCE(m.thread_id=(SELECT th.id FROM threads th WHERE th.owner_id=m.owner_id AND th.archived_at IS NULL),false)\n               AND (m.bot_id IS NULL OR b.archived_at IS NULL)) AS can_open,\n             m.bot_id::text AS bot_id,COALESCE(b.name,'Nod') AS chat\n             FROM messages m LEFT JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id\n             LEFT JOIN bots b ON b.id=m.bot_id AND b.owner_id=m.owner_id\n             WHERE m.owner_id=$1 AND m.role='user' AND m.id=ANY($2::uuid[])",
         )
         .bind(&self.owner_id)
         .bind(&uuids)
@@ -1066,6 +1307,8 @@ impl MemoryService {
                     channel: row.get("channel"),
                     quote: None,
                     can_open: Some(row.get("can_open")),
+                    chat: Some(row.get("chat")),
+                    bot_id: row.get("bot_id"),
                 },
             );
         }
@@ -1120,6 +1363,8 @@ impl MemoryService {
                     channel: None,
                     quote: None,
                     can_open: None,
+                    chat: None,
+                    bot_id: None,
                 })
             },
             &|turn| turn.and_then(|t| turns.get(t).cloned()),
@@ -1201,6 +1446,8 @@ impl MemoryService {
                     channel: None,
                     quote: None,
                     can_open: None,
+                    chat: None,
+                    bot_id: None,
                 });
                 source.text = match (&quote, &source.text) {
                     (Some(quote), Some(text))
@@ -1225,6 +1472,21 @@ impl MemoryService {
             .ok_or_else(invalid)?;
         let tree = self.load_tree().await?;
         Ok(Self::note_text(&tree, target))
+    }
+
+    /// Chat-scoped note read (upstream `note(raw, chat)`).
+    pub async fn note_for_chat(
+        &self,
+        raw: &Value,
+        chat: Option<String>,
+    ) -> MemoryResult<Option<String>> {
+        let target = raw
+            .as_str()
+            .filter(|text| memory_tree::valid_path(text))
+            .ok_or_else(invalid)?;
+        let retired = self.archived_bots().await?;
+        let tree = self.load_tree().await?;
+        Ok(Self::note_text_in(&tree, target, chat.as_deref(), &retired))
     }
 }
 
@@ -1796,4 +2058,158 @@ pub fn routes() -> Router<AppState> {
             "/api/memory/archive/forget",
             post(memory_forget_archived_handler),
         )
+}
+
+#[cfg(test)]
+mod within_tests {
+    use super::*;
+
+    fn entry(slug: &str, text: &str, bot: Option<&str>) -> Entry {
+        Entry {
+            area: "about".to_string(),
+            slug: slug.to_string(),
+            text: text.to_string(),
+            abstract_text: None,
+            origin: "stated".to_string(),
+            updated: "2026-01-01T00:00:00.000Z".to_string(),
+            edited: None,
+            sources: Vec::new(),
+            expires: None,
+            fact: None,
+            quote: None,
+            bot: bot.map(str::to_string),
+        }
+    }
+
+    fn two_chat_tree() -> Tree {
+        let mut tree = Tree::empty();
+        tree.entries.push(entry("main-note", "main text", None));
+        tree.entries
+            .push(entry("bot-note", "bot text", Some("bot-1")));
+        tree
+    }
+
+    #[test]
+    fn bot_chat_cannot_edit_main_note() {
+        let mut tree = two_chat_tree();
+        let retired = HashSet::new();
+        let result = within(&mut tree, Some("bot-1"), &retired, |tree| {
+            tree.entries
+                .iter_mut()
+                .find(|item| item.slug == "main-note")
+                .unwrap()
+                .text = "hijacked".to_string();
+            Ok(())
+        });
+        let error = result.unwrap_err();
+        assert!(error.message.contains("another chat"), "{error}");
+        // Upstream throws before any write, so the stored blob is
+        // untouched; the in-memory tree is discarded by the caller
+        // on this path, so only the error contract is asserted.
+    }
+
+    #[test]
+    fn main_chat_cannot_edit_bot_note() {
+        let mut tree = two_chat_tree();
+        let retired = HashSet::new();
+        let result = within(&mut tree, None, &retired, |tree| {
+            tree.entries
+                .iter_mut()
+                .find(|item| item.slug == "bot-note")
+                .unwrap()
+                .text = "hijacked".to_string();
+            Ok(())
+        });
+        assert!(result.unwrap_err().message.contains("another chat"));
+    }
+
+    #[test]
+    fn bot_new_note_is_stamped_and_own_note_editable() {
+        let mut tree = two_chat_tree();
+        let retired = HashSet::new();
+        within(&mut tree, Some("bot-1"), &retired, |tree| {
+            tree.entries
+                .iter_mut()
+                .find(|item| item.slug == "bot-note")
+                .unwrap()
+                .text = "bot text v2".to_string();
+            tree.entries.push(entry("fresh", "fresh text", None));
+            Ok(())
+        })
+        .unwrap();
+        let fresh = tree.entries.iter().find(|e| e.slug == "fresh").unwrap();
+        assert_eq!(fresh.bot.as_deref(), Some("bot-1"));
+        assert_eq!(
+            tree.entries
+                .iter()
+                .find(|e| e.slug == "bot-note")
+                .unwrap()
+                .text,
+            "bot text v2"
+        );
+        // The other chat's note survives byte-identical.
+        assert_eq!(
+            tree.entries
+                .iter()
+                .find(|e| e.slug == "main-note")
+                .unwrap()
+                .text,
+            "main text"
+        );
+    }
+
+    #[test]
+    fn retired_bot_notes_are_writable_by_any_chat() {
+        let mut tree = two_chat_tree();
+        let retired: HashSet<String> = ["bot-1".to_string()].into_iter().collect();
+        within(&mut tree, None, &retired, |tree| {
+            tree.entries
+                .iter_mut()
+                .find(|item| item.slug == "bot-note")
+                .unwrap()
+                .text = "adopted".to_string();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            tree.entries
+                .iter()
+                .find(|e| e.slug == "bot-note")
+                .unwrap()
+                .text,
+            "adopted"
+        );
+    }
+
+    #[test]
+    fn bot_chat_cannot_delete_main_note_or_change_skills() {
+        let mut tree = two_chat_tree();
+        tree.skills.push(crate::memory_tree::Skill {
+            name: "skill".to_string(),
+            description: "does things".to_string(),
+            body: "body".to_string(),
+            learned: "2026-01-01T00:00:00.000Z".to_string(),
+            updated: "2026-01-01T00:00:00.000Z".to_string(),
+            used: None,
+            edited: None,
+            turn: None,
+            overlay_for: None,
+            version: None,
+            history: None,
+            failures: None,
+            stale: None,
+        });
+        let retired = HashSet::new();
+        within(&mut tree, Some("bot-1"), &retired, |tree| {
+            tree.entries.retain(|item| item.slug != "main-note");
+            tree.skills.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            tree.entries.iter().any(|e| e.slug == "main-note"),
+            "another chat's note is restored by the guard"
+        );
+        assert_eq!(tree.skills.len(), 1, "bot chats cannot change skills");
+    }
 }

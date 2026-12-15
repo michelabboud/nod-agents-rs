@@ -42,6 +42,10 @@ pub struct BriefMessage {
     pub text: String,
     pub at: String,
     pub shortened: bool,
+    /// Source chat name when the hit came from history search
+    /// (upstream `chat`); omitted from JSON when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -332,6 +336,7 @@ impl MemoryRecall {
                         text,
                         at: crate::memory::format_iso_ms(message.created_at),
                         shortened,
+                        chat: message.chat.clone(),
                     });
                 }
             }

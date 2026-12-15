@@ -219,10 +219,6 @@ fn valid_channel(channel: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, ':' | '_' | '-'))
 }
 
-/// Row shape for `load_turn_context`'s turn re-read:
-/// `(thread_id, session_id, message_id, prompt, retry_count, status, fence_token)`.
-type TurnContextRow = (Uuid, Uuid, Option<Uuid>, String, i32, String, i32);
-
 #[derive(Debug, Clone)]
 pub struct ClaimedTurn {
     pub id: Uuid,
@@ -278,6 +274,9 @@ pub struct MessageView {
     pub attachments: Vec<serde_json::Value>,
     pub turn_id: Option<Uuid>,
     pub created_at: String,
+    /// Owning bot chat (upstream `botId`): `None` is the main chat.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "botId")]
+    pub bot_id: Option<Uuid>,
 }
 
 async fn lock_thread_on_conn(conn: &mut PgConnection, owner_id: &str) -> Result<(), sqlx::Error> {
@@ -447,6 +446,10 @@ pub struct SubmitUserMessageOptions {
     /// intake snapshot time the turn is inserted cancelled/withdrawn,
     /// the message is still stored, and no drain wake is armed.
     pub stop: Option<CancellationToken>,
+    /// Bot chat to submit into (upstream `botId`): the turn runs
+    /// under `session_id = bot.id` with `bot_id` stamped on the
+    /// turn and message. `None` is the main Nod chat.
+    pub bot_id: Option<Uuid>,
 }
 
 /// Burst-debounce gate (upstream thread.ts:1065-1072): all conditions
@@ -727,29 +730,56 @@ async fn assert_reply_target_on_conn(
     thread_id: Uuid,
     reply_to: Option<Uuid>,
     lock: bool,
+    expected_bot: Option<Option<Uuid>>,
 ) -> Result<(), IntakeError> {
     let Some(target) = reply_to else {
         return Ok(());
     };
     let sql = if lock {
-        "SELECT 1 FROM messages WHERE id=$1 AND owner_id=$2 AND thread_id=$3 \
+        "SELECT bot_id FROM messages WHERE id=$1 AND owner_id=$2 AND thread_id=$3 \
            AND hidden_at IS NULL FOR SHARE"
     } else {
-        "SELECT 1 FROM messages WHERE id=$1 AND owner_id=$2 AND thread_id=$3 \
+        "SELECT bot_id FROM messages WHERE id=$1 AND owner_id=$2 AND thread_id=$3 \
            AND hidden_at IS NULL"
     };
-    let found: Option<(i32,)> = sqlx::query_as(sql)
+    let found: Option<(Option<Uuid>,)> = sqlx::query_as(sql)
         .bind(target)
         .bind(owner_id)
         .bind(thread_id)
         .fetch_optional(&mut *conn)
         .await?;
-    if found.is_none() {
+    let Some((target_bot,)) = found else {
         return Err(IntakeError::Conflict(
             "The reply is unavailable in this conversation.".to_string(),
         ));
+    };
+    if let Some(expected) = expected_bot
+        && target_bot != expected
+    {
+        return Err(IntakeError::Conflict(
+            "That message belongs to another chat.".to_string(),
+        ));
     }
     Ok(())
+}
+
+/// Owning bot chat of a turn (upstream `turnChat`): `None` for the
+/// main chat, a missing turn, or no turn id.
+pub async fn turn_chat(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    turn_id: Option<Uuid>,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    let Some(turn_id) = turn_id else {
+        return Ok(None);
+    };
+    let row: Option<(Option<Uuid>,)> =
+        sqlx::query_as("SELECT bot_id FROM turns WHERE id=$1 AND owner_id=$2")
+            .bind(turn_id)
+            .bind(owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(row.and_then(|(bot,)| bot))
 }
 
 fn message_id_in_use() -> IntakeError {
@@ -848,6 +878,23 @@ async fn submit_core_on_conn(
             "This conversation has been reset. Reload it before continuing.".to_string(),
         ));
     }
+    // Bot chat intake (upstream thread.ts `submitUserMessage`): the
+    // bot must be active, and the turn runs under the bot's own
+    // session (`session_id = bot.id`) with `bot_id` stamped.
+    let bot_id = options.bot_id;
+    if let Some(bot) = bot_id {
+        let active: Option<(i32,)> = sqlx::query_as(
+            "SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL FOR SHARE",
+        )
+        .bind(bot)
+        .bind(owner_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if active.is_none() {
+            return Err(IntakeError::Conflict("This bot was removed.".to_string()));
+        }
+    }
+    let chat_session = bot_id.unwrap_or(thread_id);
 
     if let Some(client_id) = options.client_message_id {
         #[allow(clippy::type_complexity)]
@@ -867,12 +914,13 @@ async fn submit_core_on_conn(
             bool,
             Option<bool>,
             Option<Uuid>,
+            Option<Uuid>,
         )> = sqlx::query_as(
             "SELECT id,owner_id,role,text,display_text,audio_caption,thread_id,turn_id,\
              attachments,reply_to_message_id,reply_quote,question_answer,card_choice,\
              approval_answer,\
              (SELECT a.id FROM approvals a WHERE a.execution_turn_id=messages.turn_id \
-               AND a.owner_id=messages.owner_id LIMIT 1) AS approval_id \
+               AND a.owner_id=messages.owner_id LIMIT 1) AS approval_id, bot_id \
              FROM messages WHERE id=$1",
         )
         .bind(client_id)
@@ -894,6 +942,7 @@ async fn submit_core_on_conn(
             prev_card,
             prev_approval,
             prev_approval_id,
+            prev_bot,
         )) = previous
         {
             let ids_of = |items: &[Value]| {
@@ -911,6 +960,7 @@ async fn submit_core_on_conn(
             let fingerprint_ok = prev_owner == owner_id
                 && prev_role == "user"
                 && prev_thread == Some(thread_id)
+                && prev_bot == bot_id
                 && prev_text == text
                 && prev_display == options.display_text
                 && prev_audio == options.audio_caption
@@ -995,6 +1045,7 @@ async fn submit_core_on_conn(
         thread_id,
         options.reply_to_message_id,
         false,
+        Some(bot_id),
     )
     .await?;
 
@@ -1057,8 +1108,15 @@ async fn submit_core_on_conn(
         .stop
         .as_ref()
         .is_some_and(|stop| stop.is_cancelled());
-    assert_reply_target_on_conn(conn, owner_id, thread_id, options.reply_to_message_id, true)
-        .await?;
+    assert_reply_target_on_conn(
+        conn,
+        owner_id,
+        thread_id,
+        options.reply_to_message_id,
+        true,
+        Some(bot_id),
+    )
+    .await?;
 
     let mut question = choice_question;
     if live && question.is_none() {
@@ -1067,7 +1125,7 @@ async fn submit_core_on_conn(
              JOIN messages m ON m.turn_id=u.id AND m.owner_id=u.owner_id \
              WHERE u.owner_id=$1 AND u.thread_id=$2 AND (u.channel=$3 OR $4::uuid IS NOT NULL) \
                AND u.status='waiting' AND u.waiting_reason='question' AND m.role='assistant' \
-               AND (($4::uuid IS NOT NULL AND m.id=$4) OR ($4::uuid IS NULL AND u.session_id=$2)) \
+               AND (($4::uuid IS NOT NULL AND m.id=$4) OR ($4::uuid IS NULL AND u.session_id=$5)) \
                AND m.id=(SELECT q.id FROM messages q WHERE q.turn_id=u.id AND q.owner_id=u.owner_id \
                  AND q.role='assistant' ORDER BY q.created_at DESC,q.id DESC LIMIT 1) \
                AND NOT {LATER_SUPERSEDING_TURN_SQL} \
@@ -1078,13 +1136,14 @@ async fn submit_core_on_conn(
             .bind(thread_id)
             .bind(channel)
             .bind(options.reply_to_message_id)
+            .bind(chat_session)
             .fetch_optional(&mut *conn)
             .await?;
     }
     let has_question = question.is_some();
     let (session_id, background, parent_turn_id) = match question {
         Some((turn, session, bg)) => (session, bg, Some(turn)),
-        None => (thread_id, false, None),
+        None => (chat_session, false, None),
     };
     // Slice 5 steer producer (upstream `takeQueuedMessages` +
     // `nextMessages` → `session.steer`, research §5): a plain
@@ -1102,7 +1161,7 @@ async fn submit_core_on_conn(
         options.question_answer.is_some(),
         options.approval_answer.is_some(),
         has_question,
-        session_id == thread_id,
+        session_id == chat_session,
     ) {
         let running: Option<(Uuid,)> = sqlx::query_as(
             "SELECT id FROM turns WHERE owner_id = $1 AND thread_id = $2 \
@@ -1127,7 +1186,7 @@ async fn submit_core_on_conn(
         has_question,
         options.question_answer.is_some(),
         options.approval_answer.is_some(),
-        session_id == thread_id,
+        session_id == chat_session,
         options.source_id.as_deref(),
     );
     let start_after: Option<OffsetDateTime> = coalesce.then(|| {
@@ -1145,9 +1204,9 @@ async fn submit_core_on_conn(
     } else {
         sqlx::query_as(
             "INSERT INTO turns(id,owner_id,thread_id,source,source_id,message_id,prompt,channel,\
-         session_id,background,parent_turn_id,status,finished_at,withdrawn,start_after) \
+         session_id,background,parent_turn_id,status,finished_at,withdrawn,start_after,bot_id) \
          VALUES($1,$2,$3,'user',$4,$5,$6,$7,$8,$9,$10,$11,\
-         CASE WHEN $11='cancelled' THEN now() END,$11='cancelled',$12) \
+         CASE WHEN $11='cancelled' THEN now() END,$11='cancelled',$12,$13) \
          ON CONFLICT (owner_id,source_id) WHERE source_id IS NOT NULL DO NOTHING RETURNING id",
         )
         .bind(turn_id)
@@ -1162,6 +1221,7 @@ async fn submit_core_on_conn(
         .bind(parent_turn_id)
         .bind(status)
         .bind(start_after)
+        .bind(bot_id)
         .fetch_optional(&mut *conn)
         .await?
     };
@@ -1223,8 +1283,8 @@ async fn submit_core_on_conn(
 
     sqlx::query(
         "INSERT INTO messages(id,owner_id,role,text,display_text,thread_id,turn_id,attachments,\
-         reply_to_message_id,reply_quote,audio_caption,question_answer,card_choice) \
-         VALUES($1,$2,'user',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+         reply_to_message_id,reply_quote,audio_caption,question_answer,card_choice,bot_id) \
+         VALUES($1,$2,'user',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
     )
     .bind(message_id)
     .bind(owner_id)
@@ -1238,6 +1298,7 @@ async fn submit_core_on_conn(
     .bind(options.audio_caption.as_deref())
     .bind(options.question_answer.as_ref())
     .bind(options.card_choice)
+    .bind(bot_id)
     .execute(&mut *conn)
     .await
     .map_err(|error| {
@@ -1354,8 +1415,8 @@ pub async fn enqueue_turn_on_conn(
     let id = Uuid::new_v4();
     let inserted: Option<(Uuid,)> = sqlx::query_as(
         "INSERT INTO turns(id,owner_id,thread_id,source,source_id,prompt,channel,background,\
-         channel_source_id,session_id,parent_turn_id,proactive,start_after) \
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) \
+         channel_source_id,session_id,parent_turn_id,proactive,start_after,bot_id) \
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) \
          ON CONFLICT (owner_id,source_id) WHERE source_id IS NOT NULL DO NOTHING RETURNING id",
     )
     .bind(id)
@@ -1371,6 +1432,7 @@ pub async fn enqueue_turn_on_conn(
     .bind(options.parent_turn_id)
     .bind(proactive)
     .bind(options.start_after)
+    .bind(options.bot_id)
     .fetch_optional(&mut *conn)
     .await?;
     match inserted {
@@ -1405,8 +1467,9 @@ pub async fn resume_turn_on_conn(
 ) -> Result<bool, IntakeError> {
     validate_source(Some(source_id), None)?;
     lock_active_thread_on_conn(conn, owner_id).await?;
-    let source: Option<(String, String, bool, String, Uuid, bool, bool)> = sqlx::query_as(
-        "WITH RECURSIVE copied AS ( \
+    let source: Option<(String, String, bool, String, Uuid, bool, bool, Option<Uuid>)> =
+        sqlx::query_as(
+            "WITH RECURSIVE copied AS ( \
            SELECT id,parent_turn_id,session_id,source,withdrawn FROM turns \
            WHERE id=$1 AND owner_id=$2 \
            UNION \
@@ -1415,15 +1478,15 @@ pub async fn resume_turn_on_conn(
              AND p.session_id=c.session_id WHERE p.owner_id=$2) \
          SELECT u.channel,u.status,u.background,u.prompt,u.session_id, \
            EXISTS(SELECT 1 FROM copied WHERE withdrawn) AS withdrawn, \
-           th.archived_at IS NULL AS active \
+           th.archived_at IS NULL AS active, u.bot_id \
          FROM turns u JOIN threads th ON th.id=u.thread_id \
          WHERE u.id=$1 AND u.owner_id=$2",
-    )
-    .bind(turn_id)
-    .bind(owner_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let (channel, background, session_id, effective_prompt) = match source {
+        )
+        .bind(turn_id)
+        .bind(owner_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let (channel, background, session_id, effective_prompt, bot_id) = match source {
         Some((
             src_channel,
             _status,
@@ -1432,6 +1495,7 @@ pub async fn resume_turn_on_conn(
             src_session,
             withdrawn,
             _active,
+            src_bot,
         )) => {
             let effective = if src_background && !withdrawn {
                 format!("{prompt}\nThe request was: {src_prompt}")
@@ -1443,9 +1507,10 @@ pub async fn resume_turn_on_conn(
                 src_background,
                 Some(src_session),
                 effective,
+                src_bot,
             )
         }
-        None => (None, false, None, prompt.to_string()),
+        None => (None, false, None, prompt.to_string(), None),
     };
     let options = EnqueueOptions {
         source: "resume".to_string(),
@@ -1457,6 +1522,7 @@ pub async fn resume_turn_on_conn(
         parent_turn_id: Some(turn_id),
         proactive,
         start_after: None,
+        bot_id,
     };
     enqueue_turn_on_conn(conn, owner_id, &effective_prompt, &options).await?;
     Ok(true)
@@ -2193,6 +2259,7 @@ pub async fn proactivity_due_on_conn(
             parent_turn_id: None,
             proactive: true,
             start_after: None,
+            bot_id: None,
         },
     )
     .await?;
@@ -2398,16 +2465,30 @@ async fn cancel_turns_core(
     withdraw: bool,
     registry: Option<&TurnRegistry>,
 ) -> Result<CancelledTurns, IntakeError> {
+    // Upstream `scoped(alias)` (thread.ts `cancelTurns`): a bot or
+    // all scope widens past the main chat only as asked; a plain
+    // scope (no session/bot/all) cancels the main chat only, so bot
+    // turns survive a main-chat stop and vice versa. `$5` is the bot
+    // scope, `$6` the all-chats flag.
+    let scoped = |alias: &str| {
+        format!(
+            "($6 OR $3::uuid IS NOT NULL OR {alias}.bot_id IS NOT DISTINCT FROM $5::uuid) \
+             AND (NOT $4 OR {alias}.session_id NOT IN ($1,COALESCE($5::uuid,$1)))"
+        )
+    };
     let candidates: Vec<(Uuid, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT u.id, u.status<>'waiting' OR NOT {LATER_SUPERSEDING_TURN_SQL} AS live \
          FROM turns u WHERE u.thread_id=$1 AND u.owner_id=$2 \
-           AND ($3::uuid IS NULL OR u.session_id=$3) AND (NOT $4 OR u.session_id<>$1) \
-           AND u.status IN ('queued','running','waiting')"
+           AND ($3::uuid IS NULL OR u.session_id=$3) AND {} \
+           AND u.status IN ('queued','running','waiting')",
+        scoped("u")
     )))
     .bind(thread_id)
     .bind(owner_id)
     .bind(scope.session_id)
     .bind(scope.background)
+    .bind(scope.bot_id)
+    .bind(scope.all)
     .fetch_all(&mut *conn)
     .await?;
     if let Some(registry) = registry {
@@ -2415,23 +2496,29 @@ async fn cancel_turns_core(
             registry.cancel(*id);
         }
     }
-    let cancelled: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "UPDATE turns SET status='cancelled',finished_at=now(),lease_expires_at=NULL,\
-         fence_token=fence_token+1 \
-         WHERE thread_id=$1 AND owner_id=$2 AND ($3::uuid IS NULL OR session_id=$3) \
-           AND (NOT $4 OR session_id<>$1) AND status IN ('queued','running','waiting') \
-         RETURNING id,session_id",
-    )
+    let cancelled: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(sqlx::AssertSqlSafe(
+        format!(
+            "UPDATE turns SET status='cancelled',finished_at=now(),lease_expires_at=NULL,\
+             fence_token=fence_token+1 \
+             WHERE thread_id=$1 AND owner_id=$2 AND ($3::uuid IS NULL OR session_id=$3) \
+               AND {} AND status IN ('queued','running','waiting') \
+             RETURNING id,session_id,bot_id",
+            scoped("turns")
+        )
+        .as_str(),
+    ))
     .bind(thread_id)
     .bind(owner_id)
     .bind(scope.session_id)
     .bind(scope.background)
+    .bind(scope.bot_id)
+    .bind(scope.all)
     .fetch_all(&mut *conn)
     .await?;
-    let cancelled_ids: Vec<Uuid> = cancelled.iter().map(|(id, _)| *id).collect();
+    let cancelled_ids: Vec<Uuid> = cancelled.iter().map(|(id, _, _)| *id).collect();
     if withdraw {
         let stopped: std::collections::HashSet<Uuid> =
-            cancelled.iter().map(|(id, _)| *id).collect();
+            cancelled.iter().map(|(id, _, _)| *id).collect();
         let live_stopped: Vec<Uuid> = candidates
             .iter()
             .filter(|(id, live)| *live && stopped.contains(id))
@@ -2440,47 +2527,57 @@ async fn cancel_turns_core(
         withdraw_on_conn(conn, owner_id, &live_stopped).await?;
     }
     record_cancelled_turns(conn, owner_id, &cancelled_ids).await?;
-    let task_rows: Vec<(Uuid,)> = sqlx::query_as(
+    let task_rows: Vec<(Uuid,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT task_id FROM turns WHERE thread_id=$1 AND owner_id=$2 \
-           AND ($3::uuid IS NULL OR session_id=$3) AND (NOT $4 OR session_id<>$1) \
+           AND ($3::uuid IS NULL OR session_id=$3) AND {} \
            AND task_id IS NOT NULL",
-    )
+        scoped("turns")
+    )))
     .bind(thread_id)
     .bind(owner_id)
     .bind(scope.session_id)
     .bind(scope.background)
+    .bind(scope.bot_id)
+    .bind(scope.all)
     .fetch_all(&mut *conn)
     .await?;
     let task_ids: Vec<Uuid> = task_rows.into_iter().map(|(id,)| id).collect();
-    let closed_tasks: Vec<(String, Uuid)> = if task_ids.is_empty() {
+    let closed_tasks: Vec<(String, Uuid, Option<Uuid>)> = if task_ids.is_empty() {
         Vec::new()
     } else {
         sqlx::query_as(
             "UPDATE tasks SET state='cancelled',closed_at=now(),updated_at=now() \
              WHERE id=ANY($1::uuid[]) AND owner_id=$2 AND state='open' \
-             RETURNING title,session_id",
+             RETURNING title,session_id,bot_id",
         )
         .bind(&task_ids)
         .bind(owner_id)
         .fetch_all(&mut *conn)
         .await?
     };
+    // Browser sessions to clear: partner-task sessions only — never
+    // the main chat session and never a bot chat's own session
+    // (upstream `browsers` filter in `cancelTurns`).
     let mut browsers: Vec<Uuid> = Vec::new();
-    for session in cancelled
+    for (session, bot) in cancelled
         .iter()
-        .map(|(_, session)| *session)
-        .chain(closed_tasks.iter().map(|(_, session)| *session))
+        .map(|(_, session, bot)| (*session, *bot))
+        .chain(
+            closed_tasks
+                .iter()
+                .map(|(_, session, bot)| (*session, *bot)),
+        )
     {
-        if session != thread_id && !browsers.contains(&session) {
+        if session != thread_id && Some(session) != bot && !browsers.contains(&session) {
             browsers.push(session);
         }
     }
     Ok(CancelledTurns {
         tasks: closed_tasks
             .into_iter()
-            .map(|(title, session_id)| CancelledTask { title, session_id })
+            .map(|(title, session_id, _bot)| CancelledTask { title, session_id })
             .collect(),
-        ids: cancelled.into_iter().map(|(id, _)| id).collect(),
+        ids: cancelled.into_iter().map(|(id, _, _)| id).collect(),
         browsers,
     })
 }
@@ -2543,8 +2640,8 @@ pub async fn insert_assistant_message_full_on_conn(
             "A message needs text, an attachment or a presentation.".to_string(),
         ));
     }
-    let row: Option<(String, i32)> = sqlx::query_as(
-        "SELECT status,fence_token FROM turns WHERE id=$1 AND owner_id=$2 AND thread_id=$3",
+    let row: Option<(String, i32, Option<Uuid>)> = sqlx::query_as(
+        "SELECT status,fence_token,bot_id FROM turns WHERE id=$1 AND owner_id=$2 AND thread_id=$3",
     )
     .bind(turn.turn_id)
     .bind(owner_id)
@@ -2552,23 +2649,32 @@ pub async fn insert_assistant_message_full_on_conn(
     .fetch_optional(&mut *conn)
     .await?;
     let fenced = match (&row, registry) {
-        (Some((status, _fence)), None) => status == "running",
-        (Some((status, fence)), Some(registry)) => {
+        (Some((status, _fence, _bot)), None) => status == "running",
+        (Some((status, fence, _bot)), Some(registry)) => {
             status == "running" && registry.live_fences().get(&turn.turn_id) == Some(fence)
         }
         _ => false,
     };
+    let bot_id = row.as_ref().and_then(|(_, _, bot)| *bot);
     if !fenced {
         return Err(IntakeError::Conflict(
             "This turn is no longer active.".to_string(),
         ));
     }
     let effective_reply = reply_to.or(turn.task_message_id);
-    assert_reply_target_on_conn(conn, owner_id, turn.thread_id, effective_reply, false).await?;
+    assert_reply_target_on_conn(
+        conn,
+        owner_id,
+        turn.thread_id,
+        effective_reply,
+        false,
+        Some(bot_id),
+    )
+    .await?;
     let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,reply_to_message_id,presentation,attachments) \
-         VALUES($1,$2,'assistant',$3,$4,$5,$6,$7,$8)",
+        "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,reply_to_message_id,presentation,attachments,bot_id) \
+         VALUES($1,$2,'assistant',$3,$4,$5,$6,$7,$8,$9)",
     )
     .bind(id)
     .bind(owner_id)
@@ -2578,6 +2684,7 @@ pub async fn insert_assistant_message_full_on_conn(
     .bind(effective_reply)
     .bind(presentation.cloned())
     .bind(Value::Array(attachments.to_vec()))
+    .bind(bot_id)
     .execute(&mut *conn)
     .await?;
     Ok(id)
@@ -2648,6 +2755,8 @@ pub async fn clear_chat_context_on_conn(
     let scope = CancelScope {
         session_id: Some(thread_id),
         background: false,
+        bot_id: None,
+        all: false,
     };
     cancel_turns_core(conn, owner_id, thread_id, &scope, false, registry).await?;
     sqlx::query(
@@ -2720,6 +2829,8 @@ pub async fn clear_chat_context_with_message_on_conn(
     let scope = CancelScope {
         session_id: Some(thread_id),
         background: false,
+        bot_id: None,
+        all: false,
     };
     cancel_turns_core(conn, owner_id, thread_id, &scope, false, registry).await?;
     let turn_id = Uuid::new_v4();
@@ -2785,6 +2896,7 @@ type PublicMessageRow = (
     Value,
     Option<Uuid>,
     OffsetDateTime,
+    Option<Uuid>,
 );
 
 async fn message_rows(
@@ -2798,9 +2910,9 @@ async fn message_rows(
     let before_id = before.and_then(|(_, id)| id);
     let rows: Vec<PublicMessageRow> = sqlx::query_as(
         "SELECT id, role, text, display_text, reply_to_message_id, presentation, \
-                attachments, turn_id, created_at \
+                attachments, turn_id, created_at, bot_id \
          FROM messages \
-         WHERE owner_id = $1 AND thread_id = $2 AND hidden_at IS NULL \
+         WHERE owner_id = $1 AND thread_id = $2 AND hidden_at IS NULL AND bot_id IS NULL \
            AND ($3::timestamptz IS NULL OR created_at < $3 \
                 OR ($4::uuid IS NOT NULL AND created_at = $3 AND id < $4)) \
          ORDER BY created_at DESC, id DESC LIMIT $5",
@@ -2867,6 +2979,7 @@ async fn row_views(
         attachments,
         turn_id,
         created_at,
+        bot_id,
     ) in rows
     {
         let approval = if role == "assistant" {
@@ -2889,6 +3002,7 @@ async fn row_views(
             created_at: created_at
                 .format(&time::format_description::well_known::Rfc3339)
                 .unwrap_or_default(),
+            bot_id,
         });
     }
     Ok(views)
@@ -2902,6 +3016,7 @@ pub async fn search_messages(
     pool: &PgPool,
     owner_id: &str,
     q: &str,
+    bot_id: Option<Uuid>,
 ) -> Result<Vec<SearchMessageView>, sqlx::Error> {
     let thread_id = active_thread(pool, owner_id).await?;
     #[allow(clippy::type_complexity)]
@@ -2915,14 +3030,16 @@ pub async fn search_messages(
         Value,
         Option<Uuid>,
         OffsetDateTime,
+        Option<Uuid>,
         String,
     )> = sqlx::query_as(
         "SELECT id, role, text, display_text, reply_to_message_id, presentation, \
-                attachments, turn_id, created_at, \
+                attachments, turn_id, created_at, bot_id, \
              ts_headline('english', text, websearch_to_tsquery('english', $3), \
                'StartSel=\"\", StopSel=\"\", MaxWords=35, MinWords=15, ShortWord=0') AS snippet \
              FROM messages \
-             WHERE owner_id = $1 AND thread_id = $2 AND hidden_at IS NULL AND (\
+             WHERE owner_id = $1 AND thread_id = $2 AND hidden_at IS NULL \
+               AND bot_id IS NOT DISTINCT FROM $4::uuid AND (\
                to_tsvector('english', text) @@ websearch_to_tsquery('english', $3) \
                OR strpos(lower(text), lower($3)) > 0) \
              ORDER BY created_at DESC, id DESC LIMIT 50",
@@ -2930,14 +3047,15 @@ pub async fn search_messages(
     .bind(owner_id)
     .bind(thread_id)
     .bind(q)
+    .bind(bot_id)
     .fetch_all(pool)
     .await?;
-    let snippets: Vec<String> = rows.iter().map(|row| row.9.clone()).collect();
+    let snippets: Vec<String> = rows.iter().map(|row| row.10.clone()).collect();
     let plain: Vec<PublicMessageRow> = rows
         .into_iter()
         .map(|row| {
             (
-                row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8,
+                row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
             )
         })
         .collect();
@@ -2958,8 +3076,8 @@ pub async fn around_messages(
     id: Uuid,
 ) -> Result<Option<Vec<MessageView>>, sqlx::Error> {
     let thread_id = active_thread(pool, owner_id).await?;
-    let hit: Option<(OffsetDateTime,)> = sqlx::query_as(
-        "SELECT created_at FROM messages \
+    let hit: Option<(OffsetDateTime, Option<Uuid>)> = sqlx::query_as(
+        "SELECT created_at, bot_id FROM messages \
          WHERE id = $1 AND owner_id = $2 AND thread_id = $3 AND hidden_at IS NULL",
     )
     .bind(id)
@@ -2967,13 +3085,14 @@ pub async fn around_messages(
     .bind(thread_id)
     .fetch_optional(pool)
     .await?;
-    let Some((hit_at,)) = hit else {
+    let Some((hit_at, hit_bot)) = hit else {
         return Ok(None);
     };
     let rows: Vec<PublicMessageRow> = sqlx::query_as(
         "SELECT id, role, text, display_text, reply_to_message_id, presentation, \
-                attachments, turn_id, created_at FROM messages \
+                attachments, turn_id, created_at, bot_id FROM messages \
          WHERE owner_id = $1 AND thread_id = $2 AND hidden_at IS NULL \
+           AND bot_id IS NOT DISTINCT FROM $5::uuid \
            AND created_at BETWEEN $3::timestamptz - interval '1 day' \
              AND $3::timestamptz + interval '1 day' \
          ORDER BY (id = $4) DESC, abs(extract(epoch FROM created_at - $3::timestamptz)), id \
@@ -2983,6 +3102,7 @@ pub async fn around_messages(
     .bind(thread_id)
     .bind(hit_at)
     .bind(id)
+    .bind(hit_bot)
     .fetch_all(pool)
     .await?;
     Ok(Some(row_views(pool, owner_id, rows).await?))
@@ -3057,9 +3177,9 @@ pub async fn react_to_assistant_message(
     }
     let mut tx = pool.begin().await?;
     let thread_id = lock_active_thread_on_conn(tx.as_mut(), owner_id).await?;
-    let found: Option<(Option<String>, i32, String)> = sqlx::query_as(
+    let found: Option<(Option<String>, i32, String, Option<Uuid>)> = sqlx::query_as(
         "SELECT m.reaction, m.reaction_revision, \
-         COALESCE(u.channel, m.delivered_channel, 'web') \
+         COALESCE(u.channel, m.delivered_channel, 'web'), m.bot_id \
          FROM messages m LEFT JOIN turns u ON u.id = m.turn_id AND u.owner_id = m.owner_id \
          WHERE m.id = $1 AND m.owner_id = $2 AND m.role = 'assistant' AND m.thread_id = $3 \
            AND m.hidden_at IS NULL",
@@ -3069,7 +3189,7 @@ pub async fn react_to_assistant_message(
     .bind(thread_id)
     .fetch_optional(tx.as_mut())
     .await?;
-    let Some((stored, revision, message_channel)) = found else {
+    let Some((stored, revision, message_channel, message_bot_id)) = found else {
         tx.rollback().await.ok();
         return Ok(None);
     };
@@ -3092,6 +3212,8 @@ pub async fn react_to_assistant_message(
             channel: Some(channel),
             reply_to_message_id: Some(message_id),
             question_answer: None,
+            // Reaction replies land in the reacted message's chat.
+            bot_id: message_bot_id,
             ..SubmitUserMessageOptions::default()
         };
         submit_user_message_on_conn(tx.as_mut(), owner_id, value, &options, burst_coalesce_ms)
@@ -3948,6 +4070,7 @@ async fn fetch_seed_rows(
            AND ($5::timestamptz IS NULL OR m.created_at < $5 \
                 OR (m.created_at = $5 AND m.id < $4)) \
            AND ($6::timestamptz IS NULL OR m.created_at >= $6) \
+           AND m.bot_id IS NOT DISTINCT FROM (SELECT cur.bot_id FROM turns cur WHERE cur.id = $3 AND cur.owner_id = $1) \
            AND (m.turn_id IS NULL OR EXISTS( \
              SELECT 1 FROM turns t WHERE t.id = m.turn_id \
                AND t.owner_id = m.owner_id AND t.session_id = $7)) \
@@ -4881,18 +5004,54 @@ pub async fn load_turn_context_detailed(
     claimed: &ClaimedTurn,
     window: Option<u64>,
 ) -> Result<Option<(TurnContext, SessionLoad)>, sqlx::Error> {
-    let row: Option<TurnContextRow> = sqlx::query_as(
-        "SELECT thread_id, session_id, message_id, prompt, retry_count, status, fence_token \
-         FROM turns WHERE id = $1 AND owner_id = $2",
+    let row: Option<(
+        Uuid,
+        Uuid,
+        Option<Uuid>,
+        String,
+        i32,
+        String,
+        i32,
+        Option<Uuid>,
+    )> = sqlx::query_as(
+        "SELECT thread_id, session_id, message_id, prompt, retry_count, status, \
+                    fence_token, bot_id \
+             FROM turns WHERE id = $1 AND owner_id = $2",
     )
     .bind(claimed.id)
     .bind(owner_id)
     .fetch_optional(pool)
     .await?;
-    let Some((thread_id, session_id, message_id, prompt, retry_count, status, fence_token)) = row
+    let Some((thread_id, session_id, message_id, prompt, retry_count, status, fence_token, bot_id)) =
+        row
     else {
         return Ok(None);
     };
+    // Archived bot: abort before running (upstream `executeTurn`
+    // skip + `loadTurnContext` stopped throw). Fenced cancel so a
+    // racing claim can never resurrect the turn.
+    if let Some(bot) = bot_id {
+        let active: Option<(i32,)> = sqlx::query_as(
+            "SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL",
+        )
+        .bind(bot)
+        .bind(owner_id)
+        .fetch_optional(pool)
+        .await?;
+        if active.is_none() {
+            sqlx::query(
+                "UPDATE turns SET status='cancelled',finished_at=now(),lease_expires_at=NULL,\
+                 fence_token=fence_token+1 \
+                 WHERE id=$1 AND owner_id=$2 AND status='running' AND fence_token=$3",
+            )
+            .bind(claimed.id)
+            .bind(owner_id)
+            .bind(fence_token)
+            .execute(pool)
+            .await?;
+            return Ok(None);
+        }
+    }
     if status != "running"
         || fence_token != claimed.fence_token
         || !TurnFence::new(i64::from(fence_token)).allows_write(i64::from(fence_token))
@@ -9715,8 +9874,31 @@ impl ServerToolRegistry {
                 };
                 let source = source.to_string();
                 let cancel = ctx.cancel.clone();
+                // Chat-scoped save (upstream `learning.remember(...,
+                // turn.chat)`): the turn's bot owns new notes.
+                let chat = match (&self.pool, &self.owner_id) {
+                    (Some(pool), Some(owner_id)) => {
+                        let mut conn = match pool.acquire().await {
+                            Ok(conn) => conn,
+                            Err(_) => {
+                                return ToolDispatch::Failed(
+                                    "Saving to memory failed. Nothing was saved.".to_string(),
+                                );
+                            }
+                        };
+                        match turn_chat(&mut conn, owner_id, Some(ctx.turn_id)).await {
+                            Ok(bot) => bot.map(|bot| bot.to_string()),
+                            Err(_) => {
+                                return ToolDispatch::Failed(
+                                    "Saving to memory failed. Nothing was saved.".to_string(),
+                                );
+                            }
+                        }
+                    }
+                    _ => None,
+                };
                 match learning
-                    .remember(&args, Some(&source), &move || cancel.is_cancelled())
+                    .remember(&args, Some(&source), &move || cancel.is_cancelled(), chat)
                     .await
                 {
                     Ok(value) => ToolDispatch::Completed(value.to_string()),
@@ -15869,22 +16051,46 @@ pub async fn stop_thread_with_registry(
     owner_id: &str,
     registry: Option<&TurnRegistry>,
 ) -> Result<u64, sqlx::Error> {
+    stop_thread_scoped(pool, owner_id, None, false, registry).await
+}
+
+/// Scoped thread stop (upstream `stopThread(capture, scope)`):
+/// `bot: Some(id)` stops only that bot's turns, `all` stops every
+/// chat, and neither stops only the main chat. DB-first ordering
+/// matches [`stop_thread_with_registry`]: the fence bump fences
+/// executors out before registry tokens cancel.
+pub async fn stop_thread_scoped(
+    pool: &PgPool,
+    owner_id: &str,
+    bot: Option<Uuid>,
+    all: bool,
+    registry: Option<&TurnRegistry>,
+) -> Result<u64, sqlx::Error> {
     let thread_id = active_thread(pool, owner_id).await?;
     let mut tx = pool.begin().await?;
     lock_thread(&mut tx, owner_id).await?;
     let cancelled: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE turns SET status = 'cancelled', finished_at = now(), lease_expires_at = NULL, \
          fence_token = fence_token + 1 \
-         WHERE owner_id = $1 AND thread_id = $2 AND status IN ('queued', 'running', 'waiting') RETURNING id",
+         WHERE owner_id = $1 AND thread_id = $2 AND status IN ('queued', 'running', 'waiting') \
+           AND ($3 OR bot_id IS NOT DISTINCT FROM $4::uuid) RETURNING id",
     )
     .bind(owner_id)
     .bind(thread_id)
+    .bind(all)
+    .bind(bot)
     .fetch_all(tx.as_mut())
     .await?;
     record_cancelled_turns(tx.as_mut(), owner_id, &cancelled).await?;
     tx.commit().await?;
     if let Some(registry) = registry {
-        registry.cancel_thread(thread_id);
+        if all && bot.is_none() {
+            registry.cancel_thread(thread_id);
+        } else {
+            for turn_id in &cancelled {
+                registry.cancel(*turn_id);
+            }
+        }
     }
     Ok(cancelled.len() as u64)
 }

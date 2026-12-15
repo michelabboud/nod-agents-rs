@@ -700,6 +700,61 @@ pub async fn update_bot_handler(
     Ok(Json(bot))
 }
 
+/// Retirement sweep step (upstream composition.ts `retire()`):
+/// for every archived-but-not-retired bot, in archive order —
+/// remove its schedules, clear its browser session, then stamp
+/// `retired_at`. Hooks are best-effort (upstream logs and carries
+/// on); hook failures never block retirement. Runs after every
+/// bot DELETE here; the startup call belongs to the composition
+/// root (`main.rs`, outside this slice's owned files).
+/// Best-effort retirement hook (schedule removal / browser
+/// clear), fire-and-forget per upstream composition wiring.
+pub type RetireHook = std::sync::Arc<
+    dyn Fn(Uuid) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+pub async fn retire_pending(
+    pool: &PgPool,
+    owner_id: &str,
+    remove_schedule: Option<&RetireHook>,
+    clear_browser: Option<&RetireHook>,
+) -> Result<(), sqlx::Error> {
+    let pending: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM bots WHERE owner_id=$1 AND archived_at IS NOT NULL AND retired_at IS NULL \
+         ORDER BY archived_at,id",
+    )
+    .bind(owner_id)
+    .fetch_all(pool)
+    .await?;
+    for (bot_id,) in pending {
+        if let Some(remove) = remove_schedule {
+            let schedule_ids: Vec<(Uuid,)> = sqlx::query_as(
+                "SELECT id FROM schedules WHERE owner_id=$1 AND bot_id=$2 ORDER BY created_at,id",
+            )
+            .bind(owner_id)
+            .bind(bot_id)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+            for (schedule_id,) in schedule_ids {
+                remove(schedule_id).await;
+            }
+        }
+        if let Some(clear) = clear_browser {
+            clear(bot_id).await;
+        }
+        sqlx::query(
+            "UPDATE bots SET retired_at=now() WHERE id=$1 AND owner_id=$2 \
+             AND archived_at IS NOT NULL AND retired_at IS NULL",
+        )
+        .bind(bot_id)
+        .bind(owner_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
 /// `DELETE /api/bots/{id}` (upstream bots.ts): archives the bot,
 /// cancels its turns/tasks, disables its schedules, and aborts its
 /// in-process executors. Returns `{ok: true}`.
@@ -727,6 +782,18 @@ pub async fn remove_bot_handler(
     let cancelled = remove_bot(tx.as_mut(), &state.owner_id, id)
         .await
         .map_err(BotError::into_api)?;
+    // Partner-task browser sessions of the cancelled bot turns
+    // (upstream `clearBrowser` for each, bot session excluded —
+    // retirement clears that one below).
+    let other_sessions: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT DISTINCT session_id FROM turns WHERE owner_id=$1 AND bot_id=$2 \
+         AND session_id<>$2 AND session_id<>thread_id",
+    )
+    .bind(&state.owner_id)
+    .bind(id)
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(|e| ApiError::internal("bot_remove_sessions", e))?;
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("bot_remove_commit", e))?;
@@ -734,6 +801,47 @@ pub async fn remove_bot_handler(
         for turn_id in cancelled {
             registry.cancel(turn_id);
         }
+    }
+    if let Some(browser) = &state.browser {
+        for (session_id,) in other_sessions {
+            let _ = browser
+                .clear(&session_id.to_string(), state.shutdown_token.clone())
+                .await;
+        }
+    }
+    // Retirement (upstream `remove` afterCommit): schedules gone,
+    // bot browser session cleared, `retired_at` stamped. Failure
+    // leaves the bot pending for the next sweep, never fails DELETE.
+    {
+        let remove_schedule: Option<RetireHook> = state.schedules.as_ref().map(|service| {
+            let service = service.clone();
+            std::sync::Arc::new(move |schedule_id: Uuid| {
+                let service = service.clone();
+                Box::pin(async move {
+                    let _ = service.remove(schedule_id).await;
+                })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            }) as RetireHook
+        });
+        let clear_browser: Option<RetireHook> = state.browser.as_ref().map(|computer| {
+            let computer = computer.clone();
+            let token = state.shutdown_token.clone();
+            std::sync::Arc::new(move |bot_id: Uuid| {
+                let computer = computer.clone();
+                let token = token.clone();
+                Box::pin(async move {
+                    let _ = computer.clear(&bot_id.to_string(), token).await;
+                })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            }) as RetireHook
+        });
+        let _ = retire_pending(
+            &pool,
+            &state.owner_id,
+            remove_schedule.as_ref(),
+            clear_browser.as_ref(),
+        )
+        .await;
     }
     state.events.refresh();
     Ok(Json(json!({ "ok": true })))
@@ -798,7 +906,7 @@ pub async fn bot_messages(
         None => (None, None),
     };
     let rows = sqlx::query(
-        "SELECT id,role,text,display_text,reply_to_message_id,presentation,attachments,turn_id,created_at \
+        "SELECT id,role,text,display_text,reply_to_message_id,presentation,attachments,turn_id,created_at,bot_id \
          FROM messages \
          WHERE owner_id=$1 AND thread_id=$2 AND bot_id=$3 AND hidden_at IS NULL \
            AND ($4::timestamptz IS NULL OR (created_at,id) < ($4,$5::uuid)) \
@@ -838,6 +946,7 @@ pub async fn bot_messages(
                         .unwrap_or_default()
                 })
                 .unwrap_or_default(),
+            bot_id: row.try_get("bot_id").ok().flatten(),
         })
         .collect();
     views.reverse();
@@ -1162,5 +1271,276 @@ mod tests {
                 "bot messages are scoped out of the main chat state"
             );
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn bot_submit_uses_bot_session_and_rejects_cross_chat_replies() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("bots-submit-test-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let thread_id = crate::thread::active_thread(&pool, &owner).await.unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        let bot_a = create_bot(&mut conn, &owner, &test_profile("Scout"))
+            .await
+            .unwrap();
+        let bot_b = create_bot(&mut conn, &owner, &test_profile("Penny"))
+            .await
+            .unwrap();
+        drop(conn);
+
+        let submit = |_text: &str,
+                      bot_id: Option<Uuid>,
+                      reply_to: Option<Uuid>|
+         -> crate::thread::SubmitUserMessageOptions {
+            crate::thread::SubmitUserMessageOptions {
+                bot_id,
+                reply_to_message_id: reply_to,
+                ..Default::default()
+            }
+        };
+
+        // Main submit: main session, no bot stamp.
+        let main = crate::thread::submit_user_message_with_options(
+            &pool,
+            &owner,
+            "hello main",
+            &submit("hello main", None, None),
+            0,
+        )
+        .await
+        .unwrap();
+        let row: (Uuid, Option<Uuid>) =
+            sqlx::query_as("SELECT session_id,bot_id FROM turns WHERE id=$1")
+                .bind(main.turn_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (thread_id, None));
+
+        // Bot submit: session_id = bot.id, bot_id stamped on turn
+        // and message (independent session log per chat).
+        let bot_msg = crate::thread::submit_user_message_with_options(
+            &pool,
+            &owner,
+            "hello scout",
+            &submit("hello scout", Some(bot_a), None),
+            900,
+        )
+        .await
+        .unwrap();
+        let row: (Uuid, Option<Uuid>) =
+            sqlx::query_as("SELECT session_id,bot_id FROM turns WHERE id=$1")
+                .bind(bot_msg.turn_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (bot_a, Some(bot_a)));
+        let stamped: Option<Uuid> = sqlx::query_scalar("SELECT bot_id FROM messages WHERE id=$1")
+            .bind(bot_msg.message_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stamped, Some(bot_a));
+
+        // Cross-chat replies are refused in both directions.
+        let greeting: Uuid = sqlx::query_scalar(
+            "SELECT id FROM messages WHERE owner_id=$1 AND bot_id=$2 ORDER BY created_at LIMIT 1",
+        )
+        .bind(&owner)
+        .bind(bot_a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let cross = crate::thread::submit_user_message_with_options(
+            &pool,
+            &owner,
+            "wrong chat",
+            &submit("wrong chat", Some(bot_b), Some(greeting)),
+            0,
+        )
+        .await;
+        assert!(
+            matches!(cross, Err(crate::thread::IntakeError::Conflict(_))),
+            "{cross:?}"
+        );
+        let cross_main = crate::thread::submit_user_message_with_options(
+            &pool,
+            &owner,
+            "wrong chat too",
+            &submit("wrong chat too", None, Some(greeting)),
+            0,
+        )
+        .await;
+        assert!(
+            matches!(cross_main, Err(crate::thread::IntakeError::Conflict(_))),
+            "{cross_main:?}"
+        );
+
+        // Archived bot intake is refused too.
+        let mut conn = pool.acquire().await.unwrap();
+        remove_bot(&mut conn, &owner, bot_b).await.unwrap();
+        drop(conn);
+        let gone = crate::thread::submit_user_message_with_options(
+            &pool,
+            &owner,
+            "anyone there?",
+            &submit("anyone there?", Some(bot_b), None),
+            0,
+        )
+        .await;
+        assert!(
+            matches!(gone, Err(crate::thread::IntakeError::Conflict(_))),
+            "{gone:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn archived_bot_turn_aborts_at_load() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("bots-abort-test-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let thread_id = crate::thread::active_thread(&pool, &owner).await.unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        let bot = create_bot(&mut conn, &owner, &test_profile("Scout"))
+            .await
+            .unwrap();
+        drop(conn);
+
+        let outcome = crate::thread::submit_user_message_with_options(
+            &pool,
+            &owner,
+            "run me later",
+            &crate::thread::SubmitUserMessageOptions {
+                bot_id: Some(bot),
+                ..Default::default()
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        // Simulate a claimed (running) turn, then archive the bot
+        // out from under it.
+        sqlx::query(
+            "UPDATE turns SET status='running',fence_token=3,lease_expires_at=now()+interval '1 minute' WHERE id=$1",
+        )
+        .bind(outcome.turn_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE bots SET archived_at=now() WHERE id=$1 AND owner_id=$2")
+            .bind(bot)
+            .bind(&owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let claimed = crate::thread::ClaimedTurn {
+            id: outcome.turn_id,
+            thread_id,
+            session_id: bot,
+            fence_token: 3,
+            proactive: false,
+            background: false,
+            task_id: None,
+        };
+        let loaded = crate::thread::load_turn_context_detailed(&pool, &owner, &claimed, None)
+            .await
+            .unwrap();
+        assert!(loaded.is_none(), "archived bot turn must not run");
+        let status: String = sqlx::query_scalar("SELECT status FROM turns WHERE id=$1")
+            .bind(outcome.turn_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "cancelled");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn retire_pending_removes_schedules_clears_browser_and_stamps() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("bots-retire-test-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        let bot = create_bot(&mut conn, &owner, &test_profile("Scout"))
+            .await
+            .unwrap();
+        let schedule_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO schedules(id,owner_id,title,prompt,kind,time_zone,bot_id) \
+             VALUES($1,$2,'Prices','Check fares','cron','UTC',$3)",
+        )
+        .bind(schedule_id)
+        .bind(&owner)
+        .bind(bot)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        remove_bot(&mut conn, &owner, bot).await.unwrap();
+        drop(conn);
+
+        let removed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cleared = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let removed_hook: RetireHook = {
+            let removed = removed.clone();
+            let delete_pool = pool.clone();
+            std::sync::Arc::new(move |id: Uuid| {
+                let removed = removed.clone();
+                let delete_pool = delete_pool.clone();
+                Box::pin(async move {
+                    removed.lock().unwrap().push(id);
+                    let _ = sqlx::query("DELETE FROM schedules WHERE id=$1")
+                        .bind(id)
+                        .execute(&delete_pool)
+                        .await;
+                })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            })
+        };
+        let cleared_hook: RetireHook = {
+            let cleared = cleared.clone();
+            std::sync::Arc::new(move |id: Uuid| {
+                cleared.lock().unwrap().push(id);
+                Box::pin(async {})
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            })
+        };
+        retire_pending(&pool, &owner, Some(&removed_hook), Some(&cleared_hook))
+            .await
+            .unwrap();
+
+        assert_eq!(*removed.lock().unwrap(), vec![schedule_id]);
+        assert_eq!(*cleared.lock().unwrap(), vec![bot]);
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM schedules WHERE id=$1")
+            .bind(schedule_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+        let retired: Option<time::OffsetDateTime> =
+            sqlx::query_scalar("SELECT retired_at FROM bots WHERE id=$1")
+                .bind(bot)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(retired.is_some(), "retired_at stamped");
+
+        // Second sweep is a no-op: the bot is already retired.
+        retire_pending(&pool, &owner, Some(&removed_hook), Some(&cleared_hook))
+            .await
+            .unwrap();
+        assert_eq!(removed.lock().unwrap().len(), 1);
+        assert_eq!(cleared.lock().unwrap().len(), 1);
     }
 }

@@ -572,6 +572,7 @@ async fn search_messages(
         ));
     }
     let pool = state.require_pool()?;
+    let mut bot_filter: Option<Uuid> = None;
     if let Some(raw_bot_id) = &query.bot_id {
         let bot_id = Uuid::parse_str(raw_bot_id)
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid search query."))?;
@@ -584,11 +585,9 @@ async fn search_messages(
                 "This bot was removed.",
             ));
         }
-        // Bot-scoped filtering lands with the thread search in slice
-        // 6F (owned there); the botId contract is accepted and the
-        // bot validated here.
+        bot_filter = Some(bot_id);
     }
-    let rows = thread::search_messages(pool, &state.owner_id, q)
+    let rows = thread::search_messages(pool, &state.owner_id, q, bot_filter)
         .await
         .map_err(|e| ApiError::internal("search_messages", e))?;
     Ok(Json(rows))
@@ -820,6 +819,10 @@ async fn reset_conversation(
     let scope = tasks::CancelScope {
         session_id: None,
         background: false,
+        bot_id: None,
+        // Reset archives the whole thread (upstream
+        // `cancelTurns(thread, { all: true })` in resetThread).
+        all: true,
     };
     let cancelled = thread::cancel_turns_for_reset(
         tx.as_mut(),
@@ -1007,11 +1010,13 @@ async fn select_interaction(
         Option<i32>,
         Option<Uuid>,
         Option<i32>,
+        Option<Uuid>,
     )> = sqlx::query_as(
         "SELECT ci.message_id, ci.status, ci.options, ci.multiple, ci.session_id, \
-         ci.selected_option_ids, ci.valid_until, ci.task_revision, ci.task_id, t.revision \
+         ci.selected_option_ids, ci.valid_until, ci.task_revision, ci.task_id, t.revision, m.bot_id \
          FROM card_interactions ci \
          LEFT JOIN tasks t ON t.id = ci.task_id AND t.owner_id = ci.owner_id \
+         LEFT JOIN messages m ON m.id = ci.message_id AND m.owner_id = ci.owner_id \
          WHERE ci.id = $1 AND ci.owner_id = $2 FOR UPDATE OF ci",
     )
     .bind(id)
@@ -1030,6 +1035,7 @@ async fn select_interaction(
         task_revision,
         task_id,
         current_revision,
+        message_bot_id,
     )) = row
     else {
         tx.rollback().await.ok();
@@ -1149,6 +1155,9 @@ async fn select_interaction(
         reply_to_message_id: Some(message_id),
         question_answer: Some(json!({ "choiceIds": unique.clone() })),
         channel: Some("web".to_string()),
+        // Card replies route to the card message's chat (upstream
+        // app.ts select handler), bot chats included.
+        bot_id: message_bot_id,
         ..thread::SubmitUserMessageOptions::default()
     };
     let outcome = thread::submit_user_message_on_conn(
@@ -1441,6 +1450,7 @@ async fn submit_message(
             thread_id: active_thread_id,
             reply_to_message_id: body.reply_to_message_id,
             seen_message_id: body.seen_message_id,
+            bot_id: body.bot_id,
             client_message_id: body.client_message_id,
             source_id: None,
             has_attachments,
@@ -1559,6 +1569,7 @@ async fn submit_message(
         question_answer: body.question_answer.clone(),
         card_choice: body.card_choice.unwrap_or(false),
         attachments: resolved_attachments,
+        bot_id: body.bot_id,
         ..thread::SubmitUserMessageOptions::default()
     };
     let outcome = thread::submit_user_message_on_conn(
@@ -1832,10 +1843,21 @@ async fn stop_chat(
             }
         }
         ids.len() as u64
+    } else if scope.all == Some(true) {
+        thread::stop_thread_scoped(
+            &pool,
+            &state.owner_id,
+            None,
+            true,
+            state.turn_registry.as_deref(),
+        )
+        .await
+        .map_err(|e| ApiError::internal("stop_thread_all", e))?
     } else {
         // DB cancel plus registry abort in the same operation (plan
         // §2.2 item 4): the fence bump fences the executor out, the
-        // token cancel stops its in-flight model call.
+        // token cancel stops its in-flight model call. Scoped to
+        // the main chat only (upstream `stopThread` default scope).
         thread::stop_thread_with_registry(&pool, &state.owner_id, state.turn_registry.as_deref())
             .await
             .map_err(|e| ApiError::internal("stop_thread", e))?
@@ -1878,9 +1900,12 @@ impl tokio_stream::Stream for EventStream {
             match self.receiver.poll_recv(cx) {
                 std::task::Poll::Ready(Some(event)) => {
                     if let Some(name) = event.forward_name(&self.owner_id) {
+                        // Delta events carry their bot chat tag
+                        // (upstream app.ts `botId` spread).
+                        let data = events::delta_data(event.delta_bot_id());
                         return std::task::Poll::Ready(Some(Ok(Event::default()
                             .event(name)
-                            .data(""))));
+                            .data(data))));
                     }
                     // Dropped by the forwarding filter: keep polling.
                 }

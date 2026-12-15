@@ -18,7 +18,7 @@ const MAX_RETRIES: i64 = 3;
 const BATCH_SIZE: usize = 40;
 const RECENT_MESSAGES: usize = 10;
 
-const OWNER_TEXT: &str = "SELECT m.id::text AS id,m.text,to_char(m.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS at,(SELECT time_zone FROM preferences p WHERE p.owner_id=m.owner_id) AS zone FROM messages m\n  WHERE m.owner_id=$1 AND m.role='user' AND m.approval_answer IS NULL AND length(m.text)<=4000 AND NOT EXISTS (\n    SELECT 1 FROM messages offer, jsonb_array_elements(offer.suggestions->'tasks') task\n    WHERE offer.owner_id=m.owner_id AND offer.thread_id=m.thread_id AND offer.suggestions IS NOT NULL AND task->>'title'=m.text)";
+const OWNER_TEXT: &str = "SELECT m.id::text AS id,m.text,m.bot_id::text AS bot_id,to_char(m.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS at,(SELECT time_zone FROM preferences p WHERE p.owner_id=m.owner_id) AS zone FROM messages m\n  WHERE m.owner_id=$1 AND m.role='user' AND m.approval_answer IS NULL AND length(m.text)<=4000 AND NOT EXISTS (\n    SELECT 1 FROM messages offer, jsonb_array_elements(offer.suggestions->'tasks') task\n    WHERE offer.owner_id=m.owner_id AND offer.thread_id=m.thread_id AND offer.suggestions IS NOT NULL AND task->>'title'=m.text)";
 
 pub fn learnable_text_sql() -> String {
     format!(
@@ -108,6 +108,7 @@ struct OwnerText {
     text: String,
     at: String,
     zone: Option<String>,
+    bot_id: Option<String>,
 }
 
 fn numbered(messages: &[OwnerText]) -> Vec<Value> {
@@ -242,6 +243,7 @@ impl MemoryLearning {
                 text: row.get("text"),
                 at: row.get("at"),
                 zone: row.get("zone"),
+                bot_id: row.get("bot_id"),
             })
             .collect();
         let messages: Vec<OwnerText> = all
@@ -285,18 +287,34 @@ impl MemoryLearning {
         let tree_reflected = reflected.clone();
         let mark_done = mark.clone();
         let more = rows.len() == BATCH_SIZE;
+        let chats: std::collections::HashMap<String, Option<String>> = messages
+            .iter()
+            .map(|m| (m.id.clone(), m.bot_id.clone()))
+            .collect();
         let outcome = self
             .memory
             .edit(true, |fresh| {
                 if fresh.reflected.as_deref() != Some(tree_reflected.as_str()) {
                     return Ok(None);
                 }
+                let known: std::collections::HashSet<String> =
+                    fresh.entries.iter().map(|e| e.path()).collect();
                 let pairs: Vec<(String, String)> = messages
                     .iter()
                     .map(|m| (m.id.clone(), m.text.clone()))
                     .collect();
                 let (applied, _rejected) =
                     apply_ops(fresh, &ops, &pairs, &crate::memory::now_iso(), "inferred");
+                // Tag newly learned notes with their source chat
+                // (upstream memory-learning.ts `run`).
+                for entry in &mut fresh.entries {
+                    if known.contains(&entry.path()) {
+                        continue;
+                    }
+                    if let Some(Some(bot)) = entry.sources.first().and_then(|id| chats.get(id)) {
+                        entry.bot = Some(bot.clone());
+                    }
+                }
                 fresh.reflected = Some(mark_done.clone());
                 fresh.retries = 0;
                 Ok(Some(applied))
@@ -350,6 +368,7 @@ impl MemoryLearning {
         raw: &Value,
         source_message_id: Option<&str>,
         cancelled: &(dyn Fn() -> bool + Send + Sync),
+        chat: Option<String>,
     ) -> MemoryResult<Value> {
         if cancelled() {
             return Err(MemoryError::plain("aborted"));
@@ -413,7 +432,7 @@ impl MemoryLearning {
             .collect();
         required.push(source_uuid);
         let sql = format!(
-            "WITH source AS (SELECT thread_id,created_at FROM messages WHERE id=$3 AND owner_id=$1 AND role='user'),\n       recent AS (SELECT r.id FROM messages r, source WHERE r.owner_id=$1 AND r.role='user' AND NOT {}\n         AND r.thread_id IS NOT DISTINCT FROM source.thread_id AND r.created_at<=source.created_at\n         ORDER BY r.created_at DESC,r.id DESC LIMIT {RECENT_MESSAGES})\n       {} AND (m.id=ANY($2::uuid[]) OR m.id IN (SELECT id FROM recent))\n       ORDER BY m.created_at,m.id",
+            "WITH source AS (SELECT thread_id,bot_id,created_at FROM messages WHERE id=$3 AND owner_id=$1 AND role='user'),\n       recent AS (SELECT r.id FROM messages r, source WHERE r.owner_id=$1 AND r.role='user' AND NOT {}\n         AND r.thread_id IS NOT DISTINCT FROM source.thread_id AND r.bot_id IS NOT DISTINCT FROM source.bot_id AND r.created_at<=source.created_at\n         ORDER BY r.created_at DESC,r.id DESC LIMIT {RECENT_MESSAGES})\n       {} AND m.bot_id IS NOT DISTINCT FROM (SELECT bot_id FROM source) AND (m.id=ANY($2::uuid[]) OR m.id IN (SELECT id FROM recent))\n       ORDER BY m.created_at,m.id",
             withdrawn_sql("r"),
             OWNER_TEXT
         );
@@ -431,6 +450,7 @@ impl MemoryLearning {
                 text: row.get("text"),
                 at: row.get("at"),
                 zone: row.get("zone"),
+                bot_id: row.get("bot_id"),
             })
             .filter(|row| !is_unsafe(&[Some(row.text.as_str())]))
             .collect();
@@ -515,7 +535,7 @@ impl MemoryLearning {
             .collect();
         let changes = self
             .memory
-            .edit(true, |fresh| {
+            .edit_for_chat(true, chat, &std::collections::HashSet::new(), |fresh| {
                 if fresh.generation != generation {
                     return Err(MemoryError::plain(
                         "Memory changed while this note was being prepared. Save it again.",

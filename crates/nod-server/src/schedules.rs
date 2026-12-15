@@ -483,7 +483,7 @@ pub fn reprice_usd(usage: &WorkUsage, pricing: &Value, audio: bool) -> Option<f6
 pub const SCHEDULE_COLUMNS: &str = "id,title,prompt,kind,cron,run_at AS \"runAt\",\
      time_zone AS \"timeZone\",enabled,revision,next_run_at AS \"nextRun\",job_id AS \"jobId\",\
      authority,baseline_observation AS \"baselineObservation\",watch,watch_marker AS \"watchMarker\",\
-     model,default_key AS \"defaultKey\"";
+     model,default_key AS \"defaultKey\",bot_id AS \"botId\"";
 
 const WAITING_TURN_U: &str = "u.status='waiting' \
     AND EXISTS(SELECT 1 FROM threads wt WHERE wt.id=u.thread_id AND wt.owner_id=u.owner_id AND wt.archived_at IS NULL) \
@@ -553,6 +553,7 @@ pub struct ScheduleRow {
     pub watch_marker: Option<String>,
     pub model: Option<Value>,
     pub default_key: Option<String>,
+    pub bot_id: Option<Uuid>,
 }
 
 impl ScheduleRow {
@@ -583,6 +584,7 @@ impl ScheduleRow {
             watch_marker: row.get("watchMarker"),
             model: row.get("model"),
             default_key: row.get("defaultKey"),
+            bot_id: row.try_get("botId").ok().flatten(),
         }
     }
 }
@@ -917,6 +919,7 @@ pub struct CreateInput {
     pub baseline_observation: Option<Value>,
     pub watch: Option<Vec<Uuid>>,
     pub model: Option<Value>,
+    pub bot_id: Option<Uuid>,
 }
 
 struct TimingFields {
@@ -966,6 +969,7 @@ pub fn parse_create_input(raw: &Value) -> Result<CreateInput, ServiceError> {
             "baselineObservation",
             "watch",
             "model",
+            "botId",
         ],
     )?;
     let TimingFields {
@@ -987,6 +991,13 @@ pub fn parse_create_input(raw: &Value) -> Result<CreateInput, ServiceError> {
         None => None,
         Some(value) => Some(parse_model_selection(value)?),
     };
+    let bot_id = match map.get("botId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            Some(Uuid::parse_str(text.trim()).map_err(|_| invalid("Invalid botId."))?)
+        }
+        Some(_) => return Err(invalid("Invalid botId.")),
+    };
     Ok(CreateInput {
         kind,
         cron,
@@ -998,6 +1009,7 @@ pub fn parse_create_input(raw: &Value) -> Result<CreateInput, ServiceError> {
         baseline_observation,
         watch,
         model,
+        bot_id,
     })
 }
 
@@ -1255,15 +1267,18 @@ async fn owner_chat_revision(
     conn: &mut PgConnection,
     owner_id: &str,
     thread_id: Uuid,
+    same_chat_as: Option<Uuid>,
 ) -> Result<Option<Uuid>, ServiceError> {
     let row: Option<(Uuid,)> = sqlx::query_as(
         "SELECT m.id FROM messages m WHERE m.owner_id=$1 AND m.thread_id=$2 AND m.role='user' AND m.hidden_at IS NULL \
+         AND m.bot_id IS NOT DISTINCT FROM (SELECT x.bot_id FROM messages x WHERE x.id=$3::uuid AND x.owner_id=$1) \
          AND EXISTS (SELECT 1 FROM turns s WHERE s.owner_id=$1 AND s.thread_id=m.thread_id AND s.source='user' AND (s.message_id=m.id OR s.id=m.turn_id)) \
          AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=$1 AND (u.message_id=m.id OR u.id=m.turn_id) AND to_jsonb(u)->>'task_id' IS NOT NULL) \
          ORDER BY m.created_at DESC,m.id DESC LIMIT 1",
     )
     .bind(owner_id)
     .bind(thread_id)
+    .bind(same_chat_as)
     .fetch_optional(&mut *conn)
     .await?;
     Ok(row.map(|(id,)| id))
@@ -1290,7 +1305,13 @@ pub async fn validate_instruction_change(
             .and_then(|text| Uuid::parse_str(text).ok())
             .ok_or_else(|| invalid("Invalid instruction change."))?;
         let expected = chat.get("id").and_then(Value::as_str).map(str::to_string);
-        let current = owner_chat_revision(conn, owner_id, thread_id).await?;
+        let current = owner_chat_revision(
+            conn,
+            owner_id,
+            thread_id,
+            expected.as_deref().and_then(|id| Uuid::parse_str(id).ok()),
+        )
+        .await?;
         if current.map(|id| id.to_string()) != expected {
             return Err(ServiceError::not_run(
                 "The owner changed this request while the instruction was being checked. The earlier change did not run.",
@@ -1729,9 +1750,15 @@ impl Schedules {
         note: &str,
         missed: &[OffsetDateTime],
     ) -> ServiceResult<Uuid> {
-        let channel = match &self.ports.owner_channel {
-            Some(port) => port.owner_channel(conn).await,
-            None => "web".to_string(),
+        // Bot schedules always run in the web chat (upstream
+        // `channel: schedule.botId ? 'web' : ...`).
+        let channel = if row.bot_id.is_some() {
+            "web".to_string()
+        } else {
+            match &self.ports.owner_channel {
+                Some(port) => port.owner_channel(conn).await,
+                None => "web".to_string(),
+            }
         };
         let turn_id = self
             .runtime
@@ -1746,6 +1773,7 @@ impl Schedules {
                     source_id: Some(format!("schedule:{}:{}", row.id, job_id)),
                     channel: Some(channel),
                     background: true,
+                    bot_id: row.bot_id,
                     ..EnqueueOptions::default()
                 },
             )
@@ -1913,6 +1941,8 @@ impl Schedules {
                     &crate::tasks::CancelScope {
                         session_id: Some(session_id),
                         background: false,
+                        bot_id: None,
+                        all: false,
                     },
                     "owner",
                 )
@@ -1994,6 +2024,8 @@ impl Schedules {
                 &CancelScope {
                     session_id: Some(session_id),
                     background: false,
+                    bot_id: None,
+                    all: false,
                 },
                 "agent",
             )
@@ -2836,6 +2868,7 @@ impl Schedules {
                 ids.iter().map(|id| json!(id.to_string())).collect::<Vec<_>>()
             }),
             "model": row.model,
+            "botId": row.bot_id.map(|id| id.to_string()),
             "monthlyUsd": monthly_usd,
             "runUsd": run_usd,
         }))
@@ -2979,7 +3012,7 @@ impl JobHandler for Schedules {
 // ---- create/update/remove --------------------------------------------
 
 pub fn definition_from_row(row: &ScheduleRow) -> Value {
-    json!({
+    let mut out = json!({
         "title": row.title,
         "prompt": row.prompt,
         "kind": row.kind,
@@ -2990,11 +3023,15 @@ pub fn definition_from_row(row: &ScheduleRow) -> Value {
         "watch": row.watch.as_ref().map(|ids| {
             ids.iter().map(|id| json!(id.to_string())).collect::<Vec<_>>()
         }),
-    })
+    });
+    if let Some(bot) = row.bot_id {
+        out["botId"] = json!(bot.to_string());
+    }
+    out
 }
 
 pub fn definition_from_create(input: &CreateInput) -> Value {
-    json!({
+    let mut out = json!({
         "title": input.title,
         "prompt": input.prompt,
         "kind": input.kind,
@@ -3005,7 +3042,11 @@ pub fn definition_from_create(input: &CreateInput) -> Value {
         "watch": input.watch.as_ref().map(|ids| {
             ids.iter().map(|id| json!(id.to_string())).collect::<Vec<_>>()
         }),
-    })
+    });
+    if let Some(bot) = input.bot_id {
+        out["botId"] = json!(bot.to_string());
+    }
+    out
 }
 
 fn create_input_json(input: &CreateInput) -> Value {
@@ -3025,6 +3066,9 @@ fn create_input_json(input: &CreateInput) -> Value {
     }
     if let Some(model) = &input.model {
         out["model"] = model.clone();
+    }
+    if let Some(bot) = input.bot_id {
+        out["botId"] = json!(bot.to_string());
     }
     out
 }
@@ -3188,6 +3232,9 @@ impl Schedules {
             return Err(invalid("Choose a schedule detail to update."));
         }
         let previous = self.read_on(conn, id).await?;
+        if let Some(bot) = previous.bot_id {
+            self.active_bot_name(conn, bot).await?;
+        }
         self.assert_revision(&previous, expected_revision)?;
         self.update_value(&previous, &input)?;
         Ok(input)
@@ -3263,12 +3310,23 @@ impl Schedules {
     pub async fn prepare_change_async(&self, action: &str, args: &Value) -> ServiceResult<Value> {
         if action == "schedule_create" {
             let input = self.validate_create(args)?;
-            return Ok(json!({
+            let bot_name = match input.bot_id {
+                Some(bot) => {
+                    let mut conn = self.pool.acquire().await?;
+                    Some(self.active_bot_name(&mut conn, bot).await?)
+                }
+                None => None,
+            };
+            let mut out = json!({
                 "input": create_input_json(&input),
                 "before": Value::Null,
                 "changes": create_input_json(&input),
                 "after": definition_from_create(&input),
-            }));
+            });
+            if let Some(name) = bot_name {
+                out["botName"] = json!(name);
+            }
+            return Ok(out);
         }
         let map = as_object(args)?;
         let id_text = map
@@ -3289,6 +3347,10 @@ impl Schedules {
         };
         let mut conn = self.pool.acquire().await?;
         let previous = self.read_on(&mut conn, id).await?;
+        let bot_name = match previous.bot_id {
+            Some(bot) => Some(self.active_bot_name(&mut conn, bot).await?),
+            None => None,
+        };
         drop(conn);
         let after = self.update_value(&previous, &input)?;
         let input_value = if pause_or_cancel {
@@ -3298,14 +3360,18 @@ impl Schedules {
             value["id"] = json!(id.to_string());
             value
         };
-        Ok(json!({
+        let mut out = json!({
             "input": input_value,
             "evidence": previous.authority.clone().unwrap_or_else(|| json!({ "messages": [] })),
             "before": definition_from_row(&previous),
             "changes": update_input_json(&input),
             "after": definition_from_row(&after),
             "revision": previous.revision,
-        }))
+        });
+        if let Some(name) = bot_name {
+            out["botName"] = json!(name);
+        }
+        Ok(out)
     }
 
     fn assert_change(
@@ -3323,10 +3389,25 @@ impl Schedules {
         Ok(())
     }
 
+    /// Active-bot check for schedule ownership (upstream
+    /// `activeBotName`): a bot schedule must name a live bot.
+    async fn active_bot_name(&self, conn: &mut PgConnection, id: Uuid) -> ServiceResult<String> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT name FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL",
+        )
+        .bind(id)
+        .bind(&self.owner_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        row.map(|(name,)| name)
+            .ok_or_else(|| ServiceError::not_run("Choose an active bot for this schedule."))
+    }
+
     async fn duplicate(
         &self,
         conn: &mut PgConnection,
         input: &CreateInput,
+        turn_id: Option<Uuid>,
     ) -> ServiceResult<Option<ScheduleRow>> {
         self.lock_key(conn, &format!("schedules:{}", self.owner_id))
             .await?;
@@ -3335,6 +3416,7 @@ impl Schedules {
                AND cron IS NOT DISTINCT FROM $3 AND run_at IS NOT DISTINCT FROM $4::timestamptz \
                AND time_zone=$5 \
                AND watch IS NOT DISTINCT FROM $8::jsonb \
+               AND bot_id IS NOT DISTINCT FROM COALESCE($10::uuid, (SELECT u.bot_id FROM turns u WHERE u.id=$9::uuid AND u.owner_id=$1)) \
                AND (lower(btrim(title))=lower(btrim($6)) OR prompt=$7) ORDER BY created_at LIMIT 1"
         )))
         .bind(&self.owner_id)
@@ -3350,6 +3432,8 @@ impl Schedules {
                 .as_ref()
                 .map(|ids| json!(ids.iter().map(|id| id.to_string()).collect::<Vec<_>>())),
         )
+        .bind(turn_id)
+        .bind(input.bot_id)
         .fetch_optional(&mut *conn)
         .await?;
         Ok(row.map(|row| ScheduleRow::from_row(&row)))
@@ -3409,6 +3493,9 @@ impl Schedules {
             None => None,
         };
         self.assert_change(provenance.as_ref(), &definition_from_create(&input))?;
+        if let Some(bot) = input.bot_id {
+            self.active_bot_name(conn, bot).await?;
+        }
         let authorized = self.authority(conn, raw, provenance.as_ref()).await?;
         let key = match planned {
             Some(planned) => Some(planned.to_string()),
@@ -3423,7 +3510,9 @@ impl Schedules {
             }
         };
         if provenance.is_some()
-            && let Some(existing) = self.duplicate(conn, &input).await?
+            && let Some(existing) = self
+                .duplicate(conn, &input, provenance.as_ref().and_then(|p| p.turn_id))
+                .await?
         {
             if let Some(model) = &input.model {
                 let updated: Option<ScheduleRow> = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3453,8 +3542,8 @@ impl Schedules {
             value
         });
         let saved = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO schedules(id,owner_id,title,prompt,kind,cron,run_at,time_zone,authority,baseline_observation,watch,model,default_key) \
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING {SCHEDULE_COLUMNS}"
+            "INSERT INTO schedules(id,owner_id,title,prompt,kind,cron,run_at,time_zone,authority,baseline_observation,watch,model,default_key,bot_id) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE($15::uuid,(SELECT u.bot_id FROM turns u WHERE u.id=$14::uuid AND u.owner_id=$2))) RETURNING {SCHEDULE_COLUMNS}"
         )))
         .bind(Uuid::new_v4())
         .bind(&self.owner_id)
@@ -3471,6 +3560,8 @@ impl Schedules {
         }))
         .bind(input.model.as_ref())
         .bind(key.as_deref())
+        .bind(provenance.as_ref().and_then(|p| p.turn_id))
+        .bind(input.bot_id)
         .fetch_one(&mut *conn)
         .await?;
         let saved = ScheduleRow::from_row(&saved);
@@ -3605,6 +3696,9 @@ impl Schedules {
             .as_ref()
             .and_then(|p| p.expected_revision)
             .or(expected_revision);
+        if let Some(bot) = previous.bot_id {
+            self.active_bot_name(conn, bot).await?;
+        }
         self.assert_revision(&previous, expected)?;
         if !previous.enabled && input.enabled == Some(false) && only_enabled(&input) {
             let value = self

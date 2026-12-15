@@ -52,12 +52,19 @@ pub struct EnqueueOptions {
     pub parent_turn_id: Option<Uuid>,
     pub proactive: bool,
     pub start_after: Option<OffsetDateTime>,
+    /// Bot chat owning the turn (upstream `botId`): persisted to
+    /// `turns.bot_id`; the session stays the caller's choice.
+    pub bot_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct CancelScope {
     pub session_id: Option<Uuid>,
     pub background: bool,
+    /// Bot chat scope (upstream `botId`): only that bot's turns.
+    pub bot_id: Option<Uuid>,
+    /// Every chat in the thread (upstream `all: true`).
+    pub all: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1856,6 +1863,7 @@ struct TaskRow {
     model: Option<Value>,
     work: Option<String>,
     schedule_model: Option<Value>,
+    bot_id: Option<Uuid>,
 }
 
 fn task_status(row: &TaskRow) -> String {
@@ -1905,6 +1913,7 @@ fn task_value(row: &TaskRow) -> Value {
         "createdAt": crate::schedules::iso_z(row.created_at),
         "updatedAt": crate::schedules::iso_z(row.updated_at),
         "closedAt": row.closed_at.map(crate::schedules::iso_z),
+        "botId": row.bot_id.map(|id| id.to_string()),
     });
     if status == "needs_you" && row.handoff {
         value["browserHandoff"] = json!(true);
@@ -2075,6 +2084,7 @@ pub type CurrentTurn = (
     Option<Uuid>,
     String,
     Option<String>,
+    Option<Uuid>,
 );
 
 pub struct Tasks {
@@ -2223,7 +2233,7 @@ impl Tasks {
            COALESCE(q.text,CASE WHEN u.status='cancelled' THEN continuation.text END) AS question, \
            COALESCE(q.id,CASE WHEN u.status='cancelled' THEN continuation.id END) AS question_message_id, \
            t.finish_message_id, \
-           t.model,CASE WHEN t.session_id=t.id THEN {} END AS work, \
+           t.model,t.bot_id,CASE WHEN t.session_id=t.id THEN {} END AS work, \
            work_schedule.model AS schedule_model \
          FROM ranked t LEFT JOIN turns u ON u.id=t.turn_id AND u.owner_id=t.owner_id \
          {} \
@@ -2293,6 +2303,7 @@ impl Tasks {
                 model: row.get("model"),
                 work: row.get("work"),
                 schedule_model: row.get("schedule_model"),
+                bot_id: row.get("bot_id"),
             };
             out.push(task_value(&task));
         }
@@ -2692,6 +2703,8 @@ impl Tasks {
                 &CancelScope {
                     session_id: Some(session_id),
                     background: false,
+                    bot_id: None,
+                    all: false,
                 },
                 actor,
             )
@@ -2738,6 +2751,35 @@ impl Tasks {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Every named task must belong to the acting chat (upstream
+    /// tasks.ts `own`): another chat's task is refused outright.
+    async fn own_chat(
+        &self,
+        conn: &mut PgConnection,
+        ids: &[Uuid],
+        bot_id: Option<Uuid>,
+    ) -> ServiceResult<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let found: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT id FROM tasks WHERE owner_id=$1 AND id=ANY($2::uuid[]) \
+             AND bot_id IS NOT DISTINCT FROM $3::uuid",
+        )
+        .bind(&self.owner_id)
+        .bind(ids)
+        .bind(bot_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        let unique: HashSet<Uuid> = ids.iter().copied().collect();
+        if found.len() != unique.len() {
+            return Err(ServiceError::bad_request(
+                "That task belongs to another chat.",
+            ));
+        }
+        Ok(())
+    }
+
     async fn act(
         &self,
         conn: &mut PgConnection,
@@ -2749,12 +2791,8 @@ impl Tasks {
         source_prompt: Option<&str>,
     ) -> ServiceResult<ActOutcome> {
         let action = parse_task_action(request)?;
-        if matches!(action, TaskAction::List) {
-            let tasks = self.read_on(conn, None, true, None).await?;
-            return Ok(ActOutcome::Shown(json!({ "tasks": tasks })));
-        }
         let current: Option<CurrentTurn> = sqlx::query_as(
-            "SELECT task_id,session_id,proactive,message_id,channel,channel_source_id \
+            "SELECT task_id,session_id,proactive,message_id,channel,channel_source_id,bot_id \
                  FROM turns WHERE id=$1 AND owner_id=$2",
         )
         .bind(turn.turn_id)
@@ -2768,19 +2806,36 @@ impl Tasks {
             current_message_id,
             current_channel,
             current_channel_source_id,
+            current_bot_id,
         )) = current
         else {
             return Err(ServiceError::not_found("Turn not found."));
         };
+        // Chat scope (upstream tasks.ts `act`): the acting turn's
+        // chat owns the tasks it can list, reply to, and stop.
+        let chat_session = current_session_id == turn.thread_id
+            || current_bot_id.is_some_and(|bot| current_session_id == bot);
+        let same_chat = |tasks: Vec<Value>| -> Vec<Value> {
+            tasks
+                .into_iter()
+                .filter(|task| {
+                    task.get("botId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        == current_bot_id.map(|bot| bot.to_string())
+                })
+                .collect()
+        };
+        if matches!(action, TaskAction::List) {
+            let tasks = self.read_on(conn, None, true, None).await?;
+            return Ok(ActOutcome::Shown(json!({ "tasks": same_chat(tasks) })));
+        }
         match action {
             TaskAction::List => unreachable!(),
             TaskAction::Reply { ids, retry } => {
-                if current_task_id.is_some()
-                    || current_session_id != turn.thread_id
-                    || source_message_id.is_none()
-                {
+                if current_task_id.is_some() || !chat_session || source_message_id.is_none() {
                     return Err(ServiceError::bad_request(
-                        "Only the main chat can send owner updates to tasks.",
+                        "Only a chat can send owner updates to tasks.",
                     ));
                 }
                 let unique: Vec<Uuid> = {
@@ -2790,6 +2845,7 @@ impl Tasks {
                 if retry && unique.len() != 1 {
                     return Err(ServiceError::bad_request("A retry must name one task."));
                 }
+                self.own_chat(conn, &unique, current_bot_id).await?;
                 for id in &unique {
                     self.deliver(
                         conn,
@@ -2802,7 +2858,7 @@ impl Tasks {
                     .await?;
                 }
                 let tasks = self.read_on(conn, None, true, None).await?;
-                Ok(ActOutcome::Shown(json!({ "tasks": tasks })))
+                Ok(ActOutcome::Shown(json!({ "tasks": same_chat(tasks) })))
             }
             TaskAction::Stop { id } => {
                 if current_task_id.is_some() {
@@ -2810,10 +2866,8 @@ impl Tasks {
                         "Use finish to close your own task.",
                     ));
                 }
-                if current_session_id != turn.thread_id || source_message_id.is_none() {
-                    return Err(ServiceError::bad_request(
-                        "Only the main chat can stop tasks.",
-                    ));
+                if !chat_session || source_message_id.is_none() {
+                    return Err(ServiceError::bad_request("Only a chat can stop tasks."));
                 }
                 match id {
                     None => {
@@ -2825,6 +2879,8 @@ impl Tasks {
                                 &CancelScope {
                                     session_id: None,
                                     background: true,
+                                    bot_id: current_bot_id,
+                                    all: false,
                                 },
                                 "agent",
                             )
@@ -2848,6 +2904,7 @@ impl Tasks {
                         Ok(ActOutcome::Stopped { shown, cancelled })
                     }
                     Some(id) => {
+                        self.own_chat(conn, &[id], current_bot_id).await?;
                         let cancelled = self.stop_on(conn, id, turn.thread_id, "agent").await?;
                         let task = self
                             .read_on(conn, Some(id), true, None)
@@ -2873,6 +2930,7 @@ impl Tasks {
                         current_message_id,
                         current_channel,
                         current_channel_source_id,
+                        current_bot_id,
                     ),
                     source_message_id,
                     prior_message_id,
@@ -2897,6 +2955,7 @@ impl Tasks {
             Option<Uuid>,
             String,
             Option<String>,
+            Option<Uuid>,
         ),
         source_message_id: Option<Uuid>,
         prior_message_id: Option<Uuid>,
@@ -2910,7 +2969,10 @@ impl Tasks {
             current_message_id,
             current_channel,
             current_channel_source_id,
+            current_bot_id,
         ) = current;
+        let chat_session = current_session_id == turn.thread_id
+            || current_bot_id.is_some_and(|bot| current_session_id == bot);
         let task_id: Uuid;
         let mut wake_at: Option<OffsetDateTime> = None;
         match action {
@@ -2964,7 +3026,7 @@ impl Tasks {
                     }
                 }
                 let id = Uuid::new_v4();
-                let independent = current_proactive || current_session_id == turn.thread_id;
+                let independent = current_proactive || chat_session;
                 if model.is_some()
                     && (current_proactive || !independent || source_message_id.is_none())
                 {
@@ -3029,8 +3091,8 @@ impl Tasks {
                     .map(crate::schedules::parse_iso_offset)
                     .transpose()?;
                 sqlx::query(
-                    "INSERT INTO tasks(id,owner_id,turn_id,session_id,source_message_id,message_id,title,done_when,brief,now_text,steps,waiting_for,next_check,applied_revision,activity_key,model) \
-                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+                    "INSERT INTO tasks(id,owner_id,turn_id,session_id,source_message_id,message_id,title,done_when,brief,now_text,steps,waiting_for,next_check,applied_revision,activity_key,model,bot_id) \
+                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
                 )
                 .bind(id)
                 .bind(&self.owner_id)
@@ -3048,6 +3110,7 @@ impl Tasks {
                 .bind(if independent { 0 } else { 1 })
                 .bind(activity_key)
                 .bind(validated_model.as_ref())
+                .bind(current_bot_id)
                 .execute(&mut *conn)
                 .await?;
                 if independent {
@@ -3212,7 +3275,9 @@ impl Tasks {
                 {
                     on_done(*id);
                 }
-                if current_session_id != turn.thread_id {
+                if current_session_id != turn.thread_id
+                    && Some(current_session_id) != current_bot_id
+                {
                     let _ = self.runtime.clear_browser(current_session_id).await;
                 }
                 task_id = *id;
@@ -3389,7 +3454,7 @@ impl Tasks {
         let turn_id = turn.turn_id;
         let result_owned = result.to_string();
         let inner_owner = owner_id.clone();
-        let settled_session: Option<Uuid> = with_turn_lock(
+        let settled_session: Option<(Uuid, Option<Uuid>)> = with_turn_lock(
             tx.as_mut(),
             &owner_id,
             turn_id,
@@ -3409,14 +3474,14 @@ impl Tasks {
                     }
                     return Ok(None);
                 }
-                let row: Option<(Uuid, Uuid)> = sqlx::query_as(
+                let row: Option<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
                     "UPDATE tasks t SET state='done',result=$3, \
                     finish_message_id=CASE WHEN $4::uuid IS DISTINCT FROM t.message_id THEN COALESCE($4,t.finish_message_id) ELSE t.finish_message_id END, \
                     closed_at=now(),updated_at=now() \
                     FROM turns u WHERE u.id=$1 AND u.owner_id=$2 AND t.id=u.task_id AND t.owner_id=u.owner_id \
                       AND t.state='open' AND t.applied_revision=t.revision AND (t.waiting_for='[]'::jsonb OR t.session_id IS DISTINCT FROM t.id) \
                       AND (t.next_check IS NULL OR t.next_check<=now()) \
-                    RETURNING t.id,t.session_id",
+                    RETURNING t.id,t.session_id,t.bot_id",
                 )
                 .bind(turn_id)
                 .bind(&inner_owner)
@@ -3424,13 +3489,13 @@ impl Tasks {
                 .bind(finish_message_id)
                 .fetch_optional(&mut *conn)
                 .await?;
-                Ok(row.map(|(_, session_id)| session_id))
+                Ok(row.map(|(_, session_id, bot_id)| (session_id, bot_id)))
             },
         )
         .await?;
         // Re-read done task id for onTaskDone when settled.
         let done_task_id: Option<Uuid> = match settled_session {
-            Some(settled) => {
+            Some((settled, _bot)) => {
                 let row: Option<(Uuid,)> = sqlx::query_as(
                     "SELECT id FROM tasks WHERE owner_id=$1 AND session_id=$2 AND state='done' \
                      ORDER BY updated_at DESC LIMIT 1",
@@ -3444,7 +3509,7 @@ impl Tasks {
             None => None,
         };
         tx.commit().await?;
-        if let Some(session_id) = settled_session {
+        if let Some((session_id, settled_bot)) = settled_session {
             self.capture(
                 "task_finished",
                 json!({ "status": "done", "actor": "agent" }),
@@ -3452,7 +3517,7 @@ impl Tasks {
             if let (Some(done_id), Some(on_done)) = (done_task_id, &self.ports.on_task_done) {
                 on_done(done_id);
             }
-            if session_id != turn.thread_id {
+            if session_id != turn.thread_id && Some(session_id) != settled_bot {
                 let runtime = self.runtime.clone();
                 tokio::spawn(async move {
                     let _ = runtime.clear_browser(session_id).await;
@@ -3836,6 +3901,8 @@ impl Tasks {
                             &CancelScope {
                                 session_id: None,
                                 background: false,
+                                bot_id: None,
+                                all: false,
                             },
                             "owner",
                         )

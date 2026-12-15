@@ -125,6 +125,7 @@ mod tests {
             expires: None,
             fact: None,
             quote: None,
+            bot: None,
         }
     }
 

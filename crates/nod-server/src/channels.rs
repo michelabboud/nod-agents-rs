@@ -414,6 +414,9 @@ impl ChannelDrain {
             thread_id,
             reply_to_message_id: reply_to,
             seen_message_id: None,
+            // Channel answers are main-chat scoped (bot messages
+            // never reach channel outboxes).
+            bot_id: None,
             client_message_id: Some(message_uuid),
             source_id: Some(source_id.to_string()),
             has_attachments: !msg.attachments.is_empty(),
@@ -594,6 +597,7 @@ impl ChannelDrain {
             thread_id,
             reply_to_message_id: Some(confirmation_message_id),
             seen_message_id: None,
+            bot_id: None,
             client_message_id: None,
             source_id: None,
             has_attachments: false,
@@ -1321,7 +1325,7 @@ impl ChannelDrain {
              JOIN turns t ON t.id = m.turn_id AND t.owner_id = m.owner_id \
              JOIN channel_inbox i ON i.turn_id = t.id AND i.owner_id = m.owner_id \
                AND i.state = 'submitted' \
-             WHERE m.owner_id = $1 AND m.role = 'assistant' \
+             WHERE m.owner_id = $1 AND m.role = 'assistant' AND m.bot_id IS NULL \
                AND t.channel IS NOT NULL AND t.channel <> 'web' \
              ON CONFLICT (message_id) DO NOTHING",
         )
@@ -1560,5 +1564,136 @@ mod gap_channel_derivation_tests {
                 .missing
                 .contains(&"WHATSAPP_POLICY_CONFIRMED".to_string())
         );
+    }
+
+    /// Bot chats are web-only (upstream channels.ts): the outbox
+    /// discovery never queues a bot chat's assistant reply for a
+    /// messaging channel, while a main-chat reply is queued.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn outbox_never_queues_bot_chat_replies() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("channels-bot-test-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let thread_id = crate::thread::active_thread(&pool, &owner).await.unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        let bot = crate::bots::create_bot(
+            &mut conn,
+            &owner,
+            &crate::bots::BotProfile {
+                name: "Scout".to_string(),
+                job: "Checks prices.".to_string(),
+                model: Some(crate::models::Selection {
+                    connection_id: Uuid::new_v4(),
+                    model_id: "test-model".to_string(),
+                    effort: "high".to_string(),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        drop(conn);
+
+        async fn seed_turn(
+            pool: &PgPool,
+            owner: &str,
+            thread_id: Uuid,
+            bot_id: Option<Uuid>,
+            label: &str,
+        ) -> Uuid {
+            let turn_id = Uuid::new_v4();
+            let user_id = Uuid::new_v4();
+            let assistant_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO turns(id,owner_id,thread_id,session_id,source,message_id,prompt,channel,bot_id,status) \
+                 VALUES($1,$2,$3,$4,'user',$5,$6,'telegram:acct',$7,'succeeded')",
+            )
+            .bind(turn_id)
+            .bind(owner)
+            .bind(thread_id)
+            .bind(bot_id.unwrap_or(thread_id))
+            .bind(user_id)
+            .bind(format!("hi {label}"))
+            .bind(bot_id)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,bot_id) \
+                 VALUES($1,$2,'assistant',$3,$4,$5,$6)",
+            )
+            .bind(assistant_id)
+            .bind(owner)
+            .bind(format!("reply {label}"))
+            .bind(thread_id)
+            .bind(turn_id)
+            .bind(bot_id)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO channel_inbox(source_id,provider,account_id,sender_id,thread_id,text,received_at,state,message_id,owner_id,channel,provider_reply_id,attachments,turn_id) \
+                 VALUES($1,'telegram','acct','sender',$2,$3,now(),'submitted',$4,$5,'telegram:acct:sender',$6,'[]'::jsonb,$7)",
+            )
+            .bind(format!("telegram:acct:sender:{label}"))
+            .bind(thread_id)
+            .bind(format!("hi {label}"))
+            .bind(user_id)
+            .bind(owner)
+            .bind(format!("{label}-1"))
+            .bind(turn_id)
+            .execute(pool)
+            .await
+            .unwrap();
+            assistant_id
+        }
+
+        let bot_reply = seed_turn(&pool, &owner, thread_id, Some(bot), "bot").await;
+        let main_reply = seed_turn(&pool, &owner, thread_id, None, "main").await;
+
+        let settings = Arc::new(
+            crate::channel_settings::ChannelSettings::new(
+                pool.clone(),
+                owner.clone(),
+                None,
+                Arc::new(nod_providers::ChatSdkSetupVerifier::new()),
+                BTreeMap::new(),
+                Arc::new(crate::channel_settings::RebuildingApplyHook::new()),
+                None,
+            )
+            .unwrap(),
+        );
+        let drain = ChannelDrain {
+            pool: pool.clone(),
+            owner_id: owner.clone(),
+            settings,
+            approvals: None,
+            events: crate::events::EventBus::new(),
+            wake: Arc::new(Notify::new()),
+            burst_coalesce_ms: 0,
+        };
+        drain
+            .outbox_tick(&BTreeMap::new())
+            .await
+            .expect("outbox tick");
+
+        let bot_queued: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM channel_outbox WHERE message_id=$1")
+                .bind(bot_reply)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(bot_queued, 0, "bot chat replies never reach channels");
+        let main_queued: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM channel_outbox WHERE message_id=$1")
+                .bind(main_reply)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(main_queued, 1, "main chat replies still queue");
     }
 }
