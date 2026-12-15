@@ -5839,8 +5839,11 @@ pub fn tool_dispatch_from_request_outcome(
 /// `bots`-table-backed [`nod_runtime::executor::BotAccountResolver`]
 /// (slice 6G): a bot chat's session id is the bot id, so the
 /// workspace uid resolves from the owner's active bot row.
-/// Cancelled lookups surface as workspace errors (fail-closed);
-/// a missing/archived row is `Ok(None)` (not a bot session).
+/// Cancelled or failed lookups surface as workspace errors
+/// (fail-closed, sanitized detail); a missing row is `Ok(None)`
+/// (not a bot session: delegate child of the main chat); an
+/// ARCHIVED row is an error — a bot archived mid-turn must fail
+/// closed instead of degrading to the owner's workspace uid.
 pub struct DbBotAccountResolver {
     pub pool: PgPool,
     pub owner_id: String,
@@ -5866,15 +5869,45 @@ impl nod_runtime::executor::BotAccountResolver for DbBotAccountResolver {
         .fetch_optional(&self.pool)
         .await
         .map_err(|error| {
+            // Log the driver detail; the model-facing detail
+            // stays static (4C error sanitization).
+            tracing::error!(event = "bot_account_lookup_failed", %error);
             nod_ports::computer::WorkspaceError::with_detail(
                 nod_ports::computer::WorkspaceErrorCode::Failed,
-                format!("bot account lookup failed: {error}"),
+                "bot account lookup failed.",
             )
         })?;
-        Ok(row.map(|(uid,)| nod_ports::computer::BotAccount {
-            id: session_id,
-            uid: uid.max(0) as u32,
-        }))
+        if let Some((uid,)) = row {
+            return Ok(Some(nod_ports::computer::BotAccount {
+                id: session_id,
+                uid: uid.max(0) as u32,
+            }));
+        }
+        // No active row: distinguish never-a-bot (delegate child
+        // of the main chat) from a bot archived mid-turn. The
+        // latter fails closed so in-flight bot writes can never
+        // degrade to the owner's workspace uid.
+        let archived: Option<(i32,)> = sqlx::query_as(
+            "SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NOT NULL",
+        )
+        .bind(session_id)
+        .bind(&self.owner_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| {
+            tracing::error!(event = "bot_account_lookup_failed", %error);
+            nod_ports::computer::WorkspaceError::with_detail(
+                nod_ports::computer::WorkspaceErrorCode::Failed,
+                "bot account lookup failed.",
+            )
+        })?;
+        if archived.is_some() {
+            return Err(nod_ports::computer::WorkspaceError::with_detail(
+                nod_ports::computer::WorkspaceErrorCode::Failed,
+                "bot account is no longer active",
+            ));
+        }
+        Ok(None)
     }
 }
 
@@ -10936,7 +10969,7 @@ impl ServerToolRegistry {
                 // Open work per bot (upstream `bots.work()`):
                 // open tasks and enabled schedules.
                 let work_rows: Vec<(Uuid, String, Uuid, String, Option<OffsetDateTime>)> =
-                    sqlx::query_as(
+                    match sqlx::query_as(
                         "SELECT bot_id,'task',id,title,NULL::timestamptz FROM tasks \\
                          WHERE owner_id=$1 AND bot_id IS NOT NULL AND state='open' \\
                          UNION ALL \\
@@ -10946,7 +10979,10 @@ impl ServerToolRegistry {
                     .bind(owner_id)
                     .fetch_all(pool)
                     .await
-                    .unwrap_or_default();
+                    {
+                        Ok(rows) => rows,
+                        Err(error) => return db_tool_error("Listing bot work", &error),
+                    };
                 let mut entries: Vec<Value> = Vec::with_capacity(bots.len());
                 for bot in &bots {
                     let mut entry = serde_json::to_value(bot).unwrap_or(Value::Null);
@@ -18252,6 +18288,79 @@ mod tests {
         assert_eq!(label("mcp__mail__send_mail", serde_json::json!({})), None);
         assert_eq!(label("apps", serde_json::json!({})), None);
         assert_eq!(label("files", serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn db_tool_errors_never_leak_driver_detail() {
+        // 4C sanitization: driver/schema/connection detail stays
+        // in logs; the model-facing dispatch text is static.
+        let error = sqlx::Error::Io(std::io::Error::other(
+            "relation \"bots\" does not exist at 127.0.0.1:5432",
+        ));
+        match db_tool_error("Listing bots", &error) {
+            ToolDispatch::Failed(message) => {
+                assert!(!message.contains("does not exist"), "{message}");
+                assert!(!message.contains("127.0.0.1"), "{message}");
+                assert!(message.contains("internal storage error"), "{message}");
+                assert!(message.contains("did not run"), "{message}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        match db_unknown_write("read", &error, Uuid::new_v4()) {
+            ToolDispatch::OutcomeUnknown(message) => {
+                assert!(!message.contains("does not exist"), "{message}");
+                assert!(!message.contains("127.0.0.1"), "{message}");
+                assert!(message.contains("internal storage error"), "{message}");
+            }
+            other => panic!("expected OutcomeUnknown, got {other:?}"),
+        }
+        match intake_tool_error("chosen action", &IntakeError::Db(error)) {
+            ToolDispatch::Failed(message) => {
+                assert!(!message.contains("does not exist"), "{message}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn bot_account_resolver_distinguishes_archived_from_never_bot() {
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let owner = format!("bot-resolver-test-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let bot_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO bots(id, owner_id, name, model, uid) \
+             VALUES($1,$2,'Tester','{}'::jsonb,100000)",
+        )
+        .bind(bot_id)
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let resolver = DbBotAccountResolver {
+            pool: pool.clone(),
+            owner_id: owner.clone(),
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let active = resolver.bot_account(bot_id, cancel.clone()).await.unwrap();
+        assert_eq!(active.map(|account| account.uid), Some(100000));
+        // Never-a-bot session id (delegate child of the main
+        // chat) still resolves to no bot account.
+        let never = resolver
+            .bot_account(Uuid::new_v4(), cancel.clone())
+            .await
+            .unwrap();
+        assert!(never.is_none());
+        // Archived mid-turn: fail closed instead of degrading to
+        // the owner's workspace uid.
+        sqlx::query("UPDATE bots SET archived_at=now() WHERE id=$1")
+            .bind(bot_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(resolver.bot_account(bot_id, cancel).await.is_err());
     }
 
     #[tokio::test]
