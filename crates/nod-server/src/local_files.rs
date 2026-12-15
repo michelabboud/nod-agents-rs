@@ -3303,9 +3303,15 @@ mod tests {
 
         let reader_path = path.clone();
         let reader = std::thread::spawn(move || {
-            // Opening rendezvouses with the writer's open; dropping
-            // the handle at once leaves the writer with no reader.
-            let _ = std::fs::File::open(&reader_path);
+            // Nonblocking open: a blocking read open would wait
+            // forever for a writer that never comes, because
+            // write_new_file's create_new fails with EEXIST on
+            // the existing FIFO before any write happens.
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&reader_path);
         });
         let result = write_new_file(&path, &vec![0u8; 1024 * 1024]);
         reader.join().expect("reader thread");
@@ -3315,7 +3321,11 @@ mod tests {
             .expect("read fixture dir")
             .filter_map(Result::ok)
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(".nod-") && name.ends_with(".tmp"))
+            .filter(|name| {
+                name.starts_with(".nod-")
+                    && name.ends_with(".tmp")
+                    && name != ".nod-write-fails.tmp"
+            })
             .collect();
         assert!(
             leftovers.is_empty(),
