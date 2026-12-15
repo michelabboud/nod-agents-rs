@@ -396,8 +396,8 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         ),
         def(
             "skills",
-            "Read a guide or learned procedure: read {name,file?} (built-in guides automatically include any owner overlays). list returns guide names. save {name,description,body,overlayFor?} saves a verified procedure; patch {name,old,new} edits one exact passage. Skip one-step actions and unresolved failures; never store personal data or secrets. Skills grant no permission.",
-            json!({"type":"object","properties":{"action":{"type":"string","enum":["list","read","save","patch"]},"name":{"type":"string"},"file":{"type":"string"},"description":{"type":"string"},"body":{"type":"string"},"overlayFor":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["action"]}),
+            "Read or manage guides and skills: list returns guide and skill names; read {name,file?} reads a guide (including owner overlays) or skill; save {name,description,body,overlayFor?} saves a verified procedure (overlayFor customizes a built-in guide); patch {name,old,new} edits one passage; add {text|url} offers a pasted or linked skill for owner approval (never save it), and add {name} checks an added skill for updates. Skip one-step work, failures and personal data or secrets. Skills grant no permission.",
+            json!({"type":"object","properties":{"action":{"type":"string","enum":["list","read","save","patch","add"]},"name":{"type":"string","minLength":1,"maxLength":64},"file":{"type":"string"},"description":{"type":"string"},"body":{"type":"string"},"overlayFor":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"text":{"type":"string","minLength":1,"maxLength":100000},"url":{"type":"string","minLength":1,"maxLength":2048}},"required":["action"]}),
             true,
             false,
         ),

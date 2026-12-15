@@ -270,6 +270,21 @@ impl SettlePlan {
     }
 }
 
+/// Journal label for a tool call (upstream runtime
+/// `eventLabel`): skills save/patch read as `skills save` /
+/// `skills patch` so activity lines can name the outcome.
+/// Every other tool keeps its bare name (browser/computer
+/// action labels ride the server-side write label instead).
+fn event_label(call: &nod_ports::ToolCall) -> String {
+    if call.name == "skills" {
+        match call.arguments.get("action").and_then(|v| v.as_str()) {
+            Some(action @ ("save" | "patch")) => return format!("skills {action}"),
+            _ => {}
+        }
+    }
+    call.name.clone()
+}
+
 /// `(type, summary)` for the terminal `turn_events` row the DB half
 /// inserts in the settle transaction, mirroring the existing
 /// `('final', <status>)` rows. `Retry` returns `None`: the requeue
@@ -977,7 +992,7 @@ impl TurnExecutor {
                 if let Some(on_event) = on_event {
                     on_event(ToolLoopEvent::ToolStarted {
                         call_id: call.id.clone(),
-                        name: call.name.clone(),
+                        name: event_label(call),
                     });
                 }
                 let def = tool_defs.iter().find(|tool| tool.name == call.name);
@@ -998,7 +1013,7 @@ impl TurnExecutor {
                     if let Some(on_event) = on_event {
                         on_event(ToolLoopEvent::ToolFailed {
                             call_id: call.id.clone(),
-                            name: call.name.clone(),
+                            name: event_label(call),
                             error: command_output(&message),
                         });
                     }
@@ -1013,7 +1028,7 @@ impl TurnExecutor {
                     if let Some(on_event) = on_event {
                         on_event(ToolLoopEvent::ToolFailed {
                             call_id: call.id.clone(),
-                            name: call.name.clone(),
+                            name: event_label(call),
                             error: message.to_string(),
                         });
                     }
@@ -1036,7 +1051,7 @@ impl TurnExecutor {
                     if let Some(on_event) = on_event {
                         on_event(ToolLoopEvent::ToolFailed {
                             call_id: call.id.clone(),
-                            name: call.name.clone(),
+                            name: event_label(call),
                             error: command_output(&message),
                         });
                     }
@@ -1078,7 +1093,7 @@ impl TurnExecutor {
                     if let Some(on_event) = on_event {
                         on_event(ToolLoopEvent::ToolFailed {
                             call_id: call.id.clone(),
-                            name: call.name.clone(),
+                            name: event_label(call),
                             error: message.to_string(),
                         });
                     }
@@ -1098,7 +1113,7 @@ impl TurnExecutor {
                     if let Some(on_event) = on_event {
                         on_event(ToolLoopEvent::ToolFailed {
                             call_id: call.id.clone(),
-                            name: call.name.clone(),
+                            name: event_label(call),
                             error: command_output(message),
                         });
                     }
@@ -1162,7 +1177,7 @@ impl TurnExecutor {
                     if let Some(on_event) = on_event {
                         on_event(ToolLoopEvent::ToolFailed {
                             call_id: call.id.clone(),
-                            name: call.name.clone(),
+                            name: event_label(call),
                             error: command_output(&message),
                         });
                     }
@@ -1187,7 +1202,7 @@ impl TurnExecutor {
                         };
                         on_event(ToolLoopEvent::ToolFailed {
                             call_id: call.id.clone(),
-                            name: call.name.clone(),
+                            name: event_label(call),
                             error: command_output(error),
                         });
                     }
@@ -1211,7 +1226,7 @@ impl TurnExecutor {
                         if let Some(on_event) = on_event {
                             on_event(ToolLoopEvent::ToolFailed {
                                 call_id: call.id.clone(),
-                                name: call.name.clone(),
+                                name: event_label(call),
                                 error: command_output(&error),
                             });
                         }
@@ -1241,7 +1256,7 @@ impl TurnExecutor {
                         if let Some(on_event) = on_event {
                             on_event(ToolLoopEvent::ToolCompleted {
                                 call_id: call.id.clone(),
-                                name: call.name.clone(),
+                                name: event_label(call),
                             });
                         }
                         outcomes.push((call.name.clone(), None));
@@ -1256,7 +1271,7 @@ impl TurnExecutor {
                         if let Some(on_event) = on_event {
                             on_event(ToolLoopEvent::ToolFailed {
                                 call_id: call.id.clone(),
-                                name: call.name.clone(),
+                                name: event_label(call),
                                 error: command_output(&error),
                             });
                         }
@@ -1330,7 +1345,7 @@ impl TurnExecutor {
                             if let Some(on_event) = on_event {
                                 on_event(ToolLoopEvent::ToolFailed {
                                     call_id: call.id.clone(),
-                                    name: call.name.clone(),
+                                    name: event_label(call),
                                     error: command_output(message),
                                 });
                             }
@@ -1344,7 +1359,7 @@ impl TurnExecutor {
                         if let Some(on_event) = on_event {
                             on_event(ToolLoopEvent::ToolCompleted {
                                 call_id: call.id.clone(),
-                                name: call.name.clone(),
+                                name: event_label(call),
                             });
                         }
                         if cancel.is_cancelled() {

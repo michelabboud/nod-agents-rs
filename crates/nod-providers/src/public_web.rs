@@ -1110,6 +1110,86 @@ impl PublicLinkPreview {
             .unwrap_or_default()
     }
 
+    /// Fetch a text file for skill import (upstream
+    /// `LinkPreviewProvider.text`, 68e0f988): pinned download
+    /// capped at 256 KiB, HTML answers refused, strict UTF-8.
+    /// Errors name the concrete cause for the owner.
+    pub async fn text(&self, value: &str, cancelled: Cancelled<'_>) -> Result<String, String> {
+        const MAX_TEXT_BYTES: usize = 256 * 1024;
+        let deadline = self.capped_timeout(10_000);
+        let operation = async {
+            let mut current = value.to_string();
+            for _redirects in 0..=3 {
+                if cancelled() {
+                    return Err("Preview timed out.".to_string());
+                }
+                let safe = icon_url(&current)
+                    .ok_or_else(|| "Preview destination is not supported.".to_string())?;
+                let (url, address) = public_url(&safe, self.resolver.as_ref()).await?;
+                let result = fetch_pinned(
+                    &url,
+                    &address,
+                    MAX_TEXT_BYTES,
+                    false,
+                    Purpose::Download,
+                    deadline,
+                )
+                .await
+                .map_err(|error| {
+                    if error.contains("too large") {
+                        format!("The response is larger than {} KB.", MAX_TEXT_BYTES / 1024)
+                    } else {
+                        error
+                    }
+                })?;
+                if cancelled() {
+                    return Err("Preview timed out.".to_string());
+                }
+                if is_redirect(result.status) {
+                    let Some(location) = result.headers.get("location") else {
+                        return Err("Preview redirect is not supported.".to_string());
+                    };
+                    current = url
+                        .join(location)
+                        .map_err(|_| "Preview redirect is not supported.".to_string())?
+                        .to_string();
+                    continue;
+                }
+                if result.status != 200 {
+                    return Err(format!("The site answered with status {}.", result.status));
+                }
+                if result.body.len() > MAX_TEXT_BYTES {
+                    return Err(format!(
+                        "The response is larger than {} KB.",
+                        MAX_TEXT_BYTES / 1024
+                    ));
+                }
+                let encoding_ok = result
+                    .headers
+                    .get("content-encoding")
+                    .is_none_or(|value| value == "identity");
+                if !encoding_ok {
+                    return Err("The response is compressed, which is not supported.".to_string());
+                }
+                let content_type = result
+                    .headers
+                    .get("content-type")
+                    .cloned()
+                    .unwrap_or_default();
+                if is_html_content_type(&content_type) {
+                    return Err("The link returned a web page, not a text file.".to_string());
+                }
+                return String::from_utf8(result.body)
+                    .map_err(|_| "The response is not valid UTF-8.".to_string());
+            }
+            Err("Too many preview redirects.".to_string())
+        };
+        match tokio::time::timeout(deadline, operation).await {
+            Ok(result) => result,
+            Err(_) => Err("Preview timed out.".to_string()),
+        }
+    }
+
     pub async fn map_tile(
         &self,
         zoom: u32,

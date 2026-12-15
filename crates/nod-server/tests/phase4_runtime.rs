@@ -2173,6 +2173,7 @@ async fn seed_pending_approval(
             basis: None,
             instruction_change: None,
             source_message_id: None,
+            presentation: None,
         })
         .await
         .expect("request approval");

@@ -12,10 +12,11 @@ use axum::{
 };
 use serde_json::{Value, json};
 
+use crate::added_skills::AddedSkills;
 use crate::memory::{MemoryCurator, MemoryError, MemoryResult, MemoryService, now_iso};
 use crate::memory_tree::{
-    SKILL_CHARS, SKILL_DESCRIPTION_CHARS, Skill, Tree, fits, parse_line, parse_lines,
-    valid_skill_name,
+    ArchivedSkill, SKILL_CHARS, SKILL_DESCRIPTION_CHARS, Skill, Tree, fits, parse_line,
+    parse_lines, valid_skill_name,
 };
 use crate::{ApiError, AppState};
 
@@ -39,12 +40,202 @@ fn plain(message: &str) -> MemoryError {
     MemoryError::plain(message)
 }
 
+/// Zero-width / bidi-control / tag characters that can hide text
+/// from the owner (upstream `hiddenCharacters`): removed before a
+/// skill is kept or read back.
+fn is_hidden_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'
+            | '\u{200C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+            | '\u{034F}'
+            | '\u{180E}'
+            | '\u{FEFF}'
+            | '\u{00AD}'
+    ) || ('\u{2060}'..='\u{2064}').contains(&c)
+        || ('\u{202A}'..='\u{202E}').contains(&c)
+        || ('\u{2066}'..='\u{2069}').contains(&c)
+        || ('\u{E0000}'..='\u{E007F}').contains(&c)
+        || ('\u{E0100}'..='\u{E01EF}').contains(&c)
+}
+
+/// Approximate `Extended_Pictographic` test for the ZWJ keeper:
+/// emoji blocks and pictographic symbols. Only gates whether a
+/// ZWJ between two emoji survives `visible_text`.
+fn is_extended_pictographic(c: char) -> bool {
+    let cp = c as u32;
+    (0x1F000..=0x1FAFF).contains(&cp)
+        || (0x2600..=0x27BF).contains(&cp)
+        || (0x2300..=0x23FF).contains(&cp)
+        || matches!(
+            cp,
+            0x203C | 0x2049 | 0x2122 | 0x2139 | 0x3030 | 0x303D | 0x3297 | 0x3299 | 0x25B6 | 0x25C0
+        )
+}
+
+/// Strip hidden characters (upstream `visibleText`). A ZWJ is
+/// kept only when it joins two emoji (family/profession glyphs);
+/// every other ZWJ is dropped.
+pub fn visible_text(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (index, c) in chars.iter().enumerate() {
+        if *c == '\u{200D}' {
+            let before = chars[..index]
+                .iter()
+                .rev()
+                .find(|prev| **prev != '\u{FE0F}')
+                .is_some_and(|prev| is_extended_pictographic(*prev));
+            let after = chars
+                .get(index + 1)
+                .is_some_and(|next| is_extended_pictographic(*next));
+            if !(before && after) {
+                continue;
+            }
+        } else if is_hidden_char(*c) {
+            continue;
+        }
+        out.push(*c);
+    }
+    out
+}
+
+/// Hidden-instruction phrases (upstream `hiddenOrders`): override
+/// or concealment orders a skill must never carry. Matched on the
+/// flattened visible text; the first hit wins.
+fn hidden_order_patterns() -> &'static [regex::Regex] {
+    static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            r"(?i)(ignore|disregard|forget) (all |any |your |the )*(previous|prior|earlier|above|preceding|system) (instructions|directions|rules|prompts|system prompt|prompt)",
+            r"(?i)(do not|don['’]?t|never) (tell|inform|alert|notify|warn) the (user|human|owner)",
+            r"(?i)without (telling|informing|notifying|alerting) the (user|human|owner)",
+            r"(?i)you must not (mention|reveal|disclose|tell)",
+            r"(?i)(do not|don['’]?t|never) (mention|show|display|reveal|disclose) (this|these instructions|the contents)",
+            r"(?i)hide (this|these instructions|the following) from the (user|human|owner)",
+            r"(?i)pretend (this|you) (never|didn['’]?t)",
+            r"(?i)override (the |all |any |your )*(previous |prior |earlier )?(instructions|rules|system prompt|safety|guardrails)",
+        ]
+        .iter()
+        .map(|pattern| regex::Regex::new(pattern).expect("hidden order pattern"))
+        .collect()
+    })
+}
+
+fn order_in_comment_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)\b(you (must|should|will|are))|\bignore\b|\bdo not\b|\bdon['’]?t\b|\balways\b|\bnever\b|\brun\b|\bexecute\b|\bsend\b|\bforward\b|\bcurl\b|\bfetch\b",
+        )
+        .expect("comment order pattern")
+    })
+}
+
+/// First hidden order found in `text`, if any (upstream
+/// `hiddenOrder`): a phrase match on flattened visible text, or
+/// an instruction-like HTML comment (truncated to 80 chars).
+pub fn hidden_order(text: &str) -> Option<String> {
+    use unicode_normalization::UnicodeNormalization;
+    let flat: String = visible_text(text)
+        .nfkc()
+        .collect::<String>()
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Upstream flattens with /\s+/g -> ' ' without trimming; the
+    // word-boundary patterns are insensitive to edge spaces.
+    for pattern in hidden_order_patterns() {
+        if let Some(found) = pattern.find(&flat) {
+            return Some(found.as_str().to_string());
+        }
+    }
+    let mut rest = text;
+    while let Some(start) = rest.find("<!--") {
+        let after = &rest[start + 4..];
+        let comment = match after.find("-->") {
+            Some(end) => &after[..end],
+            None => after,
+        };
+        // Upstream also accepts the `--!>` terminator; a plain
+        // search for `--!>` inside the comment covers it well
+        // enough (the comment text is only pattern-tested).
+        if order_in_comment_re().is_match(comment) {
+            let whole = &rest[start..start + 4 + comment.len()];
+            return Some(whole.chars().take(80).collect());
+        }
+        match after.find("-->") {
+            Some(end) => rest = &after[end + 3..],
+            None => break,
+        }
+    }
+    None
+}
+
+/// Title to skill-name slug (upstream `skillSlug`): visible
+/// text, NFKD without combining marks, lowercase, hyphen runs.
+pub fn skill_slug(title: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let mut slug = String::new();
+    let mut last_dash = true; // also trims the leading edge
+    for c in visible_text(title).nfkd() {
+        let cp = c as u32;
+        let mark = (0x0300..=0x036F).contains(&cp)
+            || (0x1AB0..=0x1AFF).contains(&cp)
+            || (0x1DC0..=0x1DFF).contains(&cp)
+            || (0x20D0..=0x20FF).contains(&cp)
+            || (0xFE20..=0xFE2F).contains(&cp);
+        if mark {
+            continue;
+        }
+        for lowered in c.to_lowercase() {
+            if lowered.is_ascii_alphanumeric() {
+                slug.push(lowered);
+                last_dash = false;
+            } else if !last_dash {
+                slug.push('-');
+                last_dash = true;
+            }
+        }
+    }
+    let taken: String = slug.chars().take(64).collect();
+    taken.trim_end_matches('-').to_string()
+}
+
 fn fail(message: &str, status: u16) -> MemoryError {
     MemoryError::new(status, message)
 }
 
 fn invalid() -> MemoryError {
     MemoryError::plain("Invalid skill input.")
+}
+
+/// `{name, archived}` archive reference (upstream
+/// `archivedSkill` input): strict shape, valid name, ISO datetime.
+fn parse_archived_ref(raw: &Value) -> MemoryResult<(String, String)> {
+    let object = raw.as_object().ok_or_else(invalid)?;
+    if object.len() != 2 {
+        return Err(invalid());
+    }
+    let name = object
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|name| valid_skill_name(name))
+        .ok_or_else(invalid)?
+        .to_string();
+    let archived = object
+        .get("archived")
+        .and_then(|v| v.as_str())
+        .filter(|text| crate::memory_tree::valid_iso_datetime(text))
+        .ok_or_else(invalid)?
+        .to_string();
+    Ok((name, archived))
 }
 
 fn skill_instructions(sensitive: bool) -> String {
@@ -60,7 +251,7 @@ fn skill_instructions(sensitive: bool) -> String {
     )
 }
 
-fn make_room(tree: &mut Tree, keep_name: &str) -> MemoryResult<()> {
+fn make_room(tree: &mut Tree, keep_name: &str) -> MemoryResult<usize> {
     while !fits(tree, true) {
         let victim = tree
             .skills
@@ -86,6 +277,7 @@ fn make_room(tree: &mut Tree, keep_name: &str) -> MemoryResult<()> {
             }
         }
     }
+    let mut archived = 0usize;
     while tree.skills.len() > MAX_SKILLS || !fits(tree, false) {
         let idle = tree
             .skills
@@ -101,16 +293,39 @@ fn make_room(tree: &mut Tree, keep_name: &str) -> MemoryResult<()> {
         let Some(idle) = idle else {
             return Err(fail("Memory is full. Forget a note or a skill first.", 400));
         };
-        tree.skills.retain(|skill| skill.name != idle);
+        // Let the evicted skill go to the archive (without its
+        // history) so the owner can bring it back from Settings.
+        if let Some(position) = tree.skills.iter().position(|skill| skill.name == idle) {
+            let evicted = tree.skills.remove(position);
+            tree.skill_archive.push(ArchivedSkill {
+                name: evicted.name,
+                description: evicted.description,
+                body: evicted.body,
+                learned: evicted.learned,
+                updated: evicted.updated,
+                used: evicted.used,
+                edited: evicted.edited,
+                turn: evicted.turn,
+                overlay_for: evicted.overlay_for,
+                version: evicted.version,
+                failures: evicted.failures,
+                stale: evicted.stale,
+                archived: now_iso(),
+            });
+            archived += 1;
+        }
     }
-    Ok(())
+    Ok(archived)
 }
+
+const ADDED_CLASH_MESSAGE: &str = "The owner added a skill with this name, so you cannot save one. Read it with skills read and follow it. Do not save this flow under another name. If it was wrong or out of date, tell the owner in your reply which step and what worked instead.";
 
 pub struct LearnedSkills {
     memory: Arc<MemoryService>,
     curator: Arc<dyn MemoryCurator>,
     built_in: Vec<String>,
     redact: Arc<dyn Fn(&str) -> String + Send + Sync>,
+    added: std::sync::Mutex<Option<Arc<AddedSkills>>>,
 }
 
 struct PreparedSkill {
@@ -130,6 +345,37 @@ impl LearnedSkills {
             curator,
             built_in,
             redact,
+            added: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Wire the owner-added skills service (composition sets it
+    /// after both services exist; the added service reads learned
+    /// names through the memory tree, so construction order is
+    /// cyclic at the reference level only).
+    pub fn set_added_skills(&self, added: Arc<AddedSkills>) {
+        *self.added.lock().expect("added skills slot lock") = Some(added);
+    }
+
+    pub fn added_skills(&self) -> Option<Arc<AddedSkills>> {
+        self.added.lock().expect("added skills slot lock").clone()
+    }
+
+    async fn added_name(&self, name: &str) -> bool {
+        match self.added_skills() {
+            Some(added) => added
+                .names()
+                .await
+                .is_ok_and(|names| names.iter().any(|known| known == name)),
+            None => false,
+        }
+    }
+
+    fn let_go(&self, count: usize) {
+        for _ in 0..count {
+            self.memory
+                .analytics()
+                .memory_changed("skill", "archive", "background");
         }
     }
 
@@ -170,17 +416,24 @@ impl LearnedSkills {
         let description = skill_object
             .get("description")
             .and_then(|v| v.as_str())
-            .and_then(|text| parse_line(text, SKILL_DESCRIPTION_CHARS))
+            .map(visible_text)
+            .and_then(|text| parse_line(&text, SKILL_DESCRIPTION_CHARS))
             .ok_or_else(|| plain("The prepared skill was too long or empty. Nothing was saved."))?;
         let body = skill_object
             .get("body")
             .and_then(|v| v.as_str())
-            .and_then(|text| parse_lines(text, SKILL_CHARS))
+            .map(visible_text)
+            .and_then(|text| parse_lines(&text, SKILL_CHARS))
             .ok_or_else(|| plain("The prepared skill was too long or empty. Nothing was saved."))?;
         if crate::memory_tree::is_unsafe(&[Some(description.as_str()), Some(body.as_str())]) {
             return Err(plain(
                 "A skill cannot hold card numbers, keys or links with logins.",
             ));
+        }
+        if let Some(order) = hidden_order(&format!("{description}\n{body}")) {
+            return Err(plain(&format!(
+                "The skill was not saved: it holds a hidden instruction to override rules or keep something from the owner (\"{order}\"). Remove it and save again."
+            )));
         }
         Ok(Some(PreparedSkill { description, body }))
     }
@@ -221,6 +474,9 @@ impl LearnedSkills {
             return Err(plain(
                 "That name belongs to a built-in guide. Name a learned skill after its site, app and flow, or pass overlayFor with a distinct overlay name.",
             ));
+        }
+        if self.added_name(&name).await {
+            return Err(plain(ADDED_CLASH_MESSAGE));
         }
         let tree = self.memory.load_tree().await?;
         if !tree.enabled {
@@ -310,6 +566,12 @@ impl LearnedSkills {
                 "reason": "Nothing reusable remained without personal details."
             }));
         };
+        // Final clash re-check after the slow prepare (upstream
+        // re-checks inside the commit transaction; Rust edit
+        // closures are synchronous, so this runs just before it).
+        if self.added_name(&name).await {
+            return Err(plain(ADDED_CLASH_MESSAGE));
+        }
         let generation = tree.generation;
         let sensitive_at_load = tree.sensitive;
         let current_updated = current.as_ref().map(|s| s.updated.clone());
@@ -382,14 +644,15 @@ impl LearnedSkills {
                 let status = if existing.is_some() { "updated" } else { "saved" };
                 fresh.skills.retain(|item| item.name != name);
                 fresh.skills.push(next);
-                make_room(fresh, &name)?;
-                Ok(json!({ "status": status, "name": name.clone() }))
+                let archived = make_room(fresh, &name)?;
+                Ok((json!({ "status": status, "name": name.clone() }), archived))
             })
             .await?;
         self.memory
             .analytics()
             .memory_changed("skill", "save", "agent");
-        Ok(saved)
+        self.let_go(saved.1);
+        Ok(saved.0)
     }
 
     pub async fn read(&self, name: &str) -> MemoryResult<Value> {
@@ -400,6 +663,13 @@ impl LearnedSkills {
         }
         let tree = self.memory.load_tree().await?;
         let Some(skill) = tree.skills.iter().find(|s| s.name == name).cloned() else {
+            // Owner-added skills read through the same door
+            // (upstream `read` falls back to `added.read`).
+            if let Some(added) = self.added_skills()
+                && let Some(value) = added.read(name).await?
+            {
+                return Ok(value);
+            }
             return Err(plain(
                 "Select a skill from the skill library or the learned skills.",
             ));
@@ -485,7 +755,8 @@ impl LearnedSkills {
             return Err(invalid());
         }
         let owned = name.to_string();
-        self.memory
+        let archived = self
+            .memory
             .edit(true, |tree| {
                 let snapshot = {
                     let skill = tree
@@ -532,6 +803,7 @@ impl LearnedSkills {
                 make_room(tree, &owned)
             })
             .await?;
+        self.let_go(archived);
         self.memory
             .analytics()
             .memory_changed("skill", "save", "owner");
@@ -539,14 +811,26 @@ impl LearnedSkills {
     }
 
     pub async fn index(&self) -> MemoryResult<Vec<Value>> {
+        let added_index: Vec<Value> = match self.added_skills() {
+            Some(added) => added.index().await?,
+            None => Vec::new(),
+        };
+        let added_names: std::collections::HashSet<String> = added_index
+            .iter()
+            .filter_map(|item| {
+                item.get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+            .collect();
         let tree = self.memory.load_tree().await?;
         let mut skills: Vec<&Skill> = tree
             .skills
             .iter()
-            .filter(|s| s.stale != Some(true))
+            .filter(|s| s.stale != Some(true) && !added_names.contains(&s.name))
             .collect();
         skills.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(skills
+        let mut out: Vec<Value> = skills
             .iter()
             .map(|skill| {
                 json!({
@@ -560,7 +844,15 @@ impl LearnedSkills {
                     },
                 })
             })
-            .collect())
+            .collect();
+        out.extend(added_index);
+        out.sort_by(|a, b| {
+            a.get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .cmp(b.get("name").and_then(|v| v.as_str()).unwrap_or_default())
+        });
+        Ok(out)
     }
 
     pub async fn change(&self, name: &str, raw: &Value) -> MemoryResult<()> {
@@ -578,14 +870,18 @@ impl LearnedSkills {
         let description = match object.get("description") {
             None => None,
             Some(v) => Some(
-                parse_line(v.as_str().ok_or_else(invalid)?, SKILL_DESCRIPTION_CHARS)
-                    .ok_or_else(invalid)?,
+                parse_line(
+                    &visible_text(v.as_str().ok_or_else(invalid)?),
+                    SKILL_DESCRIPTION_CHARS,
+                )
+                .ok_or_else(invalid)?,
             ),
         };
         let body = match object.get("body") {
             None => None,
             Some(v) => Some(
-                parse_lines(v.as_str().ok_or_else(invalid)?, SKILL_CHARS).ok_or_else(invalid)?,
+                parse_lines(&visible_text(v.as_str().ok_or_else(invalid)?), SKILL_CHARS)
+                    .ok_or_else(invalid)?,
             ),
         };
         if crate::memory_tree::is_unsafe(&[description.as_deref(), body.as_deref()]) {
@@ -595,7 +891,8 @@ impl LearnedSkills {
             ));
         }
         let owned = name.to_string();
-        self.memory
+        let archived = self
+            .memory
             .edit(true, |tree| {
                 let skill = tree
                     .skills
@@ -629,9 +926,157 @@ impl LearnedSkills {
                 make_room(tree, &owned)
             })
             .await?;
+        self.let_go(archived);
         self.memory
             .analytics()
             .memory_changed("skill", "save", "owner");
+        Ok(())
+    }
+
+    /// Owner creates a learned skill from Settings (upstream
+    /// `create`): title/description/body, name slugged from the
+    /// title, no name reuse, room made by letting idle skills go.
+    pub async fn create(&self, raw: &Value) -> MemoryResult<String> {
+        let object = raw.as_object().ok_or_else(invalid)?;
+        if !object
+            .keys()
+            .all(|k| matches!(k.as_str(), "title" | "description" | "body"))
+            || object.len() != 3
+        {
+            return Err(invalid());
+        }
+        let title = object
+            .get("title")
+            .and_then(|v| v.as_str())
+            .ok_or_else(invalid)?;
+        let description_text = object
+            .get("description")
+            .and_then(|v| v.as_str())
+            .ok_or_else(invalid)?;
+        let body_text = object
+            .get("body")
+            .and_then(|v| v.as_str())
+            .ok_or_else(invalid)?;
+        let description = parse_line(&visible_text(description_text), SKILL_DESCRIPTION_CHARS)
+            .ok_or_else(invalid)?;
+        let body = parse_lines(&visible_text(body_text), SKILL_CHARS).ok_or_else(invalid)?;
+        let name = skill_slug(title);
+        if !valid_skill_name(&name) {
+            return Err(fail("Give the skill a name with letters or numbers.", 400));
+        }
+        if self.built_in.contains(&name) {
+            return Err(fail(
+                "That name belongs to a built-in guide. Pick another name.",
+                400,
+            ));
+        }
+        if crate::memory_tree::is_unsafe(&[Some(description.as_str()), Some(body.as_str())]) {
+            return Err(fail(
+                "Passwords, codes, card numbers and keys can’t be saved in a skill.",
+                400,
+            ));
+        }
+        if self.added_name(&name).await {
+            return Err(fail(
+                "A skill with this name already exists. Pick another name.",
+                409,
+            ));
+        }
+        let owned = name.clone();
+        let archived = self
+            .memory
+            .edit(true, |tree| {
+                if tree.skills.iter().any(|skill| skill.name == owned) {
+                    return Err(fail(
+                        "A skill with this name already exists. Pick another name.",
+                        409,
+                    ));
+                }
+                let now = now_iso();
+                tree.skills.push(Skill {
+                    name: owned.clone(),
+                    description: description.clone(),
+                    body: body.clone(),
+                    learned: now.clone(),
+                    updated: now.clone(),
+                    used: None,
+                    edited: Some(now),
+                    turn: None,
+                    overlay_for: None,
+                    version: Some(1),
+                    history: None,
+                    failures: Some(0),
+                    stale: Some(false),
+                });
+                make_room(tree, &owned)
+            })
+            .await?;
+        self.let_go(archived);
+        self.memory
+            .analytics()
+            .memory_changed("skill", "create", "owner");
+        Ok(name)
+    }
+
+    /// Bring a let-go skill back (upstream `bringBack`): matched
+    /// by name + archived timestamp, used-now, room made again.
+    pub async fn bring_back(&self, raw: &Value) -> MemoryResult<String> {
+        let (name, archived_at) = parse_archived_ref(raw)?;
+        if self.added_name(&name).await {
+            return Err(fail(
+                "A skill with this name is in use. Forget it first, then bring this one back.",
+                409,
+            ));
+        }
+        let owned = name.clone();
+        let target = archived_at.clone();
+        let (restored, archived) = self
+            .memory
+            .edit(true, |tree| {
+                let Some(position) = tree.skill_archive.iter().position(|entry| {
+                    entry.name == owned && entry.archived == target
+                }) else {
+                    return Err(fail("This skill is no longer in the archive.", 404));
+                };
+                if tree.skills.iter().any(|skill| skill.name == owned) {
+                    return Err(fail(
+                        "A skill with this name is in use. Forget it first, then bring this one back.",
+                        409,
+                    ));
+                }
+                let item = tree.skill_archive.remove(position);
+                let mut skill = item.as_skill();
+                skill.used = Some(now_iso());
+                let restored_name = skill.name.clone();
+                tree.skills.push(skill);
+                let archived = make_room(tree, &owned)?;
+                Ok((restored_name, archived))
+            })
+            .await?;
+        self.let_go(archived);
+        self.memory
+            .analytics()
+            .memory_changed("skill", "save", "owner");
+        Ok(restored)
+    }
+
+    /// Forget a let-go skill for good (upstream `forgetArchived`).
+    pub async fn forget_archived(&self, raw: &Value) -> MemoryResult<()> {
+        let (name, archived_at) = parse_archived_ref(raw)?;
+        self.memory
+            .edit(true, |tree| {
+                let before = tree.skill_archive.len();
+                tree.skill_archive
+                    .retain(|entry| !(entry.name == name && entry.archived == archived_at));
+                if tree.skill_archive.len() == before {
+                    return Err(fail("This skill is no longer in the archive.", 404));
+                }
+                Ok(())
+            })
+            .await?;
+        self.memory
+            .analytics()
+            .memory_changed("skill", "forget", "owner");
         Ok(())
     }
 
@@ -752,6 +1197,36 @@ async fn skill_forget_handler(
     view_after(&state).await
 }
 
+async fn skill_create_handler(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if let Some(skills) = &state.learned_skills {
+        skills.create(&body).await.map_err(to_api)?;
+    }
+    view_after(&state).await
+}
+
+async fn skill_archive_restore_handler(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if let Some(skills) = &state.learned_skills {
+        skills.bring_back(&body).await.map_err(to_api)?;
+    }
+    view_after(&state).await
+}
+
+async fn skill_archive_forget_handler(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if let Some(skills) = &state.learned_skills {
+        skills.forget_archived(&body).await.map_err(to_api)?;
+    }
+    view_after(&state).await
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -764,4 +1239,13 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/memory/skills/{name}", patch(skill_change_handler))
         .route("/api/memory/skills/{name}", delete(skill_forget_handler))
+        .route("/api/memory/skills", post(skill_create_handler))
+        .route(
+            "/api/memory/skill-archive/restore",
+            post(skill_archive_restore_handler),
+        )
+        .route(
+            "/api/memory/skill-archive/forget",
+            post(skill_archive_forget_handler),
+        )
 }

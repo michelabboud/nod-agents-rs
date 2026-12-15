@@ -1425,6 +1425,7 @@ async fn http_approvals_flow() {
         basis: None,
         instruction_change: None,
         source_message_id: None,
+        presentation: None,
     };
     let outcome = service.request(&request).await.expect("request approval");
     let (approval_id, question) = match outcome {

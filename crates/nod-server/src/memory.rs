@@ -177,6 +177,7 @@ pub struct MemoryService {
     owner_id: String,
     analytics: Arc<dyn MemoryChangeSink>,
     cache: Mutex<Option<Cached>>,
+    added_skills: Mutex<Option<Arc<crate::added_skills::AddedSkills>>>,
 }
 
 struct Loaded {
@@ -192,7 +193,22 @@ impl MemoryService {
             owner_id,
             analytics,
             cache: Mutex::new(None),
+            added_skills: Mutex::new(None),
         }
+    }
+
+    /// Wire owner-added skills (composition sets it once both
+    /// services exist): the memory view then carries
+    /// `addedSkills`, and a memory clear wipes them too.
+    pub fn set_added_skills(&self, added: Arc<crate::added_skills::AddedSkills>) {
+        *self.added_skills.lock().expect("added skills slot lock") = Some(added);
+    }
+
+    fn added_skills(&self) -> Option<Arc<crate::added_skills::AddedSkills>> {
+        self.added_skills
+            .lock()
+            .expect("added skills slot lock")
+            .clone()
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -437,6 +453,7 @@ impl MemoryService {
                     tree.entries.clear();
                     tree.archive.clear();
                     tree.skills.clear();
+                    tree.skill_archive.clear();
                 }
                 tree.reflected = Some(mark.clone());
                 tree.retries = 0;
@@ -446,6 +463,11 @@ impl MemoryService {
         if result.0 != result.1 {
             self.analytics
                 .setting_changed("agent", "memory_enabled", result.0, result.1);
+        }
+        if result.2
+            && let Some(added) = self.added_skills()
+        {
+            added.clear().await?;
         }
         Ok(json!({ "enabled": result.1, "cleared": result.2 }))
     }
@@ -1088,7 +1110,7 @@ impl MemoryService {
                 turns.insert(row.get("id"), row.get("prompt"));
             }
         }
-        Ok(memory_tree::view(
+        let mut view = memory_tree::view(
             &tree,
             &|id| {
                 found.get(id).cloned().unwrap_or(MemorySource {
@@ -1101,7 +1123,17 @@ impl MemoryService {
                 })
             },
             &|turn| turn.and_then(|t| turns.get(t).cloned()),
-        ))
+        );
+        // Owner-added skills ride the same view (upstream
+        // `personal.memoryView` merge).
+        let added = match self.added_skills() {
+            Some(added) => added.list().await?,
+            None => Vec::new(),
+        };
+        if let Some(object) = view.as_object_mut() {
+            object.insert("addedSkills".to_string(), json!(added));
+        }
+        Ok(view)
     }
 
     pub async fn find(&self, raw: &Value) -> MemoryResult<Value> {
@@ -1450,7 +1482,106 @@ pub fn memory_markdown(view: &Value, exported_day: &str) -> String {
             "## Skills Nod learned\n\nHow Nod did a task, written by Nod so it can follow the same steps next time.\n\n{blocks}"
         ));
     }
-    if notes.is_empty() && skills.is_empty() {
+    let skill_archive = view
+        .get("skillArchive")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if !skill_archive.is_empty() {
+        let blocks = skill_archive
+            .iter()
+            .map(|skill| {
+                let body = skill
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .split('\n')
+                    .map(|row| format!("    {row}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!(
+                    "### {}\n\n{} Let go on {}.\n\n{}",
+                    export_text(
+                        skill
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                    ),
+                    export_text(
+                        skill
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                    ),
+                    export_day(
+                        skill
+                            .get("archived")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                    ),
+                    body
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        parts.push(format!(
+            "## Skills let go\n\nMoved out when Nod had 40 skills. You can bring them back while they remain in the archive.\n\n{blocks}"
+        ));
+    }
+    let added_skills = view
+        .get("addedSkills")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if !added_skills.is_empty() {
+        let blocks = added_skills
+            .iter()
+            .map(|skill| {
+                let body = skill
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .split('\n')
+                    .map(|row| format!("    {row}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!(
+                    "### {}\n\n{} {} on {}.\n\n{}",
+                    export_text(
+                        skill
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                    ),
+                    export_text(
+                        skill
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                    ),
+                    export_text(
+                        skill
+                            .get("source")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                    ),
+                    export_day(
+                        skill
+                            .get("added")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                    ),
+                    body
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        parts.push(format!(
+            "## Skills you added\n\nSkills written elsewhere that you reviewed and added, kept as written.\n\n{blocks}"
+        ));
+    }
+    if notes.is_empty() && skills.is_empty() && skill_archive.is_empty() && added_skills.is_empty()
+    {
         parts.push("Nothing yet.".to_string());
     }
     format!("{}\n", parts.join("\n\n"))

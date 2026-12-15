@@ -299,6 +299,59 @@ async fn build_local_files(
     Some(std::sync::Arc::new(service))
 }
 
+/// Approvals preflight delegating to the integrations check,
+/// plus the chat skill-add draft revalidation (upstream
+/// composition verify phase: `checkDraft` before `addDraft`
+/// runs). The added-skills slot is filled during startup once
+/// the memory services exist; until then skill-add preflights
+/// fail closed.
+struct SkillAddPreflight {
+    inner: std::sync::Arc<dyn nod_server::approvals::ApprovalPreflight>,
+    added_skills: std::sync::Mutex<Option<std::sync::Arc<nod_server::added_skills::AddedSkills>>>,
+}
+
+impl SkillAddPreflight {
+    fn new(inner: std::sync::Arc<dyn nod_server::approvals::ApprovalPreflight>) -> Self {
+        Self {
+            inner,
+            added_skills: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn set_added_skills(&self, added: std::sync::Arc<nod_server::added_skills::AddedSkills>) {
+        *self.added_skills.lock().expect("added skills slot lock") = Some(added);
+    }
+}
+
+#[async_trait::async_trait]
+impl nod_server::approvals::ApprovalPreflight for SkillAddPreflight {
+    async fn preflight(
+        &self,
+        pool: &sqlx::PgPool,
+        owner_id: &str,
+        action: &str,
+        args: &serde_json::Value,
+        expected_revision: Option<i32>,
+    ) -> Result<(), String> {
+        if action == "NOD_skill_add" {
+            let added = self
+                .added_skills
+                .lock()
+                .expect("added skills slot lock")
+                .clone()
+                .ok_or_else(|| "Adding skills is unavailable.".to_string())?;
+            return added
+                .check_draft(args, false)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.message);
+        }
+        self.inner
+            .preflight(pool, owner_id, action, args, expected_revision)
+            .await
+    }
+}
+
 fn build_approvals(
     state: &nod_server::AppState,
     pool: sqlx::PgPool,
@@ -306,7 +359,10 @@ fn build_approvals(
     integrations: std::sync::Arc<nod_server::integrations::Integrations>,
     browser_engine: Option<std::sync::Arc<dyn nod_ports::Computer>>,
     personal: std::sync::Arc<PersonalApprovalExecutor>,
-) -> nod_server::approvals::Approvals {
+) -> (
+    nod_server::approvals::Approvals,
+    std::sync::Arc<SkillAddPreflight>,
+) {
     let trust = build_trust(state, pool.clone(), owner_id.clone());
     let mut service = nod_server::approvals::Approvals::new(pool, owner_id);
     service.executor = Some(std::sync::Arc::new(
@@ -340,11 +396,12 @@ fn build_approvals(
         trust: trust.clone(),
     }));
     service.repeat_classifier = Some(std::sync::Arc::new(TrustRepeatClassifier { trust }));
-    service.preflight = std::sync::Arc::new(nod_server::integrations::IntegrationsPreflight::new(
-        integrations,
-    ));
+    let skill_preflight = std::sync::Arc::new(SkillAddPreflight::new(std::sync::Arc::new(
+        nod_server::integrations::IntegrationsPreflight::new(integrations),
+    )));
+    service.preflight = skill_preflight.clone();
     service.redactor = Some(build_env_redactor());
-    service
+    (service, skill_preflight)
 }
 
 fn build_env_redactor() -> std::sync::Arc<dyn Fn(&str) -> String + Send + Sync> {
@@ -816,15 +873,15 @@ async fn run() -> anyhow::Result<()> {
         )
         .map_err(|error| anyhow::anyhow!("{error:?}"))
         .context("create integrations")?
-        .with_discovered(discovered_transport.clone(), discovered_oauth)
-        .with_local_files(
-            build_local_files(
-                pool.clone(),
-                config.owner_id.clone(),
-                workspace_engine.clone(),
-            )
-            .await,
-        );
+        .with_discovered(discovered_transport.clone(), discovered_oauth);
+        let local_files_service = build_local_files(
+            pool.clone(),
+            config.owner_id.clone(),
+            workspace_engine.clone(),
+        )
+        .await;
+        let local_files_available = local_files_service.is_some();
+        let integrations_value = integrations_value.with_local_files(local_files_service);
         discovered_transport_for_tools = Some(discovered_transport);
         let integrations_service = std::sync::Arc::new(integrations_value);
         // Slice 6 wake wiring (research G6): the drain delivers
@@ -887,7 +944,7 @@ async fn run() -> anyhow::Result<()> {
                 }
             }),
         )));
-        let approvals_service = build_approvals(
+        let (approvals_service, skill_preflight) = build_approvals(
             &state,
             pool.clone(),
             config.owner_id.clone(),
@@ -952,8 +1009,8 @@ async fn run() -> anyhow::Result<()> {
             nod_server::redaction::create_text_redactor(
                 nod_server::redaction::environment_secrets_from_process(),
             );
-        state.learned_skills = Some(std::sync::Arc::new(
-            nod_server::learned_skills::LearnedSkills::new(
+        let learned_skills_service =
+            std::sync::Arc::new(nod_server::learned_skills::LearnedSkills::new(
                 memory_service.clone(),
                 memory_curator.clone(),
                 nod_server::learned_skills::BUILT_IN_CATALOG
@@ -961,8 +1018,65 @@ async fn run() -> anyhow::Result<()> {
                     .map(|name| name.to_string())
                     .collect(),
                 env_redactor.clone(),
+            ));
+        state.learned_skills = Some(learned_skills_service.clone());
+        // Owner-added skills (68e0f988): built-in clash set is
+        // the guide catalog plus `nod` (thread.rs serves it as a
+        // built-in); local-folder import gates on the local
+        // files service like upstream gates on trash presence.
+        let mut added_built_in: Vec<String> = nod_server::learned_skills::BUILT_IN_CATALOG
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        added_built_in.push("nod".to_string());
+        let memory_for_names = memory_service.clone();
+        let memory_for_analytics = memory_service.clone();
+        let added_analytics: std::sync::Arc<dyn Fn(&str, &str, &str) + Send + Sync> =
+            std::sync::Arc::new(move |kind: &str, operation: &str, actor: &str| {
+                memory_for_analytics
+                    .analytics()
+                    .memory_changed(kind, operation, actor);
+            });
+        let added_home = if local_files_available {
+            std::env::var_os("HOME").map(std::path::PathBuf::from)
+        } else {
+            None
+        };
+        let added_skills_service = std::sync::Arc::new(nod_server::added_skills::AddedSkills::new(
+            pool.clone(),
+            config.owner_id.clone(),
+            added_built_in,
+            std::sync::Arc::new(nod_server::added_skills::FnLearnedNames {
+                provide: move || {
+                    let memory = memory_for_names.clone();
+                    Box::pin(async move {
+                        memory
+                            .load_tree()
+                            .await
+                            .map(|tree| {
+                                tree.skills.iter().map(|skill| skill.name.clone()).collect()
+                            })
+                            .unwrap_or_default()
+                    })
+                },
+            }),
+            Some(
+                std::sync::Arc::new(nod_providers::PublicLinkPreview::new(None, None))
+                    as std::sync::Arc<dyn nod_server::link_previews::SkillTextSource>,
             ),
+            added_home,
+            Some(added_analytics),
         ));
+        if let Err(error) = added_skills_service.ensure_tables().await {
+            tracing::error!(error = %error, "added skills table initialization failed");
+        }
+        learned_skills_service.set_added_skills(added_skills_service.clone());
+        memory_service.set_added_skills(added_skills_service.clone());
+        state.added_skills = Some(added_skills_service.clone());
+        if let Some(personal_executor) = &personal_executor {
+            personal_executor.set_added_skills(added_skills_service.clone());
+        }
+        skill_preflight.set_added_skills(added_skills_service);
         // Onboarding suggestions (upstream
         // `createOnboardingSuggestions` + `initialize()` at
         // boot): an unfinished greeted-but-unposted row
@@ -2828,6 +2942,7 @@ struct PersonalApprovalExecutor {
     tasks: std::sync::Mutex<Option<std::sync::Arc<nod_server::tasks::Tasks>>>,
     schedules: std::sync::Mutex<Option<std::sync::Arc<nod_server::schedules::Schedules>>>,
     memory: std::sync::Mutex<Option<std::sync::Arc<nod_server::memory::MemoryService>>>,
+    added_skills: std::sync::Mutex<Option<std::sync::Arc<nod_server::added_skills::AddedSkills>>>,
 }
 
 fn personal_not_wired(action: &str) -> nod_server::approvals::ExecFailure {
@@ -2870,6 +2985,7 @@ impl PersonalApprovalExecutor {
             tasks: std::sync::Mutex::new(None),
             schedules: std::sync::Mutex::new(None),
             memory: std::sync::Mutex::new(None),
+            added_skills: std::sync::Mutex::new(None),
         }
     }
 
@@ -2895,6 +3011,17 @@ impl PersonalApprovalExecutor {
 
     fn memory(&self) -> Option<std::sync::Arc<nod_server::memory::MemoryService>> {
         self.memory.lock().expect("memory slot lock").clone()
+    }
+
+    fn set_added_skills(&self, added: std::sync::Arc<nod_server::added_skills::AddedSkills>) {
+        *self.added_skills.lock().expect("added skills slot lock") = Some(added);
+    }
+
+    fn added_skills(&self) -> Option<std::sync::Arc<nod_server::added_skills::AddedSkills>> {
+        self.added_skills
+            .lock()
+            .expect("added skills slot lock")
+            .clone()
     }
 
     /// `NOD_model_select` replay (upstream `personal.manage`
@@ -3167,6 +3294,15 @@ impl nod_server::approvals::ActionExecutor for PersonalApprovalExecutor {
                     )
                     .await
                     .map_err(personal_service_failed)
+            }
+            "NOD_skill_add" => {
+                let Some(added) = self.added_skills() else {
+                    return Err(personal_not_wired(action));
+                };
+                added
+                    .add_draft(args)
+                    .await
+                    .map_err(|error| failed(error.message))
             }
             "NOD_limits_update" => nod_server::ledger::set_limits(&self.pool, &self.owner_id, args)
                 .await

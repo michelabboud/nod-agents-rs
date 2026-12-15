@@ -10,6 +10,7 @@
 
 pub mod access;
 pub mod account;
+pub mod added_skills;
 pub mod analytics;
 pub mod approvals;
 pub mod artifacts;
@@ -118,6 +119,7 @@ pub struct AppState {
     pub browser: Option<Arc<dyn nod_ports::Computer>>,
     pub memory: Option<Arc<memory::MemoryService>>,
     pub learned_skills: Option<Arc<crate::learned_skills::LearnedSkills>>,
+    pub added_skills: Option<Arc<crate::added_skills::AddedSkills>>,
     pub schedules: Option<Arc<schedules::Schedules>>,
     pub speech: Option<Arc<speech::SpeechService>>,
     pub tasks: Option<Arc<tasks::Tasks>>,
@@ -175,6 +177,7 @@ impl AppState {
             browser: None,
             memory: None,
             learned_skills: None,
+            added_skills: None,
             schedules: None,
             speech: None,
             tasks: None,
@@ -1914,6 +1917,7 @@ pub fn router(state: AppState) -> Router {
         .merge(browser_handoff::routes())
         .merge(memory::routes())
         .merge(learned_skills::routes())
+        .merge(added_skills::routes())
         .merge(feedback::routes())
         .merge(traces::routes())
         .merge(channel_settings::routes())

@@ -20,6 +20,11 @@ pub const AREA_LABELS: [(&str, &str); 5] = [
 pub const NOTE_CHARS: usize = 4000;
 pub const SKILL_DESCRIPTION_CHARS: usize = 200;
 pub const SKILL_CHARS: usize = 6000;
+/// Owner-added skills keep the text as written elsewhere, so they
+/// get a larger budget than agent-learned skills (upstream
+/// `addedSkillChars` / `addedSkillDescriptionChars`).
+pub const ADDED_SKILL_CHARS: usize = 20_000;
+pub const ADDED_SKILL_DESCRIPTION_CHARS: usize = 1024;
 pub const MAX_BYTES: usize = 256 * 1024;
 
 pub fn area_index(area: &str) -> usize {
@@ -256,6 +261,47 @@ pub struct Skill {
     pub stale: Option<bool>,
 }
 
+/// A learned skill let go when memory made room (upstream
+/// `ArchivedSkill`): the skill fields minus `history`, plus the
+/// `archived` timestamp the owner can bring it back by.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchivedSkill {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub learned: String,
+    pub updated: String,
+    pub used: Option<String>,
+    pub edited: Option<String>,
+    pub turn: Option<String>,
+    pub overlay_for: Option<String>,
+    pub version: Option<i64>,
+    pub failures: Option<i64>,
+    pub stale: Option<bool>,
+    pub archived: String,
+}
+
+impl ArchivedSkill {
+    /// The live-skill shape (no history) for bring-back.
+    pub fn as_skill(&self) -> Skill {
+        Skill {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            body: self.body.clone(),
+            learned: self.learned.clone(),
+            updated: self.updated.clone(),
+            used: self.used.clone(),
+            edited: self.edited.clone(),
+            turn: self.turn.clone(),
+            overlay_for: self.overlay_for.clone(),
+            version: self.version,
+            history: None,
+            failures: self.failures,
+            stale: self.stale,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tree {
     pub enabled: bool,
@@ -266,6 +312,7 @@ pub struct Tree {
     pub entries: Vec<Entry>,
     pub archive: Vec<Archived>,
     pub skills: Vec<Skill>,
+    pub skill_archive: Vec<ArchivedSkill>,
 }
 
 impl Default for Tree {
@@ -285,6 +332,7 @@ impl Tree {
             entries: Vec::new(),
             archive: Vec::new(),
             skills: Vec::new(),
+            skill_archive: Vec::new(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -294,6 +342,7 @@ impl Tree {
             && self.entries.is_empty()
             && self.archive.is_empty()
             && self.skills.is_empty()
+            && self.skill_archive.is_empty()
     }
 }
 
@@ -534,6 +583,35 @@ fn parse_skill(value: &Value) -> Option<Skill> {
     })
 }
 
+/// Archived-skill parse (upstream `archivedSkillSchema`): the
+/// skill fields with `history` omitted, plus a required
+/// `archived` timestamp.
+fn parse_archived_skill(value: &Value) -> Option<ArchivedSkill> {
+    let object = value.as_object()?;
+    let archived = object.get("archived")?.as_str()?;
+    if !valid_iso_datetime(archived) {
+        return None;
+    }
+    let mut stripped = object.clone();
+    stripped.remove("history");
+    let skill = parse_skill(&Value::Object(stripped))?;
+    Some(ArchivedSkill {
+        name: skill.name,
+        description: skill.description,
+        body: skill.body,
+        learned: skill.learned,
+        updated: skill.updated,
+        used: skill.used,
+        edited: skill.edited,
+        turn: skill.turn,
+        overlay_for: skill.overlay_for,
+        version: skill.version,
+        failures: skill.failures,
+        stale: skill.stale,
+        archived: archived.to_string(),
+    })
+}
+
 fn clamp_int(value: Option<&Value>, lo: i64, hi: i64) -> i64 {
     // zod .catch(0): anything but an in-range integer becomes 0.
     match value.and_then(|v| v.as_f64()) {
@@ -635,6 +713,15 @@ pub fn parse(bytes: Option<&[u8]>) -> Tree {
                 && !tree.skills.iter().any(|item| item.name == skill.name)
             {
                 tree.skills.push(skill);
+            }
+        }
+    }
+    if let Some(items) = doc.get("skillArchive").and_then(|v| v.as_array()) {
+        for raw in items {
+            if let Some(skill) = parse_archived_skill(raw)
+                && !is_unsafe(&[Some(skill.description.as_str()), Some(skill.body.as_str())])
+            {
+                tree.skill_archive.push(skill);
             }
         }
     }
@@ -1313,12 +1400,26 @@ pub fn view(
             out
         })
         .collect();
+    let skill_archive_json: Vec<Value> = tree
+        .skill_archive
+        .iter()
+        .rev()
+        .map(|skill| {
+            json!({
+                "name": skill.name,
+                "description": skill.description,
+                "body": skill.body,
+                "archived": skill.archived,
+            })
+        })
+        .collect();
     json!({
         "saving": tree.enabled,
         "sensitive": tree.sensitive,
         "notes": notes_json,
         "archive": archive_json,
         "skills": skills_json,
+        "skillArchive": skill_archive_json,
     })
 }
 
@@ -1517,7 +1618,44 @@ fn skill_j(skill: &Skill) -> J {
     J::Obj(pairs)
 }
 
-fn render_with_archive(tree: &Tree, archive: &[Archived]) -> Vec<u8> {
+fn archived_skill_j(skill: &ArchivedSkill) -> J {
+    let mut pairs: Vec<(String, J)> = vec![
+        ("name".to_string(), J::Str(skill.name.clone())),
+        ("description".to_string(), J::Str(skill.description.clone())),
+        ("body".to_string(), J::Str(skill.body.clone())),
+        ("learned".to_string(), J::Str(skill.learned.clone())),
+        ("updated".to_string(), J::Str(skill.updated.clone())),
+    ];
+    if let Some(used) = &skill.used {
+        pairs.push(("used".to_string(), J::Str(used.clone())));
+    }
+    if let Some(edited) = &skill.edited {
+        pairs.push(("edited".to_string(), J::Str(edited.clone())));
+    }
+    if let Some(turn) = &skill.turn {
+        pairs.push(("turn".to_string(), J::Str(turn.clone())));
+    }
+    if let Some(overlay) = &skill.overlay_for {
+        pairs.push(("overlayFor".to_string(), J::Str(overlay.clone())));
+    }
+    if let Some(version) = skill.version {
+        pairs.push(("version".to_string(), J::Num(version.to_string())));
+    }
+    if let Some(failures) = skill.failures {
+        pairs.push(("failures".to_string(), J::Num(failures.to_string())));
+    }
+    if let Some(stale) = skill.stale {
+        pairs.push(("stale".to_string(), J::Bool(stale)));
+    }
+    pairs.push(("archived".to_string(), J::Str(skill.archived.clone())));
+    J::Obj(pairs)
+}
+
+fn render_with_archive(
+    tree: &Tree,
+    archive: &[Archived],
+    skill_archive: &[ArchivedSkill],
+) -> Vec<u8> {
     let mut entries: Vec<&Entry> = tree.entries.iter().collect();
     entries.sort_by(|a, b| {
         area_index(&a.area)
@@ -1551,19 +1689,60 @@ fn render_with_archive(tree: &Tree, archive: &[Archived]) -> Vec<u8> {
             J::Arr(skills.iter().map(|s| skill_j(s)).collect()),
         ));
     }
+    if !skill_archive.is_empty() {
+        root.push((
+            "skillArchive".to_string(),
+            J::Arr(skill_archive.iter().map(|s| archived_skill_j(s)).collect()),
+        ));
+    }
     let mut out = String::new();
     write_j(&J::Obj(root), 0, &mut out);
     out.into_bytes()
 }
 
-/// Serialize the tree, dropping the oldest archive prefix until it
+/// Serialize the tree, dropping the oldest archived items (notes
+/// and let-go skills together, oldest `archived` first) until it
 /// fits 256 KiB. Errors when entries alone overflow.
 pub fn render(tree: &Tree) -> Result<Vec<u8>, String> {
-    let mut bytes = render_with_archive(tree, &tree.archive);
-    let mut drop = 1;
-    while bytes.len() > MAX_BYTES && drop <= tree.archive.len() {
-        bytes = render_with_archive(tree, &tree.archive[drop..]);
-        drop += 1;
+    let mut bytes = render_with_archive(tree, &tree.archive, &tree.skill_archive);
+    // Oldest-first drop order across both archives (upstream
+    // `render`): tag each item by (kind, index), sort by archived.
+    let mut oldest: Vec<(String, u8, usize)> = tree
+        .archive
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item.archived.clone(), 0u8, index))
+        .chain(
+            tree.skill_archive
+                .iter()
+                .enumerate()
+                .map(|(index, item)| (item.archived.clone(), 1u8, index)),
+        )
+        .collect();
+    oldest.sort();
+    for drop in 1..=oldest.len() {
+        if bytes.len() <= MAX_BYTES {
+            break;
+        }
+        let dropped: std::collections::HashSet<(u8, usize)> = oldest[..drop]
+            .iter()
+            .map(|(_, kind, index)| (*kind, *index))
+            .collect();
+        let archive: Vec<Archived> = tree
+            .archive
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !dropped.contains(&(0u8, *index)))
+            .map(|(_, item)| item.clone())
+            .collect();
+        let skill_archive: Vec<ArchivedSkill> = tree
+            .skill_archive
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !dropped.contains(&(1u8, *index)))
+            .map(|(_, item)| item.clone())
+            .collect();
+        bytes = render_with_archive(tree, &archive, &skill_archive);
     }
     if bytes.len() > MAX_BYTES {
         return Err("Memory is full. Forget a note first.".to_string());
@@ -1573,7 +1752,7 @@ pub fn render(tree: &Tree) -> Result<Vec<u8>, String> {
 
 pub fn fits(tree: &Tree, preserve_archive: bool) -> bool {
     if preserve_archive {
-        return render_with_archive(tree, &tree.archive).len() <= MAX_BYTES;
+        return render_with_archive(tree, &tree.archive, &tree.skill_archive).len() <= MAX_BYTES;
     }
     render(tree).is_ok()
 }

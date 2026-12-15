@@ -35,6 +35,21 @@ impl SiteIconSource for PublicLinkPreview {
     }
 }
 
+/// Text-file fetching for skill import (upstream
+/// `LinkPreviewProvider.text`): a pinned download that refuses
+/// HTML and oversized or non-UTF-8 bodies.
+#[async_trait::async_trait]
+pub trait SkillTextSource: Send + Sync {
+    async fn text(&self, url: &str) -> Result<String, String>;
+}
+
+#[async_trait::async_trait]
+impl SkillTextSource for PublicLinkPreview {
+    async fn text(&self, url: &str) -> Result<String, String> {
+        self.text(url, &|| false).await
+    }
+}
+
 /// Cached site-icon source (upstream `cachedIcons`). Completed
 /// results are cached (success 24h, failure 10min); concurrent
 /// duplicate fetches are not coalesced.

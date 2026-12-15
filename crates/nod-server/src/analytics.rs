@@ -832,7 +832,11 @@ pub fn validate_event(event: &str, properties: &Value) -> Option<Value> {
         "memory_changed" => {
             exact_keys(props, &["kind", "operation", "actor"])
                 && enum_field(props, "kind", &["note", "skill"])
-                && enum_field(props, "operation", &["save", "forget", "archive", "clear"])
+                && enum_field(
+                    props,
+                    "operation",
+                    &["create", "save", "forget", "archive", "clear"],
+                )
                 && enum_field(props, "actor", &["owner", "agent", "background"])
         }
         "setting_changed" => {

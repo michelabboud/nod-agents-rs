@@ -743,6 +743,7 @@ const NOD_ACTIONS: &[(&str, &str)] = &[
     ("NOD_browser", "Continue in the browser"),
     ("NOD_vault_allow", "Use a saved sign-in"),
     ("NOD_limits_update", "Change spending limits"),
+    ("NOD_skill_add", "Add a skill"),
     ("NOD_bug_report_send", "Send a bug report to the Nod team"),
     ("NOD_model_select", "Change the model"),
     ("NOD_notification_preferences_update", "Change Nod settings"),
@@ -975,6 +976,10 @@ pub struct ApprovalRequest {
     pub basis: Option<Value>,
     pub instruction_change: Option<Value>,
     pub source_message_id: Option<Uuid>,
+    /// Precomputed card presentation (upstream `presentation`
+    /// option): when set, the request skips the presenter and
+    /// shows this question/labels verbatim (chat skill-add).
+    pub presentation: Option<Presentation>,
 }
 
 /// Text redactor slot (upstream `redact`): scrubs secrets from
@@ -2124,14 +2129,17 @@ impl Approvals {
                 details: description_details,
                 work,
             };
-            let presentation = self
-                .presenter
-                .present(&description)
-                .await
-                .map_err(|message| ApprovalError {
-                    not_run: true,
-                    ..ApprovalError::plain(&message)
-                })?;
+            let presentation = match &req.presentation {
+                Some(presentation) => presentation.clone(),
+                None => self
+                    .presenter
+                    .present(&description)
+                    .await
+                    .map_err(|message| ApprovalError {
+                        not_run: true,
+                        ..ApprovalError::plain(&message)
+                    })?,
+            };
             if presentation.question.trim().is_empty() {
                 return Err(ApprovalError::plain(
                     "The confirmation formatter did not produce a valid question.",

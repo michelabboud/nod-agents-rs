@@ -563,6 +563,9 @@ const REMAINING_STATEMENTS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS nod_jobs_ready ON nod_jobs(queue,priority DESC,start_after,created_at) WHERE state='created'",
     "CREATE INDEX IF NOT EXISTS nod_jobs_singleton ON nod_jobs(queue,singleton_key) WHERE singleton_key IS NOT NULL AND state IN ('created','active')",
     "CREATE TABLE IF NOT EXISTS nod_job_schedules ( queue text NOT NULL, name text NOT NULL, cron text NOT NULL, time_zone text NOT NULL DEFAULT 'UTC', data jsonb NOT NULL DEFAULT '{}'::jsonb, key text NOT NULL DEFAULT '', retry_limit integer, retry_delay_secs integer, retry_backoff boolean, expire_in_secs integer, next_run_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(queue,name,key) )",
+    // added-skills.ts — owner-added skills and their chat drafts.
+    "CREATE TABLE IF NOT EXISTS added_skills ( owner_id text NOT NULL, name text NOT NULL, description text NOT NULL, body text NOT NULL, source text NOT NULL, hash text NOT NULL, added_at timestamptz NOT NULL DEFAULT now(), used_at timestamptz, PRIMARY KEY (owner_id, name) )",
+    "CREATE TABLE IF NOT EXISTS added_skill_drafts ( owner_id text NOT NULL, id uuid NOT NULL, preview jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (owner_id, id) )",
 ];
 
 /// Artifacts Phase C statements (db.ts:260-272), run under the

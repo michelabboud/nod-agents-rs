@@ -10342,6 +10342,97 @@ impl ServerToolRegistry {
                     Err(error) => ToolDispatch::Failed(safe_tool_error(&error.message)),
                 }
             }
+            "add" => {
+                // Chat skill-add (upstream turn-manage
+                // `skill_add`): only an owner chat turn may offer
+                // a skill, and the draft becomes an approval card
+                // — nothing inserts until the owner says yes.
+                // Children never bind `skills`; the explicit
+                // check keeps registry-level calls fail-closed
+                // with upstream's subagent guidance.
+                if ctx.is_delegate_child {
+                    return ToolDispatch::Failed(
+                        "Adding a skill needs the owner's yes, and a subagent cannot ask. \
+                         Return the skill text or link to the parent agent. The action did not run."
+                            .to_string(),
+                    );
+                }
+                let Some(skills) = &self.learned_skills else {
+                    return ToolDispatch::Failed(
+                        "skills add is unavailable: the learned skills service is not wired \
+                         in this build. The action did not run."
+                            .to_string(),
+                    );
+                };
+                let Some(added) = skills.added_skills() else {
+                    return ToolDispatch::Failed(
+                        "Adding skills is unavailable. The action did not run.".to_string(),
+                    );
+                };
+                let Some(approvals) = &self.approvals else {
+                    return ToolDispatch::Failed(
+                        "The approvals executor is not wired, so NOD_skill_add did not run."
+                            .to_string(),
+                    );
+                };
+                let (Some(pool), Some(owner)) = (&self.pool, &self.owner_id) else {
+                    return ToolDispatch::Failed(
+                        "skills add is unavailable: the turn store is not wired in this \
+                         build. The action did not run."
+                            .to_string(),
+                    );
+                };
+                let source: Option<String> =
+                    sqlx::query_scalar("SELECT source FROM turns WHERE id=$1 AND owner_id=$2")
+                        .bind(ctx.turn_id)
+                        .bind(owner.as_str())
+                        .fetch_optional(pool)
+                        .await
+                        .ok()
+                        .flatten();
+                if source.as_deref() != Some("user") {
+                    return ToolDispatch::Failed(
+                        "Only a chat message from the owner can add a skill. \
+                         The action did not run."
+                            .to_string(),
+                    );
+                }
+                let mut input = object.clone();
+                input.remove("action");
+                let (args, message) = match added.draft(&Value::Object(input), ctx.thread_id).await
+                {
+                    Ok(draft) => draft,
+                    Err(error) => {
+                        return ToolDispatch::Failed(safe_tool_error(&error.message));
+                    }
+                };
+                let replaces = args
+                    .get("replaces")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let request = crate::approvals::ApprovalRequest {
+                    turn_id: ctx.turn_id,
+                    thread_id: ctx.thread_id,
+                    action: "NOD_skill_add".to_string(),
+                    args,
+                    allowed: false,
+                    details: None,
+                    expected_revision: None,
+                    basis: None,
+                    instruction_change: None,
+                    source_message_id: None,
+                    presentation: Some(crate::approvals::Presentation {
+                        question: message,
+                        card_question: None,
+                        action_label: Some(if replaces { "Update" } else { "Add" }.to_string()),
+                        decline: Some("Cancel".to_string()),
+                    }),
+                };
+                match approvals.request(&request).await {
+                    Ok(outcome) => tool_dispatch_from_request_outcome(outcome),
+                    Err(error) => ToolDispatch::Failed(safe_tool_error(&error.message)),
+                }
+            }
             "save" | "patch" => {
                 let Some(skills) = &self.learned_skills else {
                     return ToolDispatch::Failed(
@@ -10992,6 +11083,7 @@ impl ServerToolRegistry {
             basis: None,
             instruction_change: None,
             source_message_id: None,
+            presentation: None,
         };
         match approvals.request(&request).await {
             Ok(outcome) => tool_dispatch_from_request_outcome(outcome),
