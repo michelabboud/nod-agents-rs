@@ -1652,8 +1652,12 @@ mod gap_channel_derivation_tests {
             assistant_id
         }
 
-        let bot_reply = seed_turn(&pool, &owner, thread_id, Some(bot), "bot").await;
-        let main_reply = seed_turn(&pool, &owner, thread_id, None, "main").await;
+        // Unique labels per run: channel_inbox.source_id is a
+        // global PK, so fixed labels collide with rows left by
+        // earlier runs of this test on the shared database.
+        let run = Uuid::new_v4().simple().to_string();
+        let bot_reply = seed_turn(&pool, &owner, thread_id, Some(bot), &format!("bot-{run}")).await;
+        let main_reply = seed_turn(&pool, &owner, thread_id, None, &format!("main-{run}")).await;
 
         let settings = Arc::new(
             crate::channel_settings::ChannelSettings::new(

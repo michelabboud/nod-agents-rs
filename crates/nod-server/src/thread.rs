@@ -5495,8 +5495,8 @@ pub async fn load_turn_bot(
     turn_id: Uuid,
 ) -> Option<nod_ports::agent::BotContextInfo> {
     let row: Option<(Uuid, i32, String, String, String)> = sqlx::query_as(
-        "SELECT b.id,b.uid,b.name,b.job,b.instructions FROM bots b \\
-         JOIN turns t ON t.bot_id=b.id \\
+        "SELECT b.id,b.uid,b.name,b.job,b.instructions FROM bots b \
+         JOIN turns t ON t.bot_id=b.id \
          WHERE t.id=$1 AND t.owner_id=$2 AND b.owner_id=$2 AND b.archived_at IS NULL",
     )
     .bind(turn_id)
@@ -5521,7 +5521,7 @@ pub async fn load_bot_summaries(
     owner_id: &str,
 ) -> Vec<nod_ports::agent::BotSummary> {
     let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT id,name,job FROM bots WHERE owner_id=$1 AND archived_at IS NULL \\
+        "SELECT id,name,job FROM bots WHERE owner_id=$1 AND archived_at IS NULL \
          ORDER BY created_at,id",
     )
     .bind(owner_id)
@@ -10975,10 +10975,10 @@ impl ServerToolRegistry {
                 // open tasks and enabled schedules.
                 let work_rows: Vec<(Uuid, String, Uuid, String, Option<OffsetDateTime>)> =
                     match sqlx::query_as(
-                        "SELECT bot_id,'task',id,title,NULL::timestamptz FROM tasks \\
-                         WHERE owner_id=$1 AND bot_id IS NOT NULL AND state='open' \\
-                         UNION ALL \\
-                         SELECT bot_id,'schedule',id,title,next_run_at FROM schedules \\
+                        "SELECT bot_id,'task',id,title,NULL::timestamptz FROM tasks \
+                         WHERE owner_id=$1 AND bot_id IS NOT NULL AND state='open' \
+                         UNION ALL \
+                         SELECT bot_id,'schedule',id,title,next_run_at FROM schedules \
                          WHERE owner_id=$1 AND bot_id IS NOT NULL AND enabled",
                     )
                     .bind(owner_id)
