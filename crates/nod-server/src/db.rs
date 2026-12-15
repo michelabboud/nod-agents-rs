@@ -210,8 +210,16 @@ const CORE_STATEMENTS: &[&str] = &[
     // turns.task_id / task_revision arrive with the tasks batch in
     // REMAINING_STATEMENTS (upstream order and nullability).
     "CREATE INDEX IF NOT EXISTS turns_running_lease ON turns(owner_id, lease_expires_at) WHERE status = 'running'",
+    "ALTER TABLE turns ADD COLUMN IF NOT EXISTS bot_id uuid",
+    "CREATE INDEX IF NOT EXISTS turns_session_bot ON turns(session_id) WHERE bot_id IS NOT NULL",
     "CREATE OR REPLACE FUNCTION turns_session() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
         NEW.session_id := COALESCE(NEW.session_id, CASE WHEN NEW.background THEN NEW.id ELSE NEW.thread_id END);
+        IF NEW.bot_id IS NULL AND to_regclass('bots') IS NOT NULL THEN
+            NEW.bot_id := COALESCE(
+                (SELECT p.bot_id FROM turns p WHERE p.id=NEW.parent_turn_id AND p.owner_id=NEW.owner_id),
+                (SELECT b.id FROM bots b WHERE b.id=NEW.session_id AND b.owner_id=NEW.owner_id),
+                (SELECT s.bot_id FROM turns s WHERE s.session_id=NEW.session_id AND s.owner_id=NEW.owner_id AND s.bot_id IS NOT NULL LIMIT 1));
+        END IF;
         RETURN NEW;
     END $$",
     // Keep the replacement atomic on versions without CREATE OR REPLACE TRIGGER.
@@ -323,6 +331,20 @@ const REMAINING_STATEMENTS: &[&str] = &[
     // db.ts:149-247 — feedback_drafts, messages/turns alters, approvals,
     // cards, artifacts (base), audio_messages, preferences alters,
     // drops of retired tables, GIN indexes.
+    // Bots Phase 1 (db.ts bots block): table, name/uid uniqueness, and
+    // the messages.bot_id propagation trigger.
+    "CREATE TABLE IF NOT EXISTS bots ( id uuid PRIMARY KEY, owner_id text NOT NULL, name text NOT NULL, job text NOT NULL DEFAULT '', instructions text NOT NULL DEFAULT '', avatar text NOT NULL DEFAULT '', model jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), uid integer NOT NULL CHECK (uid>=100000), archived_at timestamptz, retired_at timestamptz )",
+    "CREATE UNIQUE INDEX IF NOT EXISTS bots_name ON bots(owner_id,lower(name)) WHERE archived_at IS NULL",
+    "CREATE UNIQUE INDEX IF NOT EXISTS bots_uid ON bots(owner_id,uid)",
+    "ALTER TABLE messages ADD COLUMN IF NOT EXISTS bot_id uuid",
+    "CREATE INDEX IF NOT EXISTS messages_bot ON messages(owner_id,bot_id,created_at) WHERE bot_id IS NOT NULL",
+    "CREATE OR REPLACE FUNCTION messages_bot() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+        IF NEW.bot_id IS NULL AND NEW.turn_id IS NOT NULL THEN
+            SELECT u.bot_id INTO NEW.bot_id FROM turns u WHERE u.id=NEW.turn_id AND u.owner_id=NEW.owner_id;
+        END IF;
+        RETURN NEW;
+    END $$",
+    "DO $$ BEGIN DROP TRIGGER IF EXISTS messages_bot ON messages; CREATE TRIGGER messages_bot BEFORE INSERT ON messages FOR EACH ROW EXECUTE FUNCTION messages_bot(); END $$",
     "CREATE TABLE IF NOT EXISTS feedback_drafts ( id uuid PRIMARY KEY, owner_id text NOT NULL, thread_id uuid NOT NULL, summary text NOT NULL, created_at timestamptz NOT NULL DEFAULT now() )",
     "CREATE INDEX IF NOT EXISTS feedback_drafts_thread ON feedback_drafts(owner_id,thread_id,created_at)",
     "CREATE INDEX IF NOT EXISTS messages_task_suggestions ON messages(thread_id) WHERE suggestions IS NOT NULL",
@@ -379,6 +401,7 @@ const REMAINING_STATEMENTS: &[&str] = &[
     "ALTER TABLE account_settings ADD COLUMN IF NOT EXISTS seen_surveys text[] NOT NULL DEFAULT '{}'",
     "ALTER TABLE account_settings ADD COLUMN IF NOT EXISTS team_bots_notified boolean NOT NULL DEFAULT false",
     "ALTER TABLE account_settings ADD COLUMN IF NOT EXISTS team_bots_dismissed boolean NOT NULL DEFAULT false",
+    "ALTER TABLE account_settings ADD COLUMN IF NOT EXISTS bots_intro_seen boolean NOT NULL DEFAULT false",
     // model-store.ts — model_connections + model_settings.
     "CREATE TABLE IF NOT EXISTS model_connections ( id uuid PRIMARY KEY, owner_id text NOT NULL, provider text NOT NULL, method text NOT NULL, label text NOT NULL, status text NOT NULL DEFAULT 'connected', models jsonb NOT NULL, managed boolean NOT NULL DEFAULT false, created_at timestamptz NOT NULL DEFAULT now() )",
     "CREATE INDEX IF NOT EXISTS model_connections_owner ON model_connections(owner_id)",
@@ -507,6 +530,8 @@ const REMAINING_STATEMENTS: &[&str] = &[
     "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS applied_revision integer NOT NULL DEFAULT 0",
     "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS wake_check jsonb",
     "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS verified_note text",
+    "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS bot_id uuid",
+    "CREATE INDEX IF NOT EXISTS tasks_bot ON tasks(owner_id,bot_id) WHERE bot_id IS NOT NULL",
     "ALTER TABLE turns ADD COLUMN IF NOT EXISTS task_revision integer NOT NULL DEFAULT 1",
     "CREATE INDEX IF NOT EXISTS tasks_session ON tasks(owner_id,session_id)",
     "CREATE INDEX IF NOT EXISTS tasks_owner ON tasks(owner_id,state,updated_at DESC)",
@@ -529,6 +554,8 @@ const REMAINING_STATEMENTS: &[&str] = &[
     "ALTER TABLE schedules ADD COLUMN IF NOT EXISTS watch jsonb, ADD COLUMN IF NOT EXISTS watch_marker text",
     "ALTER TABLE schedules ADD COLUMN IF NOT EXISTS model jsonb",
     "ALTER TABLE schedules ADD COLUMN IF NOT EXISTS default_key text",
+    "ALTER TABLE schedules ADD COLUMN IF NOT EXISTS bot_id uuid",
+    "CREATE INDEX IF NOT EXISTS schedules_bot ON schedules(owner_id,bot_id) WHERE bot_id IS NOT NULL",
     "ALTER TABLE schedules ADD COLUMN IF NOT EXISTS skipped jsonb NOT NULL DEFAULT '[]'::jsonb",
     "ALTER TABLE schedules DROP COLUMN IF EXISTS delivery_channel, DROP COLUMN IF EXISTS channel_source_id",
     "ALTER TABLE schedule_runs ADD COLUMN IF NOT EXISTS skipped jsonb NOT NULL DEFAULT '[]'::jsonb, ADD COLUMN IF NOT EXISTS notice_shown boolean NOT NULL DEFAULT true, ADD COLUMN IF NOT EXISTS model_failed boolean NOT NULL DEFAULT false",

@@ -23,6 +23,7 @@ pub struct Settings {
     pub seen_surveys: Vec<String>,
     pub team_bots_notified: bool,
     pub team_bots_dismissed: bool,
+    pub bots_intro_seen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +46,7 @@ impl Default for Settings {
             seen_surveys: Vec::new(),
             team_bots_notified: false,
             team_bots_dismissed: false,
+            bots_intro_seen: false,
         }
     }
 }
@@ -54,16 +56,27 @@ pub async fn read_settings_on_conn(
     owner_id: &str,
 ) -> Result<SettingsRow, sqlx::Error> {
     #[allow(clippy::type_complexity)]
-    let row: Option<(String, bool, i64, bool, Vec<String>, bool, bool, bool)> = sqlx::query_as(
-        "SELECT theme, usage_data, usage_data_revision, traces, seen_surveys, \
-         team_bots_notified, team_bots_dismissed, onboarding_completed \
+    let row: Option<(String, bool, i64, bool, Vec<String>, bool, bool, bool, bool)> =
+        sqlx::query_as(
+            "SELECT theme, usage_data, usage_data_revision, traces, seen_surveys, \
+         team_bots_notified, team_bots_dismissed, onboarding_completed, bots_intro_seen \
          FROM account_settings WHERE owner_id = $1",
-    )
-    .bind(owner_id)
-    .fetch_optional(&mut *conn)
-    .await?;
+        )
+        .bind(owner_id)
+        .fetch_optional(&mut *conn)
+        .await?;
     Ok(match row {
-        Some((theme, _usage_data, revision, _traces, seen, notified, dismissed, onboarding)) => {
+        Some((
+            theme,
+            _usage_data,
+            revision,
+            _traces,
+            seen,
+            notified,
+            dismissed,
+            onboarding,
+            bots_intro_seen,
+        )) => {
             SettingsRow {
                 settings: Settings {
                     theme,
@@ -75,6 +88,7 @@ pub async fn read_settings_on_conn(
                     seen_surveys: seen,
                     team_bots_notified: notified,
                     team_bots_dismissed: dismissed,
+                    bots_intro_seen,
                 },
                 usage_data_revision: revision,
                 onboarding_completed: onboarding,
@@ -101,12 +115,12 @@ async fn save_settings_on_conn(
     // Owner directive: never persist enabled sharing flags.
     let revision: i64 = 2;
     sqlx::query(
-        "INSERT INTO account_settings(owner_id, theme, usage_data, usage_data_revision, traces, seen_surveys, team_bots_notified, team_bots_dismissed) \
-         VALUES($1,$2,false,$3,false,$4,$5,$6) \
+        "INSERT INTO account_settings(owner_id, theme, usage_data, usage_data_revision, traces, seen_surveys, team_bots_notified, team_bots_dismissed, bots_intro_seen) \
+         VALUES($1,$2,false,$3,false,$4,$5,$6,$7) \
          ON CONFLICT(owner_id) DO UPDATE SET theme=EXCLUDED.theme, usage_data=false, \
            usage_data_revision=EXCLUDED.usage_data_revision, traces=false, \
            seen_surveys=EXCLUDED.seen_surveys, team_bots_notified=EXCLUDED.team_bots_notified, \
-           team_bots_dismissed=EXCLUDED.team_bots_dismissed, updated_at=now()",
+           team_bots_dismissed=EXCLUDED.team_bots_dismissed, bots_intro_seen=EXCLUDED.bots_intro_seen, updated_at=now()",
     )
     .bind(owner_id)
     .bind(&settings.theme)
@@ -114,6 +128,7 @@ async fn save_settings_on_conn(
     .bind(&settings.seen_surveys)
     .bind(settings.team_bots_notified)
     .bind(settings.team_bots_dismissed)
+    .bind(settings.bots_intro_seen)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -544,6 +559,7 @@ pub struct AccountSettingsView {
     pub traces: bool,
     pub team_bots_notified: bool,
     pub team_bots_dismissed: bool,
+    pub bots_intro_seen: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -578,6 +594,7 @@ pub async fn session_response(
             traces: row.settings.traces,
             team_bots_notified: row.settings.team_bots_notified,
             team_bots_dismissed: row.settings.team_bots_dismissed,
+            bots_intro_seen: row.settings.bots_intro_seen,
         },
         // No developer-id or turn-trace configuration exists in
         // this port, and there is no updates-email profile, so
@@ -657,20 +674,22 @@ pub async fn model_setup(
 }
 
 /// Fields of `PATCH /api/account` (upstream `accountUpdate`, strict).
-const ACCOUNT_PATCH_FIELDS: [&str; 6] = [
+const ACCOUNT_PATCH_FIELDS: [&str; 7] = [
     "theme",
     "onboardingCompleted",
     "usageData",
     "traces",
     "teamBotsNotified",
     "teamBotsDismissed",
+    "botsIntroSeen",
 ];
 
 /// Fields that can only be switched on (upstream `z.literal(true)`).
-const ACCOUNT_PATCH_TRUE_ONLY: [&str; 3] = [
+const ACCOUNT_PATCH_TRUE_ONLY: [&str; 4] = [
     "onboardingCompleted",
     "teamBotsNotified",
     "teamBotsDismissed",
+    "botsIntroSeen",
 ];
 
 /// Refuse what the handler would otherwise ignore, so that a field this
@@ -800,6 +819,14 @@ pub async fn patch_account(
     }
     if let Some(value) = bool_field(&body, "teamBotsDismissed").map_err(bad_request)? {
         row.settings.team_bots_dismissed = value;
+    }
+    if let Some(value) = bool_field(&body, "botsIntroSeen").map_err(bad_request)? {
+        row.settings.bots_intro_seen = value;
+    }
+    // Completing onboarding also marks the bots intro seen (upstream
+    // account-store.ts `update`).
+    if completes_now {
+        row.settings.bots_intro_seen = true;
     }
     save_settings_on_conn(tx.as_mut(), &state.owner_id, &row.settings)
         .await

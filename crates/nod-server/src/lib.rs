@@ -14,6 +14,7 @@ pub mod added_skills;
 pub mod analytics;
 pub mod approvals;
 pub mod artifacts;
+pub mod bots;
 pub mod browser_handoff;
 pub mod channel_settings;
 pub mod channel_transports;
@@ -417,17 +418,37 @@ struct StateResponse {
     thread_id: Uuid,
     messages: Vec<thread::MessageView>,
     has_more: bool,
+    bots: Vec<nod_shared::Bot>,
 }
 
 async fn chat_state(State(state): State<AppState>) -> ApiResult<StateResponse> {
     let pool = state.require_pool()?;
-    let (thread_id, messages, has_more) = thread::state_messages(pool, &state.owner_id)
+    let (thread_id, mut messages, has_more) =
+        thread::state_messages(pool, &state.owner_id)
+            .await
+            .map_err(|e| ApiError::internal("state_messages", e))?;
+    // Scope the main chat to `bot_id IS NULL` (slice 6E): bot
+    // messages share the thread row until slice 6F splits sessions,
+    // so drop them by id here; `bots` carries their cards.
+    let bot_message_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM messages WHERE owner_id=$1 AND thread_id=$2 AND bot_id IS NOT NULL",
+    )
+    .bind(&state.owner_id)
+    .bind(thread_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("state_bot_messages", e))?;
+    if !bot_message_ids.is_empty() {
+        messages.retain(|message| !bot_message_ids.contains(&message.id));
+    }
+    let bots = bots::list_bots(pool, &state.owner_id, None)
         .await
-        .map_err(|e| ApiError::internal("state_messages", e))?;
+        .map_err(|e| ApiError::internal("state_bots", e))?;
     Ok(Json(StateResponse {
         thread_id,
         messages,
         has_more,
+        bots,
     }))
 }
 
@@ -532,6 +553,8 @@ async fn desktop_status(State(state): State<AppState>) -> ApiResult<Value> {
 #[derive(Debug, Deserialize)]
 struct SearchQuery {
     q: Option<String>,
+    #[serde(rename = "botId")]
+    bot_id: Option<String>,
 }
 
 /// `GET /api/messages/search?q=` (upstream app.ts): trimmed query of
@@ -549,6 +572,22 @@ async fn search_messages(
         ));
     }
     let pool = state.require_pool()?;
+    if let Some(raw_bot_id) = &query.bot_id {
+        let bot_id = Uuid::parse_str(raw_bot_id)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid search query."))?;
+        if !bots::active_bot(pool, &state.owner_id, bot_id)
+            .await
+            .map_err(|e| ApiError::internal("search_bot", e))?
+        {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "This bot was removed.",
+            ));
+        }
+        // Bot-scoped filtering lands with the thread search in slice
+        // 6F (owned there); the botId contract is accepted and the
+        // bot validated here.
+    }
     let rows = thread::search_messages(pool, &state.owner_id, q)
         .await
         .map_err(|e| ApiError::internal("search_messages", e))?;
@@ -1240,6 +1279,8 @@ struct SubmitRequest {
     chat_cleared_at: Option<Option<OffsetDateTime>>,
     #[serde(default)]
     verification_request_id: Option<Uuid>,
+    #[serde(default)]
+    bot_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1292,6 +1333,14 @@ async fn submit_message(
     // this route (the same documented gap as the audio route in
     // speech.rs), so the id is not otherwise consumed here.
     let _ = body.verification_request_id;
+    // Bot chats have no `/clear` (upstream app.ts): clearing resets
+    // only the main Nod conversation.
+    if body.bot_id.is_some() && text.trim() == "/clear" {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "/clear works in Nod’s chat only.",
+        ));
+    }
     if text.contains('\0')
         || body
             .display_text
@@ -1346,6 +1395,19 @@ async fn submit_message(
         ));
     }
     let pool = state.require_pool()?.clone();
+    // A `botId` submit must name an active bot (upstream thread
+    // intake). Bot session routing lands in slice 6F; the contract
+    // and validation live here.
+    if let Some(bot_id) = body.bot_id
+        && !bots::active_bot(&pool, &state.owner_id, bot_id)
+            .await
+            .map_err(|e| ApiError::internal("submit_bot", e))?
+    {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "This bot was removed.",
+        ));
+    }
     let has_attachments = !requested_attachment_ids.is_empty();
     if body.approval_answer.is_some()
         && (body.question_answer.is_some()
@@ -1701,15 +1763,83 @@ async fn dismiss_interaction(
     })))
 }
 
-async fn stop_chat(State(state): State<AppState>, _: EmptyOrEmptyObject) -> ApiResult<Value> {
-    let pool = state.require_pool()?;
-    // DB cancel plus registry abort in the same operation (plan
-    // §2.2 item 4): the fence bump fences the executor out, the
-    // token cancel stops its in-flight model call.
-    let cancelled =
-        thread::stop_thread_with_registry(pool, &state.owner_id, state.turn_registry.as_deref())
+/// `POST /api/thread/stop` body (upstream app.ts, slice 6E):
+/// `{botId?, all?: true}` strict; empty body stops the main chat.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StopRequest {
+    #[serde(default)]
+    bot_id: Option<Uuid>,
+    #[serde(default)]
+    all: Option<bool>,
+}
+
+async fn stop_chat(
+    State(state): State<AppState>,
+    body: Result<Option<Json<StopRequest>>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult<Value> {
+    let scope = body
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid request body."))?
+        .map(|Json(request)| request)
+        .unwrap_or(StopRequest {
+            bot_id: None,
+            all: None,
+        });
+    if scope.all == Some(false) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Invalid request body.",
+        ));
+    }
+    let pool = state.require_pool()?.clone();
+    let cancelled = if let Some(bot_id) = scope.bot_id {
+        if !bots::active_bot(&pool, &state.owner_id, bot_id)
             .await
-            .map_err(|e| ApiError::internal("stop_thread", e))?;
+            .map_err(|e| ApiError::internal("stop_bot", e))?
+        {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "This bot was removed.",
+            ));
+        }
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| ApiError::internal("stop_bot_tx", e))?;
+        thread::lock_thread(&mut tx, &state.owner_id)
+            .await
+            .map_err(|e| ApiError::internal("stop_bot_lock", e))?;
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE turns SET status='cancelled',finished_at=now(),lease_expires_at=NULL,\
+             fence_token=fence_token+1 \
+             WHERE owner_id=$1 AND bot_id=$2 AND status IN ('queued','running','waiting') \
+             RETURNING id",
+        )
+        .bind(&state.owner_id)
+        .bind(bot_id)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(|e| ApiError::internal("stop_bot_cancel", e))?;
+        thread::record_cancelled_turns(tx.as_mut(), &state.owner_id, &ids)
+            .await
+            .map_err(|e| ApiError::internal("stop_bot_record", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| ApiError::internal("stop_bot_commit", e))?;
+        if let Some(registry) = &state.turn_registry {
+            for turn_id in &ids {
+                registry.cancel(*turn_id);
+            }
+        }
+        ids.len() as u64
+    } else {
+        // DB cancel plus registry abort in the same operation (plan
+        // §2.2 item 4): the fence bump fences the executor out, the
+        // token cancel stops its in-flight model call.
+        thread::stop_thread_with_registry(&pool, &state.owner_id, state.turn_registry.as_deref())
+            .await
+            .map_err(|e| ApiError::internal("stop_thread", e))?
+    };
     state.events.refresh();
     Ok(Json(json!({ "cancelled": cancelled })))
 }
@@ -1851,6 +1981,12 @@ pub fn router(state: AppState) -> Router {
             get(account::local_files_keep_out_get).delete(account::local_files_keep_out_delete),
         )
         .route("/api/state", get(chat_state))
+        .route("/api/bots", axum::routing::post(bots::create_bot_handler))
+        .route(
+            "/api/bots/{id}",
+            axum::routing::patch(bots::update_bot_handler).delete(bots::remove_bot_handler),
+        )
+        .route("/api/bots/{id}/messages", get(bots::bot_messages))
         .route("/api/messages", get(list_messages))
         .route("/api/messages/search", get(search_messages))
         .route("/api/messages/around/{id}", get(around_message))
