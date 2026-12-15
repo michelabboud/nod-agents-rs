@@ -10788,11 +10788,7 @@ impl ServerToolRegistry {
         // `{action, args}` union (nested wins), while direct
         // flat `{action, ...fields}` calls (tests, harnesses)
         // merge their fields underneath.
-        let mut merged = call
-            .arguments
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
+        let mut merged = call.arguments.as_object().cloned().unwrap_or_default();
         merged.remove("action");
         merged.remove("args");
         if let Some(object) = nested.as_object() {

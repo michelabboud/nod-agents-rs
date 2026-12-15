@@ -469,17 +469,6 @@ fn resolve_effort(effort: Option<&ModelEffortConfig>) -> Option<ResolvedEffort<'
     Some(ResolvedEffort { level, config })
 }
 
-/// Whether the requested level (before clamping) is the canonical
-/// `off`: an absent or unrecognized request resolves as `off`,
-/// and clamping may lift it to the lowest supported level, which
-/// the off-shaped Google branches must still honor.
-fn requested_is_off(config: &ModelEffortConfig) -> bool {
-    match config.effort.as_deref() {
-        Some(level) if nod_shared::EFFORT_LEVELS.contains(&level) => level == "off",
-        _ => true,
-    }
-}
-
 fn compat_object(config: &ModelEffortConfig) -> Option<&Map<String, Value>> {
     config.compat.as_ref().and_then(Value::as_object)
 }
@@ -781,23 +770,62 @@ fn apply_openai_completions_effort(
     let level = resolved.level.as_str();
     let enabled = level != "off";
     let base_lower = base_url.to_lowercase();
-    let is_zai = provider == "zai"
-        || provider == "zai-coding-cn"
-        || base_url.contains("api.z.ai")
-        || base_url.contains("open.bigmodel.cn");
-    let is_together = provider == "together"
-        || base_url.contains("api.together.ai")
-        || base_url.contains("api.together.xyz");
-    let is_openrouter = provider == "openrouter" || base_url.contains("openrouter.ai");
-    let is_deepseek = provider == "deepseek" || base_lower.contains("deepseek.com");
-    let is_ant_ling = provider == "ant-ling" || base_url.contains("api.ant-ling.com");
-    let is_grok = provider == "xai" || base_url.contains("api.x.ai");
-    let is_moonshot = provider == "moonshotai"
-        || provider == "moonshotai-cn"
-        || base_url.contains("api.moonshot.");
-    let is_cloudflare_gateway =
-        provider == "cloudflare-ai-gateway" || base_url.contains("gateway.ai.cloudflare.com");
-    let is_nvidia = provider == "nvidia" || base_url.contains("integrate.api.nvidia.com");
+    let provider_lower = provider.to_ascii_lowercase();
+    // An explicitly configured provider is authoritative: a
+    // gateway base url fronting a named provider must not veto
+    // it (upstream Pi urls are catalog-fixed per provider, but
+    // here the base url is user-configurable). Base-url matching
+    // is case-insensitive for the same reason.
+    let known_provider = matches!(
+        provider_lower.as_str(),
+        "openai"
+            | "zai"
+            | "zai-coding-cn"
+            | "together"
+            | "openrouter"
+            | "deepseek"
+            | "ant-ling"
+            | "xai"
+            | "moonshotai"
+            | "moonshotai-cn"
+            | "cloudflare-ai-gateway"
+            | "nvidia"
+    );
+    let pick =
+        |by_provider: bool, by_base: bool| if known_provider { by_provider } else { by_base };
+    let is_zai = pick(
+        provider_lower == "zai" || provider_lower == "zai-coding-cn",
+        base_lower.contains("api.z.ai") || base_lower.contains("open.bigmodel.cn"),
+    );
+    let is_together = pick(
+        provider_lower == "together",
+        base_lower.contains("api.together.ai") || base_lower.contains("api.together.xyz"),
+    );
+    let is_openrouter = pick(
+        provider_lower == "openrouter",
+        base_lower.contains("openrouter.ai"),
+    );
+    let is_deepseek = pick(
+        provider_lower == "deepseek",
+        base_lower.contains("deepseek.com"),
+    );
+    let is_ant_ling = pick(
+        provider_lower == "ant-ling",
+        base_lower.contains("api.ant-ling.com"),
+    );
+    let is_grok = pick(provider_lower == "xai", base_lower.contains("api.x.ai"));
+    let is_moonshot = pick(
+        provider_lower == "moonshotai" || provider_lower == "moonshotai-cn",
+        base_lower.contains("api.moonshot."),
+    );
+    let is_cloudflare_gateway = pick(
+        provider_lower == "cloudflare-ai-gateway",
+        base_lower.contains("gateway.ai.cloudflare.com"),
+    );
+    let is_nvidia = pick(
+        provider_lower == "nvidia",
+        base_lower.contains("integrate.api.nvidia.com"),
+    );
     let detected_supports = !(is_grok
         || is_zai
         || is_moonshot
@@ -1025,11 +1053,17 @@ fn apply_google_effort(body: &mut Value, effort: Option<&ModelEffortConfig>, mod
     let config = resolved.config;
     let level = resolved.level.as_str();
     let discrete = google_uses_thinking_level(model);
+    // Upstream keeps an absent request distinct from an explicit
+    // "off": absent (or clamped to off) takes the disabled-helper
+    // shapes, while an explicit off that clamping lifts takes the
+    // enabled path below with includeThoughts.
+    let absent = config.effort.as_deref().is_none_or(str::is_empty);
     let thinking_config = if level == "off" {
         serde_json::json!({ "thinkingBudget": 0 })
-    } else if requested_is_off(config) {
+    } else if absent {
         if discrete {
-            serde_json::json!({ "thinkingLevel": level.to_ascii_uppercase() })
+            let mapped = mapped_level_string(config, level).unwrap_or_else(|| level.to_string());
+            serde_json::json!({ "thinkingLevel": mapped.to_ascii_uppercase() })
         } else {
             serde_json::json!({ "thinkingBudget": 0 })
         }
@@ -1133,15 +1167,21 @@ fn apply_bedrock_effort(body: &mut Value, effort: Option<&ModelEffortConfig>, mo
                 body["inferenceConfig"] = serde_json::json!({});
             }
             body["inferenceConfig"]["maxTokens"] = serde_json::json!(new_max);
-            thinking.insert("type".into(), Value::String("enabled".to_string()));
-            thinking.insert("budget_tokens".into(), serde_json::json!(budget));
-            if !gov_cloud {
-                thinking.insert("display".into(), Value::String("summarized".to_string()));
+            // Mirror the anthropic-messages guard: when the cap
+            // leaves no room (budget clamped to 0), emit no
+            // thinking at all instead of an invalid enabled
+            // budget below the API minimum.
+            if budget > 0 {
+                thinking.insert("type".into(), Value::String("enabled".to_string()));
+                thinking.insert("budget_tokens".into(), serde_json::json!(budget));
+                if !gov_cloud {
+                    thinking.insert("display".into(), Value::String("summarized".to_string()));
+                }
+                body["additionalModelRequestFields"] = serde_json::json!({
+                    "thinking": Value::Object(thinking),
+                    "anthropic_beta": ["interleaved-thinking-2025-05-14"],
+                });
             }
-            body["additionalModelRequestFields"] = serde_json::json!({
-                "thinking": Value::Object(thinking),
-                "anthropic_beta": ["interleaved-thinking-2025-05-14"],
-            });
         }
         return;
     }
@@ -1183,6 +1223,18 @@ fn apply_mistral_effort(body: &mut Value, effort: Option<&ModelEffortConfig>) {
     };
     let config = resolved.config;
     let level = resolved.level.as_str();
+    if config.effort.is_none() {
+        // Absent request (upstream keeps it distinct): send only
+        // the map's off entry when one exists, omit otherwise.
+        // Clamping an absent request up would send an effort the
+        // user never asked for.
+        if let Some(map) = &config.thinking_level_map
+            && let Some(value) = map.get("off").filter(|value| !value.is_null())
+        {
+            body["reasoning_effort"] = value.clone();
+        }
+        return;
+    }
     if let Some(map) = &config.thinking_level_map {
         if level == "off" {
             if let Some(value) = map.get("off").filter(|value| !value.is_null()) {
@@ -5684,6 +5736,24 @@ mod tests {
         );
         assert_eq!(openai_off["reasoning_effort"], "none");
 
+        // An explicit provider wins over a gateway base url: the
+        // Cloudflare-substring veto must not silence OpenAI
+        // reasoning_effort. Unknown providers still detect from
+        // the base url, case-insensitively.
+        let proxied = chat_tools_body(
+            &tools_request("gpt-x", Some(effort_cfg("high"))),
+            "openai",
+            "https://gateway.ai.cloudflare.com/v1/accounts/x/openai",
+        );
+        assert_eq!(proxied["reasoning_effort"], "high");
+        let zai_upper = chat_tools_body(
+            &tools_request("glm-x", Some(effort_cfg("high"))),
+            "custom",
+            "https://API.Z.AI/api/paas/v4",
+        );
+        assert_eq!(zai_upper["thinking"]["clear_thinking"], false);
+        assert!(zai_upper.get("reasoning_effort").is_none());
+
         // Thinking-token budget field rides alongside the format.
         let budgeted = chat_tools_body(
             &tools_request(
@@ -5755,14 +5825,24 @@ mod tests {
             discrete_off["generationConfig"]["thinkingConfig"],
             json!({ "thinkingBudget": 0 })
         );
-        // Requested off clamped up (off mapped to null) sends the
-        // clamped discrete level without includeThoughts.
+        // Explicit off clamped up (off mapped to null) takes the
+        // enabled path upstream: includeThoughts with the clamped
+        // level. An absent request instead takes the disabled
+        // helper shape (level only, no includeThoughts).
         let lifted = google_tools_body(&tools_request(
             "gemini-3.1-flash-preview",
             Some(effort_cfg_map("off", json!({ "off": null }))),
         ));
         assert_eq!(
             lifted["generationConfig"]["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingLevel": "MINIMAL" })
+        );
+        let mut absent_cfg = effort_cfg_map("off", json!({ "off": null }));
+        absent_cfg.effort = None;
+        let absent =
+            google_tools_body(&tools_request("gemini-3.1-flash-preview", Some(absent_cfg)));
+        assert_eq!(
+            absent["generationConfig"]["thinkingConfig"],
             json!({ "thinkingLevel": "MINIMAL" })
         );
 
@@ -5842,6 +5922,29 @@ mod tests {
         );
         assert_eq!(older_high["inferenceConfig"]["maxTokens"], 32768);
 
+        // A tight model cap leaves no room for a valid budget:
+        // no thinking is emitted instead of budget_tokens=0.
+        let mut capped = effort_cfg("high");
+        capped.max_tokens = Some(1024);
+        let capped_body = bedrock_tools_body(&tools_request(
+            "anthropic.claude-3-5-sonnet-20241022-v2:0",
+            Some(capped),
+        ));
+        assert!(capped_body.get("additionalModelRequestFields").is_none());
+        assert_eq!(capped_body["inferenceConfig"]["maxTokens"], 1024);
+        // A cap with exactly room for the minimum budget emits it.
+        let mut roomy = effort_cfg("minimal");
+        roomy.max_tokens = Some(4096);
+        let roomy_body = bedrock_tools_body(&tools_request(
+            "anthropic.claude-3-5-sonnet-20241022-v2:0",
+            Some(roomy),
+        ));
+        assert_eq!(
+            roomy_body["additionalModelRequestFields"]["thinking"]["budget_tokens"],
+            1024
+        );
+        assert_eq!(roomy_body["inferenceConfig"]["maxTokens"], 4096);
+
         // Claude off sends no additional fields.
         let off = bedrock_tools_body(&tools_request(
             "anthropic.claude-opus-4-6",
@@ -5909,6 +6012,22 @@ mod tests {
             )),
         ));
         assert_eq!(mapped_off["reasoning_effort"], "none");
+
+        // Absent request: only a non-null map off entry is sent;
+        // with off:null nothing is emitted (no clamped-up effort,
+        // no prompt_mode).
+        let mut absent_null = effort_cfg_map("off", json!({ "high": "high", "off": null }));
+        absent_null.effort = None;
+        let absent_null_body =
+            mistral_tools_body(&tools_request("mistral-large", Some(absent_null)));
+        assert!(absent_null_body.get("reasoning_effort").is_none());
+        assert!(absent_null_body.get("prompt_mode").is_none());
+        let mut absent_none = effort_cfg_map("off", json!({ "high": "high", "off": "none" }));
+        absent_none.effort = None;
+        let absent_none_body =
+            mistral_tools_body(&tools_request("mistral-large", Some(absent_none)));
+        assert_eq!(absent_none_body["reasoning_effort"], "none");
+        assert!(absent_none_body.get("prompt_mode").is_none());
     }
 
     #[tokio::test]
