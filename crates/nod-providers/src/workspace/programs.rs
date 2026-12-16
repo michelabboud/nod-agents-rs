@@ -456,6 +456,11 @@ mod tests {
         assert!(ARTIFACT_WRITE_PROGRAM.contains("mode=0o755"));
         assert!(ARTIFACT_WRITE_PROGRAM.contains("mode=0o644"));
         assert!(!ARTIFACT_WRITE_PROGRAM.contains("os.open(temporary,flags,mode=0o600"));
+        // Bot-home privacy lives in the `.home` 700 ancestor
+        // pinned by client prepare, never in staged-path modes:
+        // attachments at thread-root-relative paths must stay
+        // readable by the bot uid that must read them.
+        assert!(!ARTIFACT_WRITE_PROGRAM.contains("mode=0o700"));
         assert!(COMMAND_STOP_PROGRAM.contains("deadline=time.monotonic()+10"));
     }
 }

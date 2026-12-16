@@ -1122,7 +1122,14 @@ impl DockerWorkspaceSession {
     /// group-writable), any foreign-owned bot folder or team
     /// note moved aside as `.taken-*`, then the bot's own
     /// folder home with the `team/` symlink — verified owned
-    /// by the bot uid before linking.
+    /// by the bot uid before linking. Divergence from upstream
+    /// (deliberately narrow): the bot folder is pinned `755`
+    /// and `.home` is pinned `700` bot-owned, so the bot's
+    /// private home is unreadable by every other uid while
+    /// the folder root outside `.home` stays the documented
+    /// shared sync area (team notes and staged attachments
+    /// under the thread root keep their `1777`/`755`/`644`
+    /// readability).
     async fn prepare_inner(&self) -> Result<(), String> {
         let Some(bot) = self.bot else {
             return Ok(());
@@ -1140,7 +1147,7 @@ impl DockerWorkspaceSession {
         .await?;
         self.prepare_step(
             format!(
-                "mkdir -p {path}/.home && [ \"$(stat -c %u {path})\" = \"$(id -u)\" ] && ln -sfn ../../team {path}/team"
+                "mkdir -p {path}/.home && chmod 700 {path}/.home && chmod 755 {path} && [ \"$(stat -c %u {path})\" = \"$(id -u)\" ] && ln -sfn ../../team {path}/team"
             ),
             true,
         )
@@ -1997,15 +2004,30 @@ mod tests {
                 "{script1}"
             );
             assert!(script1.contains(".taken-"), "{script1}");
+            // Shared layout stays traversable/readable: no
+            // tightening in step 1 (team notes must stay
+            // readable by every bot and by the node helper).
+            assert!(!script1.contains("chmod 700"), "{script1}");
             // Step 2 (bot): home inside its own folder + team symlink.
             assert_eq!(specs[1].user, "100000:1003");
             assert_eq!(specs[1].env.len(), 5);
             let step2_sent = step2.sent_json();
             let script2 = step2_sent[0]["args"][2].as_str().unwrap();
+            // Private home: `.home` pinned 700 immediately after
+            // creation (ancestor gate for HOME/npm/pipx content
+            // below it), folder itself pinned 755 so the shared
+            // sync area outside `.home` stays traversable.
             assert!(
                 script2.contains(
-                    "mkdir -p /workspace/t1/bots/12345678-9abc-def0-1234-56789abcdef0/.home"
+                    "mkdir -p /workspace/t1/bots/12345678-9abc-def0-1234-56789abcdef0/.home && chmod 700 /workspace/t1/bots/12345678-9abc-def0-1234-56789abcdef0/.home && chmod 755 /workspace/t1/bots/12345678-9abc-def0-1234-56789abcdef0 && [ \"$(stat -c %u /workspace/t1/bots/12345678-9abc-def0-1234-56789abcdef0)\" = \"$(id -u)\" ]"
                 ),
+                "{script2}"
+            );
+            // Never folder-wide 700: that would break node-uid
+            // reads of bot-published folder files.
+            assert!(
+                !script2
+                    .contains("chmod 700 /workspace/t1/bots/12345678-9abc-def0-1234-56789abcdef0 "),
                 "{script2}"
             );
             assert!(script2.contains("ln -sfn ../../team"), "{script2}");
