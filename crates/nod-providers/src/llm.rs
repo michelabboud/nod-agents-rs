@@ -5480,6 +5480,106 @@ mod tests {
     }
 
     #[test]
+    fn restricted_max_tokens_unset_keeps_every_wire_default() {
+        // Unrestricted counterpart of the observer-cap test above:
+        // with no ceiling requested, the capped builders keep their
+        // 16384 default and the pass-through builders omit the
+        // field entirely (Google also omits generationConfig when
+        // no effort creates it).
+        let plain = tools_request("m1", None);
+        assert_eq!(plain.max_tokens, None);
+        assert_eq!(
+            anthropic_tools_body(&plain)["max_tokens"],
+            serde_json::json!(16384)
+        );
+        assert_eq!(
+            bedrock_tools_body(&plain)["inferenceConfig"]["maxTokens"],
+            serde_json::json!(16384)
+        );
+        assert!(
+            chat_tools_body(&plain, "openai", "https://api.openai.com")
+                .get("max_tokens")
+                .is_none()
+        );
+        assert!(
+            responses_tools_body(&plain, "openai")
+                .get("max_output_tokens")
+                .is_none()
+        );
+        let google = google_tools_body(&plain);
+        assert!(google.get("generationConfig").is_none());
+    }
+
+    #[test]
+    fn restricted_max_tokens_capped_output_limit_clamps_to_default() {
+        // `capped_output_limit(requested, default)` is
+        // `min(requested, default)` with the default filling an
+        // unset request — the clamp behind the anthropic/bedrock
+        // wire bodies.
+        assert_eq!(capped_output_limit(None, 16384), 16384);
+        assert_eq!(capped_output_limit(Some(16_000), 16384), 16_000);
+        assert_eq!(capped_output_limit(Some(16384), 16384), 16384);
+        assert_eq!(capped_output_limit(Some(32768), 16384), 16384);
+        assert_eq!(capped_output_limit(Some(0), 16384), 0);
+        assert_eq!(capped_output_limit(Some(1024), 16384), 1024);
+    }
+
+    #[test]
+    fn restricted_max_tokens_above_default_clamps_only_on_capped_wires() {
+        // Above the 16384 builder default, anthropic/bedrock clamp
+        // through `capped_output_limit` while chat/responses/google
+        // pass the caller's ceiling through verbatim. The observer
+        // cap (16000) never reaches this branch; this pins the
+        // current divergence so a change is a deliberate review.
+        let mut over = tools_request("m1", None);
+        over.max_tokens = Some(32768);
+        assert_eq!(
+            anthropic_tools_body(&over)["max_tokens"],
+            serde_json::json!(16384)
+        );
+        assert_eq!(
+            bedrock_tools_body(&over)["inferenceConfig"]["maxTokens"],
+            serde_json::json!(16384)
+        );
+        assert_eq!(
+            chat_tools_body(&over, "openai", "https://api.openai.com")["max_tokens"],
+            serde_json::json!(32768)
+        );
+        assert_eq!(
+            responses_tools_body(&over, "openai")["max_output_tokens"],
+            serde_json::json!(32768)
+        );
+        assert_eq!(
+            google_tools_body(&over)["generationConfig"]["maxOutputTokens"],
+            serde_json::json!(32768)
+        );
+
+        // Below the default every wire carries the exact ceiling.
+        let mut under = tools_request("m1", None);
+        under.max_tokens = Some(1024);
+        assert_eq!(
+            anthropic_tools_body(&under)["max_tokens"],
+            serde_json::json!(1024)
+        );
+        assert_eq!(
+            bedrock_tools_body(&under)["inferenceConfig"]["maxTokens"],
+            serde_json::json!(1024)
+        );
+        assert_eq!(
+            chat_tools_body(&under, "openai", "https://api.openai.com")["max_tokens"],
+            serde_json::json!(1024)
+        );
+        assert_eq!(
+            responses_tools_body(&under, "openai")["max_output_tokens"],
+            serde_json::json!(1024)
+        );
+        assert_eq!(
+            google_tools_body(&under)["generationConfig"]["maxOutputTokens"],
+            serde_json::json!(1024)
+        );
+    }
+
+    #[test]
     fn anthropic_effort_serialization() {
         // Adaptive thinking merges output_config.effort and omits
         // temperature; minimal folds into low without a map entry.
