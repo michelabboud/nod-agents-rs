@@ -4191,4 +4191,205 @@ mod tests {
         assert_eq!(saved.notification_rule, "Only urgent updates");
         assert_eq!(saved.local_keep_out, vec![addition]);
     }
+
+    struct RecordingPreflight {
+        calls: Arc<std::sync::Mutex<Vec<(usize, String, String, serde_json::Value, Option<i32>)>>>,
+        result: Result<(), String>,
+    }
+
+    #[async_trait::async_trait]
+    impl nod_server::approvals::ApprovalPreflight for RecordingPreflight {
+        async fn preflight(
+            &self,
+            pool: &sqlx::PgPool,
+            owner_id: &str,
+            action: &str,
+            args: &serde_json::Value,
+            expected_revision: Option<i32>,
+        ) -> Result<(), String> {
+            self.calls.lock().unwrap().push((
+                pool as *const sqlx::PgPool as usize,
+                owner_id.to_string(),
+                action.to_string(),
+                args.clone(),
+                expected_revision,
+            ));
+            self.result.clone()
+        }
+    }
+
+    fn skill_add_preflight(
+        inner_result: Result<(), String>,
+    ) -> (
+        SkillAddPreflight,
+        Arc<std::sync::Mutex<Vec<(usize, String, String, serde_json::Value, Option<i32>)>>>,
+    ) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let preflight = SkillAddPreflight::new(Arc::new(RecordingPreflight {
+            calls: calls.clone(),
+            result: inner_result,
+        }));
+        (preflight, calls)
+    }
+
+    fn lazy_pool() -> sqlx::PgPool {
+        sqlx::PgPool::connect_lazy("postgres://nod:nod@127.0.0.1:1/nod").expect("lazy pool")
+    }
+
+    fn added_skills_service(
+        pool: sqlx::PgPool,
+        owner: &str,
+    ) -> Arc<nod_server::added_skills::AddedSkills> {
+        Arc::new(nod_server::added_skills::AddedSkills::new(
+            pool,
+            owner.to_string(),
+            vec!["nod".to_string()],
+            Arc::new(nod_server::added_skills::FnLearnedNames {
+                provide: || Box::pin(async move { Vec::new() }),
+            }),
+            None,
+            None,
+            None,
+        ))
+    }
+
+    #[tokio::test]
+    async fn skills_preflight_skill_add_fails_closed_until_added_skills_set() {
+        use nod_server::approvals::ApprovalPreflight as _;
+
+        let pool = lazy_pool();
+        let (preflight, calls) = skill_add_preflight(Ok(()));
+        let error = preflight
+            .preflight(
+                &pool,
+                "owner-1",
+                "NOD_skill_add",
+                &json!({"draftId": "x", "hash": "y"}),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error, "Adding skills is unavailable.");
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "inner preflight must not run for NOD_skill_add"
+        );
+    }
+
+    #[tokio::test]
+    async fn skills_preflight_other_actions_delegate_to_inner_verbatim() {
+        use nod_server::approvals::ApprovalPreflight as _;
+
+        let pool = lazy_pool();
+
+        // The inner error propagates unchanged, with every argument
+        // forwarded as-is (same pool object included).
+        let (preflight, calls) = skill_add_preflight(Err("inner says no".to_string()));
+        let args = json!({"url": "https://example.test", "n": 3});
+        let error = preflight
+            .preflight(&pool, "owner-1", "CONNECTED_HTTP", &args, Some(7))
+            .await
+            .unwrap_err();
+        assert_eq!(error, "inner says no");
+        {
+            let recorded = calls.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(
+                recorded[0].0,
+                (&pool as *const sqlx::PgPool) as usize,
+                "inner must receive the caller's pool object"
+            );
+            assert_eq!(recorded[0].1, "owner-1");
+            assert_eq!(recorded[0].2, "CONNECTED_HTTP");
+            assert_eq!(recorded[0].3, args);
+            assert_eq!(recorded[0].4, Some(7));
+        }
+
+        // Inner success propagates, and the skill branch match is
+        // exact: a differently-cased action still delegates.
+        let (preflight, calls) = skill_add_preflight(Ok(()));
+        preflight
+            .preflight(&pool, "owner-2", "nod_skill_add", &json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn skills_preflight_skill_add_with_slot_set_revalidates_draft_without_inner() {
+        use nod_server::approvals::ApprovalPreflight as _;
+
+        let pool = lazy_pool();
+        let (preflight, calls) = skill_add_preflight(Ok(()));
+
+        // Before the slot is set the same malformed call fails
+        // closed with the unavailable message.
+        let error = preflight
+            .preflight(&pool, "owner-1", "NOD_skill_add", &json!({}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "Adding skills is unavailable.");
+
+        // Once set, the call is revalidated as a draft instead:
+        // `check_draft` rejects a malformed draft reference before
+        // any query, so this needs no database. The inner preflight
+        // still never runs for the skill branch.
+        preflight.set_added_skills(added_skills_service(pool.clone(), "owner-1"));
+        for args in [json!({}), json!("not-an-object"), json!({"draftId": "x"})] {
+            let error = preflight
+                .preflight(&pool, "owner-1", "NOD_skill_add", &args, None)
+                .await
+                .unwrap_err();
+            assert_eq!(error, "Invalid skill input.", "args={args}");
+        }
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "inner preflight must not run for NOD_skill_add"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn skills_preflight_does_not_consume_the_draft_it_revalidates() {
+        use nod_server::approvals::ApprovalPreflight as _;
+
+        const SAMPLE: &str = "---\nname: Book Flights\ndescription: Use when booking flights cheaply.\n---\n# Book Flights\n\n1. Search fares first\n2. Compare baggage fees\n";
+
+        let pool = sqlx::PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("skill-preflight-test-{}", Uuid::new_v4());
+        nod_server::db::initialize_database(&pool, &owner)
+            .await
+            .unwrap();
+        let added = added_skills_service(pool.clone(), &owner);
+        added.ensure_tables().await.unwrap();
+        let (args, _message) = added
+            .draft(&json!({"text": SAMPLE}), Uuid::new_v4())
+            .await
+            .unwrap();
+
+        let (preflight, calls) = skill_add_preflight(Ok(()));
+        preflight.set_added_skills(added.clone());
+
+        // Preflight revalidation passes twice: it must not consume
+        // the draft (check_draft with take=false), so the approved
+        // insert afterwards still finds it waiting.
+        preflight
+            .preflight(&pool, &owner, "NOD_skill_add", &args, None)
+            .await
+            .unwrap();
+        preflight
+            .preflight(&pool, &owner, "NOD_skill_add", &args, None)
+            .await
+            .unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+
+        added.add_draft(&args).await.unwrap();
+        let error = preflight
+            .preflight(&pool, &owner, "NOD_skill_add", &args, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "This skill is no longer waiting to be added.");
+    }
 }
