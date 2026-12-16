@@ -4677,4 +4677,286 @@ mod tests {
         .expect("browser cleanup completes after caller drop");
         assert_eq!(*runtime.cleared.lock().unwrap(), vec![session]);
     }
+
+    // ---- bot scoping (schedules-bot-scope) ---------------------------
+    // Pins current reviewed behavior: create/update require an
+    // active (unarchived, own-owner) bot via `active_bot_name`, and
+    // bot schedules always run on channel `web` (`start_run`).
+
+    fn bot_scope_create_json(bot_id: Option<Uuid>) -> Value {
+        json!({
+            "title": "Bot check",
+            "prompt": "Check the inbox",
+            "cron": "0 9 * * *",
+            "timeZone": "UTC",
+            "botId": bot_id.map(|id| id.to_string()),
+        })
+    }
+
+    fn assert_choose_active_bot(error: &ServiceError) {
+        assert_eq!(error.status, 409);
+        assert!(error.not_run, "bot rejection must be a not_run error");
+        assert_eq!(error.message, "Choose an active bot for this schedule.");
+    }
+
+    async fn insert_bot_scope_bot(pool: &PgPool, owner: &str, name: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        let uid = 100_000 + (Uuid::new_v4().as_u128() % 800_000) as i32;
+        sqlx::query(
+            "INSERT INTO bots(id, owner_id, name, model, uid) \
+             VALUES($1,$2,$3,'{}'::jsonb,$4)",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(name)
+        .bind(uid)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn bot_scope_test_schedules(
+        pool: &PgPool,
+        owner: &str,
+        runtime: Arc<dyn TaskRuntime>,
+    ) -> Schedules {
+        crate::db::initialize_database(pool, owner).await.unwrap();
+        let schedules = Schedules::new(pool.clone(), owner.into(), runtime, EventBus::new());
+        schedules.initialize().await.unwrap();
+        schedules
+    }
+
+    fn bot_scope_runtime(owner: &str) -> Arc<ThreadTaskRuntime> {
+        Arc::new(ThreadTaskRuntime::new(
+            owner.to_string(),
+            Arc::new(TurnRegistry::new()),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        ))
+    }
+
+    #[test]
+    fn schedules_bot_scope_parse_create_bot_id_variants() {
+        let bot = Uuid::new_v4();
+        let parsed = parse_create_input(&bot_scope_create_json(Some(bot))).unwrap();
+        assert_eq!(parsed.bot_id, Some(bot));
+        // Explicit null and an absent key both mean "no bot".
+        let nulled = parse_create_input(&bot_scope_create_json(None)).unwrap();
+        assert_eq!(nulled.bot_id, None);
+        let mut absent = bot_scope_create_json(None);
+        absent.as_object_mut().unwrap().remove("botId");
+        assert_eq!(parse_create_input(&absent).unwrap().bot_id, None);
+        // Malformed and non-string bot ids are rejected at parse time.
+        for bad in [json!("not-a-uuid"), json!(42)] {
+            let mut raw = bot_scope_create_json(None);
+            raw["botId"] = bad;
+            let error = parse_create_input(&raw).unwrap_err();
+            assert_eq!(error.status, 400);
+            assert_eq!(error.message, "Invalid botId.");
+        }
+    }
+
+    #[test]
+    fn schedules_bot_scope_parse_update_rejects_bot_id() {
+        // `botId` is immutable after create: update input has no bot
+        // field, so supplying one is an unrecognised key.
+        let error = parse_update_input(&json!({"title": "Renamed", "botId": Uuid::new_v4().to_string()}))
+            .unwrap_err();
+        assert_eq!(error.status, 400);
+        assert_eq!(error.message, "Unrecognised key: botId");
+        // The same update without `botId` parses cleanly.
+        assert!(parse_update_input(&json!({"title": "Renamed"})).is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn schedules_bot_scope_create_rejects_unknown_bot() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set"))
+            .await
+            .unwrap();
+        let owner = format!("bot-scope-unknown-{}", Uuid::new_v4());
+        let schedules = bot_scope_test_schedules(&pool, &owner, bot_scope_runtime(&owner)).await;
+        let raw = bot_scope_create_json(Some(Uuid::new_v4()));
+        // Both the agent prepare path and the create path reject.
+        let prepared = schedules.prepare_change_async("schedule_create", &raw).await;
+        assert_choose_active_bot(&prepared.unwrap_err());
+        let created = schedules.create(&raw, None).await;
+        assert_choose_active_bot(&created.unwrap_err());
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM schedules WHERE owner_id=$1")
+            .bind(&owner)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "rejected bot create must not persist a schedule");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn schedules_bot_scope_create_rejects_archived_and_foreign_bot() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set"))
+            .await
+            .unwrap();
+        let owner = format!("bot-scope-archived-{}", Uuid::new_v4());
+        let schedules = bot_scope_test_schedules(&pool, &owner, bot_scope_runtime(&owner)).await;
+        // Archived bot owned by the caller.
+        let archived = insert_bot_scope_bot(&pool, &owner, "ArchivedBot").await;
+        sqlx::query("UPDATE bots SET archived_at=now() WHERE id=$1")
+            .bind(archived)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_choose_active_bot(
+            &schedules.create(&bot_scope_create_json(Some(archived)), None).await.unwrap_err(),
+        );
+        // Active bot belonging to a different owner.
+        let foreign_owner = format!("bot-scope-foreign-{}", Uuid::new_v4());
+        let foreign = insert_bot_scope_bot(&pool, &foreign_owner, "ForeignBot").await;
+        assert_choose_active_bot(
+            &schedules.create(&bot_scope_create_json(Some(foreign)), None).await.unwrap_err(),
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM schedules WHERE owner_id=$1")
+            .bind(&owner)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn schedules_bot_scope_create_with_active_bot_persists_bot_id() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set"))
+            .await
+            .unwrap();
+        let owner = format!("bot-scope-active-{}", Uuid::new_v4());
+        let schedules = bot_scope_test_schedules(&pool, &owner, bot_scope_runtime(&owner)).await;
+        let bot = insert_bot_scope_bot(&pool, &owner, "ActiveBot").await;
+        // Prepare path resolves the bot name for confirmation UI.
+        let prepared = schedules
+            .prepare_change_async("schedule_create", &bot_scope_create_json(Some(bot)))
+            .await
+            .unwrap();
+        assert_eq!(prepared["botName"], "ActiveBot");
+        assert_eq!(prepared["after"]["botId"], bot.to_string());
+        assert!(prepared["before"].is_null());
+        // Create persists the bot and reports it back.
+        let created = schedules.create(&bot_scope_create_json(Some(bot)), None).await.unwrap();
+        assert_eq!(created["botId"], bot.to_string());
+        let stored: Option<Uuid> = sqlx::query_scalar("SELECT bot_id FROM schedules WHERE id=$1")
+            .bind(Uuid::parse_str(created["id"].as_str().unwrap()).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, Some(bot));
+        // Control: a bot-less create still works and stores no bot.
+        let plain = schedules.create(&bot_scope_create_json(None), None).await.unwrap();
+        assert!(plain["botId"].is_null());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn schedules_bot_scope_update_rejects_archived_bot() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set"))
+            .await
+            .unwrap();
+        let owner = format!("bot-scope-update-{}", Uuid::new_v4());
+        let schedules = bot_scope_test_schedules(&pool, &owner, bot_scope_runtime(&owner)).await;
+        let bot = insert_bot_scope_bot(&pool, &owner, "UpdatableBot").await;
+        let created = schedules.create(&bot_scope_create_json(Some(bot)), None).await.unwrap();
+        let id: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
+        // While the bot is active, updates (incl. prepare) succeed.
+        let renamed = schedules.update(id, &json!({"title": "Renamed"}), None, None).await.unwrap();
+        assert_eq!(renamed["title"], "Renamed");
+        assert_eq!(renamed["botId"], bot.to_string());
+        let prepared = schedules
+            .prepare_change_async("schedule_pause", &json!({"id": id.to_string()}))
+            .await
+            .unwrap();
+        assert_eq!(prepared["botName"], "UpdatableBot");
+        // Archiving the bot blocks every later update, even though
+        // the update itself cannot change `botId`.
+        sqlx::query("UPDATE bots SET archived_at=now() WHERE id=$1")
+            .bind(bot)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_choose_active_bot(
+            &schedules.update(id, &json!({"title": "Too late"}), None, None).await.unwrap_err(),
+        );
+        assert_choose_active_bot(
+            &schedules
+                .prepare_change_async("schedule_pause", &json!({"id": id.to_string()}))
+                .await
+                .unwrap_err(),
+        );
+        let title: String = sqlx::query_scalar("SELECT title FROM schedules WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(title, "Renamed", "blocked update must not persist");
+    }
+
+    struct FixedOwnerChannel(&'static str);
+
+    #[async_trait]
+    impl OwnerChannelPort for FixedOwnerChannel {
+        async fn owner_channel(&self, _conn: &mut PgConnection) -> String {
+            self.0.to_string()
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn schedules_bot_scope_bot_run_forces_web_channel() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set"))
+            .await
+            .unwrap();
+        let owner = format!("bot-scope-channel-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        // Owner channel port would deliver everywhere else on
+        // `telegram`; bot schedules must still be forced to `web`.
+        let schedules = Schedules::with_ports(
+            pool.clone(),
+            owner.clone(),
+            bot_scope_runtime(&owner),
+            EventBus::new(),
+            SchedulePorts {
+                owner_channel: Some(Arc::new(FixedOwnerChannel("telegram"))),
+                ..Default::default()
+            },
+        );
+        schedules.initialize().await.unwrap();
+        let bot = insert_bot_scope_bot(&pool, &owner, "ChannelBot").await;
+        async fn run_now_turn(
+            schedules: &Schedules,
+            pool: &PgPool,
+            created: &Value,
+        ) -> (String, Option<Uuid>) {
+            let id: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
+            let run = schedules
+                .run_now(id, &json!({"requestId": Uuid::new_v4(), "expectedRevision": created["revision"]}))
+                .await
+                .unwrap();
+            let turn_id: Uuid = serde_json::from_value(run["turnId"].clone()).unwrap();
+            sqlx::query_as::<_, (String, Option<Uuid>)>("SELECT channel, bot_id FROM turns WHERE id=$1")
+                .bind(turn_id)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        }
+        // Bot schedule: forced web channel regardless of the owner
+        // channel port. (`start_run` also passes `bot_id` in
+        // `EnqueueOptions`; persisting it on the turn is the task
+        // runtime's job, outside this schedules-area pin.)
+        let bot_schedule = schedules.create(&bot_scope_create_json(Some(bot)), None).await.unwrap();
+        let (channel, _turn_bot) = run_now_turn(&schedules, &pool, &bot_schedule).await;
+        assert_eq!(channel, "web");
+        // Control: a bot-less schedule uses the owner channel port.
+        let plain_schedule = schedules.create(&bot_scope_create_json(None), None).await.unwrap();
+        let (channel, turn_bot) = run_now_turn(&schedules, &pool, &plain_schedule).await;
+        assert_eq!(channel, "telegram");
+        assert_eq!(turn_bot, None);
+    }
 }
