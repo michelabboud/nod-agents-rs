@@ -4310,4 +4310,49 @@ mod tests {
             .unwrap_err();
         assert_eq!(error, "This skill is no longer waiting to be added.");
     }
+
+    // 6B guard: there is no `background` model scope (the
+    // `schedules` scope covers background work via the one
+    // `schedule` lane). `exec_model_select` must reject
+    // `scope: "background"` as an unknown scope before any
+    // service dispatch, whatever payload shape follows it.
+    #[tokio::test]
+    async fn guard6b_model_select_rejects_background_scope() {
+        use nod_server::approvals::ExecFailure;
+        let pool = sqlx::PgPool::connect_lazy("postgres://nod:nod@127.0.0.1:1/nod")
+            .expect("lazy pool");
+        let executor =
+            PersonalApprovalExecutor::new(pool, "test-owner".to_string(), None, None, None);
+        let context = ExecContext {
+            thread_id: Uuid::nil(),
+            turn_id: Uuid::nil(),
+            source_message_id: None,
+            details: None,
+            expected_revision: None,
+            basis: None,
+            instruction_change: None,
+            proactive: false,
+        };
+        let expected = "Unknown model scope 'background'. Choose chat, schedules, \
+                        schedule or task. The action did not run.";
+        for args in [
+            json!({ "scope": "background", "use": "light" }),
+            json!({ "scope": "background", "use": "same" }),
+            json!({
+                "scope": "background",
+                "connectionId": Uuid::new_v4().to_string(),
+                "modelId": "some-model",
+            }),
+        ] {
+            let error = executor
+                .execute("NOD_model_select", &args, &context)
+                .await
+                .expect_err("background scope rejected");
+            assert!(
+                matches!(error, ExecFailure::Failed(_)),
+                "{args}: {error:?}"
+            );
+            assert_eq!(error.message(), expected, "{args}");
+        }
+    }
 }

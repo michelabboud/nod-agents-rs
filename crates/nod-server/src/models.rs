@@ -7692,6 +7692,74 @@ mod tests {
         assert!(!claude_reconnect_skips_shortcut(&oauth));
     }
 
+    // 6B guard wiring (beyond the predicate above): a reconnect
+    // begin whose previous credential is `claude_cli` must hand
+    // the driver no signed-in shortcut even when the CLI reports
+    // a live sign-in, so a fresh `claude auth login` always
+    // spawns; a fresh begin (no previous) keeps the shortcut the
+    // precheck finds. The fake CLI is signed in, so only the
+    // wiring in `oauth_provider_begin` can explain a dropped
+    // shortcut on reconnect.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn guard6b_claude_reconnect_begin_drops_shortcut() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "nod-claude-reconnect-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("claude");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo \"2.1.300 (Claude Code)\"; exit 0; fi\n\
+             if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then \
+             echo '{\"loggedIn\":true,\"email\":\"user@example.com\",\"subscriptionType\":\"max\"}'; exit 0; fi\n\
+             exit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let previous_env = std::env::var("NOD_CLAUDE_PATH").ok();
+        // SAFETY: the previous value is restored before this test
+        // returns; the fake CLI satisfies the same version and
+        // signed-in shape a real resolution would need.
+        unsafe { std::env::set_var("NOD_CLAUDE_PATH", &script) };
+        let models = test_models();
+        let fresh = models
+            .oauth_provider_begin("anthropic", None, None, Uuid::new_v4())
+            .await
+            .expect("fresh anthropic begin prepares");
+        let fresh_shortcut = match &fresh.driver {
+            PreparedDriver::Anthropic { shortcut, .. } => shortcut.clone(),
+            _ => panic!("anthropic begin must prepare the anthropic driver"),
+        };
+        assert!(
+            fresh_shortcut.is_some(),
+            "fresh begin keeps the signed-in shortcut: {fresh_shortcut:?}"
+        );
+        let previous = Some(json!({ "type": "claude_cli", "accountId": "a1" }));
+        let reconnect = models
+            .oauth_provider_begin("anthropic", None, previous, Uuid::new_v4())
+            .await
+            .expect("reconnect anthropic begin prepares");
+        let reconnect_shortcut = match &reconnect.driver {
+            PreparedDriver::Anthropic { shortcut, .. } => shortcut.clone(),
+            _ => panic!("anthropic begin must prepare the anthropic driver"),
+        };
+        match previous_env {
+            Some(value) => unsafe { std::env::set_var("NOD_CLAUDE_PATH", value) },
+            None => unsafe { std::env::remove_var("NOD_CLAUDE_PATH") },
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            reconnect_shortcut.is_none(),
+            "claude_cli reconnect must drop the shortcut so a fresh login spawns: \
+             {reconnect_shortcut:?}"
+        );
+    }
+
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn schedule_route_migration_and_validation() {
