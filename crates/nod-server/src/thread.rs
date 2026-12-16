@@ -21342,4 +21342,261 @@ mod tests {
         assert_eq!(bad_clean["tool"], "send_mail");
         assert_trust_args_spoof_markers_absent(&bad_clean);
     }
+
+    // Regression pins for `CancelScope { bot_id, all }` precedence
+    // (area cancel-scope-bot): in `cancel_turns_core`'s upstream
+    // `scoped(alias)` clause and in `stop_thread_scoped`, `all: true`
+    // widens past a named bot, so bot_id=Some(..) with all=true
+    // cancels every chat, while the same bot with all=false cancels
+    // only that bot. The reset entry point inherits the same core.
+    struct CancelScopeFixture {
+        thread_id: Uuid,
+        main_turn: Uuid,
+        bot_a: Uuid,
+        bot_a_turn: Uuid,
+        bot_b: Uuid,
+        bot_b_turn: Uuid,
+        bg_session: Uuid,
+        bg_turn: Uuid,
+        done_bot_turn: Uuid,
+    }
+
+    async fn cancel_scope_fixture() -> (PgPool, String, CancelScopeFixture) {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("cancel-scope-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let thread_id = active_thread_on_conn(&mut conn, &owner).await.unwrap();
+        let bot_a = Uuid::new_v4();
+        let bot_b = Uuid::new_v4();
+        let bg_session = Uuid::new_v4();
+        let main_turn = Uuid::new_v4();
+        let bot_a_turn = Uuid::new_v4();
+        let bot_b_turn = Uuid::new_v4();
+        let bg_turn = Uuid::new_v4();
+        let done_bot_turn = Uuid::new_v4();
+        for (id, session_id, bot_id, background, status) in [
+            (main_turn, thread_id, None, false, "queued"),
+            (bot_a_turn, bot_a, Some(bot_a), false, "queued"),
+            (bot_b_turn, bot_b, Some(bot_b), false, "running"),
+            (bg_turn, bg_session, None, true, "queued"),
+            (done_bot_turn, bot_a, Some(bot_a), false, "succeeded"),
+        ] {
+            sqlx::query(
+                "INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,background,bot_id,fence_token) \
+                 VALUES($1,$2,$3,$4,'user','cancel scope work',$5,$6,$7,1)",
+            )
+            .bind(id)
+            .bind(&owner)
+            .bind(thread_id)
+            .bind(session_id)
+            .bind(status)
+            .bind(background)
+            .bind(bot_id)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        }
+        drop(conn);
+        (
+            pool,
+            owner,
+            CancelScopeFixture {
+                thread_id,
+                main_turn,
+                bot_a,
+                bot_a_turn,
+                bot_b,
+                bot_b_turn,
+                bg_session,
+                bg_turn,
+                done_bot_turn,
+            },
+        )
+    }
+
+    async fn cancel_scope_status(pool: &PgPool, turn_id: Uuid) -> String {
+        sqlx::query_scalar("SELECT status FROM turns WHERE id = $1")
+            .bind(turn_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    fn sorted_cancel_ids(ids: &[Uuid]) -> Vec<Uuid> {
+        let mut ids = ids.to_vec();
+        ids.sort();
+        ids
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn cancel_scope_bot_with_all_cancels_every_chat() {
+        let (pool, owner, fx) = cancel_scope_fixture().await;
+        let registry = TurnRegistry::new();
+        registry.register(fx.bot_b_turn, fx.thread_id, 1);
+        let mut conn = pool.acquire().await.unwrap();
+        let cancelled = cancel_turns_on_conn(
+            &mut conn,
+            &owner,
+            fx.thread_id,
+            &CancelScope {
+                session_id: None,
+                background: false,
+                bot_id: Some(fx.bot_a),
+                all: true,
+            },
+            "agent",
+            Some(&registry),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sorted_cancel_ids(&cancelled.ids),
+            sorted_cancel_ids(&[fx.main_turn, fx.bot_a_turn, fx.bot_b_turn, fx.bg_turn])
+        );
+        assert_eq!(cancelled.browsers, vec![fx.bg_session]);
+        assert!(
+            registry
+                .token(fx.bot_b_turn)
+                .expect("registered token")
+                .is_cancelled()
+        );
+        for turn in [fx.main_turn, fx.bot_a_turn, fx.bot_b_turn, fx.bg_turn] {
+            assert_eq!(cancel_scope_status(&pool, turn).await, "cancelled");
+        }
+        assert_eq!(
+            cancel_scope_status(&pool, fx.done_bot_turn).await,
+            "succeeded"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn cancel_scope_bot_without_all_cancels_only_that_bot() {
+        let (pool, owner, fx) = cancel_scope_fixture().await;
+        let mut conn = pool.acquire().await.unwrap();
+        let cancelled = cancel_turns_on_conn(
+            &mut conn,
+            &owner,
+            fx.thread_id,
+            &CancelScope {
+                session_id: None,
+                background: false,
+                bot_id: Some(fx.bot_a),
+                all: false,
+            },
+            "agent",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancelled.ids, vec![fx.bot_a_turn]);
+        assert!(cancelled.browsers.is_empty());
+        assert_eq!(cancel_scope_status(&pool, fx.main_turn).await, "queued");
+        assert_eq!(cancel_scope_status(&pool, fx.bot_b_turn).await, "running");
+        assert_eq!(cancel_scope_status(&pool, fx.bg_turn).await, "queued");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn cancel_scope_bot_with_all_and_background_skips_main_and_bot_sessions() {
+        let (pool, owner, fx) = cancel_scope_fixture().await;
+        let mut conn = pool.acquire().await.unwrap();
+        let cancelled = cancel_turns_on_conn(
+            &mut conn,
+            &owner,
+            fx.thread_id,
+            &CancelScope {
+                session_id: None,
+                background: true,
+                bot_id: Some(fx.bot_a),
+                all: true,
+            },
+            "agent",
+            None,
+        )
+        .await
+        .unwrap();
+        // `all` widens the bot clause, but `background` still keeps
+        // out the main session and the named bot's own session.
+        assert_eq!(
+            sorted_cancel_ids(&cancelled.ids),
+            sorted_cancel_ids(&[fx.bot_b_turn, fx.bg_turn])
+        );
+        assert_eq!(cancel_scope_status(&pool, fx.main_turn).await, "queued");
+        assert_eq!(cancel_scope_status(&pool, fx.bot_a_turn).await, "queued");
+        assert_eq!(cancel_scope_status(&pool, fx.bot_b_turn).await, "cancelled");
+        assert_eq!(cancel_scope_status(&pool, fx.bg_turn).await, "cancelled");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn reset_cancel_scope_bot_with_all_cancels_every_chat() {
+        let (pool, owner, fx) = cancel_scope_fixture().await;
+        let mut conn = pool.acquire().await.unwrap();
+        let browsers = cancel_turns_for_reset(
+            &mut conn,
+            &owner,
+            fx.thread_id,
+            &CancelScope {
+                session_id: None,
+                background: false,
+                bot_id: Some(fx.bot_a),
+                all: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(browsers, vec![fx.bg_session]);
+        for turn in [fx.main_turn, fx.bot_a_turn, fx.bot_b_turn, fx.bg_turn] {
+            assert_eq!(cancel_scope_status(&pool, turn).await, "cancelled");
+        }
+        assert_eq!(
+            cancel_scope_status(&pool, fx.done_bot_turn).await,
+            "succeeded"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn cancel_scope_stop_thread_scoped_bot_with_all_cancels_every_chat() {
+        let (pool, owner, fx) = cancel_scope_fixture().await;
+        let registry = TurnRegistry::new();
+        registry.register(fx.bot_b_turn, fx.thread_id, 1);
+        let count = stop_thread_scoped(&pool, &owner, Some(fx.bot_a), true, Some(&registry))
+            .await
+            .unwrap();
+        assert_eq!(count, 4);
+        assert!(
+            registry
+                .token(fx.bot_b_turn)
+                .expect("registered token")
+                .is_cancelled()
+        );
+        for turn in [fx.main_turn, fx.bot_a_turn, fx.bot_b_turn, fx.bg_turn] {
+            assert_eq!(cancel_scope_status(&pool, turn).await, "cancelled");
+        }
+        assert_eq!(
+            cancel_scope_status(&pool, fx.done_bot_turn).await,
+            "succeeded"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn cancel_scope_stop_thread_scoped_bot_without_all_cancels_only_that_bot() {
+        let (pool, owner, fx) = cancel_scope_fixture().await;
+        let count = stop_thread_scoped(&pool, &owner, Some(fx.bot_a), false, None)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(cancel_scope_status(&pool, fx.bot_a_turn).await, "cancelled");
+        assert_eq!(cancel_scope_status(&pool, fx.main_turn).await, "queued");
+        assert_eq!(cancel_scope_status(&pool, fx.bot_b_turn).await, "running");
+        assert_eq!(cancel_scope_status(&pool, fx.bg_turn).await, "queued");
+    }
 }
