@@ -1497,4 +1497,271 @@ mod tests {
         .await;
         assert!(capped.is_err());
     }
+
+    /// Serves each canned response to a successive connection on a
+    /// loopback port. Skill-import refusals are pinned at the seams
+    /// `text()` delegates to (the `icon_url`/`public_url` guards it
+    /// runs per hop and `fetch_pinned` with its download arguments),
+    /// because `text()` itself only fetches HTTPS from public
+    /// addresses on port 443, which a loopback mock cannot serve.
+    async fn canned_server(
+        responses: Vec<Vec<u8>>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let mut responses = responses.into_iter();
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some(response) = responses.next() else {
+                    break;
+                };
+                let mut buffer = vec![0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let _ = socket.write_all(&response).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (port, handle)
+    }
+
+    fn canned_response(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!("HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n").into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// The exact `fetch_pinned` arguments `text()` passes for a
+    /// skill import: 256 KiB cap, no head-metadata mode, download.
+    async fn fetch_skill_text(port: u16) -> Result<PublicResponse, String> {
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/SKILL.md")).unwrap();
+        fetch_pinned(
+            &url,
+            "127.0.0.1",
+            256 * 1024,
+            false,
+            Purpose::Download,
+            Duration::from_secs(5),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn skill_import_text_refuses_non_https_and_undotted_destinations() {
+        let preview = PublicLinkPreview::new(
+            Some(Arc::new(FixedResolver(vec![("8.8.8.8".to_string(), 4)]))),
+            None,
+        );
+        let no_cancel = &|| false;
+        for url in [
+            "http://example.com/SKILL.md",
+            "ftp://example.com/SKILL.md",
+            "https://localhost/SKILL.md",
+        ] {
+            let err = preview.text(url, no_cancel).await.unwrap_err();
+            assert_eq!(err, "Preview destination is not supported.", "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_import_text_refuses_bad_ports_credentials_and_private_dns() {
+        let public = PublicLinkPreview::new(
+            Some(Arc::new(FixedResolver(vec![("8.8.8.8".to_string(), 4)]))),
+            None,
+        );
+        let no_cancel = &|| false;
+        for url in [
+            "https://example.com:8443/SKILL.md",
+            "https://user:pass@example.com/SKILL.md",
+        ] {
+            let err = public.text(url, no_cancel).await.unwrap_err();
+            assert_eq!(
+                err,
+                "Only public HTTP and HTTPS destinations on ports 80 or 443 are permitted.",
+                "{url}"
+            );
+        }
+        // Any private answer poisons the whole set (per-hop guard).
+        for answers in [
+            vec![("10.0.0.5".to_string(), 4)],
+            vec![
+                ("8.8.8.8".to_string(), 4),
+                ("192.168.0.1".to_string(), 4),
+            ],
+        ] {
+            let preview =
+                PublicLinkPreview::new(Some(Arc::new(FixedResolver(answers))), None);
+            let err = preview
+                .text("https://example.com/SKILL.md", no_cancel)
+                .await
+                .unwrap_err();
+            assert_eq!(err, "Private network destinations are blocked.");
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_import_text_checks_cancellation_before_destination_guards() {
+        let preview = PublicLinkPreview::new(
+            Some(Arc::new(FixedResolver(vec![("8.8.8.8".to_string(), 4)]))),
+            None,
+        );
+        let cancelled = &|| true;
+        for url in [
+            "https://example.com/SKILL.md",
+            "http://example.com/SKILL.md",
+        ] {
+            let err = preview.text(url, cancelled).await.unwrap_err();
+            assert_eq!(err, "Preview timed out.", "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_import_fetch_enforces_the_256kib_download_cap() {
+        const MAX: usize = 256 * 1024;
+        // Exactly at the cap (declared length) is accepted.
+        let (port, handle) = canned_server(vec![canned_response(
+            "200 OK",
+            &format!("Content-Type: text/plain\r\nContent-Length: {MAX}\r\n"),
+            &vec![b'a'; MAX],
+        )])
+        .await;
+        let fetched = fetch_skill_text(port).await.unwrap();
+        assert_eq!(fetched.status, 200);
+        assert_eq!(fetched.body.len(), MAX);
+        handle.abort();
+
+        // One byte over, streamed without a declared length, hits the
+        // streaming cap. `text()` remaps this exact message to
+        // "The response is larger than 256 KB.".
+        let (port, handle) = canned_server(vec![canned_response(
+            "200 OK",
+            "Content-Type: text/plain\r\n",
+            &vec![b'a'; MAX + 1],
+        )])
+        .await;
+        let err = fetch_skill_text(port).await.unwrap_err();
+        assert_eq!(err, "Preview response is too large.");
+        handle.abort();
+
+        // One byte over with a declared length is refused from the
+        // header alone, with the generic message (not "too large").
+        let (port, handle) = canned_server(vec![canned_response(
+            "200 OK",
+            &format!("Content-Type: text/plain\r\nContent-Length: {}\r\n", MAX + 1),
+            b"short",
+        )])
+        .await;
+        let err = fetch_skill_text(port).await.unwrap_err();
+        assert_eq!(err, "Preview response is not supported.");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn skill_import_fetch_refuses_compressed_bodies() {
+        // `fetch_pinned` refuses any non-identity content coding
+        // before the body is read; `text()` relies on this (its own
+        // compressed-response check is the second layer).
+        let (port, handle) = canned_server(vec![
+            canned_response(
+                "200 OK",
+                "Content-Type: text/plain\r\nContent-Encoding: gzip\r\n",
+                b"not really gzipped",
+            ),
+            canned_response(
+                "200 OK",
+                "Content-Type: text/plain\r\nContent-Encoding: br\r\n",
+                b"not really brotli",
+            ),
+            canned_response(
+                "200 OK",
+                "Content-Type: text/plain\r\nContent-Encoding: identity\r\n",
+                b"plain skill text",
+            ),
+        ])
+        .await;
+        for _ in 0..2 {
+            let err = fetch_skill_text(port).await.unwrap_err();
+            assert_eq!(err, "Preview response is not supported.");
+        }
+        let fetched = fetch_skill_text(port).await.unwrap();
+        assert_eq!(fetched.body, b"plain skill text");
+        handle.abort();
+    }
+
+    #[test]
+    fn skill_import_html_detection_gates_the_text_refusal() {
+        // `text()` refuses the body when this predicate holds for the
+        // response content type; pin its exact matching rules.
+        for html in [
+            "text/html",
+            "text/html; charset=utf-8",
+            "text/html;charset=UTF-8",
+            "TEXT/HTML",
+            "application/xhtml+xml",
+            "application/xhtml+xml; charset=utf-8",
+        ] {
+            assert!(is_html_content_type(html), "{html}");
+        }
+        for text in [
+            "",
+            "text/plain",
+            "text/plain; charset=utf-8",
+            "text/markdown",
+            "application/json",
+            "application/octet-stream",
+        ] {
+            assert!(!is_html_content_type(text), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_import_fetch_redirect_short_circuits_and_passes_status_through() {
+        // Redirects return immediately (empty body, location kept)
+        // before size/encoding checks, so `text()` can re-run its
+        // destination guards on the next hop; other statuses pass
+        // through for `text()` to refuse.
+        let (port, handle) = canned_server(vec![
+            canned_response(
+                "302 Found",
+                "Location: https://example.com/SKILL.md\r\nContent-Encoding: gzip\r\n",
+                b"ignored redirect body",
+            ),
+            canned_response(
+                "404 Not Found",
+                "Content-Type: text/plain\r\nContent-Length: 4\r\n",
+                b"nope",
+            ),
+        ])
+        .await;
+        let redirect = fetch_skill_text(port).await.unwrap();
+        assert_eq!(redirect.status, 302);
+        assert!(redirect.body.is_empty());
+        assert_eq!(
+            redirect.headers.get("location").map(String::as_str),
+            Some("https://example.com/SKILL.md")
+        );
+        let missing = fetch_skill_text(port).await.unwrap();
+        assert_eq!(missing.status, 404);
+        assert_eq!(missing.body, b"nope");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn skill_import_fetch_returns_raw_bytes_for_the_text_utf8_gate() {
+        // The pinned fetch is byte-oriented; `text()` applies the
+        // strict UTF-8 refusal afterwards. Invalid bytes must reach
+        // that gate unchanged, never lossy-decoded on the way.
+        let raw = [0xff, 0xfe, b'a'];
+        let (port, handle) = canned_server(vec![canned_response(
+            "200 OK",
+            "Content-Type: text/plain\r\nContent-Length: 3\r\n",
+            &raw,
+        )])
+        .await;
+        let fetched = fetch_skill_text(port).await.unwrap();
+        assert_eq!(fetched.body, raw);
+        handle.abort();
+    }
 }
