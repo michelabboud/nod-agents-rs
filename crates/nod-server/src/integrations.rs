@@ -9698,3 +9698,332 @@ mod slice6_loop_tests {
         assert!(gate.shutdown_requested());
     }
 }
+
+#[cfg(test)]
+mod recovery_search_tests {
+    use super::*;
+
+    #[derive(Clone)]
+    #[allow(dead_code)] // Inactive arms the scoped-recovery tests once the search guard is fixed
+    enum InspectOutcomeKind {
+        Active,
+        Inactive,
+        Fail(String),
+    }
+
+    struct RecoveryState {
+        inspect: InspectOutcomeKind,
+        inspect_calls: Vec<String>,
+        session_accounts: Vec<BTreeMap<String, Vec<String>>>,
+    }
+
+    struct RecoveryProvider {
+        state: Arc<std::sync::Mutex<RecoveryState>>,
+    }
+
+    struct RecoverySession;
+
+    #[async_trait::async_trait]
+    impl nod_ports::IntegrationSession for RecoverySession {
+        fn id(&self) -> &str {
+            "recovery-session"
+        }
+        async fn authorize(
+            &self,
+            _service: &str,
+            _callback_url: &str,
+        ) -> Result<nod_ports::IntegrationAuthorization, nod_ports::IntegrationError> {
+            Err(nod_ports::IntegrationError::message("no authorize in fake"))
+        }
+        async fn search(
+            &self,
+            _query: &str,
+        ) -> Result<nod_ports::IntegrationSearch, nod_ports::IntegrationError> {
+            Ok(nod_ports::IntegrationSearch {
+                tools: json!({ "GMAIL_SEND_EMAIL": { "description": "Send an email" } }),
+                suggestions: Vec::new(),
+            })
+        }
+        async fn offers(&self, _action: &str) -> Result<bool, nod_ports::IntegrationError> {
+            Ok(true)
+        }
+        async fn execute(
+            &self,
+            _action: &str,
+            _args: &serde_json::Map<String, Value>,
+            _account_id: Option<&str>,
+        ) -> Result<Value, nod_ports::IntegrationError> {
+            Err(nod_ports::IntegrationError::message("no execute in fake"))
+        }
+        async fn upload(
+            &self,
+            _action: &str,
+            _file: nod_ports::IntegrationFile,
+            _account_id: Option<&str>,
+        ) -> Result<Value, nod_ports::IntegrationError> {
+            Err(nod_ports::IntegrationError::message("no upload in fake"))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl nod_ports::IntegrationProvider for RecoveryProvider {
+        fn id(&self) -> &str {
+            "recoveryfake"
+        }
+        fn configured(&self) -> bool {
+            true
+        }
+        async fn list_services(
+            &self,
+        ) -> Result<Vec<IntegrationServiceInfo>, nod_ports::IntegrationError> {
+            Ok(Vec::new())
+        }
+        async fn inspect_account(
+            &self,
+            id: &str,
+            _owner_id: &str,
+            _verify_owner: bool,
+        ) -> Result<nod_ports::InspectOutcome, nod_ports::IntegrationError> {
+            let kind = {
+                let mut state = self.state.lock().expect("state");
+                state.inspect_calls.push(id.to_string());
+                state.inspect.clone()
+            };
+            match kind {
+                InspectOutcomeKind::Fail(message) => {
+                    Err(nod_ports::IntegrationError::message(message))
+                }
+                InspectOutcomeKind::Active => Ok(nod_ports::InspectOutcome {
+                    active: true,
+                    service: "gmail".to_string(),
+                    account_name: Some("Recovered User".to_string()),
+                    account_email: Some("recovered@example.com".to_string()),
+                    auth_config_id: None,
+                }),
+                InspectOutcomeKind::Inactive => Ok(nod_ports::InspectOutcome {
+                    active: false,
+                    service: "gmail".to_string(),
+                    account_name: None,
+                    account_email: None,
+                    auth_config_id: None,
+                }),
+            }
+        }
+        async fn create_session(
+            &self,
+            _owner_id: &str,
+            accounts: &BTreeMap<String, Vec<String>>,
+        ) -> Result<Arc<dyn nod_ports::IntegrationSession>, nod_ports::IntegrationError> {
+            self.state
+                .lock()
+                .expect("state")
+                .session_accounts
+                .push(accounts.clone());
+            Ok(Arc::new(RecoverySession))
+        }
+    }
+
+    async fn recovery_service(
+        inspect: InspectOutcomeKind,
+    ) -> (PgPool, String, Arc<RecoveryProvider>, Arc<Integrations>) {
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+        let pool = PgPool::connect(&url).await.expect("pool");
+        let owner = format!("recovery-search-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner)
+            .await
+            .expect("schema");
+        let provider = Arc::new(RecoveryProvider {
+            state: Arc::new(std::sync::Mutex::new(RecoveryState {
+                inspect,
+                inspect_calls: Vec::new(),
+                session_accounts: Vec::new(),
+            })),
+        });
+        let service = Arc::new(
+            Integrations::new(
+                pool.clone(),
+                owner.clone(),
+                provider.clone(),
+                "http://127.0.0.1:1".to_string(),
+                false,
+                EventBus::new(),
+                None,
+                None,
+                None,
+            )
+            .expect("integrations"),
+        );
+        (pool, owner, provider, service)
+    }
+
+    async fn insert_inactive(
+        pool: &PgPool,
+        owner: &str,
+        checked_seconds_ago: i64,
+    ) -> (Uuid, String) {
+        let id = Uuid::new_v4();
+        let account_id = format!("acct-{id}");
+        let checked_at =
+            time::OffsetDateTime::now_utc() - time::Duration::seconds(checked_seconds_ago);
+        sqlx::query(
+            "INSERT INTO app_connections \
+             (id, owner_id, slug, account_id, provider_id, account_active, account_checked_at, revoked) \
+             VALUES ($1, $2, 'gmail', $3, 'recoveryfake', false, $4, false)",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(&account_id)
+        .bind(checked_at)
+        .execute(pool)
+        .await
+        .expect("insert inactive row");
+        (id, account_id)
+    }
+
+    async fn cleanup(pool: &PgPool, owner: &str) {
+        let _ = sqlx::query("DELETE FROM app_connections WHERE owner_id = $1")
+            .bind(owner)
+            .execute(pool)
+            .await;
+    }
+
+    fn inspect_calls(provider: &RecoveryProvider) -> Vec<String> {
+        provider.state.lock().expect("state").inspect_calls.clone()
+    }
+
+    fn session_had_account(provider: &RecoveryProvider, account_id: &str) -> bool {
+        provider
+            .state
+            .lock()
+            .expect("state")
+            .session_accounts
+            .iter()
+            .any(|accounts| {
+                accounts
+                    .get("gmail")
+                    .is_some_and(|ids| ids.iter().any(|id| id == account_id))
+            })
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn refresh_task_force_bypasses_freshness_window() {
+        let (pool, owner, provider, service) =
+            recovery_service(InspectOutcomeKind::Active).await;
+        let (_id, account_id) = insert_inactive(&pool, &owner, 0).await;
+        let provider_dyn: Arc<dyn nod_ports::IntegrationProvider> = provider.clone();
+        let rows = service.connection_rows().await.expect("rows");
+        let skipped = refresh_accounts_task(
+            &pool,
+            &provider_dyn,
+            &owner,
+            &service.events,
+            rows.clone(),
+            false,
+            "read",
+        )
+        .await;
+        assert!(skipped.is_empty(), "fresh row must be skipped: {skipped:?}");
+        assert!(
+            inspect_calls(&provider).is_empty(),
+            "non-force refresh must not inspect a fresh row"
+        );
+        let rows = service.connection_rows().await.expect("rows");
+        assert!(!rows[0].account_active, "row stays inactive without refresh");
+        let forced = refresh_accounts_task(
+            &pool,
+            &provider_dyn,
+            &owner,
+            &service.events,
+            rows,
+            true,
+            "read",
+        )
+        .await;
+        assert!(forced.is_empty(), "forced refresh errors: {forced:?}");
+        assert_eq!(inspect_calls(&provider), vec![account_id.clone()]);
+        let rows = service.connection_rows().await.expect("rows");
+        assert!(rows[0].account_active, "forced refresh reactivates the row");
+        cleanup(&pool, &owner).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn refresh_task_surfaces_inspect_error_and_bumps_checked_at() {
+        let (pool, owner, provider, service) =
+            recovery_service(InspectOutcomeKind::Fail("inspect exploded".to_string())).await;
+        let (id, account_id) = insert_inactive(&pool, &owner, 120).await;
+        let before = time::OffsetDateTime::now_utc();
+        let provider_dyn: Arc<dyn nod_ports::IntegrationProvider> = provider.clone();
+        let rows = service.connection_rows().await.expect("rows");
+        let errors = refresh_accounts_task(
+            &pool,
+            &provider_dyn,
+            &owner,
+            &service.events,
+            rows,
+            false,
+            "read",
+        )
+        .await;
+        assert_eq!(inspect_calls(&provider), vec![account_id]);
+        let error = errors.get(&id).expect("per-connection refresh error");
+        assert_eq!(error.status_code, 502, "{error:?}");
+        assert!(error.message.contains("inspect exploded"), "{error:?}");
+        let rows = service.connection_rows().await.expect("rows");
+        assert!(!rows[0].account_active, "failed refresh stays inactive");
+        let checked_at = rows[0].account_checked_at.expect("checked_at bumped");
+        assert!(
+            checked_at > before - time::Duration::seconds(5),
+            "failure path bumps account_checked_at: {checked_at} <= {before}"
+        );
+        cleanup(&pool, &owner).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn unscoped_search_refreshes_stale_inactive_before_search() {
+        let (pool, owner, provider, service) =
+            recovery_service(InspectOutcomeKind::Active).await;
+        let (_id, account_id) = insert_inactive(&pool, &owner, 120).await;
+        let value = service
+            .search_tools(&json!({ "query": "gmail send" }), None, "read")
+            .await
+            .expect("unscoped search succeeds");
+        assert!(
+            value["tools"].get("GMAIL_SEND_EMAIL").is_some(),
+            "tools: {value}"
+        );
+        assert_eq!(inspect_calls(&provider), vec![account_id.clone()]);
+        assert!(
+            session_had_account(&provider, &account_id),
+            "stale-inactive account is refreshed before the managed search"
+        );
+        let rows = service.connection_rows().await.expect("rows");
+        assert!(rows[0].account_active, "refresh reactivates the row in DB");
+        cleanup(&pool, &owner).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn unscoped_search_skips_fresh_inactive_refresh() {
+        let (pool, owner, provider, service) =
+            recovery_service(InspectOutcomeKind::Active).await;
+        let (_id, account_id) = insert_inactive(&pool, &owner, 0).await;
+        let _ = service
+            .search_tools(&json!({ "query": "gmail send" }), None, "read")
+            .await
+            .expect("unscoped search itself succeeds");
+        assert!(
+            inspect_calls(&provider).is_empty(),
+            "fresh inactive row must not be refreshed on the unscoped path"
+        );
+        assert!(
+            !session_had_account(&provider, &account_id),
+            "unrefreshed inactive account stays out of the managed search"
+        );
+        let rows = service.connection_rows().await.expect("rows");
+        assert!(!rows[0].account_active, "row remains inactive in DB");
+        cleanup(&pool, &owner).await;
+    }
+}
