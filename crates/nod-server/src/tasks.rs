@@ -4403,4 +4403,102 @@ mod tests {
         );
         assert!(runtime.clear_browser(Uuid::new_v4()).await.is_ok());
     }
+
+    // Regression pin for area cancel-scope-bot on the production
+    // `ThreadTaskRuntime` path: with no session restriction,
+    // `bot_id=Some(..)` together with `all=true` cancels every live
+    // chat in the thread (main, both bots, background) and leaves
+    // terminal turns untouched.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn cancel_scope_bot_with_all_thread_runtime_cancels_every_chat() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("cancel-scope-tasks-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let bot_a = Uuid::new_v4();
+        let bot_b = Uuid::new_v4();
+        let bg_session = Uuid::new_v4();
+        let main_turn = Uuid::new_v4();
+        let bot_a_turn = Uuid::new_v4();
+        let bot_b_turn = Uuid::new_v4();
+        let bg_turn = Uuid::new_v4();
+        let done_bot_turn = Uuid::new_v4();
+        let thread_id = {
+            let mut conn = pool.acquire().await.unwrap();
+            let thread_id = lock_active_thread(&mut conn, &owner).await.unwrap();
+            for (id, session_id, bot_id, background, status) in [
+                (main_turn, thread_id, None, false, "queued"),
+                (bot_a_turn, bot_a, Some(bot_a), false, "queued"),
+                (bot_b_turn, bot_b, Some(bot_b), false, "running"),
+                (bg_turn, bg_session, None, true, "queued"),
+                (done_bot_turn, bot_a, Some(bot_a), false, "succeeded"),
+            ] {
+                sqlx::query(
+                    "INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,background,bot_id,fence_token) \
+                     VALUES($1,$2,$3,$4,'user','cancel scope work',$5,$6,$7,1)",
+                )
+                .bind(id)
+                .bind(&owner)
+                .bind(thread_id)
+                .bind(session_id)
+                .bind(status)
+                .bind(background)
+                .bind(bot_id)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            }
+            thread_id
+        };
+        let registry = Arc::new(TurnRegistry::new());
+        registry.register(bot_b_turn, thread_id, 1);
+        let runtime = ThreadTaskRuntime::new(
+            owner.clone(),
+            registry.clone(),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut conn = pool.acquire().await.unwrap();
+        let cancelled = runtime
+            .cancel_turns(
+                &mut conn,
+                thread_id,
+                &CancelScope {
+                    session_id: None,
+                    background: false,
+                    bot_id: Some(bot_a),
+                    all: true,
+                },
+                "agent",
+            )
+            .await
+            .unwrap();
+        let mut ids = cancelled.ids.clone();
+        ids.sort();
+        let mut expected = vec![main_turn, bot_a_turn, bot_b_turn, bg_turn];
+        expected.sort();
+        assert_eq!(ids, expected);
+        assert!(
+            registry
+                .token(bot_b_turn)
+                .expect("registered token")
+                .is_cancelled()
+        );
+        for turn in [main_turn, bot_a_turn, bot_b_turn, bg_turn] {
+            let (status,): (String,) = sqlx::query_as("SELECT status FROM turns WHERE id = $1")
+                .bind(turn)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(status, "cancelled");
+        }
+        let (status,): (String,) = sqlx::query_as("SELECT status FROM turns WHERE id = $1")
+            .bind(done_bot_turn)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "succeeded");
+    }
 }
