@@ -21771,4 +21771,161 @@ mod tests {
         assert_eq!(cancel_scope_status(&pool, fx.bot_b_turn).await, "running");
         assert_eq!(cancel_scope_status(&pool, fx.bg_turn).await, "queued");
     }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn queue_session_append_skips_empty_assistant_rows_empty_filter() {
+        // Regression pin (area empty-text-filter): settlement
+        // queues a turn's published assistant rows into the
+        // session log through `queue_session_append`, whose
+        // assistant-row SELECT filters `text <> ''`. An
+        // empty-text assistant row (a presentation-only or
+        // tool-completed turn whose published row carries no
+        // text) must produce NO `SessionMessage` entry, while a
+        // non-empty row on the same turn still lands. Dropping
+        // the filter makes the empty row's `msg:<id>` entry
+        // appear and fails this test.
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+        let pool = PgPool::connect(&url).await.expect("connect to Postgres");
+
+        async fn queued_messages(
+            pool: &PgPool,
+            owner: &str,
+            turn_id: Uuid,
+        ) -> Vec<(String, SessionMessage)> {
+            let blobs: Vec<(Vec<u8>,)> = sqlx::query_as(
+                "SELECT entries FROM session_appends \
+                 WHERE owner_id = $1 AND turn_id = $2 ORDER BY id",
+            )
+            .bind(owner)
+            .bind(turn_id)
+            .fetch_all(pool)
+            .await
+            .expect("read queued session appends");
+            assert_eq!(blobs.len(), 1, "one queued append for the turn");
+            let (entries, dropped) = parse_session_entries(&blobs[0].0);
+            assert!(!dropped, "queued entries parse cleanly");
+            entries
+                .into_iter()
+                .filter_map(|entry| match entry.kind {
+                    SessionEntryKind::Message { message } => Some((entry.id, message)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        async fn settle_one(
+            pool: &PgPool,
+            owner: &str,
+            user_text: &str,
+            assistant_rows: &[(Uuid, &str, Option<Value>)],
+        ) -> (SubmitOutcome, Vec<(String, SessionMessage)>) {
+            crate::db::initialize_database(pool, owner)
+                .await
+                .expect("initialize schema");
+            let submitted = submit_user_message(pool, owner, user_text, None, None, 0)
+                .await
+                .expect("submit user message");
+            let claimed = claim_turns(pool, owner, submitted.thread_id)
+                .await
+                .expect("claim turn")
+                .remove(0);
+            assert_eq!(claimed.id, submitted.turn_id);
+            for (id, text, presentation) in assistant_rows.iter() {
+                sqlx::query(
+                    "INSERT INTO messages(id, owner_id, role, text, thread_id, turn_id, \
+                     stream_id, presentation) \
+                     VALUES($1, $2, 'assistant', $3, $4, $5, $6, $7)",
+                )
+                .bind(id)
+                .bind(owner)
+                .bind(text)
+                .bind(submitted.thread_id)
+                .bind(claimed.id)
+                .bind(format!("assistant:{}", claimed.id))
+                .bind(presentation.clone())
+                .execute(pool)
+                .await
+                .expect("insert published assistant row");
+            }
+            let mut tx = pool.begin().await.expect("begin settlement");
+            queue_session_append(
+                &mut tx,
+                owner,
+                &claimed,
+                SettleStatus::Succeeded,
+                None,
+                &SessionAppend::default(),
+            )
+            .await
+            .expect("queue session append");
+            tx.commit().await.expect("commit settlement");
+            let messages = queued_messages(pool, owner, claimed.id).await;
+            (submitted, messages)
+        }
+
+        // Empty-only turn: the user row queues, no assistant
+        // message entry appears for the empty published row.
+        let owner = format!("queue-empty-filter-{}", Uuid::new_v4());
+        let empty_id = Uuid::new_v4();
+        let (submitted, messages) =
+            settle_one(&pool, &owner, "make an audio file", &[(empty_id, "", None)]).await;
+        assert!(
+            messages.iter().any(|(id, message)| {
+                id == &format!("msg:{}", submitted.message_id)
+                    && message.role == "user"
+                    && message.text == "make an audio file"
+            }),
+            "user row queued: {messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|(id, _)| id == &format!("msg:{empty_id}")),
+            "empty assistant row must not be queued: {messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|(_, message)| message.role == "assistant"),
+            "no assistant message queued for an empty-only turn: {messages:?}"
+        );
+
+        // Mixed turn: a presented empty row is still filtered,
+        // the non-empty row lands as a stopped assistant entry.
+        let owner = format!("queue-empty-filter-mixed-{}", Uuid::new_v4());
+        let empty_presented_id = Uuid::new_v4();
+        let reply_id = Uuid::new_v4();
+        let (_, messages) = settle_one(
+            &pool,
+            &owner,
+            "say something",
+            &[
+                (
+                    empty_presented_id,
+                    "",
+                    Some(serde_json::json!({ "type": "facts", "title": "Order" })),
+                ),
+                (reply_id, "real reply", None),
+            ],
+        )
+        .await;
+        let reply = messages
+            .iter()
+            .find(|(id, _)| id == &format!("msg:{reply_id}"))
+            .expect("non-empty assistant row queued");
+        assert_eq!(reply.1.role, "assistant");
+        assert_eq!(reply.1.text, "real reply");
+        assert_eq!(reply.1.stop_reason.as_deref(), Some("stop"));
+        assert!(
+            !messages
+                .iter()
+                .any(|(id, _)| id == &format!("msg:{empty_presented_id}")),
+            "empty presented row must not be queued: {messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|(_, message)| message.role == "assistant" && message.text.is_empty()),
+            "no empty assistant message queued: {messages:?}"
+        );
+    }
 }
