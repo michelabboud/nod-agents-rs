@@ -2598,6 +2598,117 @@ mod tests {
         );
     }
 
+    #[test]
+    fn event_label_skills_save_and_patch_are_named() {
+        assert_eq!(
+            event_label(&tool_call_args(
+                "1",
+                "skills",
+                serde_json::json!({"action": "save"})
+            )),
+            "skills save"
+        );
+        assert_eq!(
+            event_label(&tool_call_args(
+                "2",
+                "skills",
+                serde_json::json!({"action": "patch"})
+            )),
+            "skills patch"
+        );
+        // Extra arguments do not change the named label.
+        assert_eq!(
+            event_label(&tool_call_args(
+                "3",
+                "skills",
+                serde_json::json!({"action": "patch", "name": "book-flights"})
+            )),
+            "skills patch"
+        );
+    }
+
+    #[test]
+    fn event_label_skills_other_actions_keep_bare_name() {
+        for action in ["list", "read", "get", "delete", "update", "create", ""] {
+            assert_eq!(
+                event_label(&tool_call_args(
+                    "1",
+                    "skills",
+                    serde_json::json!({"action": action})
+                )),
+                "skills",
+                "action={action:?} must keep the bare name"
+            );
+        }
+        // Missing or non-string action arguments cannot be named.
+        assert_eq!(event_label(&tool_call("1", "skills")), "skills");
+        assert_eq!(
+            event_label(&tool_call_args(
+                "1",
+                "skills",
+                serde_json::json!({"action": 42})
+            )),
+            "skills"
+        );
+        assert_eq!(
+            event_label(&tool_call_args(
+                "1",
+                "skills",
+                serde_json::json!({"action": null})
+            )),
+            "skills"
+        );
+        assert_eq!(
+            event_label(&tool_call_args(
+                "1",
+                "skills",
+                serde_json::json!({"action": ["save"]})
+            )),
+            "skills"
+        );
+    }
+
+    #[test]
+    fn event_label_matching_is_exact_and_case_sensitive() {
+        // Other tools never gain the suffix, even with save/patch actions.
+        assert_eq!(
+            event_label(&tool_call_args(
+                "1",
+                "browser",
+                serde_json::json!({"action": "save"})
+            )),
+            "browser"
+        );
+        assert_eq!(
+            event_label(&tool_call_args(
+                "1",
+                "skills2",
+                serde_json::json!({"action": "patch"})
+            )),
+            "skills2"
+        );
+        // Tool name and action matching are exact and case-sensitive.
+        assert_eq!(
+            event_label(&tool_call_args(
+                "1",
+                "Skills",
+                serde_json::json!({"action": "save"})
+            )),
+            "Skills"
+        );
+        for action in ["SAVE", "Save", "PATCH", " save", "save ", "patch "] {
+            assert_eq!(
+                event_label(&tool_call_args(
+                    "1",
+                    "skills",
+                    serde_json::json!({"action": action})
+                )),
+                "skills",
+                "action={action:?} must keep the bare name"
+            );
+        }
+    }
+
     fn tool_call(id: &str, name: &str) -> ToolCall {
         ToolCall {
             id: id.to_string(),
