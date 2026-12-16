@@ -281,6 +281,12 @@ async fn ensure_preparation_declines(pool: &PgPool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+const DECLINE_UPSERT_SQL: &str = "INSERT INTO preparation_declines(owner_id,month,maximum_usd) VALUES($1,$2,$3) \
+     ON CONFLICT(owner_id) DO UPDATE SET month=EXCLUDED.month, \
+       maximum_usd=CASE WHEN preparation_declines.month=EXCLUDED.month \
+         THEN GREATEST(preparation_declines.maximum_usd,EXCLUDED.maximum_usd) \
+         ELSE EXCLUDED.maximum_usd END";
+
 /// Records a refused preparation request size for this month
 /// (upstream 4a733329 reserve-decline upsert): same-month entries
 /// keep the greatest refused size; a new month replaces.
@@ -291,18 +297,12 @@ pub async fn record_preparation_decline(
     maximum_usd: f64,
 ) -> Result<(), sqlx::Error> {
     ensure_preparation_declines(pool).await?;
-    sqlx::query(
-        "INSERT INTO preparation_declines(owner_id,month,maximum_usd) VALUES($1,$2,$3) \
-         ON CONFLICT(owner_id) DO UPDATE SET month=EXCLUDED.month, \
-           maximum_usd=CASE WHEN preparation_declines.month=EXCLUDED.month \
-             THEN GREATEST(preparation_declines.maximum_usd,EXCLUDED.maximum_usd) \
-             ELSE EXCLUDED.maximum_usd END",
-    )
-    .bind(owner_id)
-    .bind(month)
-    .bind(maximum_usd)
-    .execute(pool)
-    .await?;
+    sqlx::query(DECLINE_UPSERT_SQL)
+        .bind(owner_id)
+        .bind(month)
+        .bind(maximum_usd)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -316,6 +316,227 @@ pub async fn clear_preparation_decline(pool: &PgPool, owner_id: &str) -> Result<
         .bind(owner_id)
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+/// A granted preparation reservation (upstream `reserve` success
+/// handle): the scope id, the budget month it was granted in, and
+/// the estimate it holds. Settlement adjusts the held amount by
+/// the actual spend; see `settle_preparation_reservation`.
+#[derive(Debug, Clone)]
+pub struct PreparationReservation {
+    pub id: Uuid,
+    pub month: OffsetDateTime,
+    pub estimate_usd: f64,
+}
+
+/// Why a preparation reserve did not grant a reservation. A
+/// decline carries the budget `month` and the refused size
+/// (`maximum_usd`, the estimate that did not fit) plus the
+/// monthly allowance it did not fit (`limit_usd`); the decline
+/// row is already persisted when this error surfaces, so callers
+/// only map it to the `preparation_limit` failure kind and must
+/// not dispatch. `InvalidEstimate` is the unpriced-model refusal
+/// (no finite non-negative estimate): fail-closed, no decline is
+/// recorded because no proven size exists. `Database` is any
+/// store failure: also fail-closed, also without a decline.
+#[derive(Debug)]
+pub enum PreparationReserveError {
+    Declined {
+        month: OffsetDateTime,
+        maximum_usd: f64,
+        limit_usd: f64,
+    },
+    InvalidEstimate,
+    Database(sqlx::Error),
+}
+
+impl std::fmt::Display for PreparationReserveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Declined { limit_usd, .. } => write!(
+                f,
+                "The next model request does not fit the ${limit_usd} monthly preparation allowance. \
+                 Change the preparation limit in Usage to continue."
+            ),
+            Self::InvalidEstimate => write!(
+                f,
+                "Automatic preparation stopped because this model has no cost estimate."
+            ),
+            Self::Database(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for PreparationReserveError {}
+
+impl From<sqlx::Error> for PreparationReserveError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+/// Atomically reserves `estimate_usd` against the owner's monthly
+/// preparation allowance under the `preparation-budget:<owner>`
+/// advisory lock (upstream `ledger.reserve`, 4a733329). Callers
+/// invoke this only inside a preparation scope, before dispatch;
+/// owner/chat requests never reserve. Committed spend is the
+/// unreserved preparation usage this month plus, per open
+/// reservation, the greater of its held maximum and what its
+/// tagged settlements already cost. Refusal is strict: the
+/// estimate is granted only when committed is below the maximum
+/// and committed plus estimate does not exceed it (an exact fit
+/// is granted). On refusal the decline (budget month + refused
+/// size) is upserted and the transaction committed BEFORE the
+/// `Declined` error is returned, so the refusal is durable
+/// across restarts even though the caller surfaces an error. On
+/// success any decline for another month, or no larger than this
+/// estimate, is deleted and the reservation accumulates under
+/// the scope id. A `None`, non-finite, or negative estimate
+/// refuses as `InvalidEstimate` without touching the store.
+pub async fn try_reserve_preparation(
+    pool: &PgPool,
+    owner_id: &str,
+    preparation_id: Uuid,
+    estimate_usd: Option<f64>,
+) -> Result<PreparationReservation, PreparationReserveError> {
+    let Some(estimate) = estimate_usd.filter(|v| v.is_finite() && *v >= 0.0) else {
+        return Err(PreparationReserveError::InvalidEstimate);
+    };
+    ensure_preparation_declines(pool).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("preparation-budget:{owner_id}"))
+        .execute(tx.as_mut())
+        .await?;
+    let month_sql = format!("SELECT {MONTH_START}");
+    let month: OffsetDateTime = sqlx::query_scalar(sqlx::AssertSqlSafe(month_sql.as_str()))
+        .bind(owner_id)
+        .fetch_one(tx.as_mut())
+        .await?;
+    sqlx::query("DELETE FROM preparation_reservations WHERE owner_id=$1 AND month<$2")
+        .bind(owner_id)
+        .bind(month)
+        .execute(tx.as_mut())
+        .await?;
+    let maximum_row: Option<Option<f64>> =
+        sqlx::query_scalar("SELECT preparation_usd FROM spending_limits WHERE owner_id=$1")
+            .bind(owner_id)
+            .fetch_optional(tx.as_mut())
+            .await?;
+    let maximum = maximum_row.flatten().unwrap_or(DEFAULT_PREPARATION_USD);
+    let committed: f64 = sqlx::query_scalar(
+        "WITH unreserved AS (\
+           SELECT COALESCE(SUM(COALESCE(m.cost_usd::text::numeric,(m.details->>'estimateUsd')::numeric,0)),0) AS total \
+           FROM model_usage m \
+           WHERE m.owner_id=$1 AND m.created_at>=$2 \
+             AND m.details->>'preparation'='true' \
+             AND NOT EXISTS (SELECT 1 FROM preparation_reservations r \
+               WHERE r.owner_id=m.owner_id AND r.id::text=m.details->>'preparationId' AND r.month=$2)), \
+         reserved AS (\
+           SELECT COALESCE(SUM(GREATEST(r.maximum_usd, COALESCE((SELECT SUM(COALESCE(m2.cost_usd::text::numeric,(m2.details->>'estimateUsd')::numeric,0)) \
+             FROM model_usage m2 WHERE m2.owner_id=$1 AND m2.details->>'preparationId'=r.id::text AND m2.created_at>=r.month),0))),0) AS total \
+           FROM preparation_reservations r \
+           WHERE r.owner_id=$1 AND r.month=$2) \
+         SELECT (unreserved.total+reserved.total)::float8 FROM unreserved, reserved",
+    )
+    .bind(owner_id)
+    .bind(month)
+    .fetch_one(tx.as_mut())
+    .await?;
+    if committed >= maximum || committed + estimate > maximum {
+        sqlx::query(DECLINE_UPSERT_SQL)
+            .bind(owner_id)
+            .bind(month)
+            .bind(estimate)
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        return Err(PreparationReserveError::Declined {
+            month,
+            maximum_usd: estimate,
+            limit_usd: maximum,
+        });
+    }
+    sqlx::query(
+        "DELETE FROM preparation_declines WHERE owner_id=$1 AND (month<>$2 OR maximum_usd<=$3)",
+    )
+    .bind(owner_id)
+    .bind(month)
+    .bind(estimate)
+    .execute(tx.as_mut())
+    .await?;
+    sqlx::query(
+        "INSERT INTO preparation_reservations(owner_id,id,month,maximum_usd) VALUES($1,$2,$3,$4) \
+         ON CONFLICT(owner_id,id,month) DO UPDATE SET \
+           maximum_usd=preparation_reservations.maximum_usd+EXCLUDED.maximum_usd",
+    )
+    .bind(owner_id)
+    .bind(preparation_id)
+    .bind(month)
+    .bind(estimate)
+    .execute(tx.as_mut())
+    .await?;
+    tx.commit().await?;
+    Ok(PreparationReservation {
+        id: preparation_id,
+        month,
+        estimate_usd: estimate,
+    })
+}
+
+/// Settles a granted reservation against what the request
+/// actually cost (upstream reserve `settle(spentUsd)`): the held
+/// maximum becomes the greater of zero and its previous value
+/// plus spent minus estimate. Call exactly once per granted
+/// reserve, after the usage row tagged with this reservation id
+/// is recorded; a `None`, non-finite, or negative spend settles
+/// nothing, matching upstream.
+pub async fn settle_preparation_reservation(
+    pool: &PgPool,
+    owner_id: &str,
+    reservation: &PreparationReservation,
+    spent_usd: Option<f64>,
+) -> Result<(), PreparationReserveError> {
+    let Some(spent) = spent_usd.filter(|v| v.is_finite() && *v >= 0.0) else {
+        return Ok(());
+    };
+    sqlx::query(
+        "UPDATE preparation_reservations SET \
+           maximum_usd=GREATEST(0,maximum_usd+$4::text::numeric-$5::text::numeric) \
+         WHERE owner_id=$1 AND id=$2 AND month=$3",
+    )
+    .bind(owner_id)
+    .bind(reservation.id)
+    .bind(reservation.month)
+    .bind(spent)
+    .bind(reservation.estimate_usd)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Releases a settled reservation once its tagged usage covers
+/// the held maximum (upstream `releasePreparation`, run when a
+/// preparation scope finishes): the row is deleted and the spend
+/// then counts through the unreserved term of
+/// `preparation_limit`. Usage writes are synchronous in this
+/// ledger, so no pending-usage check is needed.
+pub async fn release_preparation_reservation(
+    pool: &PgPool,
+    owner_id: &str,
+    reservation: &PreparationReservation,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM preparation_reservations WHERE owner_id=$1 AND id=$2 AND month=$3 \
+           AND maximum_usd<=COALESCE((SELECT SUM(COALESCE(cost_usd::text::numeric,(details->>'estimateUsd')::numeric,0)) \
+             FROM model_usage WHERE owner_id=$1 AND details->>'preparationId'=$2::text AND created_at>=$3),0)",
+    )
+    .bind(owner_id)
+    .bind(reservation.id)
+    .bind(reservation.month)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -2686,6 +2907,337 @@ mod tests {
             .expect("clear decline");
         let limit = preparation_limit(&pool, &owner).await.expect("limit");
         assert_eq!(limit["reached"], false, "{limit}");
+
+        // Reserve seam (prep-ledger): a refusal persists its
+        // decline (budget month + refused size) BEFORE the error
+        // surfaces, grants no reservation, and writes no usage.
+        // The read split then holds `reached` without `exhausted`.
+        let refused = try_reserve_preparation(&pool, &owner, Uuid::new_v4(), Some(6.0)).await;
+        match refused {
+            Err(PreparationReserveError::Declined {
+                month,
+                maximum_usd,
+                limit_usd,
+            }) => {
+                assert_eq!(month, month_start);
+                assert_eq!(maximum_usd, 6.0);
+                assert_eq!(limit_usd, 5.0);
+            }
+            other => panic!("expected Declined, got {other:?}"),
+        }
+        let decline_row: Option<(OffsetDateTime, f64)> = sqlx::query_as(
+            "SELECT month,maximum_usd::float8 FROM preparation_declines WHERE owner_id=$1",
+        )
+        .bind(&owner)
+        .fetch_optional(&pool)
+        .await
+        .expect("decline row");
+        assert_eq!(decline_row, Some((month_start, 6.0)));
+        let reservations: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM preparation_reservations WHERE owner_id=$1")
+                .bind(&owner)
+                .fetch_one(&pool)
+                .await
+                .expect("reservation count");
+        assert_eq!(reservations, 0);
+        let usage_rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM model_usage WHERE owner_id=$1")
+                .bind(&owner)
+                .fetch_one(&pool)
+                .await
+                .expect("usage count");
+        assert_eq!(usage_rows, 0);
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reached"], true, "{limit}");
+        assert_eq!(limit["exhausted"], false, "{limit}");
+        assert_eq!(limit["reservedUsd"], 0.0, "{limit}");
+
+        // A smaller second refusal through the seam never shrinks
+        // the recorded decline.
+        let refused = try_reserve_preparation(&pool, &owner, Uuid::new_v4(), Some(5.5)).await;
+        match refused {
+            Err(PreparationReserveError::Declined { maximum_usd, .. }) => {
+                assert_eq!(maximum_usd, 5.5);
+            }
+            other => panic!("expected Declined, got {other:?}"),
+        }
+        let decline_row: Option<(OffsetDateTime, f64)> = sqlx::query_as(
+            "SELECT month,maximum_usd::float8 FROM preparation_declines WHERE owner_id=$1",
+        )
+        .bind(&owner)
+        .fetch_optional(&pool)
+        .await
+        .expect("decline row");
+        assert_eq!(decline_row, Some((month_start, 6.0)));
+
+        // A fitting smaller reserve succeeds but does not clear
+        // the larger decline: check-ins stay reached.
+        let fitting = try_reserve_preparation(&pool, &owner, Uuid::new_v4(), Some(4.0))
+            .await
+            .expect("fitting reserve");
+        assert_eq!(fitting.estimate_usd, 4.0);
+        assert_eq!(fitting.month, month_start);
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reservedUsd"], 4.0, "{limit}");
+        assert_eq!(limit["reached"], true, "{limit}");
+        assert_eq!(limit["exhausted"], false, "{limit}");
+        sqlx::query("DELETE FROM preparation_reservations WHERE owner_id=$1")
+            .bind(&owner)
+            .execute(&pool)
+            .await
+            .expect("cleanup reservations");
+
+        // A reserve at the declined size clears the decline for
+        // good: lowering the limit again does not resurrect it.
+        set_limits(&pool, &owner, &json!({ "preparationUsd": 7 }))
+            .await
+            .expect("raise preparation limit");
+        try_reserve_preparation(&pool, &owner, Uuid::new_v4(), Some(6.0))
+            .await
+            .expect("reserve at declined size");
+        let decline_row: Option<(OffsetDateTime, f64)> = sqlx::query_as(
+            "SELECT month,maximum_usd::float8 FROM preparation_declines WHERE owner_id=$1",
+        )
+        .bind(&owner)
+        .fetch_optional(&pool)
+        .await
+        .expect("decline row");
+        assert_eq!(decline_row, None);
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reached"], false, "{limit}");
+        assert_eq!(limit["exhausted"], false, "{limit}");
+        sqlx::query("DELETE FROM preparation_reservations WHERE owner_id=$1")
+            .bind(&owner)
+            .execute(&pool)
+            .await
+            .expect("cleanup reservations");
+        set_limits(&pool, &owner, &json!({ "preparationUsd": 5 }))
+            .await
+            .expect("lower preparation limit");
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reached"], false, "{limit}");
+
+        // An unpriced or invalid estimate fails closed as
+        // InvalidEstimate: no decline, no reservation.
+        for estimate in [None, Some(f64::NAN), Some(-1.0)] {
+            let refused = try_reserve_preparation(&pool, &owner, Uuid::new_v4(), estimate).await;
+            match refused {
+                Err(PreparationReserveError::InvalidEstimate) => {}
+                other => panic!("expected InvalidEstimate, got {other:?}"),
+            }
+        }
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reached"], false, "{limit}");
+        assert_eq!(limit["exhausted"], false, "{limit}");
+
+        // Spent preparation usage exhausts the allowance: both
+        // terms of the split hold.
+        record_usage(
+            &pool,
+            &owner,
+            &UsageEvent {
+                id: format!("prep-spent-{}", Uuid::new_v4()),
+                turn_id: None,
+                cost_usd: Some(5.0),
+                run_id: None,
+                parent_run_id: None,
+                session_id: None,
+                browser_id: None,
+                details: json!({ "preparation": true }),
+            },
+        )
+        .await
+        .expect("record spent usage");
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["spentUsd"], 5.0, "{limit}");
+        assert_eq!(limit["exhausted"], true, "{limit}");
+        assert_eq!(limit["reached"], true, "{limit}");
+        sqlx::query("DELETE FROM model_usage WHERE owner_id=$1")
+            .bind(&owner)
+            .execute(&pool)
+            .await
+            .expect("cleanup usage");
+
+        // The reserved term holds without exhausting, settlement
+        // tagged by reservation id drains it, and release removes
+        // the covered row.
+        set_limits(&pool, &owner, &json!({ "preparationUsd": 7 }))
+            .await
+            .expect("raise preparation limit");
+        let granted = try_reserve_preparation(&pool, &owner, Uuid::new_v4(), Some(6.0))
+            .await
+            .expect("reserve with headroom");
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reservedUsd"], 6.0, "{limit}");
+        assert_eq!(limit["exhausted"], false, "{limit}");
+        assert_eq!(limit["reached"], false, "{limit}");
+        record_usage(
+            &pool,
+            &owner,
+            &UsageEvent {
+                id: format!("prep-settled-{}", Uuid::new_v4()),
+                turn_id: None,
+                cost_usd: Some(2.0),
+                run_id: None,
+                parent_run_id: None,
+                session_id: None,
+                browser_id: None,
+                details: json!({
+                    "preparation": true,
+                    "preparationId": granted.id.to_string(),
+                }),
+            },
+        )
+        .await
+        .expect("record settled usage");
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["spentUsd"], 2.0, "{limit}");
+        assert_eq!(limit["reservedUsd"], 4.0, "{limit}");
+        assert_eq!(limit["exhausted"], false, "{limit}");
+        settle_preparation_reservation(&pool, &owner, &granted, Some(2.0))
+            .await
+            .expect("settle reservation");
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reservedUsd"], 0.0, "{limit}");
+        assert_eq!(limit["spentUsd"], 2.0, "{limit}");
+        release_preparation_reservation(&pool, &owner, &granted)
+            .await
+            .expect("release reservation");
+        let reservations: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM preparation_reservations WHERE owner_id=$1")
+                .bind(&owner)
+                .fetch_one(&pool)
+                .await
+                .expect("reservation count");
+        assert_eq!(reservations, 0);
+        sqlx::query("DELETE FROM model_usage WHERE owner_id=$1")
+            .bind(&owner)
+            .execute(&pool)
+            .await
+            .expect("cleanup usage");
+        set_limits(&pool, &owner, &json!({ "preparationUsd": 5 }))
+            .await
+            .expect("lower preparation limit");
+
+        // Month rollover replaces the decline row, a stale-month
+        // decline cannot hold `reached`, and a fitting reserve
+        // clears the mismatched-month row.
+        record_preparation_decline(&pool, &owner, month_start, 6.0)
+            .await
+            .expect("record decline");
+        let next_month: OffsetDateTime = sqlx::query_scalar(
+            "SELECT ((date_trunc('month', now() AT TIME ZONE 'UTC') + interval '1 month') \
+             AT TIME ZONE 'UTC')::timestamptz",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("next month");
+        record_preparation_decline(&pool, &owner, next_month, 1.0)
+            .await
+            .expect("record next-month decline");
+        let decline_row: Option<(OffsetDateTime, f64)> = sqlx::query_as(
+            "SELECT month,maximum_usd::float8 FROM preparation_declines WHERE owner_id=$1",
+        )
+        .bind(&owner)
+        .fetch_optional(&pool)
+        .await
+        .expect("decline row");
+        assert_eq!(decline_row, Some((next_month, 1.0)));
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reached"], false, "{limit}");
+        try_reserve_preparation(&pool, &owner, Uuid::new_v4(), Some(1.0))
+            .await
+            .expect("reserve after rollover");
+        let decline_row: Option<(OffsetDateTime, f64)> = sqlx::query_as(
+            "SELECT month,maximum_usd::float8 FROM preparation_declines WHERE owner_id=$1",
+        )
+        .bind(&owner)
+        .fetch_optional(&pool)
+        .await
+        .expect("decline row");
+        assert_eq!(decline_row, None);
+        sqlx::query("DELETE FROM preparation_reservations WHERE owner_id=$1")
+            .bind(&owner)
+            .execute(&pool)
+            .await
+            .expect("cleanup reservations");
+
+        // Committed spend sums open reservations: a second scope
+        // that would overflow is refused at its own size.
+        try_reserve_preparation(&pool, &owner, Uuid::new_v4(), Some(4.0))
+            .await
+            .expect("first reserve");
+        let refused = try_reserve_preparation(&pool, &owner, Uuid::new_v4(), Some(2.0)).await;
+        match refused {
+            Err(PreparationReserveError::Declined {
+                maximum_usd,
+                limit_usd,
+                ..
+            }) => {
+                assert_eq!(maximum_usd, 2.0);
+                assert_eq!(limit_usd, 5.0);
+            }
+            other => panic!("expected Declined, got {other:?}"),
+        }
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reservedUsd"], 4.0, "{limit}");
+        assert_eq!(limit["exhausted"], false, "{limit}");
+        assert_eq!(limit["reached"], true, "{limit}");
+        sqlx::query("DELETE FROM preparation_reservations WHERE owner_id=$1")
+            .bind(&owner)
+            .execute(&pool)
+            .await
+            .expect("cleanup reservations");
+        clear_preparation_decline(&pool, &owner)
+            .await
+            .expect("clear decline");
+
+        // Boundary (strict fit): an exact-size reserve is
+        // granted, stale-month reservations are pruned inside
+        // the reserve transaction, and holding the full
+        // allowance reads `exhausted` (the `>=` term).
+        let prev_month: OffsetDateTime = sqlx::query_scalar(
+            "SELECT ((date_trunc('month', now() AT TIME ZONE 'UTC') - interval '1 month') \
+             AT TIME ZONE 'UTC')::timestamptz",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("previous month");
+        let stale_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO preparation_reservations(owner_id,id,month,maximum_usd) \
+             VALUES($1,$2,$3,3.0)",
+        )
+        .bind(&owner)
+        .bind(stale_id)
+        .bind(prev_month)
+        .execute(&pool)
+        .await
+        .expect("insert stale reservation");
+        try_reserve_preparation(&pool, &owner, Uuid::new_v4(), Some(5.0))
+            .await
+            .expect("exact-fit reserve");
+        let stale_rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM preparation_reservations WHERE owner_id=$1 AND id=$2",
+        )
+        .bind(&owner)
+        .bind(stale_id)
+        .fetch_one(&pool)
+        .await
+        .expect("stale count");
+        assert_eq!(stale_rows, 0);
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reservedUsd"], 5.0, "{limit}");
+        assert_eq!(limit["exhausted"], true, "{limit}");
+        assert_eq!(limit["reached"], true, "{limit}");
+        sqlx::query("DELETE FROM preparation_reservations WHERE owner_id=$1")
+            .bind(&owner)
+            .execute(&pool)
+            .await
+            .expect("cleanup reservations");
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reached"], false, "{limit}");
+        assert_eq!(limit["exhausted"], false, "{limit}");
     }
 
     #[test]
