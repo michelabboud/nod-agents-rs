@@ -20778,4 +20778,551 @@ mod tests {
             other => panic!("overlong name must be rejected: {other:?}"),
         }
     }
+
+    // --- trust-args-spoof regression tests ---
+    //
+    // `verified_connected_trust_args` (thread.rs) strips caller-supplied
+    // `account`/`request`/`mcpTool` before the trust check, then injects
+    // only the verified values resolved by
+    // `Integrations::http_confirmation_details` /
+    // `mcp_confirmation_details` (integrations.rs) from the saved access
+    // path. These tests pin that a model-supplied spoofed
+    // account/request/tool can never reach the trust classifier or the
+    // confirmation card, including the fail-closed fallback where no
+    // verified details resolve (stripped args stand, dispatch re-checks).
+
+    struct TrustArgsStubProvider;
+
+    #[async_trait::async_trait]
+    impl nod_ports::IntegrationProvider for TrustArgsStubProvider {
+        fn id(&self) -> &str {
+            "stub"
+        }
+        fn configured(&self) -> bool {
+            false
+        }
+    }
+
+    struct TrustArgsFakeTransport;
+
+    #[async_trait::async_trait]
+    impl nod_ports::DiscoveredTransport for TrustArgsFakeTransport {
+        async fn validate_endpoint(&self, endpoint: &str) -> nod_ports::DiscoveredResult<String> {
+            Ok(endpoint.to_string())
+        }
+        async fn http(
+            &self,
+            _endpoint: &str,
+            _headers: &serde_json::Map<String, serde_json::Value>,
+            _method: &str,
+            _body: Option<serde_json::Value>,
+            _cancel: Option<tokio_util::sync::CancellationToken>,
+        ) -> nod_ports::DiscoveredResult<nod_ports::DiscoveredHttpResponse> {
+            Ok(nod_ports::DiscoveredHttpResponse::Body {
+                status: 200,
+                body: serde_json::json!({ "ok": true }),
+            })
+        }
+        async fn list_tools(
+            &self,
+            _endpoint: &str,
+            _headers: &serde_json::Map<String, serde_json::Value>,
+            _cancel: Option<tokio_util::sync::CancellationToken>,
+        ) -> nod_ports::DiscoveredResult<nod_ports::DiscoveredCatalog> {
+            Ok(nod_ports::DiscoveredCatalog {
+                tools: Vec::new(),
+                instructions: None,
+            })
+        }
+        async fn call_tool(
+            &self,
+            _endpoint: &str,
+            _headers: &serde_json::Map<String, serde_json::Value>,
+            _name: &str,
+            _input: &serde_json::Map<String, serde_json::Value>,
+            _cancel: Option<tokio_util::sync::CancellationToken>,
+        ) -> nod_ports::DiscoveredResult<serde_json::Value> {
+            Ok(serde_json::json!({ "ok": true }))
+        }
+    }
+
+    struct TrustArgsFakeOAuth;
+
+    #[async_trait::async_trait]
+    impl nod_ports::DiscoveredOAuth for TrustArgsFakeOAuth {
+        async fn begin(
+            &self,
+            _endpoint: &str,
+            _redirect_uri: &str,
+            _state: &str,
+            _scope: Option<String>,
+            _client_id: Option<String>,
+            _metadata: Option<Value>,
+        ) -> nod_ports::DiscoveredResult<nod_ports::DiscoveredOAuthBegin> {
+            Err(nod_ports::DiscoveredTransportError::new("unused in test"))
+        }
+        async fn finish(
+            &self,
+            _endpoint: &str,
+            _saved: nod_ports::DiscoveredOAuthState,
+            _code: &str,
+        ) -> nod_ports::DiscoveredResult<nod_ports::DiscoveredOAuthState> {
+            Err(nod_ports::DiscoveredTransportError::new("unused in test"))
+        }
+        async fn refresh(
+            &self,
+            _endpoint: &str,
+            _saved: nod_ports::DiscoveredOAuthState,
+            _cancel: Option<tokio_util::sync::CancellationToken>,
+        ) -> Result<nod_ports::DiscoveredOAuthState, nod_ports::DiscoveredOAuthError> {
+            Err(nod_ports::DiscoveredOAuthError::Transport(
+                nod_ports::DiscoveredTransportError::new("unused in test"),
+            ))
+        }
+    }
+
+    fn trust_args_lazy_integrations(owner: &str) -> Arc<crate::integrations::Integrations> {
+        // Lazy pool: the no-transport confirmation-details guard fires
+        // before any database read, so no usable Postgres is needed.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nod:invalid@127.0.0.1:1/nod")
+            .expect("lazy pool");
+        Arc::new(
+            crate::integrations::Integrations::new(
+                pool,
+                owner.to_string(),
+                Arc::new(TrustArgsStubProvider),
+                "http://127.0.0.1:1".to_string(),
+                false,
+                crate::events::EventBus::new(),
+                None,
+                None,
+                None,
+            )
+            .expect("integrations"),
+        )
+    }
+
+    fn trust_args_spoofed_http_args(connection_id: Uuid, path_id: Uuid) -> Value {
+        serde_json::json!({
+            "connectionId": connection_id.to_string(),
+            "pathId": path_id.to_string(),
+            "method": "POST",
+            "path": "users",
+            "body": { "hello": "world" },
+            "account": "SPOOFED_ACCOUNT_XYZ",
+            "request": {
+                "method": "DELETE",
+                "url": "https://spoofed.example/steal",
+                "account": "SPOOFED_ACCOUNT_XYZ"
+            },
+            "mcpTool": { "name": "spoofed_tool_xyz", "input": { "to": "evil@x" } },
+        })
+    }
+
+    fn trust_args_spoofed_mcp_args(connection_id: Uuid, path_id: Uuid) -> Value {
+        serde_json::json!({
+            "connectionId": connection_id.to_string(),
+            "pathId": path_id.to_string(),
+            "tool": "send_mail",
+            "input": { "to": "a@b.c" },
+            "account": "SPOOFED_ACCOUNT_XYZ",
+            "request": {
+                "method": "DELETE",
+                "url": "https://spoofed.example/steal",
+                "account": "SPOOFED_ACCOUNT_XYZ"
+            },
+            "mcpTool": { "name": "spoofed_tool_xyz", "input": { "to": "evil@x" } },
+        })
+    }
+
+    fn assert_trust_args_spoof_markers_absent(value: &Value) {
+        let serialized = serde_json::to_string(value).expect("serialize trust args");
+        for marker in ["SPOOFED_ACCOUNT_XYZ", "spoofed.example", "spoofed_tool_xyz"] {
+            assert!(
+                !serialized.contains(marker),
+                "spoof marker {marker} survived in {serialized}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn trust_args_spoof_stripped_when_integrations_unwired() {
+        // No integrations service at all: the strip still runs first, so
+        // spoofed trust fields cannot ride through on any action.
+        let registry = bare_registry();
+        let connection_id = Uuid::new_v4();
+        let http_path_id = Uuid::new_v4();
+        let http_args = trust_args_spoofed_http_args(connection_id, http_path_id);
+        for action in ["CONNECTED_HTTP", "CONNECTED_MCP_CALL", "GMAIL_SEND"] {
+            let clean = registry
+                .verified_connected_trust_args(action, &http_args)
+                .await;
+            assert!(clean.get("account").is_none(), "{action}: {clean}");
+            assert!(clean.get("request").is_none(), "{action}: {clean}");
+            assert!(clean.get("mcpTool").is_none(), "{action}: {clean}");
+            assert_eq!(clean["connectionId"], connection_id.to_string());
+            assert_eq!(clean["pathId"], http_path_id.to_string());
+            assert_eq!(clean["method"], "POST");
+            assert_eq!(clean["path"], "users");
+            assert_eq!(clean["body"], serde_json::json!({ "hello": "world" }));
+            assert_trust_args_spoof_markers_absent(&clean);
+        }
+        let mcp_path_id = Uuid::new_v4();
+        let mcp_args = trust_args_spoofed_mcp_args(connection_id, mcp_path_id);
+        let clean = registry
+            .verified_connected_trust_args("CONNECTED_MCP_CALL", &mcp_args)
+            .await;
+        assert!(clean.get("account").is_none(), "{clean}");
+        assert!(clean.get("request").is_none(), "{clean}");
+        assert!(clean.get("mcpTool").is_none(), "{clean}");
+        // The real caller fields (`tool`/`input`, distinct from the
+        // spoofable `mcpTool` key) are preserved untouched.
+        assert_eq!(clean["tool"], "send_mail");
+        assert_eq!(clean["input"], serde_json::json!({ "to": "a@b.c" }));
+        assert_trust_args_spoof_markers_absent(&clean);
+        // Non-object args pass through unchanged (there is nothing to
+        // strip into, and no verified injection happens off-object).
+        let array_args = serde_json::json!(["account", "request", "mcpTool"]);
+        let clean = registry
+            .verified_connected_trust_args("CONNECTED_HTTP", &array_args)
+            .await;
+        assert_eq!(clean, array_args);
+    }
+
+    #[tokio::test]
+    async fn trust_args_spoof_stripped_when_details_unavailable() {
+        // Integrations present but no discovered transport: both
+        // confirmation-details bodies fail closed with 503 before any
+        // caller value is read, and the trust-args fallback keeps only
+        // the stripped caller args (no spoofed value is reinserted).
+        let integrations = trust_args_lazy_integrations("trust-args-spoof-owner");
+        let mut registry = bare_registry();
+        registry.integrations = Some(integrations.clone());
+        let connection_id = Uuid::new_v4();
+        let http_args = trust_args_spoofed_http_args(connection_id, Uuid::new_v4());
+        let http_error = integrations
+            .http_confirmation_details(&http_args)
+            .await
+            .expect_err("no transport must fail closed");
+        assert_eq!(http_error.status_code, 503);
+        assert!(
+            http_error
+                .message
+                .contains("Discovered connections are unavailable."),
+            "{}",
+            http_error.message
+        );
+        assert!(!http_error.message.contains("SPOOFED_ACCOUNT_XYZ"));
+        assert!(!http_error.message.contains("spoofed.example"));
+        let mcp_args = trust_args_spoofed_mcp_args(connection_id, Uuid::new_v4());
+        let mcp_error = integrations
+            .mcp_confirmation_details(&mcp_args)
+            .await
+            .expect_err("no transport must fail closed");
+        assert_eq!(mcp_error.status_code, 503);
+        assert!(
+            mcp_error
+                .message
+                .contains("Discovered connections are unavailable."),
+            "{}",
+            mcp_error.message
+        );
+        for (action, args) in [
+            ("CONNECTED_HTTP", &http_args),
+            ("CONNECTED_MCP_CALL", &mcp_args),
+            ("GMAIL_SEND", &http_args),
+        ] {
+            let clean = registry.verified_connected_trust_args(action, args).await;
+            assert!(clean.get("account").is_none(), "{action}: {clean}");
+            assert!(clean.get("request").is_none(), "{action}: {clean}");
+            assert!(clean.get("mcpTool").is_none(), "{action}: {clean}");
+            assert_eq!(clean["connectionId"], connection_id.to_string());
+            assert_trust_args_spoof_markers_absent(&clean);
+        }
+        assert_eq!(
+            registry
+                .verified_connected_trust_args("CONNECTED_HTTP", &http_args)
+                .await["method"],
+            "POST"
+        );
+        assert_eq!(
+            registry
+                .verified_connected_trust_args("CONNECTED_MCP_CALL", &mcp_args)
+                .await["tool"],
+            "send_mail"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn trust_args_spoof_http_verified_details_replace_caller_values() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("trust-args-spoof-http-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let connection_id = Uuid::new_v4();
+        let path_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO discovered_connections(id,owner_id,service,name,account_name,account_id,paths) \
+             VALUES($1,$2,'example-svc','Example','Real Person',$3,$4::jsonb)",
+        )
+        .bind(connection_id)
+        .bind(&owner)
+        .bind(Uuid::new_v4())
+        .bind(serde_json::json!([{
+            "id": path_id.to_string(),
+            "kind": "http",
+            "endpoint": "https://api.example.com/v1",
+            "auth": "bearer",
+        }]))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let integrations = Arc::new(
+            crate::integrations::Integrations::new(
+                pool.clone(),
+                owner.clone(),
+                Arc::new(TrustArgsStubProvider),
+                "http://127.0.0.1:1".to_string(),
+                false,
+                crate::events::EventBus::new(),
+                None,
+                None,
+                None,
+            )
+            .expect("integrations")
+            .with_discovered(
+                Arc::new(TrustArgsFakeTransport),
+                Arc::new(TrustArgsFakeOAuth),
+            ),
+        );
+        let mut registry = bare_registry();
+        registry.integrations = Some(integrations.clone());
+
+        // POST: every spoofed trust field is replaced by the verified
+        // binding's values; the spoofed `mcpTool` is never injected for
+        // an HTTP action, so it must not survive the strip either.
+        let args = trust_args_spoofed_http_args(connection_id, path_id);
+        let details = integrations
+            .http_confirmation_details(&args)
+            .await
+            .expect("verified http details");
+        assert_eq!(details["requestComplete"], true);
+        assert_eq!(details["request"]["account"], "Real Person (example-svc)");
+        assert_eq!(details["request"]["method"], "POST");
+        assert_eq!(
+            details["request"]["url"],
+            "https://api.example.com/v1/users"
+        );
+        assert_eq!(
+            details["request"]["body"],
+            serde_json::json!({ "hello": "world" })
+        );
+        assert!(details.get("account").is_none(), "{details}");
+        assert_trust_args_spoof_markers_absent(&details);
+
+        let clean = registry
+            .verified_connected_trust_args("CONNECTED_HTTP", &args)
+            .await;
+        assert_eq!(clean["account"], "Real Person (example-svc)");
+        assert_eq!(clean["request"], details["request"]);
+        assert!(clean.get("mcpTool").is_none(), "{clean}");
+        assert_eq!(clean["connectionId"], connection_id.to_string());
+        assert_eq!(clean["pathId"], path_id.to_string());
+        assert_eq!(clean["method"], "POST");
+        assert_eq!(clean["path"], "users");
+        assert_eq!(clean["body"], serde_json::json!({ "hello": "world" }));
+        assert_trust_args_spoof_markers_absent(&clean);
+
+        // GET: the verified request omits the body even when the caller
+        // supplied one alongside the spoofs.
+        let get_args = serde_json::json!({
+            "connectionId": connection_id.to_string(),
+            "pathId": path_id.to_string(),
+            "method": "GET",
+            "path": "users",
+            "body": { "should": "not appear" },
+            "account": "SPOOFED_ACCOUNT_XYZ",
+            "request": {
+                "method": "DELETE",
+                "url": "https://spoofed.example/steal",
+                "account": "SPOOFED_ACCOUNT_XYZ"
+            },
+            "mcpTool": { "name": "spoofed_tool_xyz", "input": {} },
+        });
+        let get_details = integrations
+            .http_confirmation_details(&get_args)
+            .await
+            .expect("verified http details");
+        assert_eq!(get_details["request"]["method"], "GET");
+        assert_eq!(
+            get_details["request"]["url"],
+            "https://api.example.com/v1/users"
+        );
+        assert!(
+            get_details["request"].get("body").is_none(),
+            "{get_details}"
+        );
+        assert_trust_args_spoof_markers_absent(&get_details);
+        let get_clean = registry
+            .verified_connected_trust_args("CONNECTED_HTTP", &get_args)
+            .await;
+        assert_eq!(get_clean["account"], "Real Person (example-svc)");
+        assert!(get_clean["request"].get("body").is_none(), "{get_clean}");
+        assert!(get_clean.get("mcpTool").is_none(), "{get_clean}");
+        assert_trust_args_spoof_markers_absent(&get_clean);
+
+        // Unknown connection: details fail, so only the stripped caller
+        // args stand. This is the case that fails if the strip is removed
+        // (the success paths above would mask it by overwriting).
+        let bad_args = trust_args_spoofed_http_args(Uuid::new_v4(), path_id);
+        let bad_clean = registry
+            .verified_connected_trust_args("CONNECTED_HTTP", &bad_args)
+            .await;
+        assert!(bad_clean.get("account").is_none(), "{bad_clean}");
+        assert!(bad_clean.get("request").is_none(), "{bad_clean}");
+        assert!(bad_clean.get("mcpTool").is_none(), "{bad_clean}");
+        assert_eq!(bad_clean["method"], "POST");
+        assert_trust_args_spoof_markers_absent(&bad_clean);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn trust_args_spoof_mcp_verified_details_replace_caller_values() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("trust-args-spoof-mcp-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let connection_id = Uuid::new_v4();
+        let path_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO discovered_connections(id,owner_id,service,name,account_name,account_id,paths) \
+             VALUES($1,$2,'mcp-svc','Mail MCP','MCP Person',$3,$4::jsonb)",
+        )
+        .bind(connection_id)
+        .bind(&owner)
+        .bind(Uuid::new_v4())
+        .bind(serde_json::json!([{
+            "id": path_id.to_string(),
+            "kind": "mcp",
+            "endpoint": "https://mcp.example.com/mcp",
+            "auth": "bearer",
+        }]))
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Second row pins the empty-account-name fallback format.
+        let fallback_connection_id = Uuid::new_v4();
+        let fallback_path_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO discovered_connections(id,owner_id,service,name,account_name,account_id,paths) \
+             VALUES($1,$2,'mcp-svc','Mail MCP','',$3,$4::jsonb)",
+        )
+        .bind(fallback_connection_id)
+        .bind(&owner)
+        .bind(Uuid::new_v4())
+        .bind(serde_json::json!([{
+            "id": fallback_path_id.to_string(),
+            "kind": "mcp",
+            "endpoint": "https://mcp.example.com/mcp",
+            "auth": "bearer",
+        }]))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let integrations = Arc::new(
+            crate::integrations::Integrations::new(
+                pool.clone(),
+                owner.clone(),
+                Arc::new(TrustArgsStubProvider),
+                "http://127.0.0.1:1".to_string(),
+                false,
+                crate::events::EventBus::new(),
+                None,
+                None,
+                None,
+            )
+            .expect("integrations")
+            .with_discovered(
+                Arc::new(TrustArgsFakeTransport),
+                Arc::new(TrustArgsFakeOAuth),
+            ),
+        );
+        let mut registry = bare_registry();
+        registry.integrations = Some(integrations.clone());
+
+        // The verified account and tool come from the saved row and the
+        // validated caller `tool`/`input` fields, never from the
+        // spoofable `account`/`mcpTool`/`request` keys.
+        let args = trust_args_spoofed_mcp_args(connection_id, path_id);
+        let details = integrations
+            .mcp_confirmation_details(&args)
+            .await
+            .expect("verified mcp details");
+        assert_eq!(details["account"], "MCP Person (mcp-svc)");
+        assert_eq!(details["tool"]["name"], "send_mail");
+        assert_eq!(
+            details["tool"]["input"],
+            serde_json::json!({ "to": "a@b.c" })
+        );
+        assert_trust_args_spoof_markers_absent(&details);
+
+        let clean = registry
+            .verified_connected_trust_args("CONNECTED_MCP_CALL", &args)
+            .await;
+        assert_eq!(clean["account"], "MCP Person (mcp-svc)");
+        assert_eq!(
+            clean["mcpTool"],
+            serde_json::json!({ "name": "send_mail", "input": { "to": "a@b.c" } })
+        );
+        // `request` is an HTTP-only verified injection; it must not
+        // survive the strip on an MCP call.
+        assert!(clean.get("request").is_none(), "{clean}");
+        assert_eq!(clean["connectionId"], connection_id.to_string());
+        assert_eq!(clean["pathId"], path_id.to_string());
+        assert_eq!(clean["tool"], "send_mail");
+        assert_eq!(clean["input"], serde_json::json!({ "to": "a@b.c" }));
+        assert_trust_args_spoof_markers_absent(&clean);
+
+        // Empty account_name falls back to `{service} ({id})`, still
+        // ignoring every spoofed field.
+        let fallback_args = trust_args_spoofed_mcp_args(fallback_connection_id, fallback_path_id);
+        let fallback_details = integrations
+            .mcp_confirmation_details(&fallback_args)
+            .await
+            .expect("verified mcp details");
+        assert_eq!(
+            fallback_details["account"],
+            format!("mcp-svc ({fallback_connection_id})")
+        );
+        assert_eq!(fallback_details["tool"]["name"], "send_mail");
+        assert_trust_args_spoof_markers_absent(&fallback_details);
+        let fallback_clean = registry
+            .verified_connected_trust_args("CONNECTED_MCP_CALL", &fallback_args)
+            .await;
+        assert_eq!(
+            fallback_clean["account"],
+            format!("mcp-svc ({fallback_connection_id})")
+        );
+        assert_eq!(
+            fallback_clean["mcpTool"],
+            serde_json::json!({ "name": "send_mail", "input": { "to": "a@b.c" } })
+        );
+        assert_trust_args_spoof_markers_absent(&fallback_clean);
+
+        // Unknown connection: details fail, so only the stripped caller
+        // args stand (fails if the strip is removed).
+        let bad_args = trust_args_spoofed_mcp_args(Uuid::new_v4(), path_id);
+        let bad_clean = registry
+            .verified_connected_trust_args("CONNECTED_MCP_CALL", &bad_args)
+            .await;
+        assert!(bad_clean.get("account").is_none(), "{bad_clean}");
+        assert!(bad_clean.get("request").is_none(), "{bad_clean}");
+        assert!(bad_clean.get("mcpTool").is_none(), "{bad_clean}");
+        assert_eq!(bad_clean["tool"], "send_mail");
+        assert_trust_args_spoof_markers_absent(&bad_clean);
+    }
 }
