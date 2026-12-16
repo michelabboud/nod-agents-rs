@@ -204,14 +204,15 @@ export function createRuntimeProxy({
 // 100_000..=1_000_000_000 under group 1003, with exactly the
 // isolated-home env the workspace launcher emits and a
 // thread-root or /var/tmp workdir. Anything else is refused.
-function isBotUser(user) {
+// Exported for docker-proxy.test.mjs regression tests.
+export function isBotUser(user) {
   const match = /^([1-9]\d{5,9}):1003$/.exec(user || '');
   if (!match) return false;
   const uid = Number(match[1]);
   return Number.isSafeInteger(uid) && uid >= 100_000 && uid <= 1_000_000_000;
 }
 
-function allowedBotEnv(env, workdir) {
+export function allowedBotEnv(env, workdir) {
   if (!Array.isArray(env) || env.length !== 5 || env.some((value) => typeof value !== 'string'))
     return false;
   const match = /^HOME=(\/workspace\/([0-9a-f-]{36})\/bots\/[0-9a-f-]{36}\/\.home)$/.exec(env[0]);
