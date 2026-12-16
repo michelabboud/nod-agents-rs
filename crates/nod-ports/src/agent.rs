@@ -957,6 +957,134 @@ pub trait Agent: Send + Sync {
     async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError>;
 }
 
+/// Per-million-token pricing for one preparation (observer /
+/// automatic) model request (upstream `target.cost` in
+/// `providers/pi/models.ts`): fields are USD per million tokens.
+/// `max_output_tokens` is the target model's output ceiling
+/// (upstream `target.maxTokens`), used as the estimate fallback
+/// when the prepared wire body carries no explicit output limit.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PreparationPricing {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub max_output_tokens: Option<u64>,
+}
+
+impl PreparationPricing {
+    pub fn new(
+        input: f64,
+        output: f64,
+        cache_read: f64,
+        cache_write: f64,
+        max_output_tokens: Option<u64>,
+    ) -> Self {
+        Self {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            max_output_tokens,
+        }
+    }
+
+    /// Upstream `boundedPrice` (`shared/models.ts`): every rate
+    /// must be finite and non-negative, and at least one rate
+    /// must be positive (an all-zero price is unknown pricing,
+    /// not free). Unbounded pricing yields no estimate.
+    pub fn is_bounded(&self) -> bool {
+        let rates = [self.input, self.output, self.cache_read, self.cache_write];
+        rates.iter().all(|rate| rate.is_finite() && *rate >= 0.0)
+            && rates.iter().any(|rate| *rate > 0.0)
+    }
+
+    /// Input-side rate for the estimate (upstream
+    /// `max(prices.input * 2, prices.cacheWrite, prices.cacheRead)`):
+    /// the doubled input rate is the conservative stand-in for
+    /// uncached plus cache-write tokens.
+    pub fn input_rate(&self) -> f64 {
+        (self.input * 2.0)
+            .max(self.cache_write)
+            .max(self.cache_read)
+    }
+}
+
+/// Why a preparation reservation was refused. `Declined` is the
+/// budget refusal: the implementation records the decline durably
+/// (inside its transaction, before returning) and carries the
+/// monthly maximum that did not fit. `Unavailable` covers every
+/// other failure to prove headroom (database error, stopped
+/// preparation scope, unpriced model at the composition layer):
+/// no decline is recorded for it, and callers still fail closed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreparationRefusal {
+    Declined { maximum_usd: f64 },
+    Unavailable(String),
+}
+
+impl std::fmt::Display for PreparationRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Declined { maximum_usd } => {
+                write!(f, "{}", preparation_limit_message(*maximum_usd))
+            }
+            Self::Unavailable(_) => write!(f, "{}", PREPARATION_UNAVAILABLE_MESSAGE),
+        }
+    }
+}
+
+impl std::error::Error for PreparationRefusal {}
+
+/// Upstream `PreparationLimitError` message (`server/ledger.ts`
+/// `reserve`): the maximum that did not fit, in the owner's
+/// allowance terms.
+pub fn preparation_limit_message(maximum_usd: f64) -> String {
+    format!(
+        "The next model request does not fit the ${maximum_usd} monthly preparation allowance. \
+         Change the preparation limit in Usage to continue."
+    )
+}
+
+/// Refusal wording when no maximum is known (headroom could not
+/// be proven at all). Callers surface this only where the port
+/// error type leaves no typed channel; the agent port maps every
+/// refusal to [`ModelFailureKind::PreparationLimit`] instead.
+pub const PREPARATION_UNAVAILABLE_MESSAGE: &str = "The next model request does not fit the \
+     monthly preparation allowance. Change the preparation limit in Usage to continue.";
+
+/// One granted preparation reservation (upstream ledger
+/// `reserve` success handle). `settle` is called exactly once by
+/// the provider with the actual spent USD (`None` when the
+/// provider reported no cost: the adjustment is then a no-op,
+/// matching upstream `settleBudget(costUsd ?? null)`), and
+/// `release` exactly once afterwards, mirroring upstream
+/// `withPreparation` finally (`closed`, `finishUsage`,
+/// `releasePreparation`). Implementations keep both idempotent so
+/// a repeated call cannot double-adjust.
+#[async_trait]
+pub trait PreparationReservation: Send + Sync {
+    /// Reservation id stamped on settled usage rows as
+    /// `details["preparationId"]` by the recording layer.
+    fn id(&self) -> &str;
+    async fn settle(&self, spent_usd: Option<f64>);
+    async fn release(&self);
+}
+
+/// Preparation budget gate (upstream ledger `reserve` behind
+/// `setRequestBudget`): providers compute the estimate from the
+/// final prepared body, call this before dispatch, and settle /
+/// release the returned handle afterwards. Present only inside
+/// an automatic preparation scope; owner/chat requests hold no
+/// gate and never reserve (upstream no-scope no-op).
+#[async_trait]
+pub trait PreparationReserve: Send + Sync {
+    async fn reserve(
+        &self,
+        estimate_usd: f64,
+    ) -> Result<Arc<dyn PreparationReservation>, PreparationRefusal>;
+}
+
 /// Provider-neutral model-effort carrier shared by `nod-server`
 /// (which resolves it from the stored selection and the model's
 /// stored spec) and `nod-providers` (which serializes it per wire
@@ -1065,9 +1193,14 @@ mod tests {
             ModelFailureKind::ContextTooLarge,
             ModelFailureKind::OutputLimit,
             ModelFailureKind::InvalidToolCalls,
+            ModelFailureKind::PreparationLimit,
         ] {
             assert_eq!(ModelFailureKind::from_upstream_str(kind.as_str()), kind);
         }
+        assert_eq!(
+            ModelFailureKind::from_upstream_str("preparation_limit"),
+            ModelFailureKind::PreparationLimit
+        );
         assert_eq!(
             ModelFailureKind::from_upstream_str("something_new"),
             ModelFailureKind::Unknown
@@ -1083,6 +1216,43 @@ mod tests {
         assert!(!ModelFailureKind::ContextTooLarge.is_transient());
         assert!(!ModelFailureKind::OutputLimit.is_transient());
         assert!(!ModelFailureKind::Unknown.is_transient());
+        // A preparation refusal never reached a model: retrying it
+        // (executor derives retry eligibility from `is_transient`)
+        // would bypass the allowance and must never happen.
+        assert!(!ModelFailureKind::PreparationLimit.is_transient());
+    }
+
+    #[test]
+    fn preparation_pricing_bounded_matches_upstream_bounded_price() {
+        let bounded = PreparationPricing::new(1.0, 2.0, 0.1, 0.2, Some(4096));
+        assert!(bounded.is_bounded());
+        assert_eq!(bounded.input_rate(), 2.0);
+        // Zero cache rates are acceptable when input/output price.
+        assert!(PreparationPricing::new(0.0, 1.0, 0.0, 0.0, None).is_bounded());
+        // All-zero is unknown pricing, not free.
+        assert!(!PreparationPricing::default().is_bounded());
+        assert!(PreparationPricing::new(0.0, 0.0, 0.0, 0.5, None).is_bounded());
+        assert!(!PreparationPricing::new(-1.0, 2.0, 0.0, 0.0, None).is_bounded());
+        assert!(!PreparationPricing::new(f64::NAN, 2.0, 0.0, 0.0, None).is_bounded());
+        assert!(!PreparationPricing::new(1.0, f64::INFINITY, 0.0, 0.0, None).is_bounded());
+        assert!(!PreparationPricing::new(1.0, 2.0, -0.1, 0.0, None).is_bounded());
+    }
+
+    #[test]
+    fn preparation_refusal_messages_carry_the_upstream_wording() {
+        assert_eq!(
+            preparation_limit_message(5.0),
+            "The next model request does not fit the $5 monthly preparation allowance. \
+             Change the preparation limit in Usage to continue."
+        );
+        assert_eq!(
+            PreparationRefusal::Declined { maximum_usd: 5.0 }.to_string(),
+            preparation_limit_message(5.0)
+        );
+        assert_eq!(
+            PreparationRefusal::Unavailable("db down".to_string()).to_string(),
+            PREPARATION_UNAVAILABLE_MESSAGE
+        );
     }
 
     #[test]

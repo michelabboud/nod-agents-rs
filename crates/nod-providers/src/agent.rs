@@ -28,8 +28,12 @@
 //! (the session layer lands in slice 5); the forwarding contract
 //! is pinned by the tests below.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use nod_ports::agent::ModelEffortConfig;
+use nod_ports::agent::{
+    ModelEffortConfig, PreparationPricing, PreparationReservation, PreparationReserve,
+};
 use nod_ports::{
     Agent, AgentError, AgentOutcome, ModelFailure, ModelFailureKind, ToolCall, ToolDef,
     ToolExchange, TurnRequest, Usage,
@@ -41,6 +45,56 @@ use crate::llm::{
     ToolCallReq, ToolChoice,
 };
 
+/// Preparation budget gate for one agent (upstream
+/// `setRequestBudget`): present only inside an automatic
+/// preparation scope. The reserve is awaited after the final
+/// wire body is built and before dispatch; every refusal —
+/// declined, unavailable, or unpriced — fails closed as
+/// `preparation_limit`, never a generic provider failure, so
+/// candidate fallback cannot walk around the allowance.
+struct PreparationGate {
+    reserve: Arc<dyn PreparationReserve>,
+    pricing: PreparationPricing,
+}
+
+fn preparation_refusal() -> AgentError {
+    AgentError::Provider(ModelFailure::simple(ModelFailureKind::PreparationLimit))
+}
+
+impl PreparationGate {
+    fn new(reserve: Arc<dyn PreparationReserve>, pricing: PreparationPricing) -> Self {
+        Self { reserve, pricing }
+    }
+
+    async fn reserve_for_body(
+        &self,
+        body: Option<&serde_json::Value>,
+    ) -> Result<Option<Arc<dyn PreparationReservation>>, AgentError> {
+        let Some(body) = body else {
+            return Err(preparation_refusal());
+        };
+        let Some(estimate) = crate::llm::estimate_preparation_usd(body, &self.pricing) else {
+            return Err(preparation_refusal());
+        };
+        match self.reserve.reserve(estimate).await {
+            Ok(handle) => Ok(Some(handle)),
+            Err(_) => Err(preparation_refusal()),
+        }
+    }
+
+    async fn settle(
+        &self,
+        reservation: &Option<Arc<dyn PreparationReservation>>,
+        usage: Option<&crate::llm::CompletionUsage>,
+    ) {
+        if let Some(handle) = reservation {
+            let spent = usage.and_then(|usage| crate::llm::usage_cost_usd(usage, &self.pricing));
+            handle.settle(spent).await;
+            handle.release().await;
+        }
+    }
+}
+
 /// Production `Agent` bound to one connection's wire API, base URL,
 /// credential, and model id. Built per turn by `nod-server`
 /// composition from the `Models` service; secrets never cross into
@@ -49,6 +103,7 @@ pub struct ChatClientAgent {
     client: ChatClient,
     model: String,
     effort: Option<ModelEffortConfig>,
+    preparation: Option<PreparationGate>,
 }
 
 impl ChatClientAgent {
@@ -63,6 +118,7 @@ impl ChatClientAgent {
             client: ChatClient::new(api, base_url, api_key, workspace_id),
             model,
             effort: None,
+            preparation: None,
         }
     }
 
@@ -71,7 +127,22 @@ impl ChatClientAgent {
             client,
             model,
             effort: None,
+            preparation: None,
         }
+    }
+
+    /// Attach the preparation budget gate (upstream
+    /// `setRequestBudget`): when set, every step estimates from
+    /// its final wire body, reserves before dispatch, and
+    /// settles/releases afterwards. Unset agents keep the
+    /// pre-reserve behavior unchanged (owner/chat requests).
+    pub fn with_preparation_reserve(
+        mut self,
+        reserve: Arc<dyn PreparationReserve>,
+        pricing: PreparationPricing,
+    ) -> Self {
+        self.preparation = Some(PreparationGate::new(reserve, pricing));
+        self
     }
 
     /// Attach the resolved per-turn effort config; `None` keeps
@@ -92,6 +163,16 @@ impl ChatClientAgent {
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    async fn settle_preparation(
+        &self,
+        reservation: &Option<Arc<dyn PreparationReservation>>,
+        usage: Option<&crate::llm::CompletionUsage>,
+    ) {
+        if let Some(gate) = &self.preparation {
+            gate.settle(reservation, usage).await;
+        }
     }
 }
 
@@ -427,6 +508,11 @@ pub fn agent_error_for(error: ProviderError) -> AgentError {
     }
 }
 
+enum Dispatch<T> {
+    Cancelled,
+    Done(T),
+}
+
 #[async_trait]
 impl Agent for ChatClientAgent {
     async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
@@ -436,36 +522,78 @@ impl Agent for ChatClientAgent {
         if step_needs_tools(&request) {
             let mut completion = build_chat_completion_request(&request, &self.model);
             completion.effort = self.effort.clone();
-            let result = tokio::select! {
-                biased;
-                _ = request.cancel.cancelled() => {
-                    return Err(AgentError::Cancelled);
+            // Reserve over the final wire body (effort applied,
+            // observer cap applied) before any dispatch.
+            let reservation = match &self.preparation {
+                Some(gate) => {
+                    let body = self.client.prepared_tools_body(&completion);
+                    gate.reserve_for_body(body.as_ref()).await?
                 }
-                result = self.client.complete_with_tools(&completion) => result,
+                None => None,
             };
-            return match result {
-                Ok(response) => Ok(outcome_from_chat_response(response)),
-                Err(error) => Err(agent_error_for_tools(error)),
+            if request.cancel.is_cancelled() {
+                self.settle_preparation(&reservation, None).await;
+                return Err(AgentError::Cancelled);
+            }
+            let dispatched = tokio::select! {
+                biased;
+                _ = request.cancel.cancelled() => Dispatch::Cancelled,
+                result = self.client.complete_with_tools(&completion) => Dispatch::Done(result),
+            };
+            return match dispatched {
+                Dispatch::Cancelled => {
+                    self.settle_preparation(&reservation, None).await;
+                    Err(AgentError::Cancelled)
+                }
+                Dispatch::Done(Ok(response)) => {
+                    self.settle_preparation(&reservation, Some(&response.usage))
+                        .await;
+                    Ok(outcome_from_chat_response(response))
+                }
+                Dispatch::Done(Err(error)) => {
+                    self.settle_preparation(&reservation, None).await;
+                    Err(agent_error_for_tools(error))
+                }
             };
         }
         let mut completion = build_completion_request(&request, &self.model);
         completion.effort = self.effort.clone();
-        let result = tokio::select! {
-            biased;
-            _ = request.cancel.cancelled() => {
-                return Err(AgentError::Cancelled);
+        let reservation = match &self.preparation {
+            Some(gate) => {
+                let body = self.client.prepared_completion_body(&completion);
+                gate.reserve_for_body(body.as_ref()).await?
             }
-            result = self.client.complete(&completion) => result,
+            None => None,
         };
-        match result {
-            Ok(response) => Ok(AgentOutcome::succeeded(
-                response.text,
-                Some(Usage {
-                    input_tokens: Some(response.usage.input_tokens),
-                    output_tokens: Some(response.usage.output_tokens),
-                }),
-            )),
-            Err(error) => Err(agent_error_for(error)),
+        if request.cancel.is_cancelled() {
+            self.settle_preparation(&reservation, None).await;
+            return Err(AgentError::Cancelled);
+        }
+        let dispatched = tokio::select! {
+            biased;
+            _ = request.cancel.cancelled() => Dispatch::Cancelled,
+            result = self.client.complete(&completion) => Dispatch::Done(result),
+        };
+        match dispatched {
+            Dispatch::Cancelled => {
+                self.settle_preparation(&reservation, None).await;
+                Err(AgentError::Cancelled)
+            }
+            Dispatch::Done(Ok(response)) => {
+                self.settle_preparation(&reservation, Some(&response.usage))
+                    .await;
+                Ok(AgentOutcome::succeeded(
+                    response.text,
+                    Some(Usage {
+                        input_tokens: Some(response.usage.input_tokens),
+                        output_tokens: Some(response.usage.output_tokens),
+                    }),
+                ))
+            }
+            Dispatch::Done(Err(error)) => {
+                self.settle_preparation(&reservation, None).await;
+                Err(agent_error_for(error))
+            }
         }
     }
 }
@@ -482,6 +610,7 @@ pub struct ClaudeRelayAgent {
     model: String,
     options: crate::claude_relay::ClaudeRelayOptions,
     effort: Option<ModelEffortConfig>,
+    preparation: Option<PreparationGate>,
 }
 
 impl ClaudeRelayAgent {
@@ -490,6 +619,7 @@ impl ClaudeRelayAgent {
             model,
             options,
             effort: None,
+            preparation: None,
         }
     }
 
@@ -500,8 +630,29 @@ impl ClaudeRelayAgent {
         self
     }
 
+    /// Attach the preparation budget gate; see
+    /// `ChatClientAgent::with_preparation_reserve`.
+    pub fn with_preparation_reserve(
+        mut self,
+        reserve: Arc<dyn PreparationReserve>,
+        pricing: PreparationPricing,
+    ) -> Self {
+        self.preparation = Some(PreparationGate::new(reserve, pricing));
+        self
+    }
+
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    async fn settle_preparation(
+        &self,
+        reservation: &Option<Arc<dyn PreparationReservation>>,
+        usage: Option<&crate::llm::CompletionUsage>,
+    ) {
+        if let Some(gate) = &self.preparation {
+            gate.settle(reservation, usage).await;
+        }
     }
 }
 
@@ -528,11 +679,23 @@ impl Agent for ClaudeRelayAgent {
             crate::llm::apply_anthropic_effort(&mut body, completion.effort.as_ref());
             body
         };
+        // The relay body above is already final (tools builder or
+        // text body with effort applied): reserve over it directly.
+        let reservation = match &self.preparation {
+            Some(gate) => gate.reserve_for_body(Some(&body)).await?,
+            None => None,
+        };
+        if request.cancel.is_cancelled() {
+            self.settle_preparation(&reservation, None).await;
+            return Err(AgentError::Cancelled);
+        }
         let result =
             crate::claude_relay::claude_relay_complete(&body, &request.cancel, &self.options).await;
         match result {
             Ok(message) => {
                 let response = crate::llm::parse_anthropic_tools_response(&message);
+                self.settle_preparation(&reservation, Some(&response.usage))
+                    .await;
                 if tools_step {
                     Ok(outcome_from_chat_response(response))
                 } else {
@@ -543,6 +706,7 @@ impl Agent for ClaudeRelayAgent {
                 }
             }
             Err(error) => {
+                self.settle_preparation(&reservation, None).await;
                 if request.cancel.is_cancelled() {
                     Err(AgentError::Cancelled)
                 } else if tools_step {
@@ -739,6 +903,221 @@ mod tests {
             socket.flush().await.unwrap();
         });
         (base, captured, handle)
+    }
+
+    #[derive(Default)]
+    struct FakeReservation {
+        settles: Arc<std::sync::Mutex<Vec<Option<f64>>>>,
+        releases: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl nod_ports::agent::PreparationReservation for FakeReservation {
+        fn id(&self) -> &str {
+            "reservation-1"
+        }
+
+        async fn settle(&self, spent_usd: Option<f64>) {
+            self.settles.lock().unwrap().push(spent_usd);
+        }
+
+        async fn release(&self) {
+            self.releases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Default, Clone)]
+    struct FakeReserve {
+        refusal: Option<nod_ports::agent::PreparationRefusal>,
+        estimates: Arc<std::sync::Mutex<Vec<f64>>>,
+        settles: Arc<std::sync::Mutex<Vec<Option<f64>>>>,
+        releases: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl nod_ports::agent::PreparationReserve for FakeReserve {
+        async fn reserve(
+            &self,
+            estimate_usd: f64,
+        ) -> Result<
+            Arc<dyn nod_ports::agent::PreparationReservation>,
+            nod_ports::agent::PreparationRefusal,
+        > {
+            self.estimates.lock().unwrap().push(estimate_usd);
+            if let Some(refusal) = &self.refusal {
+                return Err(refusal.clone());
+            }
+            Ok(Arc::new(FakeReservation {
+                settles: Arc::clone(&self.settles),
+                releases: Arc::clone(&self.releases),
+            }))
+        }
+    }
+
+    fn preparation_pricing() -> PreparationPricing {
+        PreparationPricing::new(1.0, 2.0, 0.1, 0.2, Some(4096))
+    }
+
+    fn text_payload() -> String {
+        json!({
+            "choices": [{ "message": { "content": "hello" } }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 },
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn declined_reserve_never_dispatches_and_maps_to_preparation_limit() {
+        let (base, captured, handle) = serve_once("200 OK", text_payload()).await;
+        let fake = FakeReserve {
+            refusal: Some(nod_ports::agent::PreparationRefusal::Declined { maximum_usd: 5.0 }),
+            ..FakeReserve::default()
+        };
+        let agent = ChatClientAgent::new("openai-completions", &base, "k", None, "m1".into())
+            .with_preparation_reserve(Arc::new(fake.clone()), preparation_pricing());
+        let error = agent.run_turn(request(vec![], "hello")).await.unwrap_err();
+        handle.abort();
+        assert_eq!(error.failure().kind, ModelFailureKind::PreparationLimit);
+        assert_eq!(error.failure().status, None);
+        assert_eq!(fake.estimates.lock().unwrap().len(), 1);
+        assert!(fake.settles.lock().unwrap().is_empty());
+        assert_eq!(fake.releases.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "declined reserve must never reach the provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn declined_reserve_on_tools_step_never_dispatches() {
+        let (base, captured, handle) = serve_once("200 OK", text_payload()).await;
+        let fake = FakeReserve {
+            refusal: Some(nod_ports::agent::PreparationRefusal::Declined { maximum_usd: 5.0 }),
+            ..FakeReserve::default()
+        };
+        let agent = ChatClientAgent::new("openai-completions", &base, "k", None, "m1".into())
+            .with_preparation_reserve(Arc::new(fake.clone()), preparation_pricing());
+        let mut req = request(vec![], "find mail");
+        req.tools = vec![tool_def("apps", false)];
+        let error = agent.run_turn(req).await.unwrap_err();
+        handle.abort();
+        assert_eq!(error.failure().kind, ModelFailureKind::PreparationLimit);
+        assert!(captured.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unavailable_reserve_maps_to_preparation_limit_never_generic() {
+        let (base, captured, handle) = serve_once("200 OK", text_payload()).await;
+        let fake = FakeReserve {
+            refusal: Some(nod_ports::agent::PreparationRefusal::Unavailable(
+                "db down".to_string(),
+            )),
+            ..FakeReserve::default()
+        };
+        let agent = ChatClientAgent::new("openai-completions", &base, "k", None, "m1".into())
+            .with_preparation_reserve(Arc::new(fake.clone()), preparation_pricing());
+        let error = agent.run_turn(request(vec![], "hello")).await.unwrap_err();
+        handle.abort();
+        assert_eq!(error.failure().kind, ModelFailureKind::PreparationLimit);
+        assert_ne!(error.failure().kind, ModelFailureKind::Unknown);
+        assert!(captured.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unpriced_reserve_fails_closed_without_dispatch_or_reserve_call() {
+        let (base, captured, handle) = serve_once("200 OK", text_payload()).await;
+        let fake = FakeReserve::default();
+        let agent = ChatClientAgent::new("openai-completions", &base, "k", None, "m1".into())
+            .with_preparation_reserve(Arc::new(fake.clone()), PreparationPricing::default());
+        let error = agent.run_turn(request(vec![], "hello")).await.unwrap_err();
+        handle.abort();
+        assert_eq!(error.failure().kind, ModelFailureKind::PreparationLimit);
+        assert!(
+            fake.estimates.lock().unwrap().is_empty(),
+            "unpriced estimate must refuse before calling reserve"
+        );
+        assert!(captured.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn accepted_reserve_dispatches_settles_once_and_releases() {
+        let (base, captured, handle) = serve_once("200 OK", text_payload()).await;
+        let fake = FakeReserve::default();
+        let pricing = preparation_pricing();
+        let agent = ChatClientAgent::new("openai-completions", &base, "k", None, "m1".into())
+            .with_preparation_reserve(Arc::new(fake.clone()), pricing);
+        // Expected estimate over the exact final wire body the
+        // agent builds for this same request (effort unset).
+        let built = build_completion_request(&request(vec![], "hello"), "m1");
+        let body = agent.client.prepared_completion_body(&built).unwrap();
+        let expected_estimate = crate::llm::estimate_preparation_usd(&body, &pricing).unwrap();
+        let outcome = agent.run_turn(request(vec![], "hello")).await.unwrap();
+        handle.await.unwrap();
+        assert_eq!(outcome.assistant_text.as_deref(), Some("hello"));
+        assert!(!captured.lock().unwrap().is_empty());
+        assert_eq!(*fake.estimates.lock().unwrap(), vec![expected_estimate]);
+        // (10 input * $1 + 5 output * $2) / 1e6
+        assert_eq!(*fake.settles.lock().unwrap(), vec![Some(0.00002)]);
+        assert_eq!(fake.releases.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn reserve_estimate_covers_anthropic_effort_raised_max_tokens() {
+        let payload = json!({
+            "content": [{ "type": "text", "text": "hi" }],
+            "usage": { "input_tokens": 3, "output_tokens": 2 },
+        })
+        .to_string();
+        let (base, _captured, handle) = serve_once("200 OK", payload).await;
+        let fake = FakeReserve::default();
+        let pricing = PreparationPricing::new(3.0, 15.0, 0.3, 3.75, Some(16384));
+        let effort = ModelEffortConfig {
+            effort: Some("low".to_string()),
+            reasoning: true,
+            thinking_level_map: None,
+            compat: None,
+            max_tokens: None,
+        };
+        let agent = ChatClientAgent::new("anthropic-messages", &base, "k", None, "claude-x".into())
+            .with_effort(Some(effort.clone()))
+            .with_preparation_reserve(Arc::new(fake.clone()), pricing);
+        let mut req = request(vec![], "hello");
+        req.tools = vec![tool_def("apps", false)];
+        let mut completion = build_chat_completion_request(&req, "claude-x");
+        completion.effort = Some(effort);
+        let body = crate::llm::anthropic_tools_body(&completion);
+        assert_eq!(body["max_tokens"], 18432);
+        let expected_estimate = crate::llm::estimate_preparation_usd(&body, &pricing).unwrap();
+        agent.run_turn(req).await.unwrap();
+        handle.await.unwrap();
+        assert_eq!(*fake.estimates.lock().unwrap(), vec![expected_estimate]);
+        assert_eq!(fake.settles.lock().unwrap().len(), 1);
+        assert_eq!(fake.releases.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn no_http_status_synthesizes_preparation_limit() {
+        for status in [
+            400, 401, 403, 404, 405, 408, 409, 413, 422, 425, 429, 500, 503, 418,
+        ] {
+            for detail in ["", "context length exceeded", "quota", "preparation_limit"] {
+                assert_ne!(
+                    kind_for_http(status, detail),
+                    ModelFailureKind::PreparationLimit,
+                    "status {status} detail {detail:?} must never synthesize a refusal"
+                );
+            }
+        }
+        for status in [400, 401, 403, 404] {
+            assert!(
+                !ProviderError::Http {
+                    status,
+                    detail: "denied".to_string(),
+                }
+                .retryable()
+            );
+        }
     }
 
     #[tokio::test]

@@ -25,7 +25,7 @@
 //! names/values come from Pi's `getIdentityHeaders`, which is
 //! not pinned in this tree, so none are invented here.
 
-use nod_ports::agent::{ModelEffortConfig, clamp_thinking_level};
+use nod_ports::agent::{ModelEffortConfig, PreparationPricing, clamp_thinking_level};
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -331,6 +331,106 @@ pub struct ModelCost {
     pub output: f64,
     pub cache_read: f64,
     pub cache_write: f64,
+}
+
+/// Catalog cost plus the model's output ceiling as port pricing,
+/// for preparation estimate wiring at composition.
+pub fn preparation_pricing(cost: &ModelCost, max_output_tokens: Option<u64>) -> PreparationPricing {
+    PreparationPricing::new(
+        cost.input,
+        cost.output,
+        cost.cache_read,
+        cost.cache_write,
+        max_output_tokens,
+    )
+}
+
+/// Upstream `boundedPrice` over a catalog cost (see
+/// [`PreparationPricing::is_bounded`]): missing or all-zero
+/// pricing is unknown, never free.
+pub fn bounded_model_cost(cost: &ModelCost) -> bool {
+    preparation_pricing(cost, None).is_bounded()
+}
+
+fn safe_positive_int(value: &Value) -> Option<u64> {
+    let raw = value.as_u64()?;
+    // JS safe-integer ceiling (`Number.isSafeInteger` upstream).
+    (raw > 0 && raw <= 9_007_199_254_740_991).then_some(raw)
+}
+
+/// Upstream `requestedOutput` (`providers/pi/models.ts`): the
+/// first safe positive integer among the wire body's output
+/// fields, in upstream order, else `fallback` (upstream
+/// `min(options.maxTokens ?? target.maxTokens, target.maxTokens)`,
+/// supplied by the caller through pricing). Reading the final
+/// body captures provider-added thinking budgets: the anthropic
+/// effort path raises `max_tokens` above the requested cap, and
+/// the estimate must reserve for the raised value.
+pub fn requested_output_tokens(body: &Value, fallback: u64) -> u64 {
+    const FIELDS: [&str; 4] = [
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+        "maxTokens",
+    ];
+    for field in FIELDS {
+        if let Some(found) = body.get(field).and_then(safe_positive_int) {
+            return found;
+        }
+    }
+    for (parent, field) in [
+        ("inferenceConfig", "maxTokens"),
+        ("config", "maxOutputTokens"),
+        ("generationConfig", "maxOutputTokens"),
+    ] {
+        if let Some(found) = body
+            .get(parent)
+            .and_then(|parent| parent.get(field))
+            .and_then(safe_positive_int)
+        {
+            return found;
+        }
+    }
+    fallback
+}
+
+/// Upstream preparation estimate (`models.ts` `onPayload`):
+/// `(utf8Bytes(preparedBody) * max(input*2, cacheWrite, cacheRead)
+/// + requestedOutput * output) / 1_000_000`, all rates per
+/// million tokens. `None` when pricing is unbounded or the
+/// result is not a finite non-negative number; callers in a
+/// preparation scope fail closed on `None` (no dispatch).
+pub fn estimate_preparation_usd(body: &Value, pricing: &PreparationPricing) -> Option<f64> {
+    if !pricing.is_bounded() {
+        return None;
+    }
+    let bytes = serde_json::to_vec(body).ok()?.len() as f64;
+    let output = requested_output_tokens(body, pricing.max_output_tokens.unwrap_or(0));
+    let estimate = (bytes * pricing.input_rate() + output as f64 * pricing.output) / 1_000_000.0;
+    (estimate.is_finite() && estimate >= 0.0).then_some(estimate)
+}
+
+/// Actual spent USD from reported token usage at the same per-
+/// million rates, for reservation settlement. `None` (the
+/// upstream no-op settle) when pricing is unbounded or the
+/// provider reported no tokens at all.
+pub fn usage_cost_usd(usage: &CompletionUsage, pricing: &PreparationPricing) -> Option<f64> {
+    if !pricing.is_bounded() {
+        return None;
+    }
+    if usage.input_tokens == 0
+        && usage.output_tokens == 0
+        && usage.cache_read_tokens == 0
+        && usage.cache_write_tokens == 0
+    {
+        return None;
+    }
+    let cost = ((usage.input_tokens as f64) * pricing.input
+        + (usage.output_tokens as f64) * pricing.output
+        + (usage.cache_read_tokens as f64) * pricing.cache_read
+        + (usage.cache_write_tokens as f64) * pricing.cache_write)
+        / 1_000_000.0;
+    (cost.is_finite() && cost >= 0.0).then_some(cost)
 }
 
 #[derive(Debug, Clone)]
@@ -2105,6 +2205,171 @@ pub struct ChatClient {
     provider: Option<String>,
 }
 
+fn anthropic_completion_body(request: &CompletionRequest) -> Value {
+    let mut content: Vec<Value> = vec![json_text_block(&request.prompt)];
+    for image in &request.images {
+        content.push(serde_json::json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": image.media_type, "data": image.data },
+        }));
+    }
+    let mut body = serde_json::json!({
+        "model": request.model,
+        "max_tokens": capped_output_limit(request.max_tokens, 16384),
+        "system": request.system,
+        "messages": [{ "role": "user", "content": content }],
+    });
+    if let Some(schema) = &request.schema {
+        body["output_config"] = serde_json::json!({
+            "format": { "type": "json_schema", "schema": schema },
+        });
+    }
+    apply_anthropic_effort(&mut body, request.effort.as_ref());
+    body
+}
+
+fn bedrock_completion_body(request: &CompletionRequest) -> Result<Value, ProviderError> {
+    let mut content: Vec<Value> = vec![serde_json::json!({ "text": request.prompt })];
+    for image in &request.images {
+        let format = match image.media_type.as_str() {
+            "image/png" => "png",
+            "image/jpeg" => "jpeg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            other => {
+                return Err(ProviderError::Decode {
+                    message: format!("unsupported bedrock image media type {other}"),
+                });
+            }
+        };
+        content.push(serde_json::json!({
+            "image": { "format": format, "source": { "bytes": image.data } }
+        }));
+    }
+    let mut body = serde_json::json!({
+        "messages": [{ "role": "user", "content": content }],
+        "inferenceConfig": { "maxTokens": capped_output_limit(request.max_tokens, 16384) },
+    });
+    if !request.system.is_empty() {
+        body["system"] = serde_json::json!([{ "text": request.system }]);
+    }
+    apply_bedrock_effort(&mut body, request.effort.as_ref(), &request.model);
+    Ok(body)
+}
+
+fn chat_completion_body(
+    request: &CompletionRequest,
+    provider: &str,
+    base_url: &str,
+    mistral: bool,
+) -> Value {
+    let mut user_content: Vec<Value> = vec![serde_json::json!({
+        "type": "text",
+        "text": request.prompt,
+    })];
+    for image in &request.images {
+        user_content.push(serde_json::json!({
+            "type": "image_url",
+            "image_url": { "url": format!("data:{};base64,{}", image.media_type, image.data) },
+        }));
+    }
+    let user: Value = if request.images.is_empty() {
+        serde_json::json!({ "role": "user", "content": request.prompt })
+    } else {
+        serde_json::json!({ "role": "user", "content": user_content })
+    };
+    let mut body = serde_json::json!({
+        "model": request.model,
+        "messages": [
+            { "role": "system", "content": request.system },
+            user,
+        ],
+    });
+    if let Some(schema) = &request.schema {
+        body["response_format"] = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": { "name": "nod_response", "schema": schema, "strict": true },
+        });
+    }
+    if let Some(cap) = request.max_tokens {
+        body["max_tokens"] = serde_json::json!(cap);
+    }
+    if mistral {
+        apply_mistral_effort(&mut body, request.effort.as_ref());
+    } else {
+        apply_openai_completions_effort(&mut body, request.effort.as_ref(), provider, base_url);
+    }
+    body
+}
+
+fn responses_completion_body(request: &CompletionRequest, provider: &str) -> Value {
+    let input: Value = if request.images.is_empty() {
+        Value::String(request.prompt.clone())
+    } else {
+        let mut parts: Vec<Value> = vec![serde_json::json!({
+            "type": "input_text",
+            "text": request.prompt,
+        })];
+        for image in &request.images {
+            parts.push(serde_json::json!({
+                "type": "input_image",
+                "image_url": format!("data:{};base64,{}", image.media_type, image.data),
+            }));
+        }
+        serde_json::json!([{ "role": "user", "content": parts }])
+    };
+    let mut body = serde_json::json!({
+        "model": request.model,
+        "instructions": request.system,
+        "input": input,
+    });
+    if let Some(schema) = &request.schema {
+        body["text"] = serde_json::json!({
+            "format": {
+                "type": "json_schema",
+                "name": "nod_response",
+                "schema": schema,
+                "strict": true,
+            },
+        });
+    }
+    if let Some(cap) = request.max_tokens {
+        body["max_output_tokens"] = serde_json::json!(cap);
+    }
+    apply_responses_effort(&mut body, request.effort.as_ref(), provider);
+    body
+}
+
+fn google_completion_body(request: &CompletionRequest) -> Value {
+    let mut parts: Vec<Value> = vec![serde_json::json!({ "text": request.prompt })];
+    for image in &request.images {
+        parts.push(serde_json::json!({
+            "inlineData": { "mimeType": image.media_type, "data": image.data },
+        }));
+    }
+    let mut generation_config = Map::new();
+    if let Some(cap) = request.max_tokens {
+        generation_config.insert("maxOutputTokens".into(), serde_json::json!(cap));
+    }
+    if request.schema.is_some() {
+        generation_config.insert(
+            "responseMimeType".into(),
+            Value::String("application/json".into()),
+        );
+        generation_config.insert(
+            "responseSchema".into(),
+            request.schema.clone().expect("schema checked"),
+        );
+    }
+    let mut body = serde_json::json!({
+        "systemInstruction": { "parts": [{ "text": request.system }] },
+        "contents": [{ "parts": parts }],
+        "generationConfig": Value::Object(generation_config),
+    });
+    apply_google_effort(&mut body, request.effort.as_ref(), &request.model);
+    body
+}
+
 impl ChatClient {
     pub fn new(api: &str, base_url: &str, api_key: &str, workspace_id: Option<String>) -> Self {
         let http = reqwest::Client::builder()
@@ -2163,6 +2428,108 @@ impl ChatClient {
         } else {
             ""
         }
+    }
+
+    /// The exact wire body `complete_with_tools` would send for
+    /// this request, built through the same builders (including
+    /// the chat native-audio gate). `None` for unsupported wire
+    /// APIs and for requests whose body cannot be built. Used to
+    /// estimate a preparation reservation over the final body
+    /// before dispatch; bodies are pure, so rebuilding is safe.
+    pub(crate) fn prepared_tools_body(&self, request: &ChatCompletionRequest) -> Option<Value> {
+        match self.api.as_str() {
+            "anthropic-messages" => Some(anthropic_tools_body(request)),
+            "openai-responses" | "azure-openai-responses" => {
+                Some(responses_tools_body(request, self.provider_id()))
+            }
+            "google-generative-ai" | "google-vertex" => Some(google_tools_body(request)),
+            "bedrock-converse-stream" => Some(bedrock_tools_body(request)),
+            "mistral-conversations" => Some(mistral_tools_body(request)),
+            "pi-messages" | "openai-codex-responses" | "openrouter-images" => None,
+            _ => {
+                let effective = self.effective_chat_tools_request(request).ok()?;
+                Some(chat_tools_body(
+                    &effective,
+                    self.provider_id(),
+                    &self.base_url,
+                ))
+            }
+        }
+    }
+
+    /// The exact wire body `complete` would send (see
+    /// `prepared_tools_body`). Bedrock structured output fails
+    /// closed in dispatch, so it has no prepared body here.
+    pub(crate) fn prepared_completion_body(&self, request: &CompletionRequest) -> Option<Value> {
+        match self.api.as_str() {
+            "anthropic-messages" => Some(anthropic_completion_body(request)),
+            "openai-responses" | "azure-openai-responses" => {
+                Some(responses_completion_body(request, self.provider_id()))
+            }
+            "google-generative-ai" | "google-vertex" => Some(google_completion_body(request)),
+            "bedrock-converse-stream" => {
+                (request.schema.is_none()).then(|| bedrock_completion_body(request).ok())?
+            }
+            "mistral-conversations" => Some(chat_completion_body(
+                request,
+                self.provider_id(),
+                &self.base_url,
+                true,
+            )),
+            "pi-messages" | "openai-codex-responses" | "openrouter-images" => None,
+            _ => Some(chat_completion_body(
+                request,
+                self.provider_id(),
+                &self.base_url,
+                false,
+            )),
+        }
+    }
+
+    /// G12 native-audio gate for the chat tools wire (upstream
+    /// `nativeAudioRequest` + `readsNativeAudio`): only the gated
+    /// model receives `input_audio` parts (caps enforced with
+    /// upstream's strings); every other model degrades audio
+    /// messages to their fallback transcript before the mapper.
+    fn effective_chat_tools_request<'a>(
+        &self,
+        request: &'a ChatCompletionRequest,
+    ) -> Result<std::borrow::Cow<'a, ChatCompletionRequest>, ProviderError> {
+        let has_audio = request.messages.iter().any(
+            |message| matches!(message, ChatMessage::UserAudio { audio, .. } if !audio.is_empty()),
+        );
+        if has_audio && !reads_native_audio(self.provider_id(), &request.model, &self.api) {
+            return Ok(std::borrow::Cow::Owned(ChatCompletionRequest {
+                system: request.system.clone(),
+                model: request.model.clone(),
+                tools: request.tools.clone(),
+                tool_choice: request.tool_choice.clone(),
+                effort: request.effort.clone(),
+                max_tokens: None,
+                messages: request
+                    .messages
+                    .iter()
+                    .map(|message| match message {
+                        ChatMessage::UserAudio {
+                            text,
+                            fallback,
+                            audio,
+                        } if !audio.is_empty() => {
+                            ChatMessage::User(degraded_audio_text(text, fallback))
+                        }
+                        other => other.clone(),
+                    })
+                    .collect(),
+            }));
+        }
+        if has_audio {
+            for message in &request.messages {
+                if let ChatMessage::UserAudio { audio, .. } = message {
+                    validate_native_audio(audio)?;
+                }
+            }
+        }
+        Ok(std::borrow::Cow::Borrowed(request))
     }
 
     fn auth_header(&self) -> String {
@@ -2313,51 +2680,8 @@ impl ChatClient {
         &self,
         request: &ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, ProviderError> {
-        // G12 native-audio gate (upstream `nativeAudioRequest` +
-        // `readsNativeAudio`): only the gated model receives
-        // `input_audio` parts (caps enforced with upstream's
-        // strings); every other model degrades audio messages
-        // to their fallback transcript before the wire mapper.
-        let has_audio = request.messages.iter().any(
-            |message| matches!(message, ChatMessage::UserAudio { audio, .. } if !audio.is_empty()),
-        );
-        let degraded;
-        let effective: &ChatCompletionRequest =
-            if has_audio && !reads_native_audio(self.provider_id(), &request.model, &self.api) {
-                degraded = ChatCompletionRequest {
-                    system: request.system.clone(),
-                    model: request.model.clone(),
-                    tools: request.tools.clone(),
-                    tool_choice: request.tool_choice.clone(),
-                    effort: request.effort.clone(),
-                    max_tokens: None,
-                    messages: request
-                        .messages
-                        .iter()
-                        .map(|message| match message {
-                            ChatMessage::UserAudio {
-                                text,
-                                fallback,
-                                audio,
-                            } if !audio.is_empty() => {
-                                ChatMessage::User(degraded_audio_text(text, fallback))
-                            }
-                            other => other.clone(),
-                        })
-                        .collect(),
-                };
-                &degraded
-            } else {
-                if has_audio {
-                    for message in &request.messages {
-                        if let ChatMessage::UserAudio { audio, .. } = message {
-                            validate_native_audio(audio)?;
-                        }
-                    }
-                }
-                request
-            };
-        let body = chat_tools_body(effective, self.provider_id(), &self.base_url);
+        let effective = self.effective_chat_tools_request(request)?;
+        let body = chat_tools_body(&effective, self.provider_id(), &self.base_url);
         let parsed = self
             .send_json(
                 self.with_auth(
@@ -2462,25 +2786,7 @@ impl ChatClient {
         &self,
         request: &CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        let mut content: Vec<Value> = vec![json_text_block(&request.prompt)];
-        for image in &request.images {
-            content.push(serde_json::json!({
-                "type": "image",
-                "source": { "type": "base64", "media_type": image.media_type, "data": image.data },
-            }));
-        }
-        let mut body = serde_json::json!({
-            "model": request.model,
-            "max_tokens": capped_output_limit(request.max_tokens, 16384),
-            "system": request.system,
-            "messages": [{ "role": "user", "content": content }],
-        });
-        if let Some(schema) = &request.schema {
-            body["output_config"] = serde_json::json!({
-                "format": { "type": "json_schema", "schema": schema },
-            });
-        }
-        apply_anthropic_effort(&mut body, request.effort.as_ref());
+        let body = anthropic_completion_body(request);
         let mut builder = self
             .http
             .post(format!("{}/v1/messages", self.base_url))
@@ -2528,31 +2834,7 @@ impl ChatClient {
                 message: "bedrock-converse-stream structured output is not supported".to_string(),
             });
         }
-        let mut content: Vec<Value> = vec![serde_json::json!({ "text": request.prompt })];
-        for image in &request.images {
-            let format = match image.media_type.as_str() {
-                "image/png" => "png",
-                "image/jpeg" => "jpeg",
-                "image/gif" => "gif",
-                "image/webp" => "webp",
-                other => {
-                    return Err(ProviderError::Decode {
-                        message: format!("unsupported bedrock image media type {other}"),
-                    });
-                }
-            };
-            content.push(serde_json::json!({
-                "image": { "format": format, "source": { "bytes": image.data } }
-            }));
-        }
-        let mut body = serde_json::json!({
-            "messages": [{ "role": "user", "content": content }],
-            "inferenceConfig": { "maxTokens": capped_output_limit(request.max_tokens, 16384) },
-        });
-        if !request.system.is_empty() {
-            body["system"] = serde_json::json!([{ "text": request.system }]);
-        }
-        apply_bedrock_effort(&mut body, request.effort.as_ref(), &request.model);
+        let body = bedrock_completion_body(request)?;
         let parsed = self
             .send_json(
                 self.with_auth(self.http.post(self.bedrock_converse_url(&request.model)))
@@ -2592,47 +2874,7 @@ impl ChatClient {
         url: String,
         mistral: bool,
     ) -> Result<CompletionResponse, ProviderError> {
-        let mut user_content: Vec<Value> = vec![serde_json::json!({
-            "type": "text",
-            "text": request.prompt,
-        })];
-        for image in &request.images {
-            user_content.push(serde_json::json!({
-                "type": "image_url",
-                "image_url": { "url": format!("data:{};base64,{}", image.media_type, image.data) },
-            }));
-        }
-        let user: Value = if request.images.is_empty() {
-            serde_json::json!({ "role": "user", "content": request.prompt })
-        } else {
-            serde_json::json!({ "role": "user", "content": user_content })
-        };
-        let mut body = serde_json::json!({
-            "model": request.model,
-            "messages": [
-                { "role": "system", "content": request.system },
-                user,
-            ],
-        });
-        if let Some(schema) = &request.schema {
-            body["response_format"] = serde_json::json!({
-                "type": "json_schema",
-                "json_schema": { "name": "nod_response", "schema": schema, "strict": true },
-            });
-        }
-        if let Some(cap) = request.max_tokens {
-            body["max_tokens"] = serde_json::json!(cap);
-        }
-        if mistral {
-            apply_mistral_effort(&mut body, request.effort.as_ref());
-        } else {
-            apply_openai_completions_effort(
-                &mut body,
-                request.effort.as_ref(),
-                self.provider_id(),
-                &self.base_url,
-            );
-        }
+        let body = chat_completion_body(request, self.provider_id(), &self.base_url, mistral);
         let parsed = self
             .send_json(self.with_auth(self.http.post(url)).json(&body))
             .await?;
@@ -2690,40 +2932,7 @@ impl ChatClient {
         url: String,
         header: Option<(&str, String)>,
     ) -> Result<CompletionResponse, ProviderError> {
-        let input: Value = if request.images.is_empty() {
-            Value::String(request.prompt.clone())
-        } else {
-            let mut parts: Vec<Value> = vec![serde_json::json!({
-                "type": "input_text",
-                "text": request.prompt,
-            })];
-            for image in &request.images {
-                parts.push(serde_json::json!({
-                    "type": "input_image",
-                    "image_url": format!("data:{};base64,{}", image.media_type, image.data),
-                }));
-            }
-            serde_json::json!([{ "role": "user", "content": parts }])
-        };
-        let mut body = serde_json::json!({
-            "model": request.model,
-            "instructions": request.system,
-            "input": input,
-        });
-        if let Some(schema) = &request.schema {
-            body["text"] = serde_json::json!({
-                "format": {
-                    "type": "json_schema",
-                    "name": "nod_response",
-                    "schema": schema,
-                    "strict": true,
-                },
-            });
-        }
-        if let Some(cap) = request.max_tokens {
-            body["max_output_tokens"] = serde_json::json!(cap);
-        }
-        apply_responses_effort(&mut body, request.effort.as_ref(), self.provider_id());
+        let body = responses_completion_body(request, self.provider_id());
         let mut builder = self.http.post(url);
         if let Some((name, value)) = header {
             builder = builder.header(name, value);
@@ -2767,32 +2976,7 @@ impl ChatClient {
         &self,
         request: &CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        let mut parts: Vec<Value> = vec![serde_json::json!({ "text": request.prompt })];
-        for image in &request.images {
-            parts.push(serde_json::json!({
-                "inlineData": { "mimeType": image.media_type, "data": image.data },
-            }));
-        }
-        let mut generation_config = Map::new();
-        if let Some(cap) = request.max_tokens {
-            generation_config.insert("maxOutputTokens".into(), serde_json::json!(cap));
-        }
-        if request.schema.is_some() {
-            generation_config.insert(
-                "responseMimeType".into(),
-                Value::String("application/json".into()),
-            );
-            generation_config.insert(
-                "responseSchema".into(),
-                request.schema.clone().expect("schema checked"),
-            );
-        }
-        let mut body = serde_json::json!({
-            "systemInstruction": { "parts": [{ "text": request.system }] },
-            "contents": [{ "parts": parts }],
-            "generationConfig": Value::Object(generation_config),
-        });
-        apply_google_effort(&mut body, request.effort.as_ref(), &request.model);
+        let body = google_completion_body(request);
         let url = self.google_generate_url(&request.model);
         let parsed = self
             .send_json(
@@ -5557,6 +5741,117 @@ mod tests {
         assert!(plain.get("thinking").is_none());
         assert!(plain.get("output_config").is_none());
         assert_eq!(plain["max_tokens"], 16384);
+    }
+
+    #[test]
+    fn requested_output_reads_final_body_in_upstream_order() {
+        assert_eq!(
+            requested_output_tokens(
+                &json!({ "max_tokens": 11, "max_completion_tokens": 22, "maxTokens": 33 }),
+                99
+            ),
+            11
+        );
+        assert_eq!(
+            requested_output_tokens(&json!({ "max_completion_tokens": 22, "maxTokens": 33 }), 99),
+            22
+        );
+        assert_eq!(
+            requested_output_tokens(&json!({ "max_output_tokens": 33 }), 99),
+            33
+        );
+        assert_eq!(
+            requested_output_tokens(&json!({ "inferenceConfig": { "maxTokens": 44 } }), 99),
+            44
+        );
+        assert_eq!(
+            requested_output_tokens(&json!({ "config": { "maxOutputTokens": 55 } }), 99),
+            55
+        );
+        assert_eq!(
+            requested_output_tokens(
+                &json!({ "generationConfig": { "maxOutputTokens": 66 } }),
+                99
+            ),
+            66
+        );
+        // Zero, negative, fractional, and unsafe values are skipped.
+        assert_eq!(
+            requested_output_tokens(&json!({ "max_tokens": 0, "max_output_tokens": 77 }), 99),
+            77
+        );
+        assert_eq!(
+            requested_output_tokens(&json!({ "max_tokens": -5, "maxTokens": 1.5 }), 99),
+            99
+        );
+        assert_eq!(requested_output_tokens(&json!({}), 0), 0);
+    }
+
+    #[test]
+    fn preparation_estimate_uses_upstream_formula_and_bounded_price() {
+        let pricing = PreparationPricing::new(1.0, 2.0, 0.25, 1.5, Some(1000));
+        let body = json!({ "model": "m", "prompt": "hello" });
+        let bytes = serde_json::to_vec(&body).unwrap().len() as f64;
+        // max(input*2, cacheWrite, cacheRead) = max(2, 1.5, 0.25) = 2;
+        // no explicit output in the body, so the pricing fallback 1000.
+        let expected = (bytes * 2.0 + 1000.0 * 2.0) / 1_000_000.0;
+        assert_eq!(estimate_preparation_usd(&body, &pricing), Some(expected));
+        // Unbounded pricing (all-zero, negative, non-finite) is null.
+        assert_eq!(
+            estimate_preparation_usd(&body, &PreparationPricing::default()),
+            None
+        );
+        assert_eq!(
+            estimate_preparation_usd(&body, &PreparationPricing::new(1.0, -2.0, 0.0, 0.0, None)),
+            None
+        );
+        assert_eq!(
+            estimate_preparation_usd(
+                &body,
+                &PreparationPricing::new(f64::NAN, 2.0, 0.0, 0.0, None)
+            ),
+            None
+        );
+        assert!(bounded_model_cost(&ModelCost {
+            input: 1.0,
+            output: 2.0,
+            cache_read: 0.0,
+            cache_write: 0.0,
+        }));
+        assert!(!bounded_model_cost(&ModelCost::default()));
+    }
+
+    #[test]
+    fn preparation_estimate_captures_anthropic_thinking_budget_raise() {
+        // Upstream pin: under reasoning the sent max_tokens exceeds
+        // the requested cap; the reserve must cover the sent value.
+        let pricing = PreparationPricing::new(3.0, 15.0, 0.3, 3.75, Some(16384));
+        let raised = anthropic_tools_body(&tools_request("claude-x", Some(effort_cfg("low"))));
+        assert_eq!(raised["max_tokens"], 18432);
+        assert_eq!(requested_output_tokens(&raised, 16384), 18432);
+        let bytes = serde_json::to_vec(&raised).unwrap().len() as f64;
+        let expected = (bytes * 6.0 + 18432.0 * 15.0) / 1_000_000.0;
+        assert_eq!(estimate_preparation_usd(&raised, &pricing), Some(expected));
+
+        let mut capped = tools_request("claude-x", None);
+        capped.max_tokens = Some(16_000);
+        let observer = anthropic_tools_body(&capped);
+        assert_eq!(requested_output_tokens(&observer, 16384), 16_000);
+    }
+
+    #[test]
+    fn usage_cost_settles_from_reported_tokens_only() {
+        let pricing = PreparationPricing::new(1.0, 2.0, 0.1, 0.2, None);
+        let usage = CompletionUsage {
+            input_tokens: 1000,
+            output_tokens: 500,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        };
+        // (1000*1 + 500*2) / 1e6
+        assert_eq!(usage_cost_usd(&usage, &pricing), Some(0.002));
+        assert_eq!(usage_cost_usd(&CompletionUsage::default(), &pricing), None);
+        assert_eq!(usage_cost_usd(&usage, &PreparationPricing::default()), None);
     }
 
     #[test]

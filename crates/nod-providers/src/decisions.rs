@@ -15,10 +15,13 @@
 //! check` returns `Result<Value, String>` with no signal/report
 //! channel): upstream failure codes (`decision_http`,
 //! `decision_response`, `decision_json`, `decision_validation`)
-//! and the budget `reserve` callback cannot cross the trait, so
-//! wrapped failures carry the upstream message text
-//! ("The decision service could not complete the check.") and
-//! settlement rides the sink instead. Question-shape errors keep
+//! cannot cross the trait, so wrapped failures carry the
+//! upstream message text ("The decision service could not
+//! complete the check.") and settlement rides the sink instead.
+//! The budget `reserve` callback now lives inside this provider
+//! (`with_preparation_reserve`): a refusal returns the upstream
+//! `PreparationLimitError` message (never the generic wrapped
+//! failure) and dispatches nothing. Question-shape errors keep
 //! upstream's exact messages and are thrown before any request,
 //! exactly as upstream.
 
@@ -27,6 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use nod_ports::agent::{PreparationReservation, PreparationReserve};
 use nod_ports::{DecisionModel, DecisionQuestion, DecisionRequest, DecisionSelection, ForModel};
 use serde_json::{Map, Value};
 
@@ -481,6 +485,77 @@ pub struct HttpDecisionModel {
     endpoints: DecisionEndpoints,
     catalog: Arc<OpenRouterDecisionCatalog>,
     on_usage: Option<Arc<dyn Fn(DecisionUsageReport) + Send + Sync>>,
+    preparation: Option<Arc<dyn PreparationReserve>>,
+}
+
+/// Upstream decision reserve estimate (`providers/decisions.ts`):
+/// serialized request-body bytes at `max(service rate, 0.125)` per
+/// million. The 0.125 floor is upstream's conservative minimum
+/// rate for services without a default price.
+pub(crate) fn decision_estimate_usd(body: &Value, rate: f64) -> f64 {
+    let bytes = serde_json::to_vec(body).map_or(0, |bytes| bytes.len());
+    bytes as f64 * rate.max(0.125) / 1_000_000.0
+}
+
+/// The exact request body `run_check` dispatches (extracted so
+/// the preparation estimate measures the final body, as upstream
+/// does, instead of a look-alike).
+fn decision_request_body(
+    connection: &DecisionConnection,
+    model: &str,
+    instructions: &str,
+    input: &Value,
+    questions: &[DecisionQuestion],
+) -> Value {
+    if connection.provider == DecisionProviderKind::OpenAi {
+        let qs: Vec<Value> = questions
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let mut entry = serde_json::json!({
+                    "type": if item.format.as_deref() == Some("predicate") { "predicate" } else { "choice" },
+                    "name": item.name,
+                    "instructions": describe_question(item, index, instructions),
+                });
+                if item.format.as_deref() != Some("predicate") {
+                    entry["choices"] = serde_json::json!(item.choices);
+                }
+                entry
+            })
+            .collect();
+        serde_json::json!({
+            "model": model,
+            "input": serde_json::to_string(input).unwrap_or_else(|_| "null".to_string()),
+            "questions": qs,
+        })
+    } else {
+        let mut qs = Map::new();
+        for (index, item) in questions.iter().enumerate() {
+            let mut entry = serde_json::json!({
+                "type": if item.format.as_deref() == Some("predicate") { "noul" } else { "choice" },
+                "instructions": describe_question(item, index, instructions),
+            });
+            if item.format.as_deref() != Some("predicate") {
+                let criteria: Map<String, Value> = item
+                    .choices
+                    .iter()
+                    .map(|choice| {
+                        (
+                            js_string(&choice.value),
+                            Value::String(choice.description.clone()),
+                        )
+                    })
+                    .collect();
+                entry["criteria"] = Value::Object(criteria);
+            }
+            qs.insert(item.name.clone(), entry);
+        }
+        let mut body = serde_json::json!({ "model": model, "state": input, "questions": qs });
+        if connection.provider == DecisionProviderKind::OpenRouter {
+            body["provider"] = serde_json::json!({ "allow_fallbacks": false });
+        }
+        body
+    }
 }
 
 impl HttpDecisionModel {
@@ -492,6 +567,7 @@ impl HttpDecisionModel {
             endpoints: DecisionEndpoints::default(),
             catalog: Arc::new(OpenRouterDecisionCatalog::default()),
             on_usage: None,
+            preparation: None,
         }
     }
 
@@ -506,6 +582,7 @@ impl HttpDecisionModel {
             endpoints: DecisionEndpoints::default(),
             catalog: Arc::new(OpenRouterDecisionCatalog::default()),
             on_usage: None,
+            preparation: None,
         }
     }
 
@@ -531,6 +608,21 @@ impl HttpDecisionModel {
 
     pub fn with_usage_sink(mut self, sink: Arc<dyn Fn(DecisionUsageReport) + Send + Sync>) -> Self {
         self.on_usage = Some(sink);
+        self
+    }
+
+    /// Attach the preparation budget gate (upstream decision
+    /// `reserve` callback): when set, `check` estimates from the
+    /// serialized request body and reserves before dispatch. A
+    /// refusal returns the upstream preparation-limit message
+    /// and dispatches nothing (and reports no usage); an
+    /// unpriced model refuses the same fail-closed way. The
+    /// `String` error channel is this port's documented
+    /// divergence (see module docs); the message still carries
+    /// the preparation-limit wording, never the generic wrapped
+    /// decision failure.
+    pub fn with_preparation_reserve(mut self, reserve: Arc<dyn PreparationReserve>) -> Self {
+        self.preparation = Some(reserve);
         self
     }
 
@@ -709,6 +801,24 @@ impl DecisionModel for HttpDecisionModel {
             || (connection.provider == DecisionProviderKind::TypeSafe && model == "jev-1.14.0")
             || (connection.provider == DecisionProviderKind::OpenRouter
                 && model == "typesafe/jev-1.14");
+        // Preparation reserve (upstream decision `reserve`): only
+        // when a gate is attached (automatic preparation scope).
+        // Refusals dispatch nothing and report no usage.
+        let mut reservation: Option<Arc<dyn PreparationReservation>> = None;
+        if let Some(reserve) = &self.preparation {
+            if !priced {
+                return Err(nod_ports::agent::PREPARATION_UNAVAILABLE_MESSAGE.to_string());
+            }
+            let body =
+                decision_request_body(&connection, &model, &instructions, &input, &questions);
+            let estimate = decision_estimate_usd(&body, svc.rate);
+            reservation = Some(
+                reserve
+                    .reserve(estimate)
+                    .await
+                    .map_err(|refusal| refusal.to_string())?,
+            );
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let started = Instant::now();
 
@@ -768,6 +878,10 @@ impl DecisionModel for HttpDecisionModel {
         } else {
             "unavailable"
         };
+        if let Some(handle) = &reservation {
+            handle.settle(cost_usd).await;
+            handle.release().await;
+        }
         self.report_usage(DecisionUsageReport {
             id,
             provider: connection.provider.as_str().to_string(),
@@ -821,59 +935,7 @@ impl HttpDecisionModel {
             Ok(url) => url,
             Err(message) => return fail(None, false, message),
         };
-        let build_body = || -> Value {
-            if connection.provider == DecisionProviderKind::OpenAi {
-                let qs: Vec<Value> = questions
-                    .iter()
-                    .enumerate()
-                    .map(|(index, item)| {
-                        let mut entry = serde_json::json!({
-                            "type": if item.format.as_deref() == Some("predicate") { "predicate" } else { "choice" },
-                            "name": item.name,
-                            "instructions": describe_question(item, index, instructions),
-                        });
-                        if item.format.as_deref() != Some("predicate") {
-                            entry["choices"] = serde_json::json!(item.choices);
-                        }
-                        entry
-                    })
-                    .collect();
-                serde_json::json!({
-                    "model": model,
-                    "input": serde_json::to_string(input).unwrap_or_else(|_| "null".to_string()),
-                    "questions": qs,
-                })
-            } else {
-                let mut qs = Map::new();
-                for (index, item) in questions.iter().enumerate() {
-                    let mut entry = serde_json::json!({
-                        "type": if item.format.as_deref() == Some("predicate") { "noul" } else { "choice" },
-                        "instructions": describe_question(item, index, instructions),
-                    });
-                    if item.format.as_deref() != Some("predicate") {
-                        let criteria: Map<String, Value> = item
-                            .choices
-                            .iter()
-                            .map(|choice| {
-                                (
-                                    js_string(&choice.value),
-                                    Value::String(choice.description.clone()),
-                                )
-                            })
-                            .collect();
-                        entry["criteria"] = Value::Object(criteria);
-                    }
-                    qs.insert(item.name.clone(), entry);
-                }
-                let mut body =
-                    serde_json::json!({ "model": model, "state": input, "questions": qs });
-                if connection.provider == DecisionProviderKind::OpenRouter {
-                    body["provider"] = serde_json::json!({ "allow_fallbacks": false });
-                }
-                body
-            }
-        };
-        let request_body = build_body();
+        let request_body = decision_request_body(connection, model, instructions, input, questions);
         let dispatched = true;
         let response = match self
             .http
@@ -1218,6 +1280,162 @@ mod tests {
         // The duplicate check fires before any second request.
         assert_eq!(captured.lock().unwrap().len(), 1);
         handle.await.unwrap();
+    }
+
+    #[derive(Default)]
+    struct FakeReservation {
+        settles: Arc<Mutex<Vec<Option<f64>>>>,
+        releases: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl PreparationReservation for FakeReservation {
+        fn id(&self) -> &str {
+            "reservation-1"
+        }
+
+        async fn settle(&self, spent_usd: Option<f64>) {
+            self.settles.lock().unwrap().push(spent_usd);
+        }
+
+        async fn release(&self) {
+            self.releases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Default, Clone)]
+    struct FakeReserve {
+        refusal: Option<nod_ports::agent::PreparationRefusal>,
+        estimates: Arc<Mutex<Vec<f64>>>,
+        settles: Arc<Mutex<Vec<Option<f64>>>>,
+        releases: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl PreparationReserve for FakeReserve {
+        async fn reserve(
+            &self,
+            estimate_usd: f64,
+        ) -> Result<Arc<dyn PreparationReservation>, nod_ports::agent::PreparationRefusal> {
+            self.estimates.lock().unwrap().push(estimate_usd);
+            if let Some(refusal) = &self.refusal {
+                return Err(refusal.clone());
+            }
+            Ok(Arc::new(FakeReservation {
+                settles: Arc::clone(&self.settles),
+                releases: Arc::clone(&self.releases),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn declined_preparation_reserve_never_dispatches_and_reports_no_usage() {
+        let body = json!({
+            "answers": [{ "type": "predicate", "probability": 0.9, "name": "ok" }],
+            "usage": { "input_tokens": 10, "output_tokens": 2 },
+        })
+        .to_string();
+        let (base, captured, handle) = serve_once(vec![http_response(200, &body)]).await;
+        let fake = FakeReserve {
+            refusal: Some(nod_ports::agent::PreparationRefusal::Declined { maximum_usd: 5.0 }),
+            ..FakeReserve::default()
+        };
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let sink_reports = reports.clone();
+        let model = HttpDecisionModel::new(connection(DecisionProviderKind::OpenAi))
+            .with_endpoints(DecisionEndpoints {
+                openai_base: Some(base),
+                ..DecisionEndpoints::default()
+            })
+            .with_preparation_reserve(Arc::new(fake.clone()))
+            .with_usage_sink(Arc::new(move |report| {
+                sink_reports.lock().unwrap().push(report);
+            }));
+        let error = model
+            .check(request(predicate_question(None)), None)
+            .await
+            .unwrap_err();
+        handle.abort();
+        assert_eq!(error, nod_ports::agent::preparation_limit_message(5.0));
+        assert_ne!(error, "The decision service could not complete the check.");
+        // Estimate over the exact dispatched body at the 0.125 floor
+        // (OpenAI service rate 0.1 < 0.125).
+        let expected_body = decision_request_body(
+            &connection(DecisionProviderKind::OpenAi),
+            "gpt-6-luna",
+            "judge",
+            &json!({ "x": 1 }),
+            &[predicate_question(None)],
+        );
+        assert_eq!(
+            *fake.estimates.lock().unwrap(),
+            vec![decision_estimate_usd(&expected_body, 0.1)]
+        );
+        assert!(fake.settles.lock().unwrap().is_empty());
+        assert!(captured.lock().unwrap().is_empty());
+        assert!(reports.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn accepted_preparation_reserve_settles_and_releases_once() {
+        let body = json!({
+            "answers": [{ "type": "predicate", "probability": 0.9, "name": "ok" }],
+            "usage": { "input_tokens": 10, "output_tokens": 2 },
+        })
+        .to_string();
+        let (base, captured, handle) = serve_once(vec![http_response(200, &body)]).await;
+        let fake = FakeReserve::default();
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let sink_reports = reports.clone();
+        let model = HttpDecisionModel::new(connection(DecisionProviderKind::OpenAi))
+            .with_endpoints(DecisionEndpoints {
+                openai_base: Some(base),
+                ..DecisionEndpoints::default()
+            })
+            .with_preparation_reserve(Arc::new(fake.clone()))
+            .with_usage_sink(Arc::new(move |report| {
+                sink_reports.lock().unwrap().push(report);
+            }));
+        let answer = model
+            .check(request(predicate_question(None)), None)
+            .await
+            .unwrap();
+        handle.await.unwrap();
+        assert_eq!(answer["ok"], json!(true));
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        assert_eq!(fake.estimates.lock().unwrap().len(), 1);
+        // Settled at the reported sdk cost: 10 tokens * 0.1 / 1e6.
+        assert_eq!(*fake.settles.lock().unwrap(), vec![Some(0.000001)]);
+        assert_eq!(fake.releases.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(reports.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unpriced_decision_model_refuses_preparation_without_dispatch() {
+        let body = json!({
+            "answers": [{ "type": "predicate", "probability": 0.9, "name": "ok" }],
+            "usage": { "input_tokens": 10, "output_tokens": 2 },
+        })
+        .to_string();
+        let (base, captured, handle) = serve_once(vec![http_response(200, &body)]).await;
+        let fake = FakeReserve::default();
+        let mut conn = connection(DecisionProviderKind::OpenAi);
+        conn.model = Some("custom-unpriced".to_string());
+        let model = HttpDecisionModel::new(conn)
+            .with_endpoints(DecisionEndpoints {
+                openai_base: Some(base),
+                ..DecisionEndpoints::default()
+            })
+            .with_preparation_reserve(Arc::new(fake.clone()));
+        let error = model
+            .check(request(predicate_question(None)), None)
+            .await
+            .unwrap_err();
+        handle.abort();
+        assert_eq!(error, nod_ports::agent::PREPARATION_UNAVAILABLE_MESSAGE);
+        assert!(fake.estimates.lock().unwrap().is_empty());
+        assert!(captured.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
