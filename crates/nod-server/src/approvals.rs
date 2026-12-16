@@ -4081,4 +4081,488 @@ mod tests {
         }
         assert!(execs.lock().unwrap().is_empty());
     }
+
+    // -- Bot-scope regression tests (approvals-bot-scope). --
+    //
+    // Confirmation answers are scoped to the chat (bot) that
+    // issued the confirmation: `chat_confirmation_sql` binds
+    // `$6` to the answering `bot_id` with `IS NOT DISTINCT
+    // FROM`, the latest-message pick in `confirmation_for`
+    // filters by the same `bot_id`, and picked answers route
+    // to the same chat via `owner_chat_revision`'s
+    // `same_chat_as` plus the `bot_id` stamped on the resume
+    // turn/message in `accept_chat`.
+
+    #[test]
+    fn bot_scope_chat_confirmation_sql_requires_matching_bot_id() {
+        for delivered in [false, true] {
+            let sql = chat_confirmation_sql("a.id=$1", delivered);
+            assert!(
+                sql.contains(
+                    "(SELECT cm.bot_id FROM messages cm WHERE \
+                     cm.id=a.confirmation_message_id AND cm.owner_id=a.owner_id) \
+                     IS NOT DISTINCT FROM $6::uuid"
+                ),
+                "delivered={delivered}: {sql}"
+            );
+        }
+    }
+
+    async fn bot_scope_pool(prefix: &str) -> (PgPool, String) {
+        let pool =
+            PgPool::connect(&std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set"))
+                .await
+                .expect("connect to disposable Postgres");
+        let owner = format!("{prefix}-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner)
+            .await
+            .expect("initialize schema");
+        (pool, owner)
+    }
+
+    async fn bot_scope_thread(pool: &PgPool, owner: &str) -> Uuid {
+        let thread_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO threads(id,owner_id) VALUES($1,$2)")
+            .bind(thread_id)
+            .bind(owner)
+            .execute(pool)
+            .await
+            .expect("insert thread");
+        thread_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn bot_scope_turn(
+        pool: &PgPool,
+        owner: &str,
+        thread_id: Uuid,
+        bot_id: Option<Uuid>,
+        status: &str,
+        source: &str,
+        message_id: Option<Uuid>,
+        age_secs: i64,
+    ) -> Uuid {
+        let turn_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO turns(id,owner_id,thread_id,session_id,source,message_id,prompt,channel,status,bot_id,created_at) \
+             VALUES($1,$2,$3,$4,$5,$6,'do the thing','web',$7,$8,now() - make_interval(secs => $9))",
+        )
+        .bind(turn_id)
+        .bind(owner)
+        .bind(thread_id)
+        .bind(Uuid::new_v4())
+        .bind(source)
+        .bind(message_id)
+        .bind(status)
+        .bind(bot_id)
+        .bind(age_secs)
+        .execute(pool)
+        .await
+        .expect("insert turn");
+        turn_id
+    }
+
+    async fn bot_scope_message(
+        pool: &PgPool,
+        owner: &str,
+        thread_id: Uuid,
+        turn_id: Uuid,
+        role: &str,
+        bot_id: Option<Uuid>,
+        age_secs: i64,
+        text: &str,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,bot_id,created_at) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,now() - make_interval(secs => $8))",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(thread_id)
+        .bind(turn_id)
+        .bind(role)
+        .bind(text)
+        .bind(bot_id)
+        .bind(age_secs)
+        .execute(pool)
+        .await
+        .expect("insert message");
+        id
+    }
+
+    async fn bot_scope_approval(
+        pool: &PgPool,
+        owner: &str,
+        thread_id: Uuid,
+        turn_id: Uuid,
+        confirmation_message_id: Uuid,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,confirmation_message_id) \
+             VALUES($1,$2,$3,$4,'NOD_schedule_pause','{}','pending',$5)",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(thread_id)
+        .bind(turn_id)
+        .bind(confirmation_message_id)
+        .execute(pool)
+        .await
+        .expect("insert approval");
+        id
+    }
+
+    /// One running turn, its assistant confirmation message, and
+    /// a pending approval bound to that message, all stamped
+    /// with `bot_id` (`None` is the main chat).
+    async fn bot_scope_confirmation(
+        pool: &PgPool,
+        owner: &str,
+        thread_id: Uuid,
+        bot_id: Option<Uuid>,
+        age_secs: i64,
+    ) -> (Uuid, Uuid, Uuid) {
+        let turn_id = bot_scope_turn(
+            pool,
+            owner,
+            thread_id,
+            bot_id,
+            "running",
+            "user",
+            None,
+            age_secs + 5,
+        )
+        .await;
+        let confirmation_id = bot_scope_message(
+            pool,
+            owner,
+            thread_id,
+            turn_id,
+            "assistant",
+            bot_id,
+            age_secs,
+            "Pause this schedule?",
+        )
+        .await;
+        let approval_id =
+            bot_scope_approval(pool, owner, thread_id, turn_id, confirmation_id).await;
+        (approval_id, confirmation_id, turn_id)
+    }
+
+    fn bot_scope_input(
+        thread_id: Uuid,
+        bot_id: Option<Uuid>,
+        reply_to: Option<Uuid>,
+        approval_id: Uuid,
+    ) -> ChatAnswerInput {
+        ChatAnswerInput {
+            text: "yes".to_string(),
+            display_text: None,
+            channel: "web".to_string(),
+            thread_id,
+            reply_to_message_id: reply_to,
+            seen_message_id: None,
+            bot_id,
+            client_message_id: Some(Uuid::new_v4()),
+            source_id: Some(format!("bot-scope-{}", Uuid::new_v4())),
+            has_attachments: false,
+            answer: Some(AnswerSelection {
+                approval_id,
+                approved: Some(true),
+            }),
+            clicked: true,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn bot_scope_confirmation_for_requires_matching_bot_id() {
+        let (pool, owner) = bot_scope_pool("bot-scope-confirm").await;
+        let thread_id = bot_scope_thread(&pool, &owner).await;
+        let bot_a = Uuid::new_v4();
+        let bot_b = Uuid::new_v4();
+        let (approval_id, confirmation_id, _turn_id) =
+            bot_scope_confirmation(&pool, &owner, thread_id, Some(bot_a), 10).await;
+        let approvals = Approvals::new(pool.clone(), owner.clone());
+
+        // Another bot's chat cannot answer this confirmation.
+        let wrong = approvals
+            .confirmation_for(&bot_scope_input(
+                thread_id,
+                Some(bot_b),
+                Some(confirmation_id),
+                approval_id,
+            ))
+            .await
+            .expect("confirmation lookup");
+        assert_eq!(wrong, None, "bot B must not answer bot A's confirmation");
+        // The main chat (`bot_id` null) cannot answer it either:
+        // `IS NOT DISTINCT FROM` is exact, null matches only null.
+        let main = approvals
+            .confirmation_for(&bot_scope_input(
+                thread_id,
+                None,
+                Some(confirmation_id),
+                approval_id,
+            ))
+            .await
+            .expect("confirmation lookup");
+        assert_eq!(main, None, "main chat must not answer bot A's confirmation");
+        // The owning bot chat answers it.
+        let right = approvals
+            .confirmation_for(&bot_scope_input(
+                thread_id,
+                Some(bot_a),
+                Some(confirmation_id),
+                approval_id,
+            ))
+            .await
+            .expect("confirmation lookup");
+        assert_eq!(right, Some(approval_id));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn bot_scope_main_chat_confirmation_matches_only_null_bot() {
+        let (pool, owner) = bot_scope_pool("bot-scope-main").await;
+        let thread_id = bot_scope_thread(&pool, &owner).await;
+        let (approval_id, confirmation_id, _turn_id) =
+            bot_scope_confirmation(&pool, &owner, thread_id, None, 10).await;
+        let approvals = Approvals::new(pool.clone(), owner.clone());
+
+        let right = approvals
+            .confirmation_for(&bot_scope_input(
+                thread_id,
+                None,
+                Some(confirmation_id),
+                approval_id,
+            ))
+            .await
+            .expect("confirmation lookup");
+        assert_eq!(right, Some(approval_id));
+        let wrong = approvals
+            .confirmation_for(&bot_scope_input(
+                thread_id,
+                Some(Uuid::new_v4()),
+                Some(confirmation_id),
+                approval_id,
+            ))
+            .await
+            .expect("confirmation lookup");
+        assert_eq!(
+            wrong, None,
+            "a bot chat must not answer the main chat's confirmation"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn bot_scope_confirmation_for_latest_pick_stays_in_same_chat() {
+        let (pool, owner) = bot_scope_pool("bot-scope-latest").await;
+        let thread_id = bot_scope_thread(&pool, &owner).await;
+        let bot_a = Uuid::new_v4();
+        let bot_b = Uuid::new_v4();
+        // Bot A's confirmation is older; bot B's (approval-less)
+        // assistant message is the newest in the thread.
+        let (approval_id, _confirmation_id, _turn_id) =
+            bot_scope_confirmation(&pool, &owner, thread_id, Some(bot_a), 20).await;
+        let turn_b = bot_scope_turn(
+            &pool,
+            &owner,
+            thread_id,
+            Some(bot_b),
+            "running",
+            "user",
+            None,
+            10,
+        )
+        .await;
+        bot_scope_message(
+            &pool,
+            &owner,
+            thread_id,
+            turn_b,
+            "assistant",
+            Some(bot_b),
+            5,
+            "Fares are down",
+        )
+        .await;
+        let approvals = Approvals::new(pool.clone(), owner.clone());
+
+        // A plain reply from bot A's chat picks bot A's latest
+        // confirmation, not the thread's newest message overall.
+        let picked_a = approvals
+            .confirmation_for(&bot_scope_input(thread_id, Some(bot_a), None, approval_id))
+            .await
+            .expect("confirmation lookup");
+        assert_eq!(picked_a, Some(approval_id));
+        // Bot B's chat picks its own latest message, which has
+        // no confirmation, so nothing is answerable there.
+        let picked_b = approvals
+            .confirmation_for(&bot_scope_input(thread_id, Some(bot_b), None, approval_id))
+            .await
+            .expect("confirmation lookup");
+        assert_eq!(picked_b, None);
+        // The main chat has no assistant turn message at all.
+        let picked_main = approvals
+            .confirmation_for(&bot_scope_input(thread_id, None, None, approval_id))
+            .await
+            .expect("confirmation lookup");
+        assert_eq!(picked_main, None);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn bot_scope_accept_chat_rejects_wrong_bot_and_stamps_matching_bot() {
+        let (pool, owner) = bot_scope_pool("bot-scope-accept").await;
+        let thread_id = bot_scope_thread(&pool, &owner).await;
+        let bot_a = Uuid::new_v4();
+        let (approval_id, confirmation_id, _turn_id) =
+            bot_scope_confirmation(&pool, &owner, thread_id, Some(bot_a), 10).await;
+        let approvals = Approvals::new(pool.clone(), owner.clone());
+
+        // A clicked answer from another bot's chat is not
+        // accepted: no outcome, approval still pending, and no
+        // resume turn is created.
+        let mut tx = pool.begin().await.expect("begin");
+        let rejected = approvals
+            .accept_chat(
+                &mut tx,
+                &bot_scope_input(
+                    thread_id,
+                    Some(Uuid::new_v4()),
+                    Some(confirmation_id),
+                    approval_id,
+                ),
+            )
+            .await
+            .expect("accept wrong-bot answer");
+        tx.commit().await.expect("commit");
+        assert!(
+            matches!(rejected, None),
+            "wrong-bot clicked answer must not be accepted: {rejected:?}"
+        );
+        let (status, turn_count): (String, i64) = sqlx::query_as(
+            "SELECT (SELECT status FROM approvals WHERE id=$1), \
+                    (SELECT count(*) FROM turns WHERE owner_id=$2 AND thread_id=$3)",
+        )
+        .bind(approval_id)
+        .bind(&owner)
+        .bind(thread_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read approval after rejection");
+        assert_eq!(status, "pending");
+        assert_eq!(
+            turn_count, 1,
+            "rejected answer must not create a resume turn"
+        );
+
+        // The owning bot's clicked answer is accepted and the
+        // picked answer routes to the same chat: the resume
+        // turn and the answer message carry bot A's id.
+        let mut tx = pool.begin().await.expect("begin");
+        let accepted = approvals
+            .accept_chat(
+                &mut tx,
+                &bot_scope_input(thread_id, Some(bot_a), Some(confirmation_id), approval_id),
+            )
+            .await
+            .expect("accept matching-bot answer");
+        tx.commit().await.expect("commit");
+        let (new_turn_id, message_id) = match accepted {
+            Some(AcceptOutcome::Confirmed {
+                turn_id,
+                message_id,
+            }) => (turn_id, message_id),
+            other => panic!("expected confirmed outcome, got {other:?}"),
+        };
+        let (turn_bot, message_bot, status): (Option<Uuid>, Option<Uuid>, String) = sqlx::query_as(
+            "SELECT (SELECT bot_id FROM turns WHERE id=$1), \
+                        (SELECT bot_id FROM messages WHERE id=$2), \
+                        (SELECT status FROM approvals WHERE id=$3)",
+        )
+        .bind(new_turn_id)
+        .bind(message_id)
+        .bind(approval_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read accepted answer routing");
+        assert_eq!(turn_bot, Some(bot_a));
+        assert_eq!(message_bot, Some(bot_a));
+        assert_eq!(status, "confirmed");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn bot_scope_owner_chat_revision_picked_message_routes_to_same_chat() {
+        let (pool, owner) = bot_scope_pool("bot-scope-revision").await;
+        let thread_id = bot_scope_thread(&pool, &owner).await;
+        let bot_a = Uuid::new_v4();
+        let bot_b = Uuid::new_v4();
+
+        // User messages in two chats; bot B's is the newest.
+        async fn user_message(
+            pool: &PgPool,
+            owner: &str,
+            thread_id: Uuid,
+            bot_id: Uuid,
+            age_secs: i64,
+        ) -> Uuid {
+            let message_id = Uuid::new_v4();
+            let turn_id = bot_scope_turn(
+                pool,
+                owner,
+                thread_id,
+                Some(bot_id),
+                "queued",
+                "user",
+                Some(message_id),
+                age_secs + 5,
+            )
+            .await;
+            bot_scope_message(
+                pool,
+                owner,
+                thread_id,
+                turn_id,
+                "user",
+                Some(bot_id),
+                age_secs,
+                "pick me",
+            )
+            .await
+        }
+
+        let picked_a = user_message(&pool, &owner, thread_id, bot_a, 30).await;
+        let latest_a = user_message(&pool, &owner, thread_id, bot_a, 20).await;
+        let latest_b = user_message(&pool, &owner, thread_id, bot_b, 10).await;
+
+        let mut tx = pool.begin().await.expect("begin");
+        // Picked in bot A's chat: the revision is bot A's latest
+        // user message, not the thread's newest overall (bot B).
+        let revision_a = owner_chat_revision(&mut tx, &owner, thread_id, Some(picked_a))
+            .await
+            .expect("revision for bot A pick");
+        assert_eq!(revision_a, Some(latest_a));
+        let revision_b = owner_chat_revision(&mut tx, &owner, thread_id, Some(latest_b))
+            .await
+            .expect("revision for bot B pick");
+        assert_eq!(revision_b, Some(latest_b));
+        // No picked message (or an unknown one) has no chat to
+        // route to, so there is no revision in either chat.
+        let revision_none = owner_chat_revision(&mut tx, &owner, thread_id, None)
+            .await
+            .expect("revision without pick");
+        assert_eq!(revision_none, None);
+        let revision_unknown =
+            owner_chat_revision(&mut tx, &owner, thread_id, Some(Uuid::new_v4()))
+                .await
+                .expect("revision for unknown pick");
+        assert_eq!(revision_unknown, None);
+        tx.commit().await.expect("commit");
+    }
 }
