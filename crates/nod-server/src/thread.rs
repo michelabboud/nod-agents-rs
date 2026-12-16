@@ -17795,6 +17795,108 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn restricted_max_tokens_proactive_claim_loads_restricted_context() {
+        // Full wiring chain (f5be4dec): `turns.proactive` claimed
+        // into `ClaimedTurn.proactive` stamps
+        // `TurnContext.restricted`, which the executor forwards
+        // onto every `TurnRequest` step, which the provider
+        // builders map to `max_tokens = OBSERVER_OUTPUT_TOKENS`.
+        // A plain chat turn carries no ceiling at any hop.
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+
+        let plain_owner = format!("restricted-max-tokens-plain-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &plain_owner)
+            .await
+            .unwrap();
+        let submitted = submit_user_message(&pool, &plain_owner, "plain work", None, None, 0)
+            .await
+            .unwrap();
+        let claimed = claim_turns(&pool, &plain_owner, submitted.thread_id)
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(!claimed.proactive, "chat turn claim stays non-proactive");
+        let (context, _) = load_turn_context_detailed(&pool, &plain_owner, &claimed, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !context.restricted,
+            "non-proactive claim must not restrict the context"
+        );
+        let step = nod_runtime::build_turn_request(&context, CancellationToken::new());
+        assert!(!step.restricted, "executor step must stay unrestricted");
+        assert_eq!(
+            nod_providers::agent::build_chat_completion_request(&step, "m1").max_tokens,
+            None
+        );
+        assert_eq!(
+            nod_providers::agent::build_completion_request(&step, "m1").max_tokens,
+            None
+        );
+
+        let proactive_owner = format!("restricted-max-tokens-proactive-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &proactive_owner)
+            .await
+            .unwrap();
+        let seed = submit_user_message(&pool, &proactive_owner, "seed", None, None, 0)
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let proactive_id = enqueue_turn_on_conn(
+            &mut tx,
+            &proactive_owner,
+            "proactive work",
+            &EnqueueOptions {
+                source: "event".to_string(),
+                source_id: Some(format!("proactivity:{}", Uuid::new_v4())),
+                channel: Some("web".to_string()),
+                background: true,
+                proactive: true,
+                ..EnqueueOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let claimed = claim_turns(&pool, &proactive_owner, seed.thread_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|turn| turn.id == proactive_id)
+            .expect("proactive turn is claimed");
+        assert!(
+            claimed.proactive,
+            "claim carries the stamped proactive flag"
+        );
+        let (context, _) = load_turn_context_detailed(&pool, &proactive_owner, &claimed, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            context.restricted,
+            "proactive claim must restrict the loaded context"
+        );
+        let step = nod_runtime::build_turn_request(&context, CancellationToken::new());
+        assert!(step.restricted, "executor step must forward restricted");
+        assert_eq!(
+            nod_providers::agent::build_chat_completion_request(&step, "m1").max_tokens,
+            Some(nod_ports::agent::OBSERVER_OUTPUT_TOKENS)
+        );
+        assert_eq!(
+            nod_providers::agent::build_chat_completion_request(&step, "m1").max_tokens,
+            Some(16_000)
+        );
+        assert_eq!(
+            nod_providers::agent::build_completion_request(&step, "m1").max_tokens,
+            Some(16_000)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn failed_and_interrupted_settlements_keep_completed_and_uncertain_calls() {
         struct TwoWrites {
             interrupt: Option<CancellationToken>,

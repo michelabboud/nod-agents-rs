@@ -852,6 +852,108 @@ mod tests {
         assert_eq!(plain.prompt, "hi");
     }
 
+    #[test]
+    fn restricted_max_tokens_flattened_request_caps_at_observer_limit() {
+        // f5be4dec: a restricted (observer/proactive) session caps
+        // the flattened completion at OBSERVER_OUTPUT_TOKENS; an
+        // unrestricted request carries no ceiling at all.
+        let mut restricted = request(vec![], "hi");
+        restricted.restricted = true;
+        let built = build_completion_request(&restricted, "m1");
+        assert_eq!(
+            built.max_tokens,
+            Some(nod_ports::agent::OBSERVER_OUTPUT_TOKENS)
+        );
+        assert_eq!(built.max_tokens, Some(16_000));
+        let plain = build_completion_request(&request(vec![], "hi"), "m1");
+        assert_eq!(plain.max_tokens, None);
+    }
+
+    #[test]
+    fn restricted_max_tokens_chat_request_caps_at_observer_limit() {
+        let mut restricted = request(vec![], "hi");
+        restricted.restricted = true;
+        restricted.tools = vec![tool_def("apps", false)];
+        let built = build_chat_completion_request(&restricted, "m1");
+        assert_eq!(
+            built.max_tokens,
+            Some(nod_ports::agent::OBSERVER_OUTPUT_TOKENS)
+        );
+        assert_eq!(built.max_tokens, Some(16_000));
+        let plain = build_chat_completion_request(&request(vec![], "hi"), "m1");
+        assert_eq!(plain.max_tokens, None);
+    }
+
+    #[tokio::test]
+    async fn restricted_max_tokens_reaches_wire_on_flattened_step() {
+        let payload = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "content": "hi" },
+            }],
+            "usage": { "prompt_tokens": 3, "completion_tokens": 2 },
+        })
+        .to_string();
+        for restricted in [true, false] {
+            let (base, captured, handle) = serve_once("200 OK", payload.clone()).await;
+            let agent = ChatClientAgent::new("openai-completions", &base, "k", None, "m1".into());
+            let mut req = request(vec![], "hello");
+            req.restricted = restricted;
+            let outcome = agent.run_turn(req).await.unwrap();
+            handle.await.unwrap();
+            assert_eq!(outcome.assistant_text.as_deref(), Some("hi"));
+            let sent = captured.lock().unwrap().clone();
+            if restricted {
+                assert!(
+                    sent.contains("\"max_tokens\":16000"),
+                    "restricted flattened step must cap max_tokens at 16000: {sent}"
+                );
+            } else {
+                assert!(
+                    !sent.contains("\"max_tokens\""),
+                    "unrestricted flattened step must not set max_tokens: {sent}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn restricted_max_tokens_reaches_wire_on_tool_step() {
+        let payload = json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": { "content": null, "tool_calls": [{
+                    "id": "call_9", "type": "function",
+                    "function": { "name": "apps", "arguments": "{}" },
+                }] },
+            }],
+            "usage": { "prompt_tokens": 11, "completion_tokens": 7 },
+        })
+        .to_string();
+        for restricted in [true, false] {
+            let (base, captured, handle) = serve_once("200 OK", payload.clone()).await;
+            let agent = ChatClientAgent::new("openai-completions", &base, "k", None, "m1".into());
+            let mut req = request(vec![], "find mail tools");
+            req.tools = vec![tool_def("apps", false)];
+            req.restricted = restricted;
+            let outcome = agent.run_turn(req).await.unwrap();
+            handle.await.unwrap();
+            assert_eq!(outcome.tool_calls.len(), 1);
+            let sent = captured.lock().unwrap().clone();
+            if restricted {
+                assert!(
+                    sent.contains("\"max_tokens\":16000"),
+                    "restricted tool step must cap max_tokens at 16000: {sent}"
+                );
+            } else {
+                assert!(
+                    !sent.contains("\"max_tokens\""),
+                    "unrestricted tool step must not set max_tokens: {sent}"
+                );
+            }
+        }
+    }
+
     /// One-shot fake LLM server on a real TCP listener: captures the
     /// request body and answers one canned HTTP response.
     async fn serve_once(
