@@ -9698,3 +9698,234 @@ mod slice6_loop_tests {
         assert!(gate.shutdown_requested());
     }
 }
+
+#[cfg(test)]
+mod integrations_backoff_tests {
+    use super::*;
+
+    // 2024-01-01T00:00:00.000Z in unix ms.
+    const BACKOFF_UNTIL_MS: i64 = 1_704_067_200_000;
+
+    fn backoff_wait(status: u16, code: Option<&str>) -> nod_ports::IntegrationBackoff {
+        nod_ports::IntegrationBackoff {
+            until: BACKOFF_UNTIL_MS,
+            status,
+            code: code.map(str::to_string),
+        }
+    }
+
+    struct BackoffStubProvider {
+        backoff: Option<nod_ports::IntegrationBackoff>,
+    }
+
+    #[async_trait::async_trait]
+    impl nod_ports::IntegrationProvider for BackoffStubProvider {
+        fn id(&self) -> &str {
+            "stub-backoff"
+        }
+        fn configured(&self) -> bool {
+            true
+        }
+        fn connection_backoff(&self) -> Option<nod_ports::IntegrationBackoff> {
+            self.backoff.clone()
+        }
+    }
+
+    struct DefaultBackoffProvider;
+
+    #[async_trait::async_trait]
+    impl nod_ports::IntegrationProvider for DefaultBackoffProvider {
+        fn id(&self) -> &str {
+            "stub-default"
+        }
+        fn configured(&self) -> bool {
+            true
+        }
+        // `connection_backoff` intentionally not overridden.
+    }
+
+    fn integrations_with_backoff(backoff: Option<nod_ports::IntegrationBackoff>) -> Integrations {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nod:invalid@127.0.0.1:1/nod")
+            .expect("lazy pool");
+        Integrations::new(
+            pool,
+            "owner-1".to_string(),
+            Arc::new(BackoffStubProvider { backoff }),
+            "http://127.0.0.1:1".to_string(),
+            false,
+            crate::events::EventBus::new(),
+            None,
+            None,
+            None,
+        )
+        .expect("integrations")
+    }
+
+    #[test]
+    fn backoff_refusal_429_without_code_backoff() {
+        let wait = backoff_wait(429, None);
+        let error = backoff_refusal(&wait, "action");
+        assert_eq!(error.status_code, 429);
+        assert_eq!(error.code, None);
+        assert!(error.not_run, "backoff refusal is notRun: {error:?}");
+        assert!(
+            !error.internal,
+            "backoff refusal is not internal: {error:?}"
+        );
+        assert_eq!(
+            error.message,
+            "The connection service is rate limiting this install (HTTP 429), so Nod is not calling it until 2024-01-01T00:00:00.000Z. Nod did not send this action. It can run after that time."
+        );
+    }
+
+    #[test]
+    fn backoff_refusal_503_with_code_background_backoff() {
+        let wait = backoff_wait(503, Some("public_budget_exceeded"));
+        let error = backoff_refusal(&wait, "background");
+        assert_eq!(error.status_code, 503);
+        assert_eq!(error.code.as_deref(), Some("public_budget_exceeded"));
+        assert!(error.not_run, "backoff refusal is notRun: {error:?}");
+        assert!(
+            !error.internal,
+            "backoff refusal is not internal: {error:?}"
+        );
+        assert_eq!(
+            error.message,
+            "The connection service is unavailable (public_budget_exceeded, HTTP 503), so Nod is not calling it until 2024-01-01T00:00:00.000Z. Nod did not read this source. Do not retry this source now; it is checked again after that time."
+        );
+    }
+
+    #[test]
+    fn backoff_refusal_verb_reason_and_tail_variants_backoff() {
+        // Non-429 without a code: unavailable verb, bare HTTP reason,
+        // epoch formatting, and the non-background (action) tail for
+        // any work other than exactly "background".
+        let mut epoch_wait = backoff_wait(500, None);
+        epoch_wait.until = 0;
+        let error = backoff_refusal(&epoch_wait, "search");
+        assert_eq!(error.status_code, 500);
+        assert_eq!(error.code, None);
+        assert!(error.not_run);
+        assert_eq!(
+            error.message,
+            "The connection service is unavailable (HTTP 500), so Nod is not calling it until 1970-01-01T00:00:00.000Z. Nod did not send this action. It can run after that time."
+        );
+
+        // 429 with a code keeps the rate-limit verb and prefixes the
+        // code to the reason.
+        let coded_wait = backoff_wait(429, Some("provider_rate_limited"));
+        let coded = backoff_refusal(&coded_wait, "action");
+        assert_eq!(coded.status_code, 429);
+        assert_eq!(coded.code.as_deref(), Some("provider_rate_limited"));
+        assert_eq!(
+            coded.message,
+            "The connection service is rate limiting this install (provider_rate_limited, HTTP 429), so Nod is not calling it until 2024-01-01T00:00:00.000Z. Nod did not send this action. It can run after that time."
+        );
+
+        // The refusal builder itself has no read exemption: "read"
+        // still gets the action tail. Exempting reads is the gate's
+        // job (`service_wait`), not this formatter's.
+        let read_error = backoff_refusal(&coded_wait, "read");
+        assert!(
+            read_error
+                .message
+                .ends_with("Nod did not send this action. It can run after that time."),
+            "{read_error:?}"
+        );
+    }
+
+    #[test]
+    fn provider_default_connection_backoff_is_none_backoff() {
+        assert_eq!(DefaultBackoffProvider.connection_backoff(), None);
+        assert_eq!(
+            BackoffStubProvider { backoff: None }.connection_backoff(),
+            None
+        );
+        assert_eq!(
+            BackoffStubProvider {
+                backoff: Some(backoff_wait(503, Some("service_unavailable"))),
+            }
+            .connection_backoff(),
+            Some(backoff_wait(503, Some("service_unavailable")))
+        );
+    }
+
+    #[tokio::test]
+    async fn service_wait_without_backoff_allows_all_backoff() {
+        let service = integrations_with_backoff(None);
+        for (work, action) in [
+            ("action", Some("GMAIL_SEND_EMAIL")),
+            ("background", None),
+            ("read", None),
+            ("search", Some("SEARCH_TOOLS")),
+        ] {
+            assert!(
+                service.service_wait(work, action).is_ok(),
+                "no backoff must allow {work:?} {action:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn service_wait_read_work_is_exempt_backoff() {
+        let service = integrations_with_backoff(Some(backoff_wait(429, None)));
+        assert!(service.service_wait("read", None).is_ok());
+        // The read exemption precedes the action check, so it holds
+        // even alongside a non-exempt action name.
+        assert!(
+            service
+                .service_wait("read", Some("GMAIL_SEND_EMAIL"))
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn service_wait_connected_actions_are_exempt_backoff() {
+        let service = integrations_with_backoff(Some(backoff_wait(503, None)));
+        for action in ["CONNECTED_HTTP", "CONNECTED_MCP_CALL", "CONNECTED_CLI"] {
+            assert!(
+                service.service_wait("action", Some(action)).is_ok(),
+                "{action} must be exempt"
+            );
+            // The connected exemption also wins over background work.
+            assert!(
+                service.service_wait("background", Some(action)).is_ok(),
+                "background {action} must be exempt"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn service_wait_refuses_non_exempt_work_backoff() {
+        let wait = backoff_wait(503, Some("service_unavailable"));
+        let service = integrations_with_backoff(Some(wait.clone()));
+
+        let expected = backoff_refusal(&wait, "action");
+        let error = service
+            .service_wait("action", Some("GMAIL_SEND_EMAIL"))
+            .expect_err("non-exempt action must be refused under backoff");
+        assert_eq!(error.status_code, expected.status_code);
+        assert_eq!(error.message, expected.message);
+        assert_eq!(error.code, expected.code);
+        assert_eq!(error.not_run, expected.not_run);
+        assert!(error.not_run);
+
+        // Background work without an exempt action gets the
+        // background tail.
+        let background = service
+            .service_wait("background", None)
+            .expect_err("background must be refused under backoff");
+        assert_eq!(background.status_code, 503);
+        assert_eq!(background.code.as_deref(), Some("service_unavailable"));
+        assert!(background.message.contains("Nod did not read this source."));
+        assert!(!background.message.contains("Nod did not send this action."));
+
+        // Near-miss action names are not exempt: the match is exact
+        // and case-sensitive.
+        for action in ["CONNECTED_HTTP_EXTRA", "connected_http", "CONNECTED_HTTP "] {
+            let refused = service.service_wait("action", Some(action));
+            assert!(refused.is_err(), "{action:?} must not be exempt");
+        }
+    }
+}
