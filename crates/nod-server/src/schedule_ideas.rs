@@ -33,6 +33,14 @@ pub trait IdeasMemoryState: Send + Sync {
 
 #[async_trait]
 pub trait LimitReachedPort: Send + Sync {
+    /// Check-in preparation gate (upstream `preparationBlocked(true)`):
+    /// `true` pauses curation while the monthly preparation
+    /// allowance is `reached` — exhausted, or a declined request
+    /// size still does not fit. Implementations read `reached`
+    /// from `ledger::preparation_limit` (never `exhausted` alone;
+    /// automatic preparation gates on `exhausted` instead) and
+    /// fail closed: a read that cannot prove headroom returns
+    /// `true` so curation never spends unprovably.
     async fn limit_reached(&self) -> bool;
 }
 
@@ -203,7 +211,7 @@ impl ScheduleIdeas {
         if !enabled || self.ports.limit_reached.limit_reached().await {
             return Ok(());
         }
-        let rows: Vec<(String, time::OffsetDateTime)> =
+        let rows: Vec<(Uuid, String, time::OffsetDateTime)> =
             sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "{} ORDER BY m.created_at DESC,m.id DESC LIMIT {RECENT_MESSAGES}",
                 learnable_text_sql()
@@ -211,7 +219,7 @@ impl ScheduleIdeas {
             .bind(&self.owner_id)
             .fetch_all(&self.pool)
             .await?;
-        let newest = rows.first().map(|(_, at)| *at);
+        let newest = rows.first().map(|(_, _, at)| *at);
         if let Some(newest) = newest
             && let Some((_, Some(read_until))) = &saved
             && newest.to_string() <= *read_until
@@ -234,7 +242,7 @@ impl ScheduleIdeas {
         }
         let mut room: i64 = INPUT_LIMIT as i64;
         let mut messages: Vec<String> = Vec::new();
-        for (text, _) in &rows {
+        for (_, text, _) in &rows {
             if memory_tree::is_unsafe_strs(&[text.as_str()]) {
                 continue;
             }
@@ -364,3 +372,127 @@ pub fn routes() -> Router<crate::AppState> {
 
 pub type ExecutorTx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
 pub type _Unused = Uuid;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingCurator(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl MemoryCurator for CountingCurator {
+        fn configured(&self) -> bool {
+            true
+        }
+        async fn curate(
+            &self,
+            task: &str,
+            _instructions: &str,
+            _input: &Value,
+        ) -> Result<Value, String> {
+            assert_eq!(task, "ideas");
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ideas": [] }))
+        }
+    }
+
+    struct FixedMemory;
+
+    #[async_trait]
+    impl IdeasMemoryState for FixedMemory {
+        async fn state(&self) -> (bool, bool) {
+            (true, false)
+        }
+    }
+
+    struct FakeLimit(bool);
+
+    #[async_trait]
+    impl LimitReachedPort for FakeLimit {
+        async fn limit_reached(&self) -> bool {
+            self.0
+        }
+    }
+
+    struct NoApps;
+
+    #[async_trait]
+    impl AppsPort for NoApps {
+        async fn apps(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    fn service(pool: PgPool, owner: &str, reached: bool, calls: Arc<AtomicUsize>) -> ScheduleIdeas {
+        ScheduleIdeas::new(
+            pool,
+            owner.to_string(),
+            ScheduleIdeasPorts {
+                curator: Arc::new(CountingCurator(calls)),
+                memory_state: Arc::new(FixedMemory),
+                limit_reached: Arc::new(FakeLimit(reached)),
+                apps: Arc::new(NoApps),
+            },
+        )
+    }
+
+    /// Check-in pause: while the preparation allowance is
+    /// reached, `update` makes zero curator calls; once it
+    /// fits again (the positive control, same owner, seeded
+    /// learnable message), curation runs.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn update_pauses_curation_while_limit_reached() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("schedule-ideas-test-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let bot = crate::bots::create_bot(
+            &mut conn,
+            &owner,
+            &crate::bots::BotProfile {
+                name: "Penny".to_string(),
+                job: "Track my bills".to_string(),
+                instructions: String::new(),
+                greeting: String::new(),
+                avatar: None,
+                model: Some(crate::models::Selection {
+                    connection_id: Uuid::new_v4(),
+                    model_id: "test-model".to_string(),
+                    effort: "high".to_string(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        // Learnable message: owner user text over 10 minutes old.
+        sqlx::query(
+            "INSERT INTO messages(id,owner_id,role,text,thread_id,created_at) \
+             SELECT $1,$2,'user','I run a synthetic gym on weekends.',thread_id,now()-interval '90 minutes' \
+             FROM messages WHERE owner_id=$2 AND bot_id=$3 LIMIT 1",
+        )
+        .bind(Uuid::new_v4())
+        .bind(&owner)
+        .bind(bot)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        drop(conn);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        service(pool.clone(), &owner, true, calls.clone())
+            .update()
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        service(pool.clone(), &owner, false, calls.clone())
+            .update()
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}

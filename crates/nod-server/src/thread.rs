@@ -15912,6 +15912,26 @@ fn failure_error_text(failure: Option<nod_ports::ModelFailure>) -> String {
     }
 }
 
+/// User-facing text for a preparation refusal (upstream
+/// `PreparationLimitError` message): names the allowance when the
+/// ledger read proves `maximum_usd`, and always directs the owner
+/// to Usage, where the preparation limit is changed.
+fn preparation_limit_message(maximum_usd: Option<f64>) -> String {
+    match maximum_usd {
+        Some(maximum) if maximum > 0.0 && maximum.is_finite() => format!(
+            "The next model request does not fit the ${maximum} monthly preparation allowance. Change the preparation limit in Usage to continue."
+        ),
+        _ => "The next model request does not fit the monthly preparation allowance. Change the preparation limit in Usage to continue.".to_string(),
+    }
+}
+
+/// Presentation for a preparation refusal: the upstream failTurn
+/// cause (`{reason, link: 'usage'}`) so clients can link the
+/// failure notice to Usage.
+fn preparation_limit_presentation(message: &str) -> Value {
+    serde_json::json!({ "cause": { "reason": message, "link": "usage" } })
+}
+
 /// Lease heartbeat for one executing turn: renews `lease_expires_at`
 /// every 20 s only while the fence still matches; on fence loss it
 /// cancels `lease_lost` so the executor settles interrupted instead
@@ -16576,19 +16596,57 @@ async fn execute_claimed_registered(
         }
         SettleStatus::Failed => {
             let error_text = failure_error_text(failure);
-            outcome.settled = settle_turn_with_append(
-                pool,
-                owner_id,
-                claimed,
-                "failed",
-                Some(error_text.as_str()),
-                Some(failure_message),
-                None,
-                None,
-                &[],
-                &append,
-            )
-            .await?;
+            if failure.is_some_and(|failure| failure.kind == ModelFailureKind::PreparationLimit) {
+                // Upstream executeTurn prep branch (f5be4dec), first
+                // before generic failure handling: expected failure
+                // with the cause linked to Usage, owner words
+                // withdrawn. The request was refused before dispatch,
+                // so no uncertain-write override applies.
+                let maximum = crate::ledger::preparation_limit(pool, owner_id)
+                    .await
+                    .ok()
+                    .and_then(|value| value.get("monthlyUsd").and_then(Value::as_f64));
+                let message = preparation_limit_message(maximum);
+                let presentation = preparation_limit_presentation(&message);
+                outcome.settled = settle_turn_with_append(
+                    pool,
+                    owner_id,
+                    claimed,
+                    "failed",
+                    Some(error_text.as_str()),
+                    Some(message.as_str()),
+                    Some(&presentation),
+                    None,
+                    &[],
+                    &append,
+                )
+                .await?;
+                if outcome.settled
+                    && let Ok(mut conn) = pool.acquire().await
+                    && let Err(error) = withdraw_on_conn(&mut conn, owner_id, &[claimed.id]).await
+                {
+                    tracing::error!(
+                        event = "preparation_withdraw_failed",
+                        error = ?error,
+                        turn_id = %claimed.id,
+                        "preparation refusal withdraw failed"
+                    );
+                }
+            } else {
+                outcome.settled = settle_turn_with_append(
+                    pool,
+                    owner_id,
+                    claimed,
+                    "failed",
+                    Some(error_text.as_str()),
+                    Some(failure_message),
+                    None,
+                    None,
+                    &[],
+                    &append,
+                )
+                .await?;
+            }
         }
         SettleStatus::Waiting => match &plan.waiting {
             Some(waiting) => {
@@ -19775,6 +19833,33 @@ mod tests {
             Some(1_000_000)
         ));
         assert!(!fallback_moves_on(1, Kind::PreparationLimit, 10, None));
+    }
+
+    #[test]
+    fn preparation_limit_settlement_carries_usage_cause() {
+        use ModelFailureKind as Kind;
+        // turns.error spelling for a prep refusal.
+        assert_eq!(
+            failure_error_text(Some(nod_ports::ModelFailure::simple(
+                Kind::PreparationLimit
+            ))),
+            "preparation_limit"
+        );
+        // With a proven allowance the message names it and
+        // directs the owner to Usage; unproven reads still
+        // carry the Usage direction without inventing a figure.
+        let with_maximum = preparation_limit_message(Some(5.0));
+        assert!(with_maximum.contains("$5"), "{with_maximum}");
+        assert!(with_maximum.contains("Usage"), "{with_maximum}");
+        let without_maximum = preparation_limit_message(None);
+        assert!(!without_maximum.contains('$'), "{without_maximum}");
+        assert!(without_maximum.contains("Usage"), "{without_maximum}");
+        assert!(!preparation_limit_message(Some(0.0)).contains('$'));
+        // Cause presentation mirrors upstream failTurn semantics:
+        // reason is the user text, link routes to Usage.
+        let presentation = preparation_limit_presentation(&with_maximum);
+        assert_eq!(presentation["cause"]["link"], "usage");
+        assert_eq!(presentation["cause"]["reason"], with_maximum);
     }
 
     #[test]

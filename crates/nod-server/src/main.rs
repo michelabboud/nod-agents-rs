@@ -252,12 +252,52 @@ fn build_mail_check(
             owner_id.clone(),
             typesafe_key,
         ));
+    let gate_pool = pool.clone();
+    let gate_owner = owner_id.clone();
     let curator: std::sync::Arc<dyn nod_providers::mail_check::MailCurator> = std::sync::Arc::new(
         CuratorMailAdapter(build_memory_curator(state, pool, owner_id)),
     );
-    Some(std::sync::Arc::new(
+    let inner: std::sync::Arc<dyn nod_providers::mail_check::MailCheckFn> = std::sync::Arc::new(
         nod_providers::mail_check::MailCheck::new(Some(decisions), Some(curator)),
-    ))
+    );
+    Some(std::sync::Arc::new(ExhaustedGatedMailCheck {
+        inner,
+        pool: gate_pool,
+        owner_id: gate_owner,
+    }))
+}
+
+/// Automatic-preparation gate for mail checks (upstream
+/// `preparationPause()` at the mail-check seam): while the
+/// monthly preparation allowance is `exhausted`, mail checks
+/// withhold every message unchecked without dispatching.
+/// `reached` alone does not pause mail — smaller automatic
+/// work keeps running until the allowance itself is used up.
+struct ExhaustedGatedMailCheck {
+    inner: std::sync::Arc<dyn nod_providers::mail_check::MailCheckFn>,
+    pool: sqlx::PgPool,
+    owner_id: String,
+}
+
+#[async_trait::async_trait]
+impl nod_providers::mail_check::MailCheckFn for ExhaustedGatedMailCheck {
+    async fn check_mail(
+        &self,
+        emails: &[nod_providers::mail_check::Mail],
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Vec<nod_providers::mail_check::MailVerdict> {
+        if preparation_exhausted(&self.pool, &self.owner_id).await {
+            return emails
+                .iter()
+                .map(|_| {
+                    nod_providers::mail_check::MailVerdict::Failed(
+                        "Automatic preparation is paused until the monthly preparation allowance has room again.".to_string(),
+                    )
+                })
+                .collect();
+        }
+        self.inner.check_mail(emails, cancel).await
+    }
 }
 
 /// Local-files service construction (Gap-4 rows 16/17):
@@ -1635,7 +1675,13 @@ async fn run() -> anyhow::Result<()> {
                     phase_integrations.as_deref(),
                 )
                 .await;
-                if let Err(error) = nod_server::thread::proactivity_due(
+                // Model-available check-in gate (upstream
+                // `preparationBlocked(true)`): while the
+                // preparation allowance is reached, due selection
+                // pauses instead of enqueueing observer work.
+                if preparation_reached(&phase_pool, &phase_owner).await {
+                    // Paused: retry on the next heartbeat phase.
+                } else if let Err(error) = nod_server::thread::proactivity_due(
                     &phase_pool,
                     &phase_owner,
                     &catalog,
@@ -2034,21 +2080,47 @@ impl nod_server::schedule_ideas::IdeasMemoryState for IdeasMemoryStateImpl {
     }
 }
 
+/// Check-in preparation gate (upstream `preparationBlocked(true)`):
+/// `reached` — paused while a declined request size still does
+/// not fit. Fail-closed: a read that cannot prove headroom also
+/// pauses, so check-ins never spend unprovably.
+async fn preparation_reached(pool: &sqlx::PgPool, owner_id: &str) -> bool {
+    match nod_server::ledger::preparation_limit(pool, owner_id).await {
+        Ok(value) => value
+            .get("reached")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true),
+        Err(error) => {
+            tracing::error!(event = "preparation_limit_failed", error = %error, "preparation limit check failed");
+            true
+        }
+    }
+}
+
+/// Automatic preparation gate (upstream `preparationBlocked(false)`):
+/// `exhausted` only — a declined-size refusal does not pause
+/// smaller automatic work; each such request is still refused
+/// at dispatch by the reserve. Fail-closed like
+/// [`preparation_reached`].
+async fn preparation_exhausted(pool: &sqlx::PgPool, owner_id: &str) -> bool {
+    match nod_server::ledger::preparation_limit(pool, owner_id).await {
+        Ok(value) => value
+            .get("exhausted")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true),
+        Err(error) => {
+            tracing::error!(event = "preparation_limit_failed", error = %error, "preparation limit check failed");
+            true
+        }
+    }
+}
+
 struct PreparationLimitImpl(sqlx::PgPool, String);
 
 #[async_trait::async_trait]
 impl nod_server::schedule_ideas::LimitReachedPort for PreparationLimitImpl {
     async fn limit_reached(&self) -> bool {
-        match nod_server::ledger::preparation_limit(&self.0, &self.1).await {
-            Ok(value) => value
-                .get("reached")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
-            Err(error) => {
-                tracing::error!(event = "preparation_limit_failed", error = %error, "preparation limit check failed");
-                false
-            }
-        }
+        preparation_reached(&self.0, &self.1).await
     }
 }
 
@@ -3778,6 +3850,16 @@ mod tests {
     use serde_json::json;
     use std::{path::PathBuf, sync::Arc, time::Duration};
     use uuid::Uuid;
+
+    /// Both preparation gates fail closed: a ledger read that
+    /// cannot prove headroom pauses check-ins (`reached`) and
+    /// automatic preparation (`exhausted`) alike.
+    #[tokio::test]
+    async fn preparation_gates_fail_closed_on_unprovable_read() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://nod:nod-local@127.0.0.1:1/nod").unwrap();
+        assert!(preparation_reached(&pool, "owner").await);
+        assert!(preparation_exhausted(&pool, "owner").await);
+    }
 
     #[tokio::test]
     async fn drain_timeout_starts_at_signal_not_at_serve_start() {

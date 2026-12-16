@@ -319,15 +319,19 @@ struct LimitPort(PgPool, String);
 
 #[async_trait]
 impl LimitReachedPort for LimitPort {
+    /// Check-in gate (upstream `preparationBlocked(true)`): bot
+    /// themes pause on `reached`, never on `exhausted` alone.
+    /// Fail-closed: a read that cannot prove the allowance has
+    /// room also pauses, so curation never spends unprovably.
     async fn limit_reached(&self) -> bool {
         match crate::ledger::preparation_limit(&self.0, &self.1).await {
             Ok(value) => value
                 .get("reached")
                 .and_then(Value::as_bool)
-                .unwrap_or(false),
+                .unwrap_or(true),
             Err(error) => {
                 tracing::error!(event = "preparation_limit_failed", error = %error, "preparation limit check failed");
-                false
+                true
             }
         }
     }
@@ -412,12 +416,12 @@ mod tests {
         sensitive: bool,
     }
 
-    struct FakeLimit;
+    struct FakeLimit(bool);
 
     #[async_trait]
     impl LimitReachedPort for FakeLimit {
         async fn limit_reached(&self) -> bool {
-            false
+            self.0
         }
     }
 
@@ -537,7 +541,7 @@ mod tests {
             BotThemesPorts {
                 curator,
                 memory_state: Arc::new(SharedMemory(memory.clone())),
-                limit_reached: Arc::new(FakeLimit),
+                limit_reached: Arc::new(FakeLimit(false)),
             },
             CancellationToken::new(),
             crate::events::EventBus::new(),
@@ -589,5 +593,51 @@ mod tests {
         assert_eq!(tasks[0]["origin"], json!("helper"));
         assert_eq!(tasks[0]["source"], json!("web"));
         assert!(tasks[0]["id"].as_str().is_some_and(|id| !id.is_empty()));
+    }
+
+    /// Check-in gate fails closed: a ledger read that cannot
+    /// prove headroom (`reached` unknown) pauses bot themes
+    /// instead of spending on curation.
+    #[tokio::test]
+    async fn limit_port_fails_closed_on_unprovable_read() {
+        let pool = PgPool::connect_lazy("postgres://nod:nod-local@127.0.0.1:1/nod").unwrap();
+        let port = LimitPort(pool, "bot-themes-owner".to_string());
+        assert!(port.limit_reached().await);
+    }
+
+    /// While the preparation allowance is reached, offering
+    /// themes makes zero curator calls. The positive control
+    /// (not reached -> curator called) is
+    /// `offer_generates_screened_themes_on_greeting` above,
+    /// which drives the same code with `FakeLimit(false)`.
+    #[tokio::test]
+    async fn offer_skips_curator_when_limit_reached() {
+        struct FixedMemory;
+        #[async_trait]
+        impl IdeasMemoryState for FixedMemory {
+            async fn state(&self) -> (bool, bool) {
+                (true, false)
+            }
+        }
+        let pool = PgPool::connect_lazy("postgres://nod:nod-local@127.0.0.1:1/nod").unwrap();
+        let inputs = Arc::new(StdMutex::new(Vec::new()));
+        let themes = BotThemes::new(
+            pool.clone(),
+            "bot-themes-owner".to_string(),
+            BotThemesPorts {
+                curator: Arc::new(FakeCurator {
+                    inputs: inputs.clone(),
+                    reply: json!({ "themes": [] }),
+                    pool: pool.clone(),
+                    rename: None,
+                }),
+                memory_state: Arc::new(FixedMemory),
+                limit_reached: Arc::new(FakeLimit(true)),
+            },
+            CancellationToken::new(),
+            crate::events::EventBus::new(),
+        );
+        themes.offer(Uuid::new_v4()).await;
+        assert!(inputs.lock().unwrap().is_empty());
     }
 }
