@@ -18525,6 +18525,178 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bot_account_cancelled_detail_is_static_sanitize_sites() {
+        // 4C sanitization call site (resolver cancel path): the
+        // detail is a fixed literal returned before any query,
+        // so it can never carry driver or connection text.
+        let pool = sqlx::PgPool::connect_lazy(
+            "postgresql://nod:nod-local@127.0.0.1:54329/nod",
+        )
+        .expect("lazy pool");
+        let resolver = DbBotAccountResolver {
+            pool,
+            owner_id: "sanitize-sites-owner".to_string(),
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let error = match resolver.bot_account(Uuid::new_v4(), cancel).await {
+            Ok(_) => panic!("cancelled lookup must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.code,
+            nod_ports::computer::WorkspaceErrorCode::Cancelled
+        );
+        assert_eq!(error.detail.as_deref(), Some("Task cancelled."));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn bot_account_lookup_detail_is_static_sanitize_sites() {
+        // 4C sanitization call sites (DbBotAccountResolver):
+        // the archived path returns the static detail "bot
+        // account is no longer active", and both lookup
+        // map_err closures log the sqlx error but return the
+        // static detail "bot account lookup failed." Pin the
+        // literals exactly so a regression to
+        // error.to_string() in the detail fails here.
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let owner = format!("bot-sanitize-sites-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let bot_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO bots(id, owner_id, name, model, uid) \
+             VALUES($1,$2,'Tester','{}'::jsonb,100000)",
+        )
+        .bind(bot_id)
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE bots SET archived_at=now() WHERE id=$1")
+            .bind(bot_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let resolver = DbBotAccountResolver {
+            pool: pool.clone(),
+            owner_id: owner.clone(),
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let archived_error = match resolver.bot_account(bot_id, cancel.clone()).await {
+            Ok(_) => panic!("archived bot must fail closed"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            archived_error.code,
+            nod_ports::computer::WorkspaceErrorCode::Failed
+        );
+        assert_eq!(
+            archived_error.detail.as_deref(),
+            Some("bot account is no longer active")
+        );
+        // Driver failure (closed pool) surfaces the same static
+        // detail; sqlx error text (pool state, host, port)
+        // stays in the log only.
+        pool.close().await;
+        let lookup_error = match resolver.bot_account(Uuid::new_v4(), cancel).await {
+            Ok(_) => panic!("closed pool must fail the lookup"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            lookup_error.code,
+            nod_ports::computer::WorkspaceErrorCode::Failed
+        );
+        assert_eq!(
+            lookup_error.detail.as_deref(),
+            Some("bot account lookup failed.")
+        );
+        let rendered = lookup_error.to_string();
+        assert!(!rendered.contains("PoolClosed"), "{rendered}");
+        assert!(!rendered.contains("127.0.0.1"), "{rendered}");
+        assert!(!rendered.contains("54329"), "{rendered}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn dispatch_bot_work_error_propagates_sanitized_sanitize_sites() {
+        // 4C sanitization call sites (dispatch_bot): every
+        // sqlx failure inside the `bot` arms propagates
+        // through db_tool_error, whose model-facing text is
+        // static. The work-rows arm is forced by renaming
+        // `tasks` (restored before any assertion); its driver
+        // error names the missing relation and must not leak.
+        // The roster and delete arms are forced with a closed
+        // pool. Exact-string pins fail if any arm regresses
+        // to interpolating the driver error.
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let owner = format!("bot-sanitize-sites-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let mut registry = bare_registry();
+        registry.pool = Some(pool.clone());
+        registry.owner_id = Some(owner.clone());
+        let ctx = dispatch_ctx();
+
+        let backup = format!(
+            "tasks_sanitize_sites_backup_{}",
+            Uuid::new_v4().to_string().replace('-', "")
+        );
+        // `backup` is a server-generated identifier (fixed
+        // prefix + uuid hex); AssertSqlSafe marks the audit.
+        let rename_away = format!("ALTER TABLE tasks RENAME TO {backup}");
+        sqlx::query(sqlx::AssertSqlSafe(rename_away.as_str()))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let work_call = tool_call("bot", serde_json::json!({ "action": "list" }));
+        let work_result = registry.dispatch(&work_call, &ctx).await;
+        let rename_back = format!("ALTER TABLE {backup} RENAME TO tasks");
+        sqlx::query(sqlx::AssertSqlSafe(rename_back.as_str()))
+            .execute(&pool)
+            .await
+            .unwrap();
+        match work_result {
+            ToolDispatch::Failed(message) => {
+                assert_eq!(
+                    message,
+                    "Listing bot work failed due to an internal storage error. The action did not run."
+                );
+                assert!(!message.contains("does not exist"), "{message}");
+                assert!(!message.contains("tasks"), "{message}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+
+        pool.close().await;
+        let list_call = tool_call("bot", serde_json::json!({ "action": "list" }));
+        match registry.dispatch(&list_call, &ctx).await {
+            ToolDispatch::Failed(message) => {
+                assert_eq!(
+                    message,
+                    "Listing bots failed due to an internal storage error. The action did not run."
+                );
+                assert!(!message.contains("127.0.0.1"), "{message}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        let delete_call = tool_call(
+            "bot",
+            serde_json::json!({ "action": "delete", "id": Uuid::new_v4().to_string() }),
+        );
+        match registry.dispatch(&delete_call, &ctx).await {
+            ToolDispatch::Failed(message) => {
+                assert_eq!(
+                    message,
+                    "Deleting the bot failed due to an internal storage error. The action did not run."
+                );
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn read_only_bash_runs_after_an_unknown_write_outcome() {
         // The read-only verdict itself comes from
         // `Trust::read_only` (wiring asserted in
