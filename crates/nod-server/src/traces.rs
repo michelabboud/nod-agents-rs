@@ -135,22 +135,6 @@ fn uuid_re() -> &'static Regex {
     })
 }
 
-fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
-    let mut block = [0u8; 64];
-    if key.len() > 64 {
-        let hashed = Sha256::digest(key);
-        block[..32].copy_from_slice(&hashed);
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner: Vec<u8> = block.iter().map(|b| b ^ 0x36).collect();
-    inner.extend_from_slice(message);
-    let inner_hash = Sha256::digest(&inner);
-    let mut outer: Vec<u8> = block.iter().map(|b| b ^ 0x5c).collect();
-    outer.extend_from_slice(&inner_hash);
-    Sha256::digest(&outer).to_vec()
-}
-
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -258,7 +242,7 @@ impl ModelTraces {
 
     fn pseudonym(&self, value: &str) -> String {
         let date = iso_date_now();
-        let digest = hmac_sha256(&self.salt, format!("{date}:{value}").as_bytes());
+        let digest = crate::vault::hmac_sha256(&self.salt, format!("{date}:{value}").as_bytes());
         hex(&digest)[..32].to_string()
     }
 
@@ -269,7 +253,7 @@ impl ModelTraces {
             .expect("traces lock")
             .conversation_key
             .clone();
-        let digest = hmac_sha256(
+        let digest = crate::vault::hmac_sha256(
             &key,
             format!("nod:trace:conversation:v1:{session}").as_bytes(),
         );

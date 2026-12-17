@@ -19,6 +19,7 @@ use aes_gcm::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use nod_ports::{CredentialKeyStore, KeyStoreError};
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
 use url::Url;
@@ -606,6 +607,24 @@ async fn sealed_data_exists_tx(
         }
     }
     Ok(false)
+}
+
+/// Hand-rolled HMAC-SHA256 (no `hmac` crate dependency; shared by
+/// the trace pseudonymizer and the chat-verification fingerprint).
+pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = Sha256::digest(key);
+        block[..32].copy_from_slice(&hashed);
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner: Vec<u8> = block.iter().map(|b| b ^ 0x36).collect();
+    inner.extend_from_slice(message);
+    let inner_hash = Sha256::digest(&inner);
+    let mut outer: Vec<u8> = block.iter().map(|b| b ^ 0x5c).collect();
+    outer.extend_from_slice(&inner_hash);
+    Sha256::digest(&outer).to_vec()
 }
 
 /// Key store wrapper that verifies the key once (upstream

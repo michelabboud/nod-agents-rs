@@ -9,7 +9,8 @@
 //! where upstream is, so one database remains shareable with the
 //! TypeScript implementation throughout the migration.
 
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool, Row};
+use uuid::Uuid;
 
 /// Shared with tests that need to observe a row lock without concurrent schema changes.
 pub const SCHEMA_INITIALIZATION_LOCK: i64 = 727272727;
@@ -474,6 +475,7 @@ const REMAINING_STATEMENTS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS vault_payments_pending ON vault_payments(owner_id,created_at) WHERE status='pending'",
     "CREATE TABLE IF NOT EXISTS chat_verification_submissions (message_id uuid PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, request_id text NOT NULL, status text NOT NULL DEFAULT 'pending', code_fingerprint text NOT NULL)",
     "CREATE TABLE IF NOT EXISTS chat_verification_questions (message_id uuid PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, request_id text NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS chat_verification_submissions_request ON chat_verification_submissions(request_id)",
     // Channels (channels.ts, channel-settings.ts, channel-session.ts,
     // chat-sdk poll offsets).
     "CREATE TABLE IF NOT EXISTS channel_inbox ( source_id text PRIMARY KEY, provider text NOT NULL, account_id text NOT NULL, sender_id text NOT NULL, thread_id text NOT NULL, text text NOT NULL, received_at timestamptz NOT NULL, turn_id uuid REFERENCES turns(id), state text NOT NULL DEFAULT 'pending', created_at timestamptz NOT NULL DEFAULT now(), message_id uuid, owner_id text NOT NULL, channel text )",
@@ -618,3 +620,350 @@ const ARTIFACT_PHASE_C: &[&str] = &[
     "CREATE UNIQUE INDEX IF NOT EXISTS artifacts_versions ON artifacts(owner_id,artifact_group_id,artifact_version) WHERE artifact_group_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS artifacts_sources ON artifacts(owner_id,thread_id,source_path) WHERE artifact_group_id IS NOT NULL",
 ];
+
+// ---------------------------------------------------------------------------
+// Chat-verification accept queries (chat-verification.ts). Every query
+// is owner-scoped; the code itself is never stored, only its HMAC
+// fingerprint. Expiry is derived: a request is live only while its
+// payment is pending on a waiting-credentials turn (see
+// `WAITING_CREDENTIALS_SQL`, upstream `waitingTurnSql`).
+// ---------------------------------------------------------------------------
+
+/// Upstream `waitingTurnSql` fragment for a turn aliased `u` joined
+/// to its thread as `th`: waiting on credentials, thread not
+/// archived, and not superseded by a newer turn in the same thread
+/// (`started_at >=`, so equal starts supersede). Distinct from the
+/// payments `CURRENT_TURN_SQL` predicate, which `open()` still uses.
+pub(crate) const WAITING_CREDENTIALS_SQL: &str = "u.status='waiting' AND u.waiting_reason='credentials' \
+     AND th.archived_at IS NULL AND NOT EXISTS(SELECT 1 FROM turns newer \
+     WHERE newer.owner_id=u.owner_id AND newer.thread_id=u.thread_id AND newer.id<>u.id \
+     AND newer.started_at >= u.started_at)";
+
+/// One pending payment matched by the accept pending-match query.
+#[derive(Debug, Clone)]
+pub struct ChatVerificationMatch {
+    pub payment_id: Uuid,
+    pub turn_id: Uuid,
+}
+
+/// A recent pending payment (last 10 minutes), for the
+/// elsewhere-branch directing 409s when no pending request matches.
+#[derive(Debug, Clone)]
+pub struct ChatVerificationRecent {
+    pub channel: String,
+    pub bot_id: Option<Uuid>,
+    pub thread_id: Uuid,
+}
+
+/// A previous message found by `clientMessageId` for replay checks.
+/// Submission fields are `None` when the message exists but was not
+/// a verification submission.
+#[derive(Debug, Clone)]
+pub struct ChatVerificationReplay {
+    pub message_id: Uuid,
+    pub turn_id: Option<Uuid>,
+    pub payment_turn_id: Option<Uuid>,
+    pub thread_id: Option<Uuid>,
+    pub message_text: String,
+    pub reply_to_message_id: Option<Uuid>,
+    pub has_attachments: bool,
+    pub turn_owner_id: Option<String>,
+    pub turn_channel: Option<String>,
+    pub request_id: Option<String>,
+    pub submission_status: Option<String>,
+    pub code_fingerprint: Option<String>,
+}
+
+/// The request id bound to a question message, owner-scoped through
+/// the message row (the questions table carries no owner column).
+pub async fn chat_verification_question_request(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    message_id: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT q.request_id FROM chat_verification_questions q \
+         JOIN messages m ON m.id=q.message_id AND m.owner_id=$1 WHERE q.message_id=$2",
+    )
+    .bind(owner_id)
+    .bind(message_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map(|(request_id,)| request_id))
+}
+
+/// Bind the credentials question `message_id` to the single pending
+/// payment on `turn_id` (upstream `bindQuestion`): the message must
+/// be the owner's assistant message on the payment thread, the turn
+/// must be waiting on credentials, and exactly one payment for the
+/// turn may be pending. Returns whether a binding was written.
+pub async fn bind_chat_verification_question(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    turn_id: Uuid,
+    message_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let sql = format!(
+        "SELECT p.id::text AS request_id FROM vault_payments p \
+         JOIN turns u ON u.id=p.turn_id AND u.owner_id=p.owner_id \
+         JOIN threads th ON th.id=p.thread_id AND th.owner_id=p.owner_id \
+         WHERE p.owner_id=$1 AND p.turn_id=$2 AND p.status='pending' AND {WAITING_CREDENTIALS_SQL} \
+           AND EXISTS(SELECT 1 FROM messages m WHERE m.id=$3 AND m.owner_id=p.owner_id \
+                      AND m.role='assistant' AND m.thread_id=p.thread_id) \
+         LIMIT 2"
+    );
+    let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(owner_id)
+        .bind(turn_id)
+        .bind(message_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    let [request_id] = rows.as_slice() else {
+        return Ok(false);
+    };
+    sqlx::query(
+        "INSERT INTO chat_verification_questions(message_id, request_id) VALUES($1, $2) \
+         ON CONFLICT (message_id) DO NOTHING",
+    )
+    .bind(message_id)
+    .bind(&request_id.0)
+    .execute(&mut *conn)
+    .await?;
+    Ok(true)
+}
+
+/// Fetch the message (and submission, if any) recorded under
+/// `client_message_id` for the replay fingerprint comparison.
+pub async fn find_chat_verification_replay(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    client_message_id: Uuid,
+) -> Result<Option<ChatVerificationReplay>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT m.id, m.turn_id, m.thread_id, m.text, m.reply_to_message_id, \
+                jsonb_array_length(m.attachments) > 0 AS has_attachments, \
+                u.owner_id AS turn_owner_id, u.channel AS turn_channel, \
+                s.request_id, s.status AS submission_status, s.code_fingerprint, \
+                p.turn_id AS payment_turn_id \
+         FROM messages m \
+         LEFT JOIN chat_verification_submissions s ON s.message_id=m.id \
+         LEFT JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id \
+         LEFT JOIN vault_payments p ON p.id::text=s.request_id AND p.owner_id=m.owner_id \
+         WHERE m.id=$1 AND m.owner_id=$2",
+    )
+    .bind(client_message_id)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map(|row| ChatVerificationReplay {
+        message_id: row.get("id"),
+        turn_id: row.get("turn_id"),
+        payment_turn_id: row.get("payment_turn_id"),
+        thread_id: row.get("thread_id"),
+        message_text: row.get("text"),
+        reply_to_message_id: row.get("reply_to_message_id"),
+        has_attachments: row.get("has_attachments"),
+        turn_owner_id: row.get("turn_owner_id"),
+        turn_channel: row.get("turn_channel"),
+        request_id: row.get("request_id"),
+        submission_status: row.get("submission_status"),
+        code_fingerprint: row.get("code_fingerprint"),
+    }))
+}
+
+/// The reply target's thread/turn/channel, owner-scoped through the
+/// message row and its turn.
+pub async fn chat_verification_reply_target(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    message_id: Uuid,
+) -> Result<Option<(Option<Uuid>, Option<Uuid>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT m.thread_id, m.turn_id, u.channel FROM messages m \
+         LEFT JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id \
+         WHERE m.id=$1 AND m.owner_id=$2",
+    )
+    .bind(message_id)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+/// Whether any payment row (any status) exists for the turn; an
+/// unbound reply target on such a turn cannot accept a code.
+pub async fn chat_verification_payment_for_turn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    turn_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM vault_payments WHERE owner_id=$1 AND turn_id=$2)",
+    )
+    .bind(owner_id)
+    .bind(turn_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(exists)
+}
+
+/// Exactly the owner's pending payments on waiting-credentials
+/// turns in `thread_id`, filtered by presented request and/or turn
+/// and by `bot_id IS NOT DISTINCT FROM` the submitted bot. `LIMIT 2`
+/// so ambiguity is detectable. Runs under the caller's thread lock.
+pub async fn pending_chat_verification_matches(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    thread_id: Uuid,
+    bot_id: Option<Uuid>,
+    request_id: Option<Uuid>,
+    turn_id: Option<Uuid>,
+) -> Result<Vec<ChatVerificationMatch>, sqlx::Error> {
+    let sql = format!(
+        "SELECT p.id AS payment_id, p.turn_id AS turn_id FROM vault_payments p \
+         JOIN turns u ON u.id=p.turn_id AND u.owner_id=p.owner_id \
+         JOIN threads th ON th.id=p.thread_id AND th.owner_id=p.owner_id \
+         WHERE p.owner_id=$1 AND p.status='pending' AND {WAITING_CREDENTIALS_SQL} \
+           AND p.thread_id=$2 AND u.bot_id IS NOT DISTINCT FROM $3 \
+           AND ($4::uuid IS NULL OR p.id=$4) AND ($5::uuid IS NULL OR p.turn_id=$5) \
+         LIMIT 2"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(owner_id)
+        .bind(thread_id)
+        .bind(bot_id)
+        .bind(request_id)
+        .bind(turn_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| ChatVerificationMatch {
+            payment_id: row.get("payment_id"),
+            turn_id: row.get("turn_id"),
+        })
+        .collect())
+}
+
+/// Recent (10 minute) pending payments for the owner, any turn
+/// status: used only to direct a held-back code when nothing
+/// matched, never to accept.
+pub async fn recent_pending_chat_verifications(
+    conn: &mut PgConnection,
+    owner_id: &str,
+) -> Result<Vec<ChatVerificationRecent>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT u.channel AS channel, u.bot_id AS bot_id, p.thread_id AS thread_id \
+         FROM vault_payments p \
+         JOIN turns u ON u.id=p.turn_id AND u.owner_id=p.owner_id \
+         JOIN threads th ON th.id=p.thread_id AND th.owner_id=p.owner_id \
+         WHERE p.owner_id=$1 AND p.status='pending' AND th.archived_at IS NULL \
+           AND p.created_at >= now() - interval '10 minutes' \
+         LIMIT 5",
+    )
+    .bind(owner_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| ChatVerificationRecent {
+            channel: row.get("channel"),
+            bot_id: row.get("bot_id"),
+            thread_id: row.get("thread_id"),
+        })
+        .collect())
+}
+
+/// Distinct reserves recorded for one request (the attempt-cap
+/// counter), owner-scoped through the submission's message.
+pub async fn chat_verification_attempt_count(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    request_id: &str,
+) -> Result<i64, sqlx::Error> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_verification_submissions s \
+         JOIN messages m ON m.id=s.message_id AND m.owner_id=$1 WHERE s.request_id=$2",
+    )
+    .bind(owner_id)
+    .bind(request_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(count)
+}
+
+/// Reserve step: insert the user message carrying only the pending
+/// constant text plus the submission row with the fingerprint.
+/// The code itself never reaches the database.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_chat_verification_reserve(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    message_id: Uuid,
+    thread_id: Uuid,
+    turn_id: Uuid,
+    reply_to_message_id: Option<Uuid>,
+    bot_id: Option<Uuid>,
+    request_id: &str,
+    code_fingerprint: &str,
+    pending_text: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO messages(id, owner_id, role, text, display_text, thread_id, turn_id, \
+                               reply_to_message_id, bot_id) \
+         VALUES($1, $2, 'user', $3, $3, $4, $5, $6, $7)",
+    )
+    .bind(message_id)
+    .bind(owner_id)
+    .bind(pending_text)
+    .bind(thread_id)
+    .bind(turn_id)
+    .bind(reply_to_message_id)
+    .bind(bot_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO chat_verification_submissions(message_id, request_id, status, code_fingerprint) \
+         VALUES($1, $2, 'pending', $3)",
+    )
+    .bind(message_id)
+    .bind(request_id)
+    .bind(code_fingerprint)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Finalize step: set the submission status and the message text to
+/// the final constant, and expire the payment when the attempt cap
+/// was reached on a non-submitted outcome.
+pub async fn finalize_chat_verification(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    message_id: Uuid,
+    status: &str,
+    final_text: &str,
+    expire_payment_id: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE messages SET text=$2, display_text=$2 WHERE id=$1 AND owner_id=$3")
+        .bind(message_id)
+        .bind(final_text)
+        .bind(owner_id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("UPDATE chat_verification_submissions SET status=$2 WHERE message_id=$1")
+        .bind(message_id)
+        .bind(status)
+        .execute(&mut *conn)
+        .await?;
+    if let Some(payment_id) = expire_payment_id {
+        sqlx::query(
+            "UPDATE vault_payments SET status='superseded' \
+             WHERE id=$1 AND owner_id=$2 AND status='pending'",
+        )
+        .bind(payment_id)
+        .bind(owner_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}

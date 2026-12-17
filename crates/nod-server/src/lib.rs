@@ -20,6 +20,7 @@ pub mod browser_handoff;
 pub mod channel_settings;
 pub mod channel_transports;
 pub mod channels;
+pub mod chat_verification;
 pub mod composition;
 pub mod cron;
 pub mod curator;
@@ -1520,6 +1521,14 @@ struct SubmitResponse {
     message_id: Uuid,
     turn_id: Uuid,
     thread_id: Uuid,
+    /// Masked receipt text, set only by the verification accept leg
+    /// so ordinary responses keep their exact shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_text: Option<String>,
+    /// Verification outcome (`pending`/`submitted`/`unavailable`),
+    /// set only by the verification accept leg.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification_status: Option<String>,
 }
 
 async fn submit_message(
@@ -1679,18 +1688,71 @@ async fn submit_message(
             "Invalid card choice.",
         ));
     }
-    // Upstream verification acceptance (`verification.accept`) has
-    // no Rust owner on this route (the same documented gap as the
-    // audio route in speech.rs): it never matches here, so a
-    // presented verificationRequestId takes upstream's no-match
-    // branch and answers 409 instead of submitting the text as an
-    // ordinary message. The masked-accept leg (code-bearing text
-    // matched to a waiting request) stays unwired.
-    if body.verification_request_id.is_some() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "This verification request is no longer available.",
-        ));
+    // Upstream verification acceptance (`verification.accept`):
+    // a presented verificationRequestId or code-like text is
+    // screened before the approvals fast path, so a bare code never
+    // reaches question/approval intake as ordinary text. The audio
+    // route's verification hooks (speech.rs) stay a separate gap.
+    if body.verification_request_id.is_some()
+        || chat_verification::looks_like_verification_code(&text)
+    {
+        match (&state.payments, &state.vault_keys) {
+            (Some(payments), Some(keys)) => {
+                let payments = payments.clone();
+                let shutdown_token = state.shutdown_token.clone();
+                let submit = move |payment_id: Uuid,
+                                   turn_id: Uuid,
+                                   code: String|
+                      -> chat_verification::SubmitCodeFuture<'_> {
+                    let payments = payments.clone();
+                    let shutdown_token = shutdown_token.clone();
+                    Box::pin(async move {
+                        payments
+                            .submit_code(turn_id, &code, payment_id, &|| {
+                                shutdown_token.is_cancelled()
+                            })
+                            .await
+                    })
+                };
+                let input = chat_verification::AcceptInput {
+                    owner_id: &state.owner_id,
+                    channel: "web",
+                    text: &text,
+                    client_message_id: body.client_message_id,
+                    thread_id: body.thread_id,
+                    reply_to_message_id: body.reply_to_message_id,
+                    verification_request_id: body.verification_request_id,
+                    bot_id: body.bot_id,
+                    has_attachments,
+                    question_answer: body.question_answer.as_ref(),
+                    chat_cleared_at: body.chat_cleared_at,
+                };
+                if let Some(receipt) =
+                    chat_verification::accept_verification(&pool, keys, &submit, &input).await?
+                {
+                    state.events.refresh();
+                    state.wake.notify_waiters();
+                    return Ok(Json(SubmitResponse {
+                        message_id: receipt.message_id,
+                        turn_id: receipt.turn_id,
+                        thread_id: receipt.thread_id,
+                        message_text: Some(receipt.message_text),
+                        verification_status: Some(receipt.verification_status),
+                    }));
+                }
+            }
+            _ => {
+                // Unwired services keep today's behaviour exactly:
+                // a presented id answers 409, code-like text stays
+                // an ordinary message.
+                if body.verification_request_id.is_some() {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        chat_verification::UNAVAILABLE,
+                    ));
+                }
+            }
+        }
     }
 
     // Approval-answer precedence (upstream thread.ts): questionAnswer
@@ -1781,6 +1843,8 @@ async fn submit_message(
                         message_id,
                         turn_id,
                         thread_id: active_thread_id,
+                        message_text: None,
+                        verification_status: None,
                     }));
                 }
                 Some(approvals::AcceptOutcome::Waiting { .. }) | None => {
@@ -1913,6 +1977,8 @@ async fn submit_message(
         message_id: outcome.message_id,
         turn_id: outcome.turn_id,
         thread_id: outcome.thread_id,
+        message_text: None,
+        verification_status: None,
     }))
 }
 
