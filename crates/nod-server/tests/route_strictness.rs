@@ -91,13 +91,27 @@ async fn route_strictness_suite() {
         )),
     )
     .await;
-    // A presented verificationRequestId with no matching waiting
-    // request takes upstream's no-match branch (409 from
-    // verification.accept), never an ordinary submit.
+    // A presented verificationRequestId with ordinary text and no
+    // matching waiting request is held back 409 by
+    // verification.accept, never submitted ordinary (design
+    // 2026-12-15 §2.1/§9 T6). Masked accept applies only to a code
+    // matched to a live pending request (verification_accept.rs);
+    // a random id with ordinary text stays 409. The exact constant
+    // depends on gate ordering (security-code-only vs no-match),
+    // so both documented texts are pinned here.
     assert_eq!(
         status,
         StatusCode::CONFLICT,
         "verificationRequestId no-match conflicts: {body}"
+    );
+    let no_match_text = body["error"].as_str().unwrap_or_default();
+    assert!(
+        [
+            "Send just the card's security code.",
+            "This verification request is no longer available."
+        ]
+        .contains(&no_match_text),
+        "verificationRequestId no-match constant: {body}"
     );
 
     for (label, payload, want) in [
