@@ -153,7 +153,14 @@ fn code_bearing_payment_reply(text: &str) -> bool {
         return false;
     }
     for keyword in [
-        "code", "código", "pin", "otp", "passcode", "verification", "cvv", "cvc",
+        "code",
+        "código",
+        "pin",
+        "otp",
+        "passcode",
+        "verification",
+        "cvv",
+        "cvc",
     ] {
         let kw: Vec<char> = keyword.chars().collect();
         let mut from = 0;
