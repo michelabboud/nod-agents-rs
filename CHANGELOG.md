@@ -2,6 +2,16 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.12 — 2026-12-17
+
+Fixes from the full code review of 1.36.11 ([docs/code-review-1.36.11.md](docs/code-review-1.36.11.md): 2 blockers, 18 major, 18 minor, 9 nits). This release takes the two blockers, the verification-gate majors, and the Gemini thinking-token accounting; the remaining findings stay in [BACKLOG.md](BACKLOG.md) and the review for later lanes.
+
+### Fixed
+- **Blocker: channel codes no longer leak.** Telegram and WhatsApp intake now screens verification codes before storage and before the approval classifier, through the same accept service as the web route. A matched code stores only masked text and starts no turn; a refused code gets a fixed reply carrying no code. Ordinary messages are unchanged.
+- **Blocker: late follow-ups are no longer dropped.** A message sent while a turn runs that cannot ride a next step now settles as its own queued turn (terminal text, waiting, failed, and single-shot endings) instead of being recorded as answered. Cancellation and lease loss still win and resurrect nothing. Burst coalescing at claim time (review M1) remains open in [BACKLOG.md](BACKLOG.md).
+- **Verification gate parity:** ordinary text that merely mentions a code ("HTTP code 404", pasted order numbers) falls through to a normal message when no payment is waiting or recently waited; the recent-payment window is keyed on the turn and thread like upstream, so a late wrong-chat code is refused instead of stored; the audio route screens with the same rules and submits ordinary dictation verbatim.
+- **Gemini accounting:** `thoughtsTokenCount` now counts as output tokens in both Google parsers, so preparation settlement no longer understates Gemini spend.
+
 ## 1.36.11 — 2026-12-17
 
 The remaining code-finishable backlog ports from the 1.36.10 close-out, executed as workflow slices and merged onto `main`. Open follow-ups that remain are in [BACKLOG.md](BACKLOG.md).
