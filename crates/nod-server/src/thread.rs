@@ -23,12 +23,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use nod_ports::agent::PreparationPricing;
 use nod_ports::agent::{
     ModelEffortConfig, SessionEntry, SessionEntryKind, SessionMessage, SummarizeRequest, Summarizer,
 };
 use nod_ports::{
     Agent, AgentError, AgentOutcome, AgentOutcomeStatus, ModelFailure, ModelFailureKind,
-    SteerQueue, ToolCall, ToolDef, ToolExchange, ToolLoopEvent, TurnRequest, WaitingOutcome,
+    SteerQueue, ToolCall, ToolDef, ToolExchange, ToolLoopEvent, TurnRequest, Usage, WaitingOutcome,
     WaitingReason,
 };
 use nod_runtime::compaction::{
@@ -101,6 +102,83 @@ pub type AgentFactory = Arc<dyn Fn() -> Option<TurnAgent> + Send + Sync>;
 struct RefreshingCandidateAgent {
     models: Arc<crate::models::Models>,
     selection: crate::models::Selection,
+    /// Preparation usage recorder for this turn scope (prepwire
+    /// stamping): present only when the factory was given the
+    /// ledger pool/owner and minted the scope id. Restricted
+    /// steps stamp their usage under this scope so the ledger
+    /// release can match tagged spend against the held maximum.
+    preparation_recorder: Option<PreparationUsageRecorder>,
+}
+
+/// Records one restricted chat step's usage into the ledger,
+/// stamped with the turn scope's reservation id.
+#[derive(Clone)]
+struct PreparationUsageRecorder {
+    pool: PgPool,
+    owner_id: String,
+    preparation_id: Uuid,
+}
+
+/// Actual spent USD for one reported step usage at the access
+/// pricing rates (per-million), mirroring the provider-side
+/// settlement cost (`llm::usage_cost_usd`). Cache-token terms
+/// join this sum when the ports `Usage` carrier reports cache
+/// tokens (prepwire ports slice); until then the tagged sum
+/// can only understate, which leaves reserved residue rather
+/// than over-releasing.
+fn preparation_usage_cost_usd(usage: &Usage, pricing: &PreparationPricing) -> Option<f64> {
+    if !pricing.is_bounded() {
+        return None;
+    }
+    let input = usage.input_tokens?;
+    let output = usage.output_tokens.unwrap_or(0);
+    if input == 0 && output == 0 {
+        return None;
+    }
+    let cost = (input as f64 * pricing.input + output as f64 * pricing.output) / 1_000_000.0;
+    (cost.is_finite() && cost >= 0.0).then_some(cost)
+}
+
+/// The stamped ledger event for one restricted step. Details
+/// keys are exactly the ones the ledger SQL reads
+/// (`preparation=true` for spent, `preparationId` for the
+/// reservation scope sum/release match).
+fn preparation_usage_event(
+    recorder: &PreparationUsageRecorder,
+    turn_id: Uuid,
+    provider: &str,
+    model: &str,
+    usage: &Usage,
+    pricing: &PreparationPricing,
+) -> crate::ledger::UsageEvent {
+    let mut details = serde_json::Map::new();
+    let mut put = |key: &str, value: serde_json::Value| {
+        details.insert(key.to_string(), value);
+    };
+    put("kind", serde_json::json!("chat"));
+    put("provider", serde_json::json!(provider));
+    put("model", serde_json::json!(model));
+    if let Some(tokens) = usage.input_tokens {
+        put("inputTokens", serde_json::json!(tokens));
+    }
+    if let Some(tokens) = usage.output_tokens {
+        put("outputTokens", serde_json::json!(tokens));
+    }
+    put("preparation", serde_json::json!(true));
+    put(
+        "preparationId",
+        serde_json::json!(recorder.preparation_id.to_string()),
+    );
+    crate::ledger::UsageEvent {
+        id: Uuid::new_v4().to_string(),
+        turn_id: Some(turn_id),
+        cost_usd: preparation_usage_cost_usd(usage, pricing),
+        run_id: None,
+        parent_run_id: None,
+        session_id: None,
+        browser_id: None,
+        details: serde_json::Value::Object(details),
+    }
 }
 
 async fn current_candidate_access(
@@ -127,7 +205,42 @@ async fn current_candidate_access(
 impl Agent for RefreshingCandidateAgent {
     async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
         match current_candidate_access(&self.models, &self.selection).await {
-            Ok(access) => agent_for_access(&access).run_turn(request).await,
+            Ok(access) => {
+                let restricted = request.restricted;
+                let turn_id = request.turn_id;
+                let outcome = agent_for_access(&access).run_turn(request).await;
+                // Preparation stamping (prepwire): a restricted
+                // step that dispatched and reported usage records
+                // one tagged ledger row under this scope, so the
+                // tagged sum can cover the held reservation
+                // maximum at release. Owner (non-restricted)
+                // steps record nothing here. Record errors only
+                // lose the stamp (the ledger then keeps the
+                // reserved residue — the safe direction), so
+                // they never fail the step.
+                if restricted
+                    && let Ok(outcome_ref) = &outcome
+                    && let Some(usage) = &outcome_ref.usage
+                    && let Some(recorder) = &self.preparation_recorder
+                {
+                    let usage = *usage;
+                    let event = preparation_usage_event(
+                        recorder,
+                        turn_id,
+                        &access.provider,
+                        &access.model_id,
+                        &usage,
+                        &access.pricing,
+                    );
+                    let pool = recorder.pool.clone();
+                    let owner_id = recorder.owner_id.clone();
+                    if let Err(error) = crate::ledger::record_usage(&pool, &owner_id, &event).await
+                    {
+                        eprintln!("preparation usage recording failed: {error}");
+                    }
+                }
+                outcome
+            }
             Err(failure) => Ok(AgentOutcome::failed(failure)),
         }
     }
@@ -150,6 +263,12 @@ pub fn production_agent_factory(models: Option<Arc<crate::models::Models>>) -> A
             candidates.push(Arc::new(RefreshingCandidateAgent {
                 models: models.clone(),
                 selection,
+                // No recorder until the prepwire gate wiring
+                // threads pool/owner + the minted scope id into
+                // this factory (its design already plans those
+                // fields on this struct); restricted steps then
+                // stamp under that same scope id.
+                preparation_recorder: None,
             }));
         }
         let context_window = windows.first().copied()?;
@@ -3499,6 +3618,11 @@ struct ChatAccess {
     model_id: String,
     context_window: Option<u64>,
     effort: Option<ModelEffortConfig>,
+    /// Spec-cost pricing for preparation settlement/stamping.
+    /// All-zero (unbounded) when the spec carries no cost; the
+    /// preparation recorder then stamps a `None` cost rather
+    /// than inventing one.
+    pricing: PreparationPricing,
 }
 
 /// Relay options for a `claude_cli` selection (plan G6): `None`
@@ -3692,6 +3816,21 @@ fn resolve_chat_access(
         .get("contextWindow")
         .and_then(serde_json::Value::as_u64);
     let effort = Some(effort_config_for(&selection.effort, spec));
+    // Spec cost rates (curator.rs parse pattern): missing cost
+    // yields all-zero (unbounded) pricing, never invented rates.
+    let cost = spec.get("cost");
+    let rate = |field: &str| {
+        cost.and_then(|value| value.get(field))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+    };
+    let pricing = PreparationPricing::new(
+        rate("input"),
+        rate("output"),
+        rate("cacheRead"),
+        rate("cacheWrite"),
+        spec.get("maxTokens").and_then(Value::as_u64),
+    );
     if credential.get("type").and_then(serde_json::Value::as_str) == Some("claude_cli") {
         // Claude-plan relay has no wire key or base URL.
         return Some(ChatAccess {
@@ -3706,6 +3845,7 @@ fn resolve_chat_access(
             model_id: definition.id().to_string(),
             context_window,
             effort,
+            pricing,
         });
     }
     Some(ChatAccess {
@@ -3725,6 +3865,7 @@ fn resolve_chat_access(
         model_id: definition.id().to_string(),
         context_window,
         effort,
+        pricing,
     })
 }
 
@@ -20132,6 +20273,56 @@ mod tests {
         let presentation = preparation_limit_presentation(&with_maximum);
         assert_eq!(presentation["cause"]["link"], "usage");
         assert_eq!(presentation["cause"]["reason"], with_maximum);
+    }
+
+    #[tokio::test]
+    async fn preparation_usage_event_stamps_reservation_scope_and_cost() {
+        // prepwire-stamping pin: a restricted step's ledger row
+        // carries exactly the keys the ledger SQL reads
+        // (`preparation=true`, `preparationId=<scope>`), the
+        // turn id, and the spend at access pricing, so tagged
+        // spend can cover the held reservation maximum.
+        let scope_id = Uuid::new_v4();
+        let recorder = PreparationUsageRecorder {
+            pool: sqlx::PgPool::connect_lazy("postgres://nod@127.0.0.1:1/nod").expect("lazy pool"),
+            owner_id: "owner".to_string(),
+            preparation_id: scope_id,
+        };
+        let turn_id = Uuid::new_v4();
+        let pricing = PreparationPricing::new(2.0, 4.0, 0.0, 0.0, None);
+        let usage = Usage {
+            input_tokens: Some(1_000_000),
+            output_tokens: Some(500_000),
+            ..Usage::default()
+        };
+        let event = preparation_usage_event(
+            &recorder,
+            turn_id,
+            "provider-x",
+            "model-y",
+            &usage,
+            &pricing,
+        );
+        assert_eq!(event.details["preparation"], true);
+        assert_eq!(event.details["preparationId"], scope_id.to_string());
+        assert_eq!(event.details["provider"], "provider-x");
+        assert_eq!(event.details["model"], "model-y");
+        assert_eq!(event.details["inputTokens"], 1_000_000);
+        assert_eq!(event.details["outputTokens"], 500_000);
+        assert_eq!(event.turn_id, Some(turn_id));
+        // 1M input @ $2/M + 0.5M output @ $4/M = $4.
+        assert_eq!(event.cost_usd, Some(4.0));
+        // Unbounded pricing stamps the scope but invents no cost.
+        let unpriced = preparation_usage_event(
+            &recorder,
+            turn_id,
+            "provider-x",
+            "model-y",
+            &usage,
+            &PreparationPricing::default(),
+        );
+        assert_eq!(unpriced.details["preparationId"], scope_id.to_string());
+        assert_eq!(unpriced.cost_usd, None);
     }
 
     #[test]

@@ -2454,6 +2454,16 @@ impl ResolvingDecisionModel {
                 put("outputTokens", serde_json::json!(tokens));
             }
             put("pricing", serde_json::json!(report.pricing));
+            // Preparation stamping: only when the decision ran
+            // under a reservation (the report carries its id).
+            // Both keys are the ones the ledger SQL reads for
+            // spent/release matching (`preparation=true` rows,
+            // `preparationId` scope). Ungated decisions (owner
+            // trust checks) stamp nothing.
+            if let Some(preparation_id) = &report.preparation_id {
+                put("preparation", serde_json::json!(true));
+                put("preparationId", serde_json::json!(preparation_id));
+            }
             let usage = nod_server::ledger::UsageEvent {
                 id: report.id.clone(),
                 turn_id: None,
