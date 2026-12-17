@@ -10,7 +10,6 @@ Work that was found or postponed and is not done. One line per item: date, sourc
 - 2026-12-15 · plans 01-06 close-out · open — **Verification-code acceptance is unwired.** `POST /api/messages` with a `verificationRequestId` always answers 409 (no Rust owner matches a waiting request); upstream masks the code in a receipt instead. Needs the chat-verification subsystem port (same documented gap as the audio route).
 - 2026-12-15 · plans 01-06 close-out · open — **No built-in source supplies `thinkingLevelMap`.** Definitions built from the models.dev snapshot or live discovery never carry a map, so clamping uses the canonical ladder; the machinery honors maps when a spec carries one (custom connections).
 - 2026-12-15 · plans 01-06 close-out · open — **Bot workspaces are write-isolated but readable across bots.** Plan 06 slice 6G's literal modes (755/1777, umask 022 homes) let one bot's uid read other bots' folders and owner files under the thread root. Strict read isolation would need private bot homes beyond the plan text.
-- 2026-12-15 · plans 01-06 close-out · open — **Memory guard dedups identical colliding notes silently.** In `memory.rs` `within()`, a bot-created note byte-identical to another chat's note at the same path is dropped as a duplicate (the note exists, under the other chat's ownership); differing content already errors. Low, possibly upstream-shaped.
 
 ## Verification gaps
 

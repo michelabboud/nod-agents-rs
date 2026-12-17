@@ -192,8 +192,12 @@ struct Loaded {
 /// chat. A chat owns entries whose `bot` equals its chat id, plus
 /// retired bots' entries. Editing, archiving, or forgetting
 /// another chat's note fails with "That note was saved in another
-/// chat…". New entries created by a bot chat are stamped with its
-/// id; bot chats cannot change skills.
+/// chat…". Colliding at another chat's path with identical note
+/// text dedups silently instead: the existing note (under the
+/// other chat's ownership) is kept, no duplicate is recorded,
+/// and the change still succeeds; differing text at that path
+/// errors as above. New entries created by a bot chat are
+/// stamped with its id; bot chats cannot change skills.
 pub fn within<T, F>(
     tree: &mut Tree,
     chat: Option<&str>,
@@ -230,10 +234,15 @@ where
         .map(|item| format!("{}@{}", item.path(), item.archived))
         .collect();
     let result = change(tree)?;
+    // Collision identity is the note text at another chat's
+    // path. Identical text dedups silently below (the snapshot
+    // copy is kept and the duplicate dropped, whatever
+    // timestamps/ownership the colliding entry carried); only
+    // differing text is an edit of another chat's note.
     let edited = tree.entries.iter().any(|entry| {
         before
             .get(&entry.path())
-            .is_some_and(|previous| previous != entry)
+            .is_some_and(|previous| previous.text != entry.text)
     });
     if edited
         || tree.archive.iter().any(|item| {
@@ -2211,5 +2220,74 @@ mod within_tests {
             "another chat's note is restored by the guard"
         );
         assert_eq!(tree.skills.len(), 1, "bot chats cannot change skills");
+    }
+
+    #[test]
+    fn identical_collision_dedups_silently() {
+        let mut tree = two_chat_tree();
+        let retired = HashSet::new();
+        // A fresh entry at the main chat's path carrying the
+        // same note text but new timestamps/sources: the
+        // collision dedups (no duplicate, original ownership
+        // and bytes kept) and the change still succeeds.
+        let result = within(&mut tree, Some("bot-1"), &retired, |tree| {
+            let mut duplicate = entry("main-note", "main text", None);
+            duplicate.updated = "2026-02-02T00:00:00.000Z".to_string();
+            duplicate.edited = Some("2026-02-02T00:00:00.000Z".to_string());
+            duplicate.sources = vec!["11111111-1111-1111-1111-111111111111".to_string()];
+            let path = duplicate.path();
+            tree.entries.push(duplicate);
+            Ok(path)
+        })
+        .unwrap();
+        assert_eq!(result, "about/main-note");
+        let kept: Vec<&Entry> = tree
+            .entries
+            .iter()
+            .filter(|item| item.slug == "main-note")
+            .collect();
+        assert_eq!(kept.len(), 1, "no duplicate note is recorded");
+        assert_eq!(kept[0].bot, None, "the note stays under its own chat");
+        assert_eq!(kept[0].updated, "2026-01-01T00:00:00.000Z");
+        assert!(kept[0].sources.is_empty());
+        assert_eq!(tree.entries.len(), 2);
+    }
+
+    #[test]
+    fn identical_text_touch_of_other_note_dedups_silently() {
+        let mut tree = two_chat_tree();
+        let retired = HashSet::new();
+        // Touching only bookkeeping fields of another chat's
+        // note (same text) is likewise a silent dedup: the
+        // snapshot copy survives byte-identical.
+        within(&mut tree, Some("bot-1"), &retired, |tree| {
+            let note = tree
+                .entries
+                .iter_mut()
+                .find(|item| item.slug == "main-note")
+                .unwrap();
+            note.updated = "2026-02-02T00:00:00.000Z".to_string();
+            note.sources = vec!["11111111-1111-1111-1111-111111111111".to_string()];
+            Ok(())
+        })
+        .unwrap();
+        let kept = tree.entries.iter().find(|e| e.slug == "main-note").unwrap();
+        assert_eq!(kept.text, "main text");
+        assert_eq!(kept.updated, "2026-01-01T00:00:00.000Z");
+        assert!(kept.sources.is_empty());
+    }
+
+    #[test]
+    fn differing_collision_still_errors() {
+        let mut tree = two_chat_tree();
+        let retired = HashSet::new();
+        // Same path as the main chat's note but different text:
+        // a colliding push errors exactly like an in-place edit.
+        let result = within(&mut tree, Some("bot-1"), &retired, |tree| {
+            tree.entries
+                .push(entry("main-note", "different text", None));
+            Ok(())
+        });
+        assert!(result.unwrap_err().message.contains("another chat"));
     }
 }
