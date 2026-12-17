@@ -304,14 +304,15 @@ pub fn production_agent_factory(
                     scope_id,
                 )) as Arc<dyn PreparationReserve>
             });
-        let preparation_recorder = preparation
-            .as_ref()
-            .zip(preparation_scope_id)
-            .map(|((pool, owner_id), scope_id)| PreparationUsageRecorder {
-                pool: pool.clone(),
-                owner_id: owner_id.clone(),
-                preparation_id: scope_id,
-            });
+        let preparation_recorder =
+            preparation
+                .as_ref()
+                .zip(preparation_scope_id)
+                .map(|((pool, owner_id), scope_id)| PreparationUsageRecorder {
+                    pool: pool.clone(),
+                    owner_id: owner_id.clone(),
+                    preparation_id: scope_id,
+                });
         let cache = models.snapshot();
         let mut candidates: Vec<Arc<dyn Agent>> = Vec::new();
         let mut windows = Vec::new();
