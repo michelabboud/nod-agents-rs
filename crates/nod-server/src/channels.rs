@@ -362,6 +362,9 @@ impl ChannelDrain {
             .map_err(provider_error)?;
         }
         tx.commit().await.map_err(provider_error)?;
+        // Post-commit steer delivery (m1/B2): only now is the bound
+        // message row durable enough for the running turn to drain.
+        thread::push_steered_message(&outcome, &msg.text);
         self.events.refresh();
         self.wake.notify_waiters();
         Ok(())

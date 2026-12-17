@@ -3340,6 +3340,214 @@ async fn steer_during_tool_run_reaches_next_step_without_second_turn() {
     );
 }
 
+/// Gated agent whose only step blocks, then answers with terminal
+/// text (no tool calls), so the executor never reaches a drain
+/// point after the follow-up arrives.
+struct GatedTextAgent {
+    entered: Arc<AtomicBool>,
+    released: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl Agent for GatedTextAgent {
+    async fn run_turn(&self, _request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+        self.entered.store(true, Ordering::SeqCst);
+        while !self.released.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Ok(AgentOutcome::succeeded("first answer", None))
+    }
+}
+
+/// Agent that records the `user_text` of every step it runs.
+struct RecordingTextAgent {
+    reply: String,
+    seen_user_texts: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl Agent for RecordingTextAgent {
+    async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+        self.seen_user_texts
+            .lock()
+            .expect("seen lock")
+            .push(request.user_text.clone());
+        Ok(AgentOutcome::succeeded(self.reply.clone(), None))
+    }
+}
+
+/// B2 scenario: a follow-up steered into a running turn whose step
+/// then ends in terminal text. The steer is never drained, so at
+/// settle it must become its own queued turn (not land in the first
+/// turn's log as if answered), and the next execution answers it.
+async fn undrained_steer_scenario(single_shot: bool) {
+    let (pool, owner) = setup(if single_shot {
+        "b2-undrained-single"
+    } else {
+        "b2-undrained-tools"
+    })
+    .await;
+    let (thread_id, claimed) = submit_and_claim(&pool, &owner, "first question").await;
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let released = Arc::new(AtomicBool::new(false));
+    let agent: Arc<dyn Agent> = Arc::new(GatedTextAgent {
+        entered: entered.clone(),
+        released: released.clone(),
+    });
+    let (registry, events, wake, shutdown) = harness();
+    let exec_pool = pool.clone();
+    let exec_owner = owner.clone();
+    let exec_claimed = claimed.clone();
+    let exec_registry = registry.clone();
+    let exec_events = events.clone();
+    let exec_wake = wake.clone();
+    let exec_shutdown = shutdown.clone();
+    let handle = tokio::spawn(async move {
+        if single_shot {
+            thread::execute_claimed(
+                &exec_pool,
+                &exec_owner,
+                &exec_claimed,
+                Some(agent),
+                &exec_registry,
+                &exec_events,
+                &exec_wake,
+                &exec_shutdown,
+            )
+            .await
+        } else {
+            thread::execute_claimed_with_tools(
+                &exec_pool,
+                &exec_owner,
+                &exec_claimed,
+                Some(agent),
+                &exec_registry,
+                &exec_events,
+                &exec_wake,
+                &exec_shutdown,
+                None,
+                Some(built_registry(None)),
+            )
+            .await
+        }
+    });
+    for _ in 0..200 {
+        if entered.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(entered.load(Ordering::SeqCst), "step entered");
+
+    let follow_up = thread::submit_user_message(&pool, &owner, "also check X", None, None, 0)
+        .await
+        .expect("steered submit");
+    assert!(follow_up.steered, "follow-up steered the running turn");
+    assert_eq!(follow_up.turn_id, claimed.id);
+
+    released.store(true, Ordering::SeqCst);
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), handle)
+        .await
+        .expect("executor finishes")
+        .expect("executor task panics")
+        .expect("execute claimed");
+    assert!(outcome.settled && !outcome.requeued);
+    assert_eq!(status_of(&pool, claimed.id).await, "succeeded");
+
+    // The undrained steer is now its own queued turn, and its
+    // message row is rebound to that turn.
+    let queued: Vec<(Uuid, Option<Uuid>, String)> = sqlx::query_as(
+        "SELECT id, message_id, prompt FROM turns WHERE owner_id = $1 AND thread_id = $2 \
+         AND status = 'queued'",
+    )
+    .bind(&owner)
+    .bind(thread_id)
+    .fetch_all(&pool)
+    .await
+    .expect("read queued turns");
+    assert_eq!(queued.len(), 1, "undrained steer became one queued turn");
+    assert_eq!(queued[0].1, Some(follow_up.message_id));
+    assert_eq!(queued[0].2, "also check X");
+    let (bound_turn,): (Uuid,) =
+        sqlx::query_as("SELECT turn_id FROM messages WHERE owner_id = $1 AND id = $2")
+            .bind(&owner)
+            .bind(follow_up.message_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read follow-up binding");
+    assert_eq!(
+        bound_turn, queued[0].0,
+        "message rebound to its queued turn"
+    );
+
+    // The first turn keeps only its own user row, and its session
+    // log does not record the follow-up ahead of the answer.
+    let (user_rows,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM messages WHERE owner_id = $1 AND turn_id = $2 AND role = 'user'",
+    )
+    .bind(&owner)
+    .bind(claimed.id)
+    .fetch_one(&pool)
+    .await
+    .expect("count first-turn user rows");
+    assert_eq!(user_rows, 1, "only the source row stays bound");
+    let blob = session_blob_text(&pool, &owner, claimed.session_id).await;
+    assert!(
+        blob.contains("first answer"),
+        "log has first answer: {blob}"
+    );
+    assert!(
+        !blob.contains("also check X"),
+        "log must not record the undrained follow-up as answered: {blob}"
+    );
+
+    // The queued turn runs next and answers the follow-up.
+    let claimed2 = thread::claim_turns(&pool, &owner, thread_id)
+        .await
+        .expect("claim queued follow-up")
+        .into_iter()
+        .find(|turn| turn.id == queued[0].0)
+        .expect("follow-up turn claimed");
+    let seen_user_texts = Arc::new(Mutex::new(Vec::new()));
+    let second_agent: Arc<dyn Agent> = Arc::new(RecordingTextAgent {
+        reply: "second answer".to_string(),
+        seen_user_texts: seen_user_texts.clone(),
+    });
+    let (registry2, events2, wake2, shutdown2) = harness();
+    let outcome2 = thread::execute_claimed(
+        &pool,
+        &owner,
+        &claimed2,
+        Some(second_agent),
+        &registry2,
+        &events2,
+        &wake2,
+        &shutdown2,
+    )
+    .await
+    .expect("execute follow-up turn");
+    assert!(outcome2.settled, "follow-up turn settled");
+    assert_eq!(status_of(&pool, claimed2.id).await, "succeeded");
+    assert_eq!(
+        seen_user_texts.lock().expect("seen lock").clone(),
+        vec!["also check X".to_string()],
+        "follow-up answered as its own turn's user text"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn undrained_steer_after_terminal_text_becomes_queued_turn() {
+    undrained_steer_scenario(false).await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn undrained_steer_single_shot_path_becomes_queued_turn() {
+    undrained_steer_scenario(true).await;
+}
+
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
 async fn compaction_persists_summary_and_later_turns_use_it() {
