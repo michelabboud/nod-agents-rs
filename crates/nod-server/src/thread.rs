@@ -29,8 +29,8 @@ use nod_ports::agent::{
 };
 use nod_ports::{
     Agent, AgentError, AgentOutcome, AgentOutcomeStatus, ModelFailure, ModelFailureKind,
-    SteerQueue, ToolCall, ToolDef, ToolExchange, ToolLoopEvent, TurnRequest, Usage, WaitingOutcome,
-    WaitingReason,
+    SteerQueue, SteeredMessage, ToolCall, ToolDef, ToolExchange, ToolLoopEvent, TurnRequest, Usage,
+    WaitingOutcome, WaitingReason,
 };
 use nod_runtime::compaction::{
     CompactionOutcome, bounding_edits, budget_for_window, compact_for_overflow, compact_if_needed,
@@ -712,6 +712,21 @@ pub fn steer_queue_for_turn(turn_id: Uuid) -> Option<SteerQueue> {
         .cloned()
 }
 
+/// Deliver a steered submission to the running turn's live queue.
+/// Callers must invoke this only after the transaction that inserted
+/// the message row has committed (review m1): pushing inside the
+/// caller's transaction would let the executor drain text whose row
+/// a later rollback erases. A push the loop never drains
+/// (stop/waiting/terminal step/single-shot) is not lost: settlement
+/// requeues the still-bound row as its own queued turn (B2).
+pub fn push_steered_message(outcome: &SubmitOutcome, text: &str) {
+    if outcome.steered
+        && let Some(queue) = steer_queue_for_turn(outcome.turn_id)
+    {
+        queue.push(text);
+    }
+}
+
 /// Parsed `questionAnswer` (upstream `questionAnswerSchema`,
 /// shared/answer-choices.ts:23-28).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1006,20 +1021,11 @@ pub async fn submit_user_message_on_conn(
     burst_coalesce_ms: u64,
 ) -> Result<SubmitOutcome, IntakeError> {
     let outcome = submit_core_on_conn(conn, owner_id, text, options, burst_coalesce_ms).await?;
-    // Steer delivery: the message row is in (this transaction) and
-    // the running turn is live in-process, so push its text to the
-    // turn's queue for the executor's between-steps drain. A push
-    // the loop never drains (stop/waiting/terminal step) is not
-    // lost: the row is bound to the running turn, so the next
-    // turn's session append records it (delayed, not dropped).
-    // On a caller-owned transaction that later rolls back, the
-    // push is a phantom the settle append cannot see; the pool
-    // path commits right after this call.
-    if outcome.steered
-        && let Some(queue) = steer_queue_for_turn(outcome.turn_id)
-    {
-        queue.push(options.prompt.as_deref().unwrap_or(text));
-    }
+    // Steer delivery deliberately does NOT happen here: this runs
+    // inside the caller's transaction, and a push the caller later
+    // rolls back would let the model drain text whose row never
+    // committed (review m1). Callers push after commit via
+    // [`push_steered_message`]; the pool-owned path below does.
     if let Some(hook) = &options.persist_submission {
         hook.persist(conn, &outcome).await?;
     }
@@ -1388,7 +1394,7 @@ async fn submit_core_on_conn(
     let status = if live { "queued" } else { "cancelled" };
     // Steered arrivals insert no turn row: the message below binds
     // to the running turn (`steer_turn_id`), and the queue push
-    // happens in `submit_user_message_on_conn` after this core.
+    // happens after the caller's commit via `push_steered_message`.
     let inserted_turn: Option<(Uuid,)> = if steer_turn_id.is_some() {
         None
     } else {
@@ -1527,6 +1533,9 @@ pub async fn submit_user_message_with_options(
         submit_user_message_on_conn(tx.as_mut(), owner_id, text, options, burst_coalesce_ms)
             .await?;
     tx.commit().await?;
+    // Post-commit steer delivery (m1): the row is durable now, so
+    // the running turn may drain it between steps safely.
+    push_steered_message(&outcome, options.prompt.as_deref().unwrap_or(text));
     if outcome.inserted
         && let Some(hook) = &options.on_accepted
     {
@@ -3455,6 +3464,7 @@ pub async fn react_to_assistant_message(
         return Ok(Some(stored));
     }
     let revision = revision + 1;
+    let mut steered_outcome: Option<SubmitOutcome> = None;
     if let Some(value) = reaction
         && wake
     {
@@ -3468,8 +3478,10 @@ pub async fn react_to_assistant_message(
             bot_id: message_bot_id,
             ..SubmitUserMessageOptions::default()
         };
-        submit_user_message_on_conn(tx.as_mut(), owner_id, value, &options, burst_coalesce_ms)
-            .await?;
+        steered_outcome = Some(
+            submit_user_message_on_conn(tx.as_mut(), owner_id, value, &options, burst_coalesce_ms)
+                .await?,
+        );
     }
     let updated = sqlx::query(
         "UPDATE messages SET reaction = $2, reaction_revision = $3 \
@@ -3487,6 +3499,10 @@ pub async fn react_to_assistant_message(
         return Ok(None);
     }
     tx.commit().await?;
+    // Post-commit steer delivery (m1/B2), as on the other paths.
+    if let (Some(outcome), Some(value)) = (&steered_outcome, reaction) {
+        push_steered_message(outcome, value);
+    }
     Ok(Some(reaction.map(str::to_owned)))
 }
 
@@ -4135,14 +4151,17 @@ struct CapturingAgent {
 impl Agent for CapturingAgent {
     async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
         {
+            // Record every drained steer in arrival order, duplicates
+            // included: settlement matches this sequence against the
+            // user rows bound to the turn to tell the drained prefix
+            // from the undrained suffix it must requeue (B2). A
+            // deduped capture would undercount repeated texts.
             let mut steered = self
                 .steered
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for message in &request.steered_messages {
-                if !steered.contains(&message.text) {
-                    steered.push(message.text.clone());
-                }
+                steered.push(message.text.clone());
             }
         }
         self.inner.run_turn(request).await
@@ -4700,6 +4719,190 @@ struct SessionAppend<'a> {
     exchange: &'a [ToolExchange],
     extra_entries: &'a [SessionEntry],
     preserve_failure: bool,
+    /// True only for executor-driven settles (the captured-steer
+    /// accounting below is known). Other settle paths keep the
+    /// legacy bound-row behaviour.
+    steer_tracked: bool,
+    /// Steered texts the model actually received, in arrival order
+    /// (see `CapturingAgent`).
+    drained_steers: &'a [String],
+    /// Steers the runtime outcome reports undrained: arrived (or
+    /// were drained into a pending batch) after the last model step
+    /// that could consume them. Each becomes its own queued turn at
+    /// settle instead of being dropped (B2).
+    undrained_steers: &'a [SteeredMessage],
+}
+
+/// Split bound steered rows into drained vs undrained (B2). Pure so
+/// the classification is unit-testable without a DB. `candidates`
+/// are the user rows bound to the settling turn excluding its own
+/// source row, in arrival order. Drained texts are matched as a
+/// multiset in order (earliest unused row wins), so repeated texts
+/// keep their multiplicity. Every unmatched candidate is undrained:
+/// it covers never-drained pushes, pushes drained into a pending
+/// batch the loop then abandoned (stop/waiting/failure/cancel), and
+/// arrivals that landed after the runtime outcome was produced
+/// (including the single-shot path, whose executor queue is not the
+/// registered producer queue). The runtime `undrained` hint only
+/// adds turns beyond the matched rows: hint entries past the number
+/// of unmatched rows have no bound row to rebind and return as
+/// hint-only messages needing a fresh message row. A hint that
+/// merely renames bound rows (prompt-override text) therefore never
+/// duplicates them.
+fn undrained_steer_rows(
+    candidates: &[(Uuid, String)],
+    drained: &[String],
+    undrained_hint: &[SteeredMessage],
+) -> (Vec<Uuid>, Vec<SteeredMessage>) {
+    let mut used = vec![false; candidates.len()];
+    for text in drained {
+        if let Some(row) = candidates
+            .iter()
+            .enumerate()
+            .find(|(index, (_, row_text))| !used[*index] && row_text == text)
+            .map(|(index, _)| index)
+        {
+            used[row] = true;
+        }
+    }
+    let ids: Vec<Uuid> = candidates
+        .iter()
+        .zip(&used)
+        .filter(|(_, taken)| !**taken)
+        .map(|((id, _), _)| *id)
+        .collect();
+    let hint_only: Vec<SteeredMessage> = if undrained_hint.len() > ids.len() {
+        undrained_hint[ids.len()..].to_vec()
+    } else {
+        Vec::new()
+    };
+    (ids, hint_only)
+}
+
+/// Give every undrained steer bound to `claimed` its own queued turn
+/// row (B2, upstream queued-turn pull): the message row is rebound
+/// to the new turn, which loads it as that turn's source message, so
+/// the settling turn's assistant answer can never precede it in the
+/// session log. Hint-only steers (no bound row) get a fresh message
+/// row plus turn. Runs inside the settle transaction under the
+/// thread lock, before the assistant row and the session append, so
+/// the append's user-row read already sees the rebind. New turns
+/// carry no `start_after`: burst coalescing already delayed fresh
+/// intake, and these messages have waited a whole turn — delaying
+/// again would only add latency, while `claim_turns` still claims
+/// one queued turn per session in arrival order.
+#[allow(clippy::type_complexity)]
+async fn requeue_undrained_steers_on_conn(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    claimed: &ClaimedTurn,
+    drained: &[String],
+    undrained_hint: &[SteeredMessage],
+) -> Result<(), sqlx::Error> {
+    let turn_row: Option<(Option<Uuid>, String, Uuid, Option<Uuid>, bool)> = sqlx::query_as(
+        "SELECT message_id, channel, session_id, bot_id, background FROM turns \
+         WHERE id = $1 AND owner_id = $2",
+    )
+    .bind(claimed.id)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((own_message_id, channel, session_id, bot_id, background)) = turn_row else {
+        return Ok(());
+    };
+    if background {
+        // Steers only ever bind to live main-session turns.
+        return Ok(());
+    }
+    let candidates: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, text FROM messages WHERE owner_id = $1 AND turn_id = $2 \
+         AND role = 'user' AND id IS DISTINCT FROM $3 ORDER BY created_at, id",
+    )
+    .bind(owner_id)
+    .bind(claimed.id)
+    .bind(own_message_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let (undrained_ids, hint_only) = undrained_steer_rows(&candidates, drained, undrained_hint);
+    if undrained_ids.is_empty() && hint_only.is_empty() {
+        return Ok(());
+    }
+    let text_of = |id: Uuid| {
+        candidates
+            .iter()
+            .find(|(row_id, _)| *row_id == id)
+            .map(|(_, text)| text.clone())
+            .unwrap_or_default()
+    };
+    for message_id in &undrained_ids {
+        let new_turn_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO turns(id,owner_id,thread_id,source,source_id,message_id,prompt,channel,\
+             session_id,background,parent_turn_id,status,finished_at,withdrawn,start_after,bot_id) \
+             VALUES($1,$2,$3,'user',NULL,$4,$5,$6,$7,false,NULL,'queued',NULL,false,NULL,$8)",
+        )
+        .bind(new_turn_id)
+        .bind(owner_id)
+        .bind(claimed.thread_id)
+        .bind(message_id)
+        .bind(text_of(*message_id))
+        .bind(&channel)
+        .bind(session_id)
+        .bind(bot_id)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "UPDATE messages SET turn_id = $1 WHERE owner_id = $2 AND id = $3 AND turn_id = $4",
+        )
+        .bind(new_turn_id)
+        .bind(owner_id)
+        .bind(message_id)
+        .bind(claimed.id)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "UPDATE channel_inbox SET turn_id = $1 WHERE owner_id = $2 AND message_id = $3 \
+             AND turn_id = $4",
+        )
+        .bind(new_turn_id)
+        .bind(owner_id)
+        .bind(message_id)
+        .bind(claimed.id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    for message in &hint_only {
+        let new_turn_id = Uuid::new_v4();
+        let new_message_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO turns(id,owner_id,thread_id,source,source_id,message_id,prompt,channel,\
+             session_id,background,parent_turn_id,status,finished_at,withdrawn,start_after,bot_id) \
+             VALUES($1,$2,$3,'user',NULL,$4,$5,$6,$7,false,NULL,'queued',NULL,false,NULL,$8)",
+        )
+        .bind(new_turn_id)
+        .bind(owner_id)
+        .bind(claimed.thread_id)
+        .bind(new_message_id)
+        .bind(&message.text)
+        .bind(&channel)
+        .bind(session_id)
+        .bind(bot_id)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,attachments,bot_id) \
+             VALUES($1,$2,'user',$3,$4,$5,'[]'::jsonb,$6)",
+        )
+        .bind(new_message_id)
+        .bind(owner_id)
+        .bind(&message.text)
+        .bind(claimed.thread_id)
+        .bind(new_turn_id)
+        .bind(bot_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Queue the exact captured context with the fenced settlement.
@@ -4719,6 +4922,29 @@ async fn queue_session_append(
     .bind(claimed.id)
     .fetch_all(tx.as_mut())
     .await?;
+    // B2 settle ordering: an undrained steer must never enter this
+    // turn's log ahead of the assistant answer, where later history
+    // would read it as already answered. Executor-driven settles
+    // requeue those rows onto their own queued turns before this
+    // append (so they are already rebound away); the exclusion here
+    // keeps the ordering guarantee inside the append itself for any
+    // caller that queues without rebinding first.
+    let excluded_user_ids: Vec<Uuid> = if append.steer_tracked {
+        let own_message_id: Option<Option<Uuid>> =
+            sqlx::query_scalar("SELECT message_id FROM turns WHERE owner_id = $1 AND id = $2")
+                .bind(owner_id)
+                .bind(claimed.id)
+                .fetch_optional(tx.as_mut())
+                .await?;
+        let candidates: Vec<(Uuid, String)> = user_rows
+            .iter()
+            .filter(|(id, _)| Some(*id) != own_message_id.flatten())
+            .cloned()
+            .collect();
+        undrained_steer_rows(&candidates, append.drained_steers, append.undrained_steers).0
+    } else {
+        Vec::new()
+    };
     let stream_id = match status {
         SettleStatus::Succeeded => format!("assistant:{}", claimed.id),
         SettleStatus::Waiting => format!("waiting:{}", claimed.id),
@@ -4769,6 +4995,9 @@ async fn queue_session_append(
         },
     });
     for (message_id, text) in &user_rows {
+        if excluded_user_ids.contains(message_id) {
+            continue;
+        }
         new_entries.push(SessionEntry::message(
             format!("msg:{message_id}"),
             Some(turn_id),
@@ -15968,6 +16197,19 @@ async fn settle_turn_with_append(
         tx.commit().await?;
         return Ok(false);
     }
+    // B2: undrained steers become their own queued turns before the
+    // assistant row or session append below can record them ahead of
+    // the answer. Same transaction, same thread lock as intake.
+    if append.steer_tracked {
+        requeue_undrained_steers_on_conn(
+            tx.as_mut(),
+            owner_id,
+            claimed,
+            append.drained_steers,
+            append.undrained_steers,
+        )
+        .await?;
+    }
     let available = crate::artifacts::lock_publishable_attachments(
         tx.as_mut(),
         owner_id,
@@ -16224,6 +16466,18 @@ async fn settle_waiting_with_append(
             crate::db::bind_chat_verification_question(&mut tx, owner_id, claimed.id, message_id)
                 .await?;
         }
+    }
+    // B2: a pause abandons any pending steer batch the same way a
+    // terminal step does — requeue before the append records rows.
+    if append.steer_tracked {
+        requeue_undrained_steers_on_conn(
+            tx.as_mut(),
+            owner_id,
+            claimed,
+            append.drained_steers,
+            append.undrained_steers,
+        )
+        .await?;
     }
     queue_session_append(
         &mut tx,
@@ -16784,9 +17038,11 @@ async fn execute_claimed_registered(
             }
             _ => {
                 // Single-shot path has no between-steps point, so
-                // steering is a no-op there by construction (the
-                // queued steered rows still land in the log at
-                // settle for the next turn).
+                // nothing drains there by construction. Steered rows
+                // bound to this turn are requeued onto their own
+                // queued turns at settle (B2, via the append's
+                // captured-steer matching) instead of landing in
+                // this turn's log as if answered.
                 TurnExecutor::default()
                     .execute(&capturing, &ctx, cancel.clone(), Some(lease_lost.clone()))
                     .await
@@ -16850,8 +17106,11 @@ async fn execute_claimed_registered(
 
     // Drained steers the model actually saw persist as fenced
     // `steered` rows (upstream steered execution event), before
-    // the settle moves the fence. Texts the loop never drained
-    // stay undrained-only (their rows land in the log below).
+    // the settle moves the fence. Texts the loop never drained are
+    // carried on the append as `plan.undrained` and requeued onto
+    // their own queued turns inside the settle transaction (B2);
+    // bound rows the capture never saw (single-shot path, arrivals
+    // after the outcome) requeue by the same settle-time matching.
     let steered = captured_steered
         .lock()
         .map(|texts| texts.clone())
@@ -16872,6 +17131,9 @@ async fn execute_claimed_registered(
         preserve_failure: plan.ran_non_read_tool
             || uncertain_write
             || plan.status == SettleStatus::Interrupted,
+        steer_tracked: true,
+        drained_steers: &steered,
+        undrained_steers: &plan.undrained,
     };
     let failure = plan.failure;
     let mut outcome = ExecuteOutcome::default();
@@ -22535,6 +22797,68 @@ mod tests {
         assert_eq!(cancel_scope_status(&pool, fx.main_turn).await, "queued");
         assert_eq!(cancel_scope_status(&pool, fx.bot_b_turn).await, "running");
         assert_eq!(cancel_scope_status(&pool, fx.bg_turn).await, "queued");
+    }
+
+    #[test]
+    fn undrained_steer_rows_classification() {
+        let row = |n: u32, text: &str| (Uuid::from_u128(u128::from(n)), text.to_string());
+        let candidates = vec![
+            row(1, "first"),
+            row(2, "also check x"),
+            row(3, "also check x"),
+            row(4, "last"),
+        ];
+        // Drained prefix stays bound; duplicate texts keep multiplicity.
+        let (ids, hint_only) = undrained_steer_rows(
+            &candidates,
+            &["first".to_string(), "also check x".to_string()],
+            &[
+                SteeredMessage::new("also check x"),
+                SteeredMessage::new("last"),
+            ],
+        );
+        assert_eq!(ids, vec![candidates[2].0, candidates[3].0]);
+        assert!(hint_only.is_empty());
+
+        // Nothing drained (single-shot / terminal step): every bound
+        // row requeues, and a matching hint adds no duplicates.
+        let (ids, hint_only) = undrained_steer_rows(
+            &candidates,
+            &[],
+            &[SteeredMessage::new("first"), SteeredMessage::new("renamed")],
+        );
+        assert_eq!(
+            ids,
+            candidates.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+        );
+        assert!(hint_only.is_empty());
+
+        // Hint entries beyond the bound rows are hint-only (fresh
+        // message row + turn at settle).
+        let (ids, hint_only) = undrained_steer_rows(
+            &candidates[..1],
+            &[],
+            &[
+                SteeredMessage::new("first"),
+                SteeredMessage::new("ghost one"),
+                SteeredMessage::new("ghost two"),
+            ],
+        );
+        assert_eq!(ids, vec![candidates[0].0]);
+        assert_eq!(
+            hint_only,
+            vec![
+                SteeredMessage::new("ghost one"),
+                SteeredMessage::new("ghost two")
+            ]
+        );
+
+        // Drained text with no matching row (phantom) consumes
+        // nothing and never steals a differently-worded row.
+        let (ids, hint_only) =
+            undrained_steer_rows(&candidates[..1], &["phantom".to_string()], &[]);
+        assert_eq!(ids, vec![candidates[0].0]);
+        assert!(hint_only.is_empty());
     }
 
     #[tokio::test]
