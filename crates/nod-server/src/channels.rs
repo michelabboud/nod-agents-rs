@@ -1,7 +1,7 @@
 //! Channel drain, webhook entry, and transport supervision
 //! (Phase 4 Slice 7 Part B; upstream `src/server/channels.ts`):
 //! Telegram/WhatsApp webhook handlers, the single-flight inbox
-//! accept path (pairing, commands, approval pre-read, native-reply
+//! accept path (pairing, commands, verification screening, approval pre-read, native-reply
 //! resolution, `submit` intake in the caller's transaction),
 //! approval/interaction tap routing through the approvals answer
 //! paths, reaction replies, the hot-swap supervisor that spawns
@@ -52,8 +52,14 @@ use crate::channel_transports::{
     normalize_whatsapp_envelope, reaction_reply_source_id, run_telegram_poll_loop,
     telegram_webhook_authorized, verify_whatsapp_challenge,
 };
+use crate::chat_verification::{self, AcceptInput, VerificationReceipt};
+use crate::db::WAITING_CREDENTIALS_SQL;
 use crate::events::EventBus;
+use crate::payments::{Payments, VerificationReply, classify_verification_reply, security_code_in};
+use crate::vault::CheckedKeyStore;
 use crate::{AppState, thread};
+
+const VERIFICATION_REFUSED_TEXT: &str = "This security code could not be accepted. Reply to the payment request in the app where it started.";
 
 fn provider_error(message: impl std::fmt::Display) -> TransportError {
     TransportError::Provider(message.to_string())
@@ -90,6 +96,9 @@ pub struct ChannelDrain {
     owner_id: String,
     settings: Arc<ChannelSettings>,
     approvals: Option<Arc<crate::approvals::Approvals>>,
+    payments: Option<Arc<Payments>>,
+    vault_keys: Option<Arc<CheckedKeyStore>>,
+    shutdown: CancellationToken,
     events: EventBus,
     wake: Arc<Notify>,
     burst_coalesce_ms: u64,
@@ -102,6 +111,9 @@ impl ChannelDrain {
             owner_id: state.owner_id.clone(),
             settings: state.channel_settings.clone()?,
             approvals: state.approvals.clone(),
+            payments: state.payments.clone(),
+            vault_keys: state.vault_keys.clone(),
+            shutdown: state.shutdown_token.clone(),
             events: state.events.clone(),
             wake: state.wake.clone(),
             burst_coalesce_ms: state.burst_coalesce_ms,
@@ -212,7 +224,19 @@ impl ChannelDrain {
         let message_uuid = Uuid::parse_str(&inbound_message_id(&self.owner_id, &source_id))
             .map_err(provider_error)?;
 
+        // The upstream gate also catches ordinary prose containing numbers.
+        // The accept leg's narrower predicate keeps that prose on ordinary intake.
+        let verification_candidate = !matches!(
+            classify_verification_reply(&msg.text),
+            VerificationReply::Ordinary
+        ) || security_code_in(&msg.text).is_some();
+        let verification_reply =
+            verification_candidate && chat_verification::looks_like_verification_code(&msg.text);
+
         if !permitted(env, msg.provider, &msg.sender_id) {
+            if verification_reply {
+                return Ok(());
+            }
             self.insert_discarded(msg, &source_id, &channel, message_uuid)
                 .await?;
             return Ok(());
@@ -257,9 +281,18 @@ impl ChannelDrain {
             && is_nod_message_id(quoted)
             && reply_to.is_none()
         {
+            if verification_reply {
+                return Ok(());
+            }
             self.insert_discarded(msg, &source_id, &channel, message_uuid)
                 .await?;
             return Ok(());
+        }
+
+        if verification_reply {
+            return self
+                .accept_verification_message(msg, &source_id, &channel, message_uuid, reply_to)
+                .await;
         }
 
         // Approval pre-read (lib.rs submit replica): a plain reply
@@ -325,6 +358,173 @@ impl ChannelDrain {
             .bind(outcome.turn_id)
             .bind(outcome.message_id)
             .execute(tx.as_mut())
+            .await
+            .map_err(provider_error)?;
+        }
+        tx.commit().await.map_err(provider_error)?;
+        self.events.refresh();
+        self.wake.notify_waiters();
+        Ok(())
+    }
+
+    async fn accept_verification_message(
+        &self,
+        msg: &InboundMessage,
+        source_id: &str,
+        channel: &str,
+        message_id: Uuid,
+        reply_to: Option<Uuid>,
+    ) -> Result<(), TransportError> {
+        let recorded: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM channel_inbox WHERE source_id=$1 AND owner_id=$2)",
+        )
+        .bind(source_id)
+        .bind(&self.owner_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(provider_error)?;
+        if recorded {
+            return Ok(());
+        }
+
+        let mut receipt = None;
+        if let (Some(payments), Some(keys)) = (&self.payments, &self.vault_keys)
+            && (msg.reply_to_provider_id.is_none() || reply_to.is_some())
+            && let Some((request_id, thread_id)) = self
+                .channel_verification_request(channel, message_id, reply_to)
+                .await?
+        {
+            let submit = |payment_id: Uuid,
+                          turn_id: Uuid,
+                          code: String|
+             -> chat_verification::SubmitCodeFuture<'_> {
+                Box::pin(async move {
+                    payments
+                        .submit_code(turn_id, &code, payment_id, &|| self.shutdown.is_cancelled())
+                        .await
+                })
+            };
+            let input = AcceptInput {
+                owner_id: &self.owner_id,
+                channel,
+                text: &msg.text,
+                client_message_id: Some(message_id),
+                thread_id: Some(thread_id),
+                reply_to_message_id: reply_to,
+                verification_request_id: Some(request_id),
+                bot_id: None,
+                has_attachments: !msg.attachments.is_empty(),
+                question_answer: None,
+                chat_cleared_at: None,
+            };
+            match chat_verification::accept_verification(&self.pool, keys, &submit, &input).await {
+                Ok(accepted) => receipt = accepted,
+                Err(error) if error.status == StatusCode::CONFLICT => {}
+                Err(_) => return Err(provider_error(chat_verification::KEY_UNAVAILABLE)),
+            }
+        }
+
+        self.record_verification_outcome(msg, source_id, channel, message_id, receipt.as_ref())
+            .await
+    }
+
+    /// Pin the accept call to a payment from this conversation. The accept
+    /// service checks the request again under the thread lock.
+    async fn channel_verification_request(
+        &self,
+        channel: &str,
+        message_id: Uuid,
+        reply_to: Option<Uuid>,
+    ) -> Result<Option<(Uuid, Uuid)>, TransportError> {
+        let sql = format!(
+            "SELECT p.id, p.thread_id, s.message_id IS NOT NULL FROM vault_payments p \
+             JOIN turns u ON u.id=p.turn_id AND u.owner_id=p.owner_id AND u.thread_id=p.thread_id \
+             JOIN threads th ON th.id=p.thread_id AND th.owner_id=p.owner_id \
+             LEFT JOIN chat_verification_submissions s ON s.message_id=$3 AND s.request_id=p.id::text \
+             WHERE p.owner_id=$1 AND u.channel=$2 AND u.bot_id IS NULL AND th.archived_at IS NULL \
+               AND (s.message_id IS NOT NULL OR (p.status='pending' AND {WAITING_CREDENTIALS_SQL} \
+                 AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM chat_verification_questions q \
+                       WHERE q.message_id=$4 AND q.request_id=p.id::text)))) \
+             ORDER BY (s.message_id IS NOT NULL) DESC LIMIT 2"
+        );
+        let matches: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(&self.owner_id)
+            .bind(channel)
+            .bind(message_id)
+            .bind(reply_to)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(provider_error)?;
+        // A retry after the accept commit still needs to write the inbox receipt,
+        // even if its payment is no longer pending.
+        Ok(match matches.as_slice() {
+            [(id, thread_id, true), ..] | [(id, thread_id, false)] => Some((*id, *thread_id)),
+            _ => None,
+        })
+    }
+
+    async fn record_verification_outcome(
+        &self,
+        msg: &InboundMessage,
+        source_id: &str,
+        channel: &str,
+        message_id: Uuid,
+        receipt: Option<&VerificationReceipt>,
+    ) -> Result<(), TransportError> {
+        let (text, state) = receipt.map_or(("", "discarded"), |receipt| {
+            (receipt.message_text.as_str(), "submitted")
+        });
+        let mut tx = self.pool.begin().await.map_err(provider_error)?;
+        // The receipt message already belongs to the payment turn. Leaving the
+        // inbox's turn_id empty keeps its source out of outbox turn discovery.
+        let recorded = sqlx::query(
+            "INSERT INTO channel_inbox(source_id,provider,account_id,sender_id,thread_id,text, \
+             received_at,state,message_id,owner_id,channel,provider_reply_id) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) \
+             ON CONFLICT (source_id) DO UPDATE SET text=EXCLUDED.text \
+             WHERE channel_inbox.owner_id=EXCLUDED.owner_id \
+               AND channel_inbox.message_id=EXCLUDED.message_id \
+               AND channel_inbox.state='submitted' AND EXCLUDED.state='submitted' \
+               AND channel_inbox.text=$13",
+        )
+        .bind(source_id)
+        .bind(msg.provider.as_str())
+        .bind(&msg.account_id)
+        .bind(&msg.sender_id)
+        .bind(&msg.thread_id)
+        .bind(text)
+        .bind(received_at(msg.sent_at_secs))
+        .bind(state)
+        .bind(message_id)
+        .bind(&self.owner_id)
+        .bind(channel)
+        .bind(msg.reply_to_provider_id.as_deref())
+        .bind(chat_verification::PENDING_TEXT)
+        .execute(&mut *tx)
+        .await
+        .map_err(provider_error)?;
+        if recorded.rows_affected() != 0 && receipt.is_none() {
+            let reply_id = Uuid::new_v4();
+            let thread_id = thread::active_thread_tx(&mut tx, &self.owner_id)
+                .await
+                .map_err(provider_error)?;
+            sqlx::query(
+                "INSERT INTO messages(id,owner_id,role,text,thread_id) VALUES($1,$2,'assistant',$3,$4)",
+            )
+            .bind(reply_id)
+            .bind(&self.owner_id)
+            .bind(VERIFICATION_REFUSED_TEXT)
+            .bind(thread_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(provider_error)?;
+            sqlx::query(
+                "INSERT INTO channel_outbox(message_id,source_id,presentation) VALUES($1,$2,$3)",
+            )
+            .bind(reply_id)
+            .bind(source_id)
+            .bind(json!({"kind": "verification_refused"}))
+            .execute(&mut *tx)
             .await
             .map_err(provider_error)?;
         }
@@ -778,6 +978,10 @@ fn attachments_json(msg: &InboundMessage) -> Value {
             .collect(),
     )
 }
+
+#[cfg(test)]
+#[path = "channel_verification_tests.rs"]
+mod channel_verification_tests;
 
 // ---- Webhook entry (merged outside auth in lib.rs; the paths
 // ---- are already auth-exempt in access.rs) ------------------------
@@ -1676,6 +1880,9 @@ mod gap_channel_derivation_tests {
             owner_id: owner.clone(),
             settings,
             approvals: None,
+            payments: None,
+            vault_keys: None,
+            shutdown: CancellationToken::new(),
             events: crate::events::EventBus::new(),
             wake: Arc::new(Notify::new()),
             burst_coalesce_ms: 0,
