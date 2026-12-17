@@ -20,5 +20,5 @@ Work that was found or postponed and is not done. One line per item: date, sourc
 
 ## Ideas
 
-- 2026-12-15 · plans 01-06 close-out · open — Bot starter-theme picker in the GPUI desktop app (Plan 06 slice 6H marked it optional; server screening and pass cards shipped).
+- 2026-12-15 · plans 01-06 close-out · open — Bot starter-theme picker in the GPUI desktop app (Plan 06 slice 6H marked it optional; server screening and pass cards shipped). No-go staged design: `docs/plans/2026-12-17-gpui-bot-themes-picker-no-go.md` — server never serializes `suggestions` and the desktop has no bot surface; picker is Stage C after serialization (A) and a minimal bot surface (B).
 - 2026-12-13 · coordinator · open — Turn on GitHub private vulnerability reporting for this repository. `SECURITY.md` refers to it.
