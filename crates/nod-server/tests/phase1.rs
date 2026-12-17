@@ -5294,7 +5294,7 @@ async fn models_service_model_setup_and_live_configuration() {
     assert_eq!(cfg["model"], "m-legacy");
     let (status, _) = call(&app, Method::POST, "/api/account/model-setup", Some("{}")).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(thread::production_agent_factory(Some(models.clone()))().is_some());
+    assert!(thread::production_agent_factory(Some(models.clone()), None)().is_some());
 
     let interaction = format!("/api/interactions/{}/select", Uuid::new_v4());
     let (status, body) = call(

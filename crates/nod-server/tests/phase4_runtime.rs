@@ -9101,7 +9101,7 @@ async fn selected_agent_keeps_its_window_and_model_but_uses_current_credentials_
     .expect("select model-a");
     models.reload().await.expect("reload model-a");
 
-    let factory = thread::production_agent_factory(Some(models.clone()));
+    let factory = thread::production_agent_factory(Some(models.clone()), None);
     let first = factory().expect("resolve model A");
     assert_eq!(first.context_window, Some(32_000));
 
@@ -11211,7 +11211,7 @@ async fn selected_effort_reaches_the_wire_body_for_turns_and_summaries() {
     .expect("select model-a at high effort");
     models.reload().await.expect("reload selection");
 
-    let factory = thread::production_agent_factory(Some(models.clone()));
+    let factory = thread::production_agent_factory(Some(models.clone()), None);
     let resolved = factory().expect("resolve selected model");
     let request = TurnRequest {
         turn_id: Uuid::new_v4(),

@@ -24,7 +24,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use nod_ports::agent::{
-    ModelEffortConfig, SessionEntry, SessionEntryKind, SessionMessage, SummarizeRequest, Summarizer,
+    ModelEffortConfig, PreparationPricing, PreparationReserve, SessionEntry, SessionEntryKind,
+    SessionMessage, SummarizeRequest, Summarizer,
 };
 use nod_ports::{
     Agent, AgentError, AgentOutcome, AgentOutcomeStatus, ModelFailure, ModelFailureKind,
@@ -101,6 +102,11 @@ pub type AgentFactory = Arc<dyn Fn() -> Option<TurnAgent> + Send + Sync>;
 struct RefreshingCandidateAgent {
     models: Arc<crate::models::Models>,
     selection: crate::models::Selection,
+    /// Preparation budget gate for this turn scope (pool + owner
+    /// + scope id inside the adapter); `None` when the factory
+    /// was built without a store. Attached only to restricted
+    /// steps — owner turns never reserve.
+    preparation: Option<Arc<dyn PreparationReserve>>,
 }
 
 async fn current_candidate_access(
@@ -126,8 +132,31 @@ async fn current_candidate_access(
 #[async_trait::async_trait]
 impl Agent for RefreshingCandidateAgent {
     async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+        // Restricted (preparation-scope) steps must pass the
+        // budget gate: without an adapter there is no gate, so
+        // fail closed before any access resolution or dispatch
+        // instead of silently bypassing the allowance.
+        let gated_reserve = if request.restricted {
+            match &self.preparation {
+                Some(reserve) => Some(reserve.clone()),
+                None => {
+                    return Err(AgentError::Provider(ModelFailure::simple(
+                        ModelFailureKind::PreparationLimit,
+                    )));
+                }
+            }
+        } else {
+            None
+        };
         match current_candidate_access(&self.models, &self.selection).await {
-            Ok(access) => agent_for_access(&access).run_turn(request).await,
+            Ok(access) => match gated_reserve {
+                Some(reserve) => {
+                    agent_for_access_gated(&access, reserve)
+                        .run_turn(request)
+                        .await
+                }
+                None => agent_for_access(&access).run_turn(request).await,
+            },
             Err(failure) => Ok(AgentOutcome::failed(failure)),
         }
     }
@@ -136,9 +165,23 @@ impl Agent for RefreshingCandidateAgent {
 /// Resolve the selected model and configured backups from one cached snapshot.
 /// The first usable candidate supplies the session window. Wire credentials
 /// stay in the server and are resolved again for each call.
-pub fn production_agent_factory(models: Option<Arc<crate::models::Models>>) -> AgentFactory {
+pub fn production_agent_factory(
+    models: Option<Arc<crate::models::Models>>,
+    preparation: Option<(PgPool, String)>,
+) -> AgentFactory {
     Arc::new(move || {
         let models = models.as_ref()?;
+        // One preparation scope per factory invocation (one
+        // claimed turn): every candidate shares the same scope
+        // id, so fallback reserves accumulate under it.
+        let preparation_reserve: Option<Arc<dyn PreparationReserve>> =
+            preparation.as_ref().map(|(pool, owner_id)| {
+                Arc::new(crate::ledger::DbPreparationReserve::new(
+                    pool.clone(),
+                    owner_id.clone(),
+                    Uuid::new_v4(),
+                )) as Arc<dyn PreparationReserve>
+            });
         let cache = models.snapshot();
         let mut candidates: Vec<Arc<dyn Agent>> = Vec::new();
         let mut windows = Vec::new();
@@ -150,6 +193,7 @@ pub fn production_agent_factory(models: Option<Arc<crate::models::Models>>) -> A
             candidates.push(Arc::new(RefreshingCandidateAgent {
                 models: models.clone(),
                 selection,
+                preparation: preparation_reserve.clone(),
             }));
         }
         let context_window = windows.first().copied()?;
@@ -3499,6 +3543,10 @@ struct ChatAccess {
     model_id: String,
     context_window: Option<u64>,
     effort: Option<ModelEffortConfig>,
+    /// Preparation estimate pricing from the model spec's
+    /// catalog cost; unbounded (all-zero) when the spec carries
+    /// no cost, which fails the provider gate closed.
+    pricing: PreparationPricing,
 }
 
 /// Relay options for a `claude_cli` selection (plan G6): `None`
@@ -3520,16 +3568,39 @@ fn relay_options(
 /// `claude_cli` selections, wire client otherwise (plan G6).
 /// Backup-chain candidates inherit the branch from here.
 fn agent_for_access(access: &ChatAccess) -> Arc<dyn Agent> {
+    agent_for_access_inner(access, None)
+}
+
+/// Gate-attached variant for restricted (preparation-scope)
+/// steps: the provider reserves against the allowance before
+/// dispatch and settles afterwards, on both the wire and relay
+/// transports. Unpriced specs fail closed inside the gate.
+fn agent_for_access_gated(
+    access: &ChatAccess,
+    reserve: Arc<dyn PreparationReserve>,
+) -> Arc<dyn Agent> {
+    agent_for_access_inner(access, Some(reserve))
+}
+
+fn agent_for_access_inner(
+    access: &ChatAccess,
+    reserve: Option<Arc<dyn PreparationReserve>>,
+) -> Arc<dyn Agent> {
     match &access.kind {
-        ChatKind::ClaudeRelay(config_dir) => Arc::new(
-            nod_providers::ClaudeRelayAgent::new(
+        ChatKind::ClaudeRelay(config_dir) => {
+            let agent = nod_providers::ClaudeRelayAgent::new(
                 access.model_id.clone(),
                 relay_options(config_dir.as_deref(), access.context_window),
             )
-            .with_effort(access.effort.clone()),
-        ),
-        ChatKind::Wire => Arc::new(
-            nod_providers::ChatClientAgent::new(
+            .with_effort(access.effort.clone());
+            let agent = match reserve {
+                Some(reserve) => agent.with_preparation_reserve(reserve, access.pricing),
+                None => agent,
+            };
+            Arc::new(agent)
+        }
+        ChatKind::Wire => {
+            let agent = nod_providers::ChatClientAgent::new(
                 &access.api,
                 &access.base_url,
                 &access.api_key,
@@ -3537,8 +3608,13 @@ fn agent_for_access(access: &ChatAccess) -> Arc<dyn Agent> {
                 access.model_id.clone(),
             )
             .with_provider(access.provider.clone())
-            .with_effort(access.effort.clone()),
-        ),
+            .with_effort(access.effort.clone());
+            let agent = match reserve {
+                Some(reserve) => agent.with_preparation_reserve(reserve, access.pricing),
+                None => agent,
+            };
+            Arc::new(agent)
+        }
     }
 }
 
@@ -3678,6 +3754,37 @@ fn apply_relay_summarizer_effort(body: &mut Value, effort: Option<&ModelEffortCo
     }
 }
 
+/// Preparation pricing from a model spec's catalog cost
+/// (`spec.cost`, the curator.rs rate pattern) plus its
+/// `maxTokens` ceiling, via the providers' `preparation_pricing`.
+/// A spec without cost (or with all-zero rates) yields unbounded
+/// pricing, which the provider gate refuses fail-closed.
+fn preparation_pricing_for(spec: &Value) -> PreparationPricing {
+    let rate = |field: &str| {
+        spec.get("cost")
+            .and_then(|cost| cost.get(field))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+    };
+    let max_output_tokens = spec
+        .get("maxTokens")
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_f64().map(|number| number as u64))
+        })
+        .filter(|value| *value > 0);
+    nod_providers::llm::preparation_pricing(
+        &nod_providers::llm::ModelCost {
+            input: rate("input"),
+            output: rate("output"),
+            cache_read: rate("cacheRead"),
+            cache_write: rate("cacheWrite"),
+        },
+        max_output_tokens,
+    )
+}
+
 /// Resolve a selection to wire access (the factory/curator
 /// pattern): connected row, model definition, credential, base
 /// URL. Secrets stay inside `nod-server`/`nod-providers`.
@@ -3692,6 +3799,7 @@ fn resolve_chat_access(
         .get("contextWindow")
         .and_then(serde_json::Value::as_u64);
     let effort = Some(effort_config_for(&selection.effort, spec));
+    let pricing = preparation_pricing_for(spec);
     if credential.get("type").and_then(serde_json::Value::as_str) == Some("claude_cli") {
         // Claude-plan relay has no wire key or base URL.
         return Some(ChatAccess {
@@ -3706,6 +3814,7 @@ fn resolve_chat_access(
             model_id: definition.id().to_string(),
             context_window,
             effort,
+            pricing,
         });
     }
     Some(ChatAccess {
@@ -3725,6 +3834,7 @@ fn resolve_chat_access(
         model_id: definition.id().to_string(),
         context_window,
         effort,
+        pricing,
     })
 }
 
@@ -20984,6 +21094,263 @@ mod tests {
         assert!(!models.credential_needs_refresh(fresh_oauth));
         assert!(models.credential_needs_refresh(stale_claude));
         assert!(!models.credential_needs_refresh(api_key_id));
+    }
+
+    #[derive(Default, Clone)]
+    struct FakePreparationReserve {
+        estimates: Arc<Mutex<Vec<f64>>>,
+        settles: Arc<Mutex<Vec<Option<f64>>>>,
+        releases: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct FakePreparationReservation {
+        settles: Arc<Mutex<Vec<Option<f64>>>>,
+        releases: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl nod_ports::agent::PreparationReservation for FakePreparationReservation {
+        fn id(&self) -> &str {
+            "test-scope"
+        }
+
+        async fn settle(&self, spent_usd: Option<f64>) {
+            self.settles.lock().unwrap().push(spent_usd);
+        }
+
+        async fn release(&self) {
+            self.releases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PreparationReserve for FakePreparationReserve {
+        async fn reserve(
+            &self,
+            estimate_usd: f64,
+        ) -> Result<
+            Arc<dyn nod_ports::agent::PreparationReservation>,
+            nod_ports::agent::PreparationRefusal,
+        > {
+            self.estimates.lock().unwrap().push(estimate_usd);
+            Ok(Arc::new(FakePreparationReservation {
+                settles: Arc::clone(&self.settles),
+                releases: Arc::clone(&self.releases),
+            }))
+        }
+    }
+
+    /// One-shot fake wire transport (the `nod-providers` agent
+    /// test pattern): accepts one request, captures it, replies
+    /// with the canned payload.
+    async fn serve_wire_once(
+        payload: String,
+    ) -> (String, Arc<Mutex<String>>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_writer = Arc::clone(&captured);
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let read = socket.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&buffer).to_string();
+                if let Some(split) = text.find("\r\n\r\n") {
+                    let headers = &text[..split];
+                    let content_length: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    if buffer.len() >= split + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            *captured_writer.lock().unwrap() = String::from_utf8_lossy(&buffer).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+        });
+        (base, captured, handle)
+    }
+
+    fn wire_text_payload() -> String {
+        serde_json::json!({
+            "choices": [{ "message": { "content": "hello" } }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 },
+        })
+        .to_string()
+    }
+
+    fn wire_candidate_models(
+        base_url: &str,
+    ) -> (Arc<crate::models::Models>, crate::models::Selection) {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nod:nod@127.0.0.1:1/nod")
+            .expect("lazy pool");
+        let models = Arc::new(crate::models::Models::new(
+            pool,
+            "test-owner".to_string(),
+            None,
+            crate::events::EventBus::new(),
+            false,
+            "http://127.0.0.1:8080".to_string(),
+        ));
+        let connection_id = Uuid::new_v4();
+        let row = crate::models::ModelRow {
+            record: crate::models::ModelRecord {
+                id: connection_id,
+                provider: "openai".to_string(),
+                method: "api_key".to_string(),
+                label: String::new(),
+                status: "connected".to_string(),
+                models: vec![crate::models::ModelDefinition::from_value(
+                    &serde_json::json!({
+                        "id": "m",
+                        "api": "openai-completions",
+                        "baseUrl": base_url,
+                        "contextWindow": 4096,
+                        "maxTokens": 4096,
+                        "cost": { "input": 1.0, "output": 2.0, "cacheRead": 0.1, "cacheWrite": 0.2 }
+                    }),
+                )],
+                managed: false,
+                credential: Some(serde_json::json!({"type": "api_key", "key": "test-key"})),
+                request_failures: serde_json::Value::Null,
+            },
+            credential_tag: None,
+            key_ending: None,
+            issue: None,
+            retry: serde_json::Map::new(),
+        };
+        let selection = crate::models::Selection {
+            connection_id,
+            model_id: "m".to_string(),
+            effort: "medium".to_string(),
+        };
+        let cache = crate::models::Cached {
+            rows: vec![row],
+            selection: Some(selection.clone()),
+            routes: serde_json::Value::Null,
+            backups: Vec::new(),
+            host_id: Uuid::nil(),
+            generation: 1,
+        };
+        assert!(models.publish_cached(cache));
+        (models, selection)
+    }
+
+    fn wire_turn_request(restricted: bool) -> TurnRequest {
+        TurnRequest {
+            turn_id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            fence_token: 1,
+            system_prompt: "sys".to_string(),
+            history: Vec::new(),
+            user_text: "hello".to_string(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            tools: Vec::new(),
+            tool_exchange: Vec::new(),
+            steered_messages: Vec::new(),
+            steer_queue: nod_ports::SteerQueue::new(),
+            restricted,
+        }
+    }
+
+    #[test]
+    fn preparation_pricing_from_spec_cost() {
+        let priced = preparation_pricing_for(&serde_json::json!({
+            "maxTokens": 4096,
+            "cost": { "input": 1.0, "output": 2.0, "cacheRead": 0.1, "cacheWrite": 0.2 }
+        }));
+        assert!(priced.is_bounded());
+        assert_eq!(priced.input, 1.0);
+        assert_eq!(priced.output, 2.0);
+        assert_eq!(priced.cache_read, 0.1);
+        assert_eq!(priced.cache_write, 0.2);
+        assert_eq!(priced.max_output_tokens, Some(4096));
+
+        let unpriced = preparation_pricing_for(&serde_json::json!({ "maxTokens": 4096 }));
+        assert!(!unpriced.is_bounded());
+
+        let zero = preparation_pricing_for(&serde_json::json!({
+            "cost": { "input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0 }
+        }));
+        assert!(!zero.is_bounded());
+    }
+
+    #[tokio::test]
+    async fn restricted_wire_turn_reserves_settles_and_releases() {
+        let (base, captured, handle) = serve_wire_once(wire_text_payload()).await;
+        let (models, selection) = wire_candidate_models(&base);
+        let fake = FakePreparationReserve::default();
+        let agent = RefreshingCandidateAgent {
+            models,
+            selection,
+            preparation: Some(Arc::new(fake.clone())),
+        };
+        let outcome = agent.run_turn(wire_turn_request(true)).await.unwrap();
+        handle.await.unwrap();
+        assert_eq!(outcome.assistant_text.as_deref(), Some("hello"));
+        assert!(!captured.lock().unwrap().is_empty());
+        let estimates = fake.estimates.lock().unwrap();
+        assert_eq!(estimates.len(), 1);
+        assert!(estimates[0] > 0.0);
+        // (10 input * $1 + 5 output * $2) / 1e6 from the spec cost.
+        assert_eq!(*fake.settles.lock().unwrap(), vec![Some(0.00002)]);
+        assert_eq!(fake.releases.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn unrestricted_wire_turn_never_reserves() {
+        let (base, _captured, handle) = serve_wire_once(wire_text_payload()).await;
+        let (models, selection) = wire_candidate_models(&base);
+        let fake = FakePreparationReserve::default();
+        let agent = RefreshingCandidateAgent {
+            models,
+            selection,
+            preparation: Some(Arc::new(fake.clone())),
+        };
+        let outcome = agent.run_turn(wire_turn_request(false)).await.unwrap();
+        handle.await.unwrap();
+        assert_eq!(outcome.assistant_text.as_deref(), Some("hello"));
+        assert!(fake.estimates.lock().unwrap().is_empty());
+        assert!(fake.settles.lock().unwrap().is_empty());
+        assert_eq!(fake.releases.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn restricted_turn_without_reserve_fails_closed_without_dispatch() {
+        let (base, captured, handle) = serve_wire_once(wire_text_payload()).await;
+        let (models, selection) = wire_candidate_models(&base);
+        let agent = RefreshingCandidateAgent {
+            models,
+            selection,
+            preparation: None,
+        };
+        let error = agent.run_turn(wire_turn_request(true)).await.unwrap_err();
+        handle.abort();
+        assert_eq!(error.failure().kind, ModelFailureKind::PreparationLimit);
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "restricted turn without a reserve must never dispatch"
+        );
     }
 
     #[tokio::test]

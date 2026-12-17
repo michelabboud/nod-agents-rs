@@ -5886,7 +5886,7 @@ mod tests {
     #[tokio::test]
     async fn readiness_and_factory_skip_ineligible_models_and_use_a_backup_without_a_primary() {
         let models = test_models();
-        let factory = crate::thread::production_agent_factory(Some(models.clone()));
+        let factory = crate::thread::production_agent_factory(Some(models.clone()), None);
         let key = json!({"type": "api_key", "key": "test-key"});
         let cases = [
             (Some(key.clone()), json!({"id": "m"})),

@@ -1328,7 +1328,10 @@ async fn run() -> anyhow::Result<()> {
                 personal_executor.set_memory(memory_service.clone());
             }
         }
-        let agent_factory = nod_server::thread::production_agent_factory(state.models.clone());
+        let agent_factory = nod_server::thread::production_agent_factory(
+            state.models.clone(),
+            Some((pool.clone(), config.owner_id.clone())),
+        );
         // Phase 5 slice 2 closeout: the memory-learning service
         // is shared between the `memory_learn` tool arm and the
         // hourly memory-maintenance job below (one `Arc`, hoisted

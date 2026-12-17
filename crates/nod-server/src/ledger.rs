@@ -3,6 +3,10 @@
 //! production writer is `record_usage`; provider wrappers in later
 //! phases only build `UsageEvent`s that feed it.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use nod_ports::agent::{PreparationRefusal, PreparationReserve};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
@@ -538,6 +542,104 @@ pub async fn release_preparation_reservation(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// DB-backed [`PreparationReserve`] adapter over
+/// [`try_reserve_preparation`]: one instance per preparation
+/// scope (one claimed turn), so every reserve in the scope
+/// accumulates under the same scope id and its tagged usage
+/// sums to the whole scope spend. Composition lives in
+/// `nod-server` because `nod-providers` cannot depend on it.
+pub struct DbPreparationReserve {
+    pool: PgPool,
+    owner_id: String,
+    scope_id: Uuid,
+}
+
+impl DbPreparationReserve {
+    pub fn new(pool: PgPool, owner_id: String, scope_id: Uuid) -> Self {
+        Self {
+            pool,
+            owner_id,
+            scope_id,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PreparationReserve for DbPreparationReserve {
+    async fn reserve(
+        &self,
+        estimate_usd: f64,
+    ) -> Result<Arc<dyn nod_ports::agent::PreparationReservation>, PreparationRefusal> {
+        match try_reserve_preparation(
+            &self.pool,
+            &self.owner_id,
+            self.scope_id,
+            Some(estimate_usd),
+        )
+        .await
+        {
+            Ok(granted) => Ok(Arc::new(DbPreparationReservation {
+                pool: self.pool.clone(),
+                owner_id: self.owner_id.clone(),
+                id: granted.id.to_string(),
+                granted,
+                settled: AtomicBool::new(false),
+                released: AtomicBool::new(false),
+            })),
+            // The ledger decline names the refused estimate in
+            // `maximum_usd` and the allowance in `limit_usd`; the
+            // port refusal carries the allowance, so forward
+            // `limit_usd`, never `maximum_usd`.
+            Err(PreparationReserveError::Declined { limit_usd, .. }) => {
+                Err(PreparationRefusal::Declined {
+                    maximum_usd: limit_usd,
+                })
+            }
+            Err(PreparationReserveError::InvalidEstimate) => Err(PreparationRefusal::Unavailable(
+                PreparationReserveError::InvalidEstimate.to_string(),
+            )),
+            Err(PreparationReserveError::Database(error)) => {
+                Err(PreparationRefusal::Unavailable(error.to_string()))
+            }
+        }
+    }
+}
+
+/// Handle for one granted [`DbPreparationReserve`] reservation.
+/// `settle` and `release` are idempotent (CAS-guarded) so a
+/// repeated call cannot double-adjust the held maximum.
+struct DbPreparationReservation {
+    pool: PgPool,
+    owner_id: String,
+    id: String,
+    granted: PreparationReservation,
+    settled: AtomicBool,
+    released: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl nod_ports::agent::PreparationReservation for DbPreparationReservation {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn settle(&self, spent_usd: Option<f64>) {
+        if self.settled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ =
+            settle_preparation_reservation(&self.pool, &self.owner_id, &self.granted, spent_usd)
+                .await;
+    }
+
+    async fn release(&self) {
+        if self.released.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = release_preparation_reservation(&self.pool, &self.owner_id, &self.granted).await;
+    }
 }
 
 pub async fn preparation_limit(pool: &PgPool, owner_id: &str) -> Result<Value, sqlx::Error> {
@@ -3238,6 +3340,107 @@ mod tests {
         let limit = preparation_limit(&pool, &owner).await.expect("limit");
         assert_eq!(limit["reached"], false, "{limit}");
         assert_eq!(limit["exhausted"], false, "{limit}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn db_preparation_reserve_adapter_maps_and_is_idempotent() {
+        // prepwire-agent: the ports adapter reserves under its
+        // scope id, maps a decline to the ALLOWANCE (`limit_usd`,
+        // never the refused estimate), and its handle settles /
+        // releases exactly once however often the provider calls.
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+        let pool = sqlx::pool::PoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect to disposable Postgres");
+        let owner = format!("prep-adapter-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner)
+            .await
+            .expect("initialize full schema");
+        set_limits(&pool, &owner, &json!({ "preparationUsd": 5 }))
+            .await
+            .expect("set preparation limit");
+
+        let scope_id = Uuid::new_v4();
+        let reserve = DbPreparationReserve::new(pool.clone(), owner.clone(), scope_id);
+
+        // Decline: estimate 6.0 against a 5.0 allowance — the port
+        // refusal carries maximum_usd = 5.0 (the allowance).
+        match reserve.reserve(6.0).await {
+            Err(nod_ports::agent::PreparationRefusal::Declined { maximum_usd }) => {
+                assert_eq!(maximum_usd, 5.0);
+            }
+            Err(other) => panic!("expected Declined, got {other:?}"),
+            Ok(_) => panic!("expected decline"),
+        }
+        // Invalid estimate: fail-closed Unavailable.
+        match reserve.reserve(f64::NAN).await {
+            Err(nod_ports::agent::PreparationRefusal::Unavailable(_)) => {}
+            Err(other) => panic!("expected Unavailable, got {other:?}"),
+            Ok(_) => panic!("expected refusal"),
+        }
+
+        // Grant of 2.0 under the scope id.
+        let handle = reserve.reserve(2.0).await.expect("grant");
+        assert_eq!(handle.id(), scope_id.to_string());
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reservedUsd"], 2.0, "{limit}");
+
+        // Tagged usage first (ledger ordering), then settle twice:
+        // the second settle must not adjust the held maximum again
+        // (2.0 + 1.0 - 2.0 = 1.0 once; twice would leave 0.0).
+        record_usage(
+            &pool,
+            &owner,
+            &UsageEvent {
+                id: format!("prep-adapter-settled-{}", Uuid::new_v4()),
+                turn_id: None,
+                cost_usd: Some(1.0),
+                run_id: None,
+                parent_run_id: None,
+                session_id: None,
+                browser_id: None,
+                details: json!({
+                    "preparation": true,
+                    "preparationId": scope_id.to_string(),
+                }),
+            },
+        )
+        .await
+        .expect("record tagged usage");
+        handle.settle(Some(1.0)).await;
+        handle.settle(Some(1.0)).await;
+        let held: f64 = sqlx::query_scalar(
+            "SELECT maximum_usd::float8 FROM preparation_reservations \
+             WHERE owner_id=$1 AND id=$2",
+        )
+        .bind(&owner)
+        .bind(scope_id)
+        .fetch_one(&pool)
+        .await
+        .expect("held maximum");
+        assert_eq!(held, 1.0);
+        let limit = preparation_limit(&pool, &owner).await.expect("limit");
+        assert_eq!(limit["reservedUsd"], 0.0, "{limit}");
+        assert_eq!(limit["spentUsd"], 1.0, "{limit}");
+
+        // Release removes the covered row (held 1.0 <= tagged 1.0);
+        // a second release is a no-op.
+        handle.release().await;
+        handle.release().await;
+        let reservations: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM preparation_reservations WHERE owner_id=$1")
+                .bind(&owner)
+                .fetch_one(&pool)
+                .await
+                .expect("reservation count");
+        assert_eq!(reservations, 0);
+        sqlx::query("DELETE FROM model_usage WHERE owner_id=$1")
+            .bind(&owner)
+            .execute(&pool)
+            .await
+            .expect("cleanup usage");
     }
 
     #[test]
