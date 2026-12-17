@@ -1165,6 +1165,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn google_thinking_tokens_count_in_settled_preparation_spend() {
+        let response = json!({
+            "usageMetadata": {
+                "promptTokenCount": 10,
+                "candidatesTokenCount": 5,
+                "thoughtsTokenCount": 12,
+            },
+        });
+        let fake = FakeReserve::default();
+        let gate = PreparationGate::new(Arc::new(fake.clone()), preparation_pricing());
+        let completions = [
+            crate::llm::parse_google_response(&response).usage,
+            crate::llm::parse_google_tools_response(&response).usage,
+        ];
+        for usage in completions {
+            let reservation = gate.reserve_for_body(Some(&json!({}))).await.unwrap();
+            gate.settle(&reservation, Some(&usage)).await;
+        }
+        // (10 input * $1 + 17 output * $2) / 1e6 for each path.
+        assert_eq!(*fake.settles.lock().unwrap(), vec![Some(0.000044); 2]);
+        assert_eq!(fake.releases.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn reserve_estimate_covers_anthropic_effort_raised_max_tokens() {
         let payload = json!({
             "content": [{ "type": "text", "text": "hi" }],

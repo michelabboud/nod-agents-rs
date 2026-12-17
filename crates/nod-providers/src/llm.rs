@@ -1890,7 +1890,40 @@ fn google_tools_body(request: &ChatCompletionRequest) -> Value {
     body
 }
 
-fn parse_google_tools_response(parsed: &Value) -> ChatCompletionResponse {
+fn parse_google_usage(parsed: &Value) -> CompletionUsage {
+    let usage = &parsed["usageMetadata"];
+    let candidates = u64_field(usage, "candidatesTokenCount").unwrap_or(0);
+    let thoughts = u64_field(usage, "thoughtsTokenCount").unwrap_or(0);
+    CompletionUsage {
+        input_tokens: u64_field(usage, "promptTokenCount").unwrap_or(0),
+        output_tokens: candidates.saturating_add(thoughts),
+        cache_read_tokens: u64_field(usage, "cachedContentTokenCount").unwrap_or(0),
+        cache_write_tokens: 0,
+    }
+}
+
+pub(crate) fn parse_google_response(parsed: &Value) -> CompletionResponse {
+    let mut text = String::new();
+    if let Some(candidates) = parsed.get("candidates").and_then(Value::as_array)
+        && let Some(first) = candidates.first()
+        && let Some(parts) = first
+            .get("content")
+            .and_then(|content| content.get("parts"))
+            .and_then(Value::as_array)
+    {
+        for part in parts {
+            if let Some(chunk) = part.get("text").and_then(Value::as_str) {
+                text.push_str(chunk);
+            }
+        }
+    }
+    CompletionResponse {
+        text,
+        usage: parse_google_usage(parsed),
+    }
+}
+
+pub(crate) fn parse_google_tools_response(parsed: &Value) -> ChatCompletionResponse {
     let mut text = String::new();
     let mut tool_calls = Vec::new();
     if let Some(candidates) = parsed.get("candidates").and_then(Value::as_array)
@@ -1929,17 +1962,11 @@ fn parse_google_tools_response(parsed: &Value) -> ChatCompletionResponse {
     } else {
         FinishReason::ToolCalls
     };
-    let usage = parsed.get("usageMetadata").cloned().unwrap_or(Value::Null);
     ChatCompletionResponse {
         text,
         tool_calls,
         finish_reason,
-        usage: CompletionUsage {
-            input_tokens: u64_field(&usage, "promptTokenCount").unwrap_or(0),
-            output_tokens: u64_field(&usage, "candidatesTokenCount").unwrap_or(0),
-            cache_read_tokens: u64_field(&usage, "cachedContentTokenCount").unwrap_or(0),
-            cache_write_tokens: 0,
-        },
+        usage: parse_google_usage(parsed),
     }
 }
 
@@ -2986,30 +3013,7 @@ impl ChatClient {
                     .json(&body),
             )
             .await?;
-        let mut text = String::new();
-        if let Some(candidates) = parsed.get("candidates").and_then(Value::as_array)
-            && let Some(first) = candidates.first()
-            && let Some(parts) = first
-                .get("content")
-                .and_then(|content| content.get("parts"))
-                .and_then(Value::as_array)
-        {
-            for part in parts {
-                if let Some(chunk) = part.get("text").and_then(Value::as_str) {
-                    text.push_str(chunk);
-                }
-            }
-        }
-        let usage = parsed.get("usageMetadata").cloned().unwrap_or(Value::Null);
-        Ok(CompletionResponse {
-            text,
-            usage: CompletionUsage {
-                input_tokens: u64_field(&usage, "promptTokenCount").unwrap_or(0),
-                output_tokens: u64_field(&usage, "candidatesTokenCount").unwrap_or(0),
-                cache_read_tokens: u64_field(&usage, "cachedContentTokenCount").unwrap_or(0),
-                cache_write_tokens: 0,
-            },
-        })
+        Ok(parse_google_response(&parsed))
     }
 
     /// Lists models from the provider endpoint. `per_million`
@@ -5419,6 +5423,26 @@ mod tests {
         assert_eq!(parsed.finish_reason, FinishReason::ToolCalls);
         assert_eq!(parsed.tool_calls[0].id, "get_weather:0");
         assert_eq!(parsed.tool_calls[0].arguments, json!({ "city": "Rome" }));
+    }
+
+    #[test]
+    fn google_thinking_tokens_count_in_both_parsers() {
+        let response = json!({
+            "candidates": [{ "content": { "parts": [{ "text": "hello" }] } }],
+            "usageMetadata": {
+                "promptTokenCount": 10,
+                "candidatesTokenCount": 5,
+                "thoughtsTokenCount": 12,
+            },
+        });
+        let completions = [
+            parse_google_response(&response).usage,
+            parse_google_tools_response(&response).usage,
+        ];
+        for usage in completions {
+            assert_eq!(usage.input_tokens, 10);
+            assert_eq!(usage.output_tokens, 17);
+        }
     }
 
     fn http_response_status(status: &str, body: &str) -> Vec<u8> {
