@@ -1504,9 +1504,7 @@ mod tests {
     /// runs per hop and `fetch_pinned` with its download arguments),
     /// because `text()` itself only fetches HTTPS from public
     /// addresses on port 443, which a loopback mock cannot serve.
-    async fn canned_server(
-        responses: Vec<Vec<u8>>,
-    ) -> (u16, tokio::task::JoinHandle<()>) {
+    async fn canned_server(responses: Vec<Vec<u8>>) -> (u16, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = tokio::spawn(async move {
@@ -1528,7 +1526,8 @@ mod tests {
     }
 
     fn canned_response(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
-        let mut out = format!("HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n").into_bytes();
+        let mut out =
+            format!("HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n").into_bytes();
         out.extend_from_slice(body);
         out
     }
@@ -1578,21 +1577,16 @@ mod tests {
         ] {
             let err = public.text(url, no_cancel).await.unwrap_err();
             assert_eq!(
-                err,
-                "Only public HTTP and HTTPS destinations on ports 80 or 443 are permitted.",
+                err, "Only public HTTP and HTTPS destinations on ports 80 or 443 are permitted.",
                 "{url}"
             );
         }
         // Any private answer poisons the whole set (per-hop guard).
         for answers in [
             vec![("10.0.0.5".to_string(), 4)],
-            vec![
-                ("8.8.8.8".to_string(), 4),
-                ("192.168.0.1".to_string(), 4),
-            ],
+            vec![("8.8.8.8".to_string(), 4), ("192.168.0.1".to_string(), 4)],
         ] {
-            let preview =
-                PublicLinkPreview::new(Some(Arc::new(FixedResolver(answers))), None);
+            let preview = PublicLinkPreview::new(Some(Arc::new(FixedResolver(answers))), None);
             let err = preview
                 .text("https://example.com/SKILL.md", no_cancel)
                 .await
@@ -1649,7 +1643,10 @@ mod tests {
         // header alone, with the generic message (not "too large").
         let (port, handle) = canned_server(vec![canned_response(
             "200 OK",
-            &format!("Content-Type: text/plain\r\nContent-Length: {}\r\n", MAX + 1),
+            &format!(
+                "Content-Type: text/plain\r\nContent-Length: {}\r\n",
+                MAX + 1
+            ),
             b"short",
         )])
         .await;

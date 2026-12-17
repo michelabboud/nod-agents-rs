@@ -4401,8 +4401,8 @@ mod tests {
     #[tokio::test]
     async fn guard6b_model_select_rejects_background_scope() {
         use nod_server::approvals::ExecFailure;
-        let pool = sqlx::PgPool::connect_lazy("postgres://nod:nod@127.0.0.1:1/nod")
-            .expect("lazy pool");
+        let pool =
+            sqlx::PgPool::connect_lazy("postgres://nod:nod@127.0.0.1:1/nod").expect("lazy pool");
         let executor =
             PersonalApprovalExecutor::new(pool, "test-owner".to_string(), None, None, None);
         let context = ExecContext {
@@ -4430,10 +4430,7 @@ mod tests {
                 .execute("NOD_model_select", &args, &context)
                 .await
                 .expect_err("background scope rejected");
-            assert!(
-                matches!(error, ExecFailure::Failed(_)),
-                "{args}: {error:?}"
-            );
+            assert!(matches!(error, ExecFailure::Failed(_)), "{args}: {error:?}");
             assert_eq!(error.message(), expected, "{args}");
         }
     }

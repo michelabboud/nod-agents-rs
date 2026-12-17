@@ -251,9 +251,7 @@ async fn http_create_bot_rejects_bad_bodies() {
         &app,
         Method::POST,
         "/api/bots",
-        Some(
-            &json!({"name":"Scout","model":model,"job":"sneaky"}).to_string(),
-        ),
+        Some(&json!({"name":"Scout","model":model,"job":"sneaky"}).to_string()),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -264,10 +262,7 @@ async fn http_create_bot_rejects_bad_bodies() {
         &app,
         Method::POST,
         "/api/bots",
-        Some(
-            &json!({"name":"Scout","avatar":"not an avatar","model":model})
-                .to_string(),
-        ),
+        Some(&json!({"name":"Scout","avatar":"not an avatar","model":model}).to_string()),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -368,10 +363,7 @@ async fn http_create_bot_name_conflicts_carry_code() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "bot_name_in_use");
     assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("is already taken"),
+        body["error"].as_str().unwrap().contains("is already taken"),
         "{body}"
     );
 
@@ -539,13 +531,7 @@ async fn http_delete_bot_archives_cancels_and_404s_twice() {
     assert_eq!(body["error"], "Invalid bot id.");
 
     // Happy path: {ok:true}, turn cancelled, bot archived.
-    let (status, body) = call(
-        &app,
-        Method::DELETE,
-        &format!("/api/bots/{scout}"),
-        None,
-    )
-    .await;
+    let (status, body) = call(&app, Method::DELETE, &format!("/api/bots/{scout}"), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["ok"], true);
     assert_eq!(turn_status(&pool, turn_id).await, "cancelled");
@@ -558,13 +544,7 @@ async fn http_delete_bot_archives_cancels_and_404s_twice() {
 
     // Second delete and unknown bot both 404 with the removed text.
     for id in [scout.to_string(), Uuid::new_v4().to_string()] {
-        let (status, body) = call(
-            &app,
-            Method::DELETE,
-            &format!("/api/bots/{id}"),
-            None,
-        )
-        .await;
+        let (status, body) = call(&app, Method::DELETE, &format!("/api/bots/{id}"), None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {body}");
         assert_eq!(body["error"], "This bot was already removed.");
     }
@@ -652,10 +632,7 @@ async fn http_bot_messages_scopes_orders_and_paginates() {
     assert_eq!(body["hasMore"], true);
     let page1 = body["messages"].as_array().unwrap();
     assert_eq!(page1.len(), 60, "{body}");
-    let texts: Vec<&str> = page1
-        .iter()
-        .map(|m| m["text"].as_str().unwrap())
-        .collect();
+    let texts: Vec<&str> = page1.iter().map(|m| m["text"].as_str().unwrap()).collect();
     // The 62 fixtures are all stamped in the past, so the greeting
     // (inserted at create time) is the newest row on the page.
     assert_eq!(texts[0], "seq-03", "{texts:?}");
@@ -778,9 +755,7 @@ async fn http_post_message_with_bot_id_routes_and_refuses() {
         &app,
         Method::POST,
         "/api/messages",
-        Some(
-            &json!({"text":"anyone?","botId":Uuid::new_v4()}).to_string(),
-        ),
+        Some(&json!({"text":"anyone?","botId":Uuid::new_v4()}).to_string()),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
@@ -857,8 +832,7 @@ async fn http_thread_stop_scopes_by_bot_and_all() {
     }
 
     // {} stops the main chat only; bot turns survive.
-    let (app, _owner, _s, _p, main_turn, scout_turn, penny_turn, _t) =
-        fixture(&pool).await;
+    let (app, _owner, _s, _p, main_turn, scout_turn, penny_turn, _t) = fixture(&pool).await;
     let (status, body) = call(&app, Method::POST, "/api/thread/stop", Some("{}")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["cancelled"], 1, "{body}");
@@ -875,8 +849,7 @@ async fn http_thread_stop_scopes_by_bot_and_all() {
     assert_eq!(turn_status(&pool, scout_turn).await, "queued");
 
     // {botId} stops only that bot.
-    let (app, _owner, scout, _p, main_turn, scout_turn, penny_turn, _t) =
-        fixture(&pool).await;
+    let (app, _owner, scout, _p, main_turn, scout_turn, penny_turn, _t) = fixture(&pool).await;
     let (status, body) = call(
         &app,
         Method::POST,
@@ -891,8 +864,7 @@ async fn http_thread_stop_scopes_by_bot_and_all() {
     assert_eq!(turn_status(&pool, penny_turn).await, "queued");
 
     // {botId, all:true}: the bot branch wins; all is not widened.
-    let (app, _owner, scout, _p, main_turn, scout_turn, penny_turn, _t) =
-        fixture(&pool).await;
+    let (app, _owner, scout, _p, main_turn, scout_turn, penny_turn, _t) = fixture(&pool).await;
     let (status, body) = call(
         &app,
         Method::POST,
@@ -907,8 +879,7 @@ async fn http_thread_stop_scopes_by_bot_and_all() {
     assert_eq!(turn_status(&pool, penny_turn).await, "queued");
 
     // {all:true} stops every chat.
-    let (app, _owner, _s, _p, main_turn, scout_turn, penny_turn, _t) =
-        fixture(&pool).await;
+    let (app, _owner, _s, _p, main_turn, scout_turn, penny_turn, _t) = fixture(&pool).await;
     let (status, body) = call(
         &app,
         Method::POST,
@@ -931,20 +902,17 @@ async fn http_thread_stop_scopes_by_bot_and_all() {
             json!({"botId": scout, "all": false}).to_string(),
             StatusCode::BAD_REQUEST,
         ),
-        (r#"{"everything":true}"#.to_string(), StatusCode::BAD_REQUEST),
+        (
+            r#"{"everything":true}"#.to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
         (r#"{"botId":"nope"}"#.to_string(), StatusCode::BAD_REQUEST),
         (
             json!({"botId": Uuid::new_v4()}).to_string(),
             StatusCode::NOT_FOUND,
         ),
     ] {
-        let (status, body) = call(
-            &app,
-            Method::POST,
-            "/api/thread/stop",
-            Some(&payload),
-        )
-        .await;
+        let (status, body) = call(&app, Method::POST, "/api/thread/stop", Some(&payload)).await;
         assert_eq!(status, want_status, "{payload}: {body}");
         if want_status == StatusCode::BAD_REQUEST {
             assert_eq!(body["error"], "Invalid request body.", "{payload}");

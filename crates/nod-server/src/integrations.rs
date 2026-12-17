@@ -9908,8 +9908,7 @@ mod recovery_search_tests {
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn refresh_task_force_bypasses_freshness_window() {
-        let (pool, owner, provider, service) =
-            recovery_service(InspectOutcomeKind::Active).await;
+        let (pool, owner, provider, service) = recovery_service(InspectOutcomeKind::Active).await;
         let (_id, account_id) = insert_inactive(&pool, &owner, 0).await;
         let provider_dyn: Arc<dyn nod_ports::IntegrationProvider> = provider.clone();
         let rows = service.connection_rows().await.expect("rows");
@@ -9929,7 +9928,10 @@ mod recovery_search_tests {
             "non-force refresh must not inspect a fresh row"
         );
         let rows = service.connection_rows().await.expect("rows");
-        assert!(!rows[0].account_active, "row stays inactive without refresh");
+        assert!(
+            !rows[0].account_active,
+            "row stays inactive without refresh"
+        );
         let forced = refresh_accounts_task(
             &pool,
             &provider_dyn,
@@ -9983,8 +9985,7 @@ mod recovery_search_tests {
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn unscoped_search_refreshes_stale_inactive_before_search() {
-        let (pool, owner, provider, service) =
-            recovery_service(InspectOutcomeKind::Active).await;
+        let (pool, owner, provider, service) = recovery_service(InspectOutcomeKind::Active).await;
         let (_id, account_id) = insert_inactive(&pool, &owner, 120).await;
         let value = service
             .search_tools(&json!({ "query": "gmail send" }), None, "read")
@@ -10007,8 +10008,7 @@ mod recovery_search_tests {
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn unscoped_search_skips_fresh_inactive_refresh() {
-        let (pool, owner, provider, service) =
-            recovery_service(InspectOutcomeKind::Active).await;
+        let (pool, owner, provider, service) = recovery_service(InspectOutcomeKind::Active).await;
         let (_id, account_id) = insert_inactive(&pool, &owner, 0).await;
         let _ = service
             .search_tools(&json!({ "query": "gmail send" }), None, "read")

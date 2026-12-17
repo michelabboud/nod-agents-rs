@@ -18529,10 +18529,8 @@ mod tests {
         // 4C sanitization call site (resolver cancel path): the
         // detail is a fixed literal returned before any query,
         // so it can never carry driver or connection text.
-        let pool = sqlx::PgPool::connect_lazy(
-            "postgresql://nod:nod-local@127.0.0.1:54329/nod",
-        )
-        .expect("lazy pool");
+        let pool = sqlx::PgPool::connect_lazy("postgresql://nod:nod-local@127.0.0.1:54329/nod")
+            .expect("lazy pool");
         let resolver = DbBotAccountResolver {
             pool,
             owner_id: "sanitize-sites-owner".to_string(),
@@ -21970,7 +21968,9 @@ mod tests {
             "empty assistant row must not be queued: {messages:?}"
         );
         assert!(
-            !messages.iter().any(|(_, message)| message.role == "assistant"),
+            !messages
+                .iter()
+                .any(|(_, message)| message.role == "assistant"),
             "no assistant message queued for an empty-only turn: {messages:?}"
         );
 
