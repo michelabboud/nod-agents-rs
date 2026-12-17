@@ -1120,16 +1120,22 @@ impl DockerWorkspaceSession {
     /// Prepare the shared/team layout (upstream `prepare`):
     /// thread root `755`, `team/` + `bots/` `1777` (sticky,
     /// group-writable), any foreign-owned bot folder or team
-    /// note moved aside as `.taken-*`, then the bot's own
-    /// folder home with the `team/` symlink — verified owned
-    /// by the bot uid before linking. Divergence from upstream
-    /// (deliberately narrow): the bot folder is pinned `755`
-    /// and `.home` is pinned `700` bot-owned, so the bot's
-    /// private home is unreadable by every other uid while
-    /// the folder root outside `.home` stays the documented
-    /// shared sync area (team notes and staged attachments
-    /// under the thread root keep their `1777`/`755`/`644`
-    /// readability).
+    /// note moved aside as `.taken-*` under a node-owned
+    /// `700` `.nod-quarantine/` at the thread root, then the
+    /// bot's own folder home with the `team/` symlink —
+    /// verified owned by the bot uid before linking.
+    /// Divergence from upstream (deliberately narrow): the
+    /// bot folder is pinned `755` and `.home` is pinned `700`
+    /// bot-owned, so the bot's private home is unreadable by
+    /// every other uid while the folder root outside `.home`
+    /// stays the documented shared sync area (team notes and
+    /// staged attachments under the thread root keep their
+    /// `1777`/`755`/`644` readability). Quarantined
+    /// `.taken-*` entries keep their original modes, so the
+    /// `700` node-owned ancestor — not a `chmod` the node
+    /// step cannot perform on a foreign-owned entry — is
+    /// what makes them unreadable by bot uids; the node
+    /// owner retains recovery access.
     async fn prepare_inner(&self) -> Result<(), String> {
         let Some(bot) = self.bot else {
             return Ok(());
@@ -1138,7 +1144,7 @@ impl DockerWorkspaceSession {
         let path = self.path.clone();
         self.prepare_step(
             format!(
-                "chmod 755 {root} && mkdir -p {root}/team {root}/bots && chmod 1777 {root}/team {root}/bots && cd {root} && for p in bots/{bot_id} team/{bot_id}.md; do if [ -e \"$p\" ] || [ -L \"$p\" ]; then [ \"$(stat -c %u \"$p\")\" = {uid} ] || mv -- \"$p\" \"$(dirname \"$p\")/.taken-$(date +%s%N)-$(basename \"$p\")\"; fi; done",
+                "chmod 755 {root} && mkdir -p {root}/team {root}/bots && chmod 1777 {root}/team {root}/bots && mkdir -p {root}/.nod-quarantine && chmod 700 {root}/.nod-quarantine && cd {root} && for p in bots/{bot_id} team/{bot_id}.md; do if [ -e \"$p\" ] || [ -L \"$p\" ]; then [ \"$(stat -c %u \"$p\")\" = {uid} ] || mv -- \"$p\" \"{root}/.nod-quarantine/.taken-$(date +%s%N)-$(basename \"$p\")\"; fi; done",
                 bot_id = bot.id,
                 uid = bot.uid,
             ),
@@ -2004,10 +2010,26 @@ mod tests {
                 "{script1}"
             );
             assert!(script1.contains(".taken-"), "{script1}");
-            // Shared layout stays traversable/readable: no
-            // tightening in step 1 (team notes must stay
+            // Moved-aside foreign entries keep their modes, so
+            // they land under a node-owned 700 quarantine at
+            // the thread root: bot uids cannot traverse into
+            // another bot's taken folder/note, while the
+            // shared layout itself stays readable (team notes
             // readable by every bot and by the node helper).
-            assert!(!script1.contains("chmod 700"), "{script1}");
+            assert!(
+                script1.contains(
+                    "mkdir -p /workspace/t1/.nod-quarantine && chmod 700 /workspace/t1/.nod-quarantine"
+                ),
+                "{script1}"
+            );
+            assert!(
+                script1.contains("/workspace/t1/.nod-quarantine/.taken-"),
+                "{script1}"
+            );
+            assert!(
+                !script1.contains("\"$(dirname \"$p\")/.taken-"),
+                "{script1}"
+            );
             // Step 2 (bot): home inside its own folder + team symlink.
             assert_eq!(specs[1].user, "100000:1003");
             assert_eq!(specs[1].env.len(), 5);

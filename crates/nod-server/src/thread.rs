@@ -9488,6 +9488,30 @@ fn resolve_publication(
     })
 }
 
+/// Bot-home scope for host-side `share_file` reads: a bot
+/// session (`session_id = bot.id`, distinct from the thread
+/// session) may publish its own files and the documented
+/// shared areas, but never another bot's private `.home`
+/// subtree (pinned `700` in the container by workspace
+/// prepare; the host read must not bypass that gate when
+/// the server uid can traverse it). The owner's main chat
+/// (`session_id == thread_id`) owns every bot home. Fails
+/// closed for any other non-owner session (e.g. a delegate
+/// child whose session is not the owning bot).
+fn bot_home_share_denied(relative: &str, session_id: Uuid, thread_id: Uuid) -> bool {
+    if session_id == thread_id {
+        return false;
+    }
+    let mut parts = relative.split('/');
+    if parts.next() != Some("bots") {
+        return false;
+    }
+    match (parts.next(), parts.next()) {
+        (Some(bot), Some(".home")) => bot != session_id.to_string(),
+        _ => false,
+    }
+}
+
 fn flight_airport_code(airport: &str) -> String {
     let trimmed = airport.trim_end();
     if let Some(stripped) = trimmed.strip_suffix(')')
@@ -13584,10 +13608,57 @@ impl ServerToolRegistry {
         ) else {
             return fail("Workspace file delivery is unavailable.".to_string());
         };
-        let host_path = workspace_root
-            .join(ctx.thread_id.to_string())
-            .join(&resolved.relative_path);
-        let bytes = match read_share_file(&host_path).await {
+        // Fail closed on another bot's private `.home`
+        // before any host read: the lexical relative path
+        // first, then the canonical path (symlinks inside
+        // the caller's own folder must not smuggle the read
+        // into a foreign `.home`). The canonical path is
+        // also the read target, so a late symlink swap does
+        // not redirect the bytes.
+        if bot_home_share_denied(&resolved.relative_path, ctx.session_id, ctx.thread_id) {
+            return fail(
+                "Only files inside this workspace can be published. The action did not run."
+                    .to_string(),
+            );
+        }
+        let thread_root = workspace_root.join(ctx.thread_id.to_string());
+        let canonical_root = match tokio::fs::canonicalize(&thread_root).await {
+            Ok(path) => path,
+            Err(_) => {
+                return fail(format!(
+                    "File not found or not readable: {path}. The action did not run."
+                ));
+            }
+        };
+        let host_path = thread_root.join(&resolved.relative_path);
+        let canonical_path = match tokio::fs::canonicalize(&host_path).await {
+            Ok(path) => path,
+            Err(_) => {
+                return fail(format!(
+                    "File not found or not readable: {path}. The action did not run."
+                ));
+            }
+        };
+        let canonical_relative = match canonical_path.strip_prefix(&canonical_root) {
+            Ok(relative) => relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/"),
+            Err(_) => {
+                return fail(
+                    "Only files inside this workspace can be published. The action did not run."
+                        .to_string(),
+                );
+            }
+        };
+        if bot_home_share_denied(&canonical_relative, ctx.session_id, ctx.thread_id) {
+            return fail(
+                "Only files inside this workspace can be published. The action did not run."
+                    .to_string(),
+            );
+        }
+        let bytes = match read_share_file(&canonical_path).await {
             Ok(bytes) => bytes,
             Err(ShareFileReadError::Size) => {
                 return fail(format!(
@@ -19778,6 +19849,40 @@ mod tests {
         assert_eq!(err, "Only files inside this workspace can be published.");
         let err = resolve_publication(thread, "card.vcf", None, Some("x")).err();
         assert_eq!(err.as_deref(), Some("This file cannot update an artifact."));
+    }
+
+    #[test]
+    fn bot_home_share_denied_scopes_bot_sessions_to_own_home() {
+        let thread = Uuid::new_v4();
+        let bot_a = Uuid::new_v4();
+        let bot_b = Uuid::new_v4();
+        let home_b = format!("bots/{bot_b}/.home/.config/secret");
+        let home_a = format!("bots/{bot_a}/.home/.config/secret");
+        let folder_b = format!("bots/{bot_b}/report.pdf");
+        // Foreign bot home: denied for bot A and for any
+        // non-owner session that is not bot B.
+        assert!(bot_home_share_denied(&home_b, bot_a, thread));
+        assert!(bot_home_share_denied(&home_b, Uuid::new_v4(), thread));
+        // Own home, the documented shared folder-root sync
+        // area, team notes, and owner files stay publishable.
+        assert!(!bot_home_share_denied(&home_a, bot_a, thread));
+        assert!(!bot_home_share_denied(&folder_b, bot_a, thread));
+        assert!(!bot_home_share_denied("team/nod.md", bot_a, thread));
+        assert!(!bot_home_share_denied("docs/report.pdf", bot_a, thread));
+        // The owner's main chat owns every bot home.
+        assert!(!bot_home_share_denied(&home_b, thread, thread));
+        // `.home` must be the segment directly under the bot
+        // folder; lookalikes are not the private home.
+        assert!(!bot_home_share_denied(
+            &format!("bots/{bot_b}/sub/.home/secret"),
+            bot_a,
+            thread
+        ));
+        assert!(bot_home_share_denied(
+            &format!("bots/{bot_b}/.home"),
+            bot_a,
+            thread
+        ));
     }
 
     #[tokio::test]
