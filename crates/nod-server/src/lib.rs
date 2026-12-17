@@ -1952,6 +1952,9 @@ async fn submit_message(
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("submit_commit", e))?;
+    // Post-commit steer delivery (m1/B2): the bound row is durable,
+    // so a running turn may now drain this text between steps.
+    thread::push_steered_message(&outcome, &text);
     // Ordinary submit closes other sessions' open questions
     // (upstream confirmAction.close on the live path).
     if let Some(service) = &state.approvals {
