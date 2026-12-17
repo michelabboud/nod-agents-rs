@@ -123,6 +123,13 @@ pub struct DecisionUsageReport {
     pub output_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
     pub pricing: &'static str,
+    /// Reservation scope id when this check ran under a
+    /// preparation reservation (`PreparationReservation::id`);
+    /// `None` when no gate was attached. The recording layer
+    /// stamps it as `details["preparationId"]` (with
+    /// `preparation: true`) so the ledger release can match
+    /// tagged spend against the held maximum.
+    pub preparation_id: Option<String>,
 }
 
 /// Endpoint overrides (stub tests); `None` keeps the upstream
@@ -906,6 +913,7 @@ impl DecisionModel for HttpDecisionModel {
             output_tokens: outcome.usage.as_ref().map(|u| u.output_tokens),
             cost_usd,
             pricing,
+            preparation_id: reservation.as_ref().map(|handle| handle.id().to_string()),
         });
 
         outcome.result
@@ -1409,6 +1417,12 @@ mod tests {
         assert_eq!(*fake.settles.lock().unwrap(), vec![Some(0.000001)]);
         assert_eq!(fake.releases.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(reports.lock().unwrap().len(), 1);
+        // The report carries the reservation id so the ledger
+        // recording layer can stamp `preparationId` on the row.
+        assert_eq!(
+            reports.lock().unwrap()[0].preparation_id.as_deref(),
+            Some("reservation-1")
+        );
     }
 
     #[tokio::test]

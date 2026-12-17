@@ -2605,13 +2605,26 @@ impl ResolvingDecisionModel {
                 put("outputTokens", serde_json::json!(tokens));
             }
             put("pricing", serde_json::json!(report.pricing));
-            // Settled preparation spend carries this check's
-            // reservation id so the ledger can net held amounts
-            // against tagged usage. The provider settles and
-            // releases before reporting, so the release's
-            // conditional delete no-ops here and the retained
-            // row is netted by `preparation_limit` instead.
-            stamp_preparation(&mut details, preparation_id);
+            // Preparation stamping: settled spend carries this
+            // check's reservation id so the ledger can net held
+            // amounts against tagged usage. The report carries
+            // the reservation handle id when gated; the captured
+            // scope id is the fallback (they agree by
+            // construction: one reserve per Main check). Both
+            // keys are the ones the ledger SQL reads
+            // (`preparation=true` rows, `preparationId` scope).
+            // The provider settles and releases before
+            // reporting, so the release's conditional delete
+            // no-ops here and the retained row is netted by
+            // `preparation_limit` instead. Ungated decisions
+            // (owner trust checks) stamp nothing.
+            match &report.preparation_id {
+                Some(stamped_id) => {
+                    put("preparation", serde_json::json!(true));
+                    put("preparationId", serde_json::json!(stamped_id));
+                }
+                None => stamp_preparation(&mut details, preparation_id),
+            }
             let usage = nod_server::ledger::UsageEvent {
                 id: report.id.clone(),
                 turn_id: None,
@@ -2639,10 +2652,10 @@ impl ResolvingDecisionModel {
         // and the `select` clone funnel through here): `Main`
         // reserves per check under a fresh scope id and its
         // usage sink stamps that id; `Trust` never reserves.
-        // The usage report carries no preparation id on this
-        // base, so the sink stamps the captured scope id,
-        // which equals the reservation id by construction
-        // (exactly one reserve per check in the provider).
+        // The usage report carries the reservation handle id
+        // when gated; the sink stamps it, falling back to the
+        // captured scope id, which equals the reservation id
+        // by construction (exactly one reserve per check).
         let (preparation_id, reserve) = if decision_kind_reserves(self.kind) {
             let scope_id = uuid::Uuid::new_v4();
             (

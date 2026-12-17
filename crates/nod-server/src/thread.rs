@@ -29,7 +29,7 @@ use nod_ports::agent::{
 };
 use nod_ports::{
     Agent, AgentError, AgentOutcome, AgentOutcomeStatus, ModelFailure, ModelFailureKind,
-    SteerQueue, ToolCall, ToolDef, ToolExchange, ToolLoopEvent, TurnRequest, WaitingOutcome,
+    SteerQueue, ToolCall, ToolDef, ToolExchange, ToolLoopEvent, TurnRequest, Usage, WaitingOutcome,
     WaitingReason,
 };
 use nod_runtime::compaction::{
@@ -107,6 +107,85 @@ struct RefreshingCandidateAgent {
     /// was built without a store. Attached only to restricted
     /// steps — owner turns never reserve.
     preparation: Option<Arc<dyn PreparationReserve>>,
+    /// Preparation usage recorder for this turn scope (prepwire
+    /// stamping): present only when the factory was given the
+    /// ledger pool/owner and minted the scope id. Restricted
+    /// steps stamp their usage under this scope so the ledger
+    /// release can match tagged spend against the held maximum.
+    /// Shares the reserve's scope id so tagged spend nets
+    /// against the held maximum.
+    preparation_recorder: Option<PreparationUsageRecorder>,
+}
+
+/// Records one restricted chat step's usage into the ledger,
+/// stamped with the turn scope's reservation id.
+#[derive(Clone)]
+struct PreparationUsageRecorder {
+    pool: PgPool,
+    owner_id: String,
+    preparation_id: Uuid,
+}
+
+/// Actual spent USD for one reported step usage at the access
+/// pricing rates (per-million), mirroring the provider-side
+/// settlement cost (`llm::usage_cost_usd`). Cache-token terms
+/// join this sum when the ports `Usage` carrier reports cache
+/// tokens (prepwire ports slice); until then the tagged sum
+/// can only understate, which leaves reserved residue rather
+/// than over-releasing.
+fn preparation_usage_cost_usd(usage: &Usage, pricing: &PreparationPricing) -> Option<f64> {
+    if !pricing.is_bounded() {
+        return None;
+    }
+    let input = usage.input_tokens?;
+    let output = usage.output_tokens.unwrap_or(0);
+    if input == 0 && output == 0 {
+        return None;
+    }
+    let cost = (input as f64 * pricing.input + output as f64 * pricing.output) / 1_000_000.0;
+    (cost.is_finite() && cost >= 0.0).then_some(cost)
+}
+
+/// The stamped ledger event for one restricted step. Details
+/// keys are exactly the ones the ledger SQL reads
+/// (`preparation=true` for spent, `preparationId` for the
+/// reservation scope sum/release match).
+fn preparation_usage_event(
+    recorder: &PreparationUsageRecorder,
+    turn_id: Uuid,
+    provider: &str,
+    model: &str,
+    usage: &Usage,
+    pricing: &PreparationPricing,
+) -> crate::ledger::UsageEvent {
+    let mut details = serde_json::Map::new();
+    let mut put = |key: &str, value: serde_json::Value| {
+        details.insert(key.to_string(), value);
+    };
+    put("kind", serde_json::json!("chat"));
+    put("provider", serde_json::json!(provider));
+    put("model", serde_json::json!(model));
+    if let Some(tokens) = usage.input_tokens {
+        put("inputTokens", serde_json::json!(tokens));
+    }
+    if let Some(tokens) = usage.output_tokens {
+        put("outputTokens", serde_json::json!(tokens));
+    }
+    put("preparation", serde_json::json!(true));
+    put(
+        "preparationId",
+        serde_json::json!(recorder.preparation_id.to_string()),
+    );
+    crate::ledger::UsageEvent {
+        id: Uuid::new_v4().to_string(),
+        turn_id: Some(turn_id),
+        cost_usd: preparation_usage_cost_usd(usage, pricing),
+        run_id: None,
+        parent_run_id: None,
+        session_id: None,
+        browser_id: None,
+        details: serde_json::Value::Object(details),
+    }
 }
 
 async fn current_candidate_access(
@@ -149,14 +228,52 @@ impl Agent for RefreshingCandidateAgent {
             None
         };
         match current_candidate_access(&self.models, &self.selection).await {
-            Ok(access) => match gated_reserve {
-                Some(reserve) => {
-                    agent_for_access_gated(&access, reserve)
-                        .run_turn(request)
-                        .await
+            Ok(access) => {
+                let restricted = request.restricted;
+                let turn_id = request.turn_id;
+                // Restricted steps dispatch only through the
+                // gated agent (wire and relay alike); owner
+                // steps never reserve.
+                let outcome = match gated_reserve {
+                    Some(reserve) => {
+                        agent_for_access_gated(&access, reserve)
+                            .run_turn(request)
+                            .await
+                    }
+                    None => agent_for_access(&access).run_turn(request).await,
+                };
+                // Preparation stamping (prepwire): a restricted
+                // step that dispatched and reported usage records
+                // one tagged ledger row under this scope, so the
+                // tagged sum can cover the held reservation
+                // maximum at release. Owner (non-restricted)
+                // steps record nothing here. Record errors only
+                // lose the stamp (the ledger then keeps the
+                // reserved residue — the safe direction), so
+                // they never fail the step.
+                if restricted
+                    && let Ok(outcome_ref) = &outcome
+                    && let Some(usage) = &outcome_ref.usage
+                    && let Some(recorder) = &self.preparation_recorder
+                {
+                    let usage = *usage;
+                    let event = preparation_usage_event(
+                        recorder,
+                        turn_id,
+                        &access.provider,
+                        &access.model_id,
+                        &usage,
+                        &access.pricing,
+                    );
+                    let pool = recorder.pool.clone();
+                    let owner_id = recorder.owner_id.clone();
+                    if let Err(error) = crate::ledger::record_usage(&pool, &owner_id, &event).await
+                    {
+                        eprintln!("preparation usage recording failed: {error}");
+                    }
                 }
-                None => agent_for_access(&access).run_turn(request).await,
-            },
+                outcome
+            }
             Err(failure) => Ok(AgentOutcome::failed(failure)),
         }
     }
@@ -173,14 +290,27 @@ pub fn production_agent_factory(
         let models = models.as_ref()?;
         // One preparation scope per factory invocation (one
         // claimed turn): every candidate shares the same scope
-        // id, so fallback reserves accumulate under it.
-        let preparation_reserve: Option<Arc<dyn PreparationReserve>> =
-            preparation.as_ref().map(|(pool, owner_id)| {
+        // id, so fallback reserves accumulate under it. The
+        // usage recorder stamps under this same id, so tagged
+        // spend matches the held reservation maximum.
+        let preparation_scope_id = preparation.as_ref().map(|_| Uuid::new_v4());
+        let preparation_reserve: Option<Arc<dyn PreparationReserve>> = preparation
+            .as_ref()
+            .zip(preparation_scope_id)
+            .map(|((pool, owner_id), scope_id)| {
                 Arc::new(crate::ledger::DbPreparationReserve::new(
                     pool.clone(),
                     owner_id.clone(),
-                    Uuid::new_v4(),
+                    scope_id,
                 )) as Arc<dyn PreparationReserve>
+            });
+        let preparation_recorder = preparation
+            .as_ref()
+            .zip(preparation_scope_id)
+            .map(|((pool, owner_id), scope_id)| PreparationUsageRecorder {
+                pool: pool.clone(),
+                owner_id: owner_id.clone(),
+                preparation_id: scope_id,
             });
         let cache = models.snapshot();
         let mut candidates: Vec<Arc<dyn Agent>> = Vec::new();
@@ -194,6 +324,7 @@ pub fn production_agent_factory(
                 models: models.clone(),
                 selection,
                 preparation: preparation_reserve.clone(),
+                preparation_recorder: preparation_recorder.clone(),
             }));
         }
         let context_window = windows.first().copied()?;
@@ -3545,7 +3676,10 @@ struct ChatAccess {
     effort: Option<ModelEffortConfig>,
     /// Preparation estimate pricing from the model spec's
     /// catalog cost; unbounded (all-zero) when the spec carries
-    /// no cost, which fails the provider gate closed.
+    /// no cost, which fails the provider gate closed. The
+    /// preparation recorder settles/stamps spend at these rates
+    /// and stamps a `None` cost when unbounded rather than
+    /// inventing one.
     pricing: PreparationPricing,
 }
 
@@ -3799,6 +3933,10 @@ fn resolve_chat_access(
         .get("contextWindow")
         .and_then(serde_json::Value::as_u64);
     let effort = Some(effort_config_for(&selection.effort, spec));
+    // preparation_pricing_for reads the same spec cost rates
+    // (missing cost yields all-zero/unbounded pricing, never
+    // invented rates) and feeds both the gate estimate and
+    // the preparation recorder's settlement cost.
     let pricing = preparation_pricing_for(spec);
     if credential.get("type").and_then(serde_json::Value::as_str) == Some("claude_cli") {
         // Claude-plan relay has no wire key or base URL.
@@ -20373,6 +20511,56 @@ mod tests {
         assert_eq!(presentation["cause"]["reason"], with_maximum);
     }
 
+    #[tokio::test]
+    async fn preparation_usage_event_stamps_reservation_scope_and_cost() {
+        // prepwire-stamping pin: a restricted step's ledger row
+        // carries exactly the keys the ledger SQL reads
+        // (`preparation=true`, `preparationId=<scope>`), the
+        // turn id, and the spend at access pricing, so tagged
+        // spend can cover the held reservation maximum.
+        let scope_id = Uuid::new_v4();
+        let recorder = PreparationUsageRecorder {
+            pool: sqlx::PgPool::connect_lazy("postgres://nod@127.0.0.1:1/nod").expect("lazy pool"),
+            owner_id: "owner".to_string(),
+            preparation_id: scope_id,
+        };
+        let turn_id = Uuid::new_v4();
+        let pricing = PreparationPricing::new(2.0, 4.0, 0.0, 0.0, None);
+        let usage = Usage {
+            input_tokens: Some(1_000_000),
+            output_tokens: Some(500_000),
+            ..Usage::default()
+        };
+        let event = preparation_usage_event(
+            &recorder,
+            turn_id,
+            "provider-x",
+            "model-y",
+            &usage,
+            &pricing,
+        );
+        assert_eq!(event.details["preparation"], true);
+        assert_eq!(event.details["preparationId"], scope_id.to_string());
+        assert_eq!(event.details["provider"], "provider-x");
+        assert_eq!(event.details["model"], "model-y");
+        assert_eq!(event.details["inputTokens"], 1_000_000);
+        assert_eq!(event.details["outputTokens"], 500_000);
+        assert_eq!(event.turn_id, Some(turn_id));
+        // 1M input @ $2/M + 0.5M output @ $4/M = $4.
+        assert_eq!(event.cost_usd, Some(4.0));
+        // Unbounded pricing stamps the scope but invents no cost.
+        let unpriced = preparation_usage_event(
+            &recorder,
+            turn_id,
+            "provider-x",
+            "model-y",
+            &usage,
+            &PreparationPricing::default(),
+        );
+        assert_eq!(unpriced.details["preparationId"], scope_id.to_string());
+        assert_eq!(unpriced.cost_usd, None);
+    }
+
     #[test]
     fn owner_times_localises_record_and_event_instants() {
         // 4369bb17: instants come from records AND event summaries,
@@ -21304,6 +21492,7 @@ mod tests {
             models,
             selection,
             preparation: Some(Arc::new(fake.clone())),
+            preparation_recorder: None,
         };
         let outcome = agent.run_turn(wire_turn_request(true)).await.unwrap();
         handle.await.unwrap();
@@ -21326,6 +21515,7 @@ mod tests {
             models,
             selection,
             preparation: Some(Arc::new(fake.clone())),
+            preparation_recorder: None,
         };
         let outcome = agent.run_turn(wire_turn_request(false)).await.unwrap();
         handle.await.unwrap();
@@ -21343,6 +21533,7 @@ mod tests {
             models,
             selection,
             preparation: None,
+            preparation_recorder: None,
         };
         let error = agent.run_turn(wire_turn_request(true)).await.unwrap_err();
         handle.abort();
