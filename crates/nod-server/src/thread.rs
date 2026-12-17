@@ -104,8 +104,8 @@ struct RefreshingCandidateAgent {
     selection: crate::models::Selection,
     /// Preparation budget gate for this turn scope (pool + owner
     /// + scope id inside the adapter); `None` when the factory
-    /// was built without a store. Attached only to restricted
-    /// steps — owner turns never reserve.
+    ///   was built without a store. Attached only to restricted
+    ///   steps — owner turns never reserve.
     preparation: Option<Arc<dyn PreparationReserve>>,
     /// Preparation usage recorder for this turn scope (prepwire
     /// stamping): present only when the factory was given the
@@ -20524,7 +20524,6 @@ mod tests {
         let usage = Usage {
             input_tokens: Some(1_000_000),
             output_tokens: Some(500_000),
-            ..Usage::default()
         };
         let event = preparation_usage_event(
             &recorder,
@@ -22286,6 +22285,7 @@ mod tests {
     // widens past a named bot, so bot_id=Some(..) with all=true
     // cancels every chat, while the same bot with all=false cancels
     // only that bot. The reset entry point inherits the same core.
+    #[allow(dead_code)]
     struct CancelScopeFixture {
         thread_id: Uuid,
         main_turn: Uuid,

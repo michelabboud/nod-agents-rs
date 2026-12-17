@@ -677,7 +677,7 @@ async fn http_bot_messages_scopes_orders_and_paginates() {
     // Malformed cursors are 400s, never a silent first page.
     for bad in [
         "junk".to_string(),
-        format!("2026-01-01T00:00:00Z|not-a-uuid"),
+        "2026-01-01T00:00:00Z|not-a-uuid".to_string(),
         format!("not-a-time|{}", Uuid::new_v4()),
     ] {
         let (status, body) = call(
@@ -734,7 +734,7 @@ async fn http_post_message_with_bot_id_routes_and_refuses() {
     let turn_id = body["turnId"].as_str().unwrap();
     assert!(Uuid::parse_str(message_id).is_ok(), "{body}");
     assert!(Uuid::parse_str(turn_id).is_ok(), "{body}");
-    assert!(body["threadId"].as_str().unwrap().len() > 0, "{body}");
+    assert!(!body["threadId"].as_str().unwrap().is_empty(), "{body}");
     let (session_id, bot_id): (Uuid, Option<Uuid>) =
         sqlx::query_as("SELECT session_id,bot_id FROM turns WHERE id=$1")
             .bind(Uuid::parse_str(turn_id).unwrap())

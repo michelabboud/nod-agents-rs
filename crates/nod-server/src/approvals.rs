@@ -4162,6 +4162,7 @@ mod tests {
         turn_id
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn bot_scope_message(
         pool: &PgPool,
         owner: &str,
@@ -4442,7 +4443,7 @@ mod tests {
             .expect("accept wrong-bot answer");
         tx.commit().await.expect("commit");
         assert!(
-            matches!(rejected, None),
+            rejected.is_none(),
             "wrong-bot clicked answer must not be accepted: {rejected:?}"
         );
         let (status, turn_count): (String, i64) = sqlx::query_as(

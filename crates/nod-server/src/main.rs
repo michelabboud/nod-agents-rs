@@ -4556,6 +4556,7 @@ mod tests {
         assert_eq!(saved.local_keep_out, vec![addition]);
     }
 
+    #[allow(clippy::type_complexity)]
     struct RecordingPreflight {
         calls: Arc<std::sync::Mutex<Vec<(usize, String, String, serde_json::Value, Option<i32>)>>>,
         result: Result<(), String>,
@@ -4582,6 +4583,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn skill_add_preflight(
         inner_result: Result<(), String>,
     ) -> (

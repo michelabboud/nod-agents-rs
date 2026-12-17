@@ -324,7 +324,7 @@ pub async fn accept_verification(
     if input.question_answer.is_some() {
         let bound = match input.reply_to_message_id {
             Some(reply_id) => {
-                db::chat_verification_question_request(&mut *tx, input.owner_id, reply_id)
+                db::chat_verification_question_request(&mut tx, input.owner_id, reply_id)
                     .await
                     .map_err(|e| ApiError::internal("verification_bound", e))?
             }
@@ -348,7 +348,7 @@ pub async fn accept_verification(
     // stored receipt without re-entering; any mismatch is the
     // already-in-use 409 and never falls through to ordinary.
     if let Some(client_id) = input.client_message_id {
-        let previous = db::find_chat_verification_replay(&mut *tx, input.owner_id, client_id)
+        let previous = db::find_chat_verification_replay(&mut tx, input.owner_id, client_id)
             .await
             .map_err(|e| ApiError::internal("verification_replay", e))?;
         if let Some(previous) = previous {
@@ -392,7 +392,7 @@ pub async fn accept_verification(
     let mut effective_presented = presented;
     let mut reply_turn: Option<Uuid> = None;
     if let Some(reply_id) = input.reply_to_message_id {
-        let target = db::chat_verification_reply_target(&mut *tx, input.owner_id, reply_id)
+        let target = db::chat_verification_reply_target(&mut tx, input.owner_id, reply_id)
             .await
             .map_err(|e| ApiError::internal("verification_reply_target", e))?;
         let Some((target_thread, target_turn, target_channel)) = target else {
@@ -402,7 +402,7 @@ pub async fn accept_verification(
         {
             return Err(conflict(UNAVAILABLE));
         }
-        let bound = db::chat_verification_question_request(&mut *tx, input.owner_id, reply_id)
+        let bound = db::chat_verification_question_request(&mut tx, input.owner_id, reply_id)
             .await
             .map_err(|e| ApiError::internal("verification_bound", e))?;
         if let Some(bound_text) = bound {
@@ -417,7 +417,7 @@ pub async fn accept_verification(
             }
             if let Some(turn_id) = target_turn {
                 let has_payment =
-                    db::chat_verification_payment_for_turn(&mut *tx, input.owner_id, turn_id)
+                    db::chat_verification_payment_for_turn(&mut tx, input.owner_id, turn_id)
                         .await
                         .map_err(|e| ApiError::internal("verification_turn_payment", e))?;
                 if has_payment {
@@ -431,7 +431,7 @@ pub async fn accept_verification(
     // Pending match: exactly the owner's pending payments on
     // waiting-credentials turns in the locked thread.
     let matches = db::pending_chat_verification_matches(
-        &mut *tx,
+        &mut tx,
         input.owner_id,
         locked_thread,
         input.bot_id,
@@ -450,7 +450,7 @@ pub async fn accept_verification(
         // No presented id: a recent pending payment elsewhere holds
         // the code back with a directing 409; nothing waiting at
         // all falls through to ordinary submit.
-        let recent = db::recent_pending_chat_verifications(&mut *tx, input.owner_id)
+        let recent = db::recent_pending_chat_verifications(&mut tx, input.owner_id)
             .await
             .map_err(|e| ApiError::internal("verification_recent", e))?;
         if recent.is_empty() {
@@ -473,7 +473,7 @@ pub async fn accept_verification(
     // submission and commit before any entry attempt.
     let request_text = matched.payment_id.to_string();
     let prior_attempts =
-        db::chat_verification_attempt_count(&mut *tx, input.owner_id, &request_text)
+        db::chat_verification_attempt_count(&mut tx, input.owner_id, &request_text)
             .await
             .map_err(|e| ApiError::internal("verification_attempts", e))?;
     if prior_attempts >= MAX_RESERVE_ATTEMPTS {
@@ -481,7 +481,7 @@ pub async fn accept_verification(
     }
     let message_id = input.client_message_id.unwrap_or_else(Uuid::new_v4);
     db::insert_chat_verification_reserve(
-        &mut *tx,
+        &mut tx,
         input.owner_id,
         message_id,
         locked_thread,
@@ -522,7 +522,7 @@ pub async fn accept_verification(
         .await
         .map_err(|e| ApiError::internal("verification_finalize_lock", e))?;
     db::finalize_chat_verification(
-        &mut *tx,
+        &mut tx,
         input.owner_id,
         message_id,
         status,
