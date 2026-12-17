@@ -19,7 +19,7 @@ use std::pin::Pin;
 
 use axum::http::StatusCode;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -76,6 +76,16 @@ pub struct VerificationReceipt {
     pub thread_id: Uuid,
     pub message_text: String,
     pub verification_status: String,
+}
+
+/// Persist an audio replay receipt alongside the final verification result.
+#[async_trait::async_trait]
+pub(crate) trait PersistVerification: Sync {
+    async fn persist(
+        &self,
+        conn: &mut PgConnection,
+        receipt: &VerificationReceipt,
+    ) -> Result<(), sqlx::Error>;
 }
 
 /// Inputs for [`accept_verification`], mirroring the
@@ -196,6 +206,30 @@ pub fn code_fingerprint(
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+async fn input_fingerprint(
+    keys: Option<&CheckedKeyStore>,
+    input: &AcceptInput<'_>,
+    code: &str,
+) -> Result<String, ApiError> {
+    let client_message_id = input
+        .client_message_id
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    let master = keys
+        .ok_or_else(key_unavailable)?
+        .get_key()
+        .await
+        .map_err(|_| key_unavailable())?;
+    code_fingerprint(
+        &master,
+        input.owner_id,
+        input.channel,
+        &client_message_id,
+        code,
+    )
+    .map_err(|_| key_unavailable())
+}
+
 /// Constant-time fingerprint comparison: hex-decode both sides to
 /// 32 bytes (length is not secret), then XOR-fold every byte with
 /// no early exit. Never compare fingerprint strings directly.
@@ -245,47 +279,53 @@ pub async fn accept_verification(
     submit: &SubmitCodeFn<'_>,
     input: &AcceptInput<'_>,
 ) -> Result<Option<VerificationReceipt>, ApiError> {
+    accept(pool, Some(keys), submit, input, None).await
+}
+
+/// Accept an audio reply that has already passed the audio screen. The merged
+/// caption and transcript are the only source for extracting a code to enter.
+pub(crate) async fn accept_audio_verification(
+    pool: &PgPool,
+    keys: Option<&CheckedKeyStore>,
+    submit: &SubmitCodeFn<'_>,
+    input: &AcceptInput<'_>,
+    persist: &dyn PersistVerification,
+) -> Result<Option<VerificationReceipt>, ApiError> {
+    accept(pool, keys, submit, input, Some(persist)).await
+}
+
+async fn accept(
+    pool: &PgPool,
+    keys: Option<&CheckedKeyStore>,
+    submit: &SubmitCodeFn<'_>,
+    input: &AcceptInput<'_>,
+    audio: Option<&dyn PersistVerification>,
+) -> Result<Option<VerificationReceipt>, ApiError> {
     let presented = input.verification_request_id;
-    // Upstream gate (chat-verification.ts `accept`): ordinary only
-    // when the reply is neither a bare classify code nor code-like
-    // and no id is presented. A diverted reply with no extractable
-    // code (`securityCodeIn` is `None`) is held back 409, never
-    // entered and never routed ordinary. Fail-closed divergence:
-    // a bare 5-8 digit classify code with nothing pending answers
-    // 409 here; upstream falls through ordinary in that one case.
+    // Code-like text without a presented id needs context before
+    // it can be refused or accepted as a verification reply.
     let bare = matches!(
         classify_verification_reply(input.text),
         VerificationReply::Code(_)
     );
     let code = extracted_verification_code(input.text);
     let code_like = code.is_some() || code_bearing_payment_reply(input.text);
-    if !bare && !code_like && presented.is_none() {
+    if !bare && !code_like && presented.is_none() && audio.is_none() {
         return Ok(None);
     }
     if presented.is_some() && (code.is_none() || input.has_attachments) {
         return Err(conflict(SECURITY_CODE_ONLY));
     }
-    if code.is_some() && input.has_attachments {
-        return Err(conflict(SECURITY_CODE_ONLY));
-    }
-    let Some(code) = code else {
-        return Err(conflict(SECURITY_CODE_ONLY));
+    // Resolve the key outside the transaction because the checked
+    // key store acquires its own connection. An explicit request
+    // still fails before opening a transaction if the key is missing.
+    let fingerprint = match code.as_deref() {
+        Some(code) => input_fingerprint(keys, input, code).await.map(Some),
+        None => Ok(None),
     };
-    // Fingerprint first: a key failure is a constant 503 raised
-    // before any insert and before ordinary fall-through.
-    let client_message_id = input
-        .client_message_id
-        .map(|id| id.to_string())
-        .unwrap_or_default();
-    let master = keys.get_key().await.map_err(|_| key_unavailable())?;
-    let fingerprint = code_fingerprint(
-        &master,
-        input.owner_id,
-        input.channel,
-        &client_message_id,
-        &code,
-    )
-    .map_err(|_| key_unavailable())?;
+    if presented.is_some() && fingerprint.is_err() {
+        return Err(key_unavailable());
+    }
 
     let mut tx = pool
         .begin()
@@ -347,43 +387,63 @@ pub async fn accept_verification(
     // Replay by clientMessageId: an exact re-send returns the
     // stored receipt without re-entering; any mismatch is the
     // already-in-use 409 and never falls through to ordinary.
-    if let Some(client_id) = input.client_message_id {
-        let previous = db::find_chat_verification_replay(&mut tx, input.owner_id, client_id)
+    let previous = if let Some(client_id) = input.client_message_id {
+        db::find_chat_verification_replay(&mut tx, input.owner_id, client_id)
             .await
-            .map_err(|e| ApiError::internal("verification_replay", e))?;
-        if let Some(previous) = previous {
-            let stored_fingerprint = previous.code_fingerprint.as_deref().unwrap_or_default();
-            let mismatch = previous.submission_status.is_none()
-                || previous.turn_owner_id.as_deref() != Some(input.owner_id)
-                || previous.turn_channel.as_deref() != Some(input.channel)
-                || previous.thread_id != Some(locked_thread)
-                || previous.reply_to_message_id != input.reply_to_message_id
-                || (presented.is_some()
-                    && previous.request_id.as_deref()
-                        != presented.map(|id| id.to_string()).as_deref())
-                || previous.has_attachments != input.has_attachments
-                || !fingerprints_equal(stored_fingerprint, &fingerprint);
-            if mismatch {
+            .map_err(|e| ApiError::internal("verification_replay", e))?
+    } else {
+        None
+    };
+    let ordinary_id_in_use = previous
+        .as_ref()
+        .is_some_and(|row| row.submission_status.is_none());
+    if presented.is_some() && ordinary_id_in_use {
+        return Err(conflict(ALREADY_IN_USE));
+    }
+    if let Some(previous) = previous.filter(|row| row.submission_status.is_some()) {
+        let fingerprint = fingerprint?.ok_or_else(|| conflict(SECURITY_CODE_ONLY))?;
+        let stored_fingerprint = previous.code_fingerprint.as_deref().unwrap_or_default();
+        let mismatch = previous.turn_owner_id.as_deref() != Some(input.owner_id)
+            || previous.turn_channel.as_deref() != Some(input.channel)
+            || previous.thread_id != Some(locked_thread)
+            || previous.reply_to_message_id != input.reply_to_message_id
+            || (presented.is_some()
+                && previous.request_id.as_deref() != presented.map(|id| id.to_string()).as_deref())
+            || previous.has_attachments != input.has_attachments
+            || !fingerprints_equal(stored_fingerprint, &fingerprint);
+        if mismatch {
+            return Err(conflict(ALREADY_IN_USE));
+        }
+        let Some(turn_id) = previous.turn_id.or(previous.payment_turn_id) else {
+            return Err(conflict(UNAVAILABLE));
+        };
+        let verification_status = if previous.message_text == PENDING_TEXT {
+            "pending"
+        } else if previous.submission_status.as_deref() == Some("submitted") {
+            "submitted"
+        } else {
+            "unavailable"
+        };
+        let receipt = VerificationReceipt {
+            message_id: previous.message_id,
+            turn_id,
+            thread_id: locked_thread,
+            message_text: previous.message_text,
+            verification_status: verification_status.to_string(),
+        };
+        if let Some(audio) = audio {
+            if receipt.verification_status == "pending" {
                 return Err(conflict(ALREADY_IN_USE));
             }
-            let Some(turn_id) = previous.turn_id.or(previous.payment_turn_id) else {
-                return Err(conflict(UNAVAILABLE));
-            };
-            let verification_status = if previous.message_text == PENDING_TEXT {
-                "pending"
-            } else if previous.submission_status.as_deref() == Some("submitted") {
-                "submitted"
-            } else {
-                "unavailable"
-            };
-            return Ok(Some(VerificationReceipt {
-                message_id: previous.message_id,
-                turn_id,
-                thread_id: locked_thread,
-                message_text: previous.message_text,
-                verification_status: verification_status.to_string(),
-            }));
+            audio
+                .persist(&mut tx, &receipt)
+                .await
+                .map_err(|e| ApiError::internal("audio_verification_receipt", e))?;
+            tx.commit()
+                .await
+                .map_err(|e| ApiError::internal("verification_commit", e))?;
         }
+        return Ok(Some(receipt));
     }
 
     // Reply binding: the target must belong to this owner, channel,
@@ -447,26 +507,43 @@ pub async fn accept_verification(
         if effective_presented.is_some() {
             return Err(conflict(UNAVAILABLE));
         }
+        // Unbound dictation keeps its ordinary text when no request
+        // in this chat matches. A reply still checks its payment context.
+        if audio.is_some() && input.reply_to_message_id.is_none() {
+            return Ok(None);
+        }
         // No presented id: a recent pending payment elsewhere holds
         // the code back with a directing 409; nothing waiting at
         // all falls through to ordinary submit.
-        let recent = db::recent_pending_chat_verifications(&mut tx, input.owner_id)
-            .await
-            .map_err(|e| ApiError::internal("verification_recent", e))?;
-        if recent.is_empty() {
+        let recent = db::recent_pending_chat_verification(
+            &mut tx,
+            input.owner_id,
+            input.channel,
+            locked_thread,
+            code_like,
+            reply_turn,
+            input.bot_id,
+        )
+        .await
+        .map_err(|e| ApiError::internal("verification_recent", e))?;
+        let Some(recent) = recent else {
             return Ok(None);
-        }
-        if recent.iter().any(|row| row.channel != input.channel) {
-            return Err(conflict(WRONG_CHANNEL));
-        }
-        if recent.iter().any(|row| row.bot_id != input.bot_id) {
-            return Err(conflict(WRONG_CHAT));
-        }
-        if recent.iter().any(|row| row.thread_id != locked_thread) {
-            return Err(conflict(WRONG_CHAT));
-        }
+        };
+        return Err(conflict(if recent.channel != input.channel {
+            WRONG_CHANNEL
+        } else if recent.elsewhere {
+            WRONG_CHAT
+        } else {
+            SECURITY_CODE_ONLY
+        }));
+    };
+    if ordinary_id_in_use {
+        return Err(conflict(ALREADY_IN_USE));
+    }
+    let Some(code) = code.filter(|_| !input.has_attachments) else {
         return Err(conflict(SECURITY_CODE_ONLY));
     };
+    let fingerprint = fingerprint?.ok_or_else(key_unavailable)?;
 
     // Reserve-then-act: count attempts under the thread lock, then
     // insert the pending-constant message and the fingerprint-only
@@ -531,15 +608,22 @@ pub async fn accept_verification(
     )
     .await
     .map_err(|e| ApiError::internal("verification_finalize", e))?;
-    tx.commit()
-        .await
-        .map_err(|e| ApiError::internal("verification_finalize_commit", e))?;
-
-    Ok(Some(VerificationReceipt {
+    let receipt = VerificationReceipt {
         message_id,
         turn_id: matched.turn_id,
         thread_id: locked_thread,
         message_text: final_text.to_string(),
         verification_status: status.to_string(),
-    }))
+    };
+    if let Some(audio) = audio {
+        audio
+            .persist(&mut tx, &receipt)
+            .await
+            .map_err(|e| ApiError::internal("audio_verification_receipt", e))?;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("verification_finalize_commit", e))?;
+
+    Ok(Some(receipt))
 }

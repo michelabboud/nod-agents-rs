@@ -26,9 +26,9 @@
 //! - D-audiomsg-1 superseded: `POST /api/messages/audio` lands here
 //!   (Slice 7 research upstream §5.1 / rust §3.4) over the landed
 //!   `prepare_attachments`/`persist_submission` intake hooks. The
-//!   verification-code pre-submit path is diverted fail-closed on
-//!   this route (see `submit_audio_message`): a code-bearing
-//!   transcript never submits as an ordinary message.
+//!   verification gate checks code-like audio before ordinary intake
+//!   (see `submit_audio_message`). A matching payment uses the shared
+//!   accept service and stores a masked receipt in place of the recording.
 //! - `automatic_speech_voice` is stubbed to the router default
 //!   (Phase 4 owns language matching, plan §8.2). GAP-2 C3
 //!   CLASSIFY-DEFER: this is upstream's own fallback when its
@@ -60,6 +60,7 @@ use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 
 use crate::account::Preferences;
+use crate::chat_verification::{self, AcceptInput, PersistVerification, VerificationReceipt};
 use crate::{ApiError, AppState};
 
 /// Upstream `appPages['/settings/voice']` literal
@@ -1283,29 +1284,12 @@ const AUDIO_CONFLICT_MESSAGE: &str =
     "This recording may already be in the conversation. Reload before sending another recording.";
 const AUDIO_CANCELLED_MESSAGE: &str = "This voice message was cancelled.";
 
-/// Verification-accept constants for the audio diversion (design
-/// 2026-12-15 §2/§7): the masked receipt text and the
-/// `securityCodeOnly` 409 text. No diverted response or stored row
-/// may carry the submitted text or code.
-const VERIFICATION_MASKED_TEXT: &str = "Security code sent securely.";
-const VERIFICATION_UNAVAILABLE_STATUS: &str = "unavailable";
-const VERIFICATION_SECURITY_CODE_ONLY_MESSAGE: &str = "Send just the card's security code.";
-
-/// Speech-side verification screening outcome. The shared accept
-/// service (design §10, `chat_verification`) does not exist on
-/// this base, so the audio route screens with the landed
-/// classifiers and fails closed: extractable codes take the
-/// masked-receipt diversion (stored text is the masked constant
-/// only, `verificationStatus="unavailable"` because no entry was
-/// attempted), while a presented id without an extractable code,
-/// a presented id with attachments, or a code arriving as a
-/// question answer takes the upstream `securityCodeOnly` 409.
-/// Pending-match fall-through for ordinary prose arrives with
-/// the core accept service.
+/// Preliminary audio screen. A candidate goes to the shared accept
+/// service, which decides whether a payment matches the reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AudioVerificationScreen {
     Ordinary,
-    MaskedUnavailable,
+    Candidate,
     SecurityCodeOnly,
 }
 
@@ -1316,20 +1300,26 @@ fn screen_audio_verification(
     has_question_answer: bool,
 ) -> AudioVerificationScreen {
     use crate::payments::VerificationReply;
-    let extractable = parts.iter().any(|part| {
-        matches!(
-            crate::payments::classify_verification_reply(part),
-            VerificationReply::Code(_) | VerificationReply::Wrapped
-        ) || crate::payments::security_code_in(part).is_some()
+    if presented_id
+        && (has_attachments
+            || !parts
+                .iter()
+                .any(|part| crate::payments::security_code_in(part).is_some()))
+    {
+        return AudioVerificationScreen::SecurityCodeOnly;
+    }
+    let code_like = parts.iter().any(|part| {
+        chat_verification::looks_like_verification_code(part)
+            || matches!(
+                crate::payments::classify_verification_reply(part),
+                VerificationReply::Wrapped
+            )
     });
-    if presented_id && (!extractable || has_attachments) {
+    if code_like && has_question_answer {
         return AudioVerificationScreen::SecurityCodeOnly;
     }
-    if extractable && has_question_answer {
-        return AudioVerificationScreen::SecurityCodeOnly;
-    }
-    if extractable {
-        return AudioVerificationScreen::MaskedUnavailable;
+    if code_like {
+        return AudioVerificationScreen::Candidate;
     }
     AudioVerificationScreen::Ordinary
 }
@@ -1627,39 +1617,36 @@ impl crate::thread::PersistSubmission for AudioPersist {
     }
 }
 
-/// In-transaction masked verification receipt (design §7): the
-/// diverted submit stores only the masked constant as the message
-/// and turn text, attributes speech usage to the turn, and stores
-/// the documented receipt shape on the `audio_messages` claim row
-/// for verbatim replay. No caption, display text, or transcript
-/// part is persisted on this path.
+/// Persist the masked audio response and attribute speech usage to the
+/// existing payment turn in the accept service's finalize transaction.
 struct AudioVerificationPersist {
     owner_id: String,
-    message_id: Uuid,
     usage_ids: Arc<Mutex<Vec<String>>>,
-    response_holder: Arc<Mutex<Option<Value>>>,
+}
+
+fn audio_verification_response(receipt: &VerificationReceipt) -> Value {
+    json!({
+        "messageId": receipt.message_id,
+        "turnId": receipt.turn_id,
+        "threadId": receipt.thread_id,
+        "messageText": receipt.message_text,
+        "verificationStatus": receipt.verification_status,
+        "displayText": Value::Null,
+        "audioCaption": Value::Null,
+    })
 }
 
 #[async_trait::async_trait]
-impl crate::thread::PersistSubmission for AudioVerificationPersist {
+impl PersistVerification for AudioVerificationPersist {
     async fn persist(
         &self,
         conn: &mut sqlx::PgConnection,
-        result: &crate::thread::SubmitOutcome,
-    ) -> Result<(), crate::thread::IntakeError> {
-        let response = json!({
-            "messageId": result.message_id,
-            "turnId": result.turn_id,
-            "threadId": result.thread_id,
-            "messageText": VERIFICATION_MASKED_TEXT,
-            "verificationStatus": VERIFICATION_UNAVAILABLE_STATUS,
-            "displayText": Value::Null,
-            "audioCaption": Value::Null,
-        });
+        receipt: &VerificationReceipt,
+    ) -> Result<(), sqlx::Error> {
         sqlx::query("UPDATE audio_messages SET response=$3 WHERE owner_id=$1 AND message_id=$2")
             .bind(&self.owner_id)
-            .bind(self.message_id)
-            .bind(&response)
+            .bind(receipt.message_id)
+            .bind(audio_verification_response(receipt))
             .execute(&mut *conn)
             .await?;
         let usage_ids = match self.usage_ids.lock() {
@@ -1669,14 +1656,10 @@ impl crate::thread::PersistSubmission for AudioVerificationPersist {
         for usage_id in &usage_ids {
             sqlx::query("UPDATE model_usage SET turn_id=$2 WHERE id=$1 AND owner_id=$3")
                 .bind(usage_id)
-                .bind(result.turn_id)
+                .bind(receipt.turn_id)
                 .bind(&self.owner_id)
                 .execute(&mut *conn)
                 .await?;
-        }
-        match self.response_holder.lock() {
-            Ok(mut holder) => *holder = Some(response),
-            Err(poisoned) => *poisoned.into_inner() = Some(response),
         }
         Ok(())
     }
@@ -1691,21 +1674,10 @@ impl crate::thread::PersistSubmission for AudioVerificationPersist {
 /// in the submission transaction. Rate limit (120/min) and auth are
 /// applied by the route assembly in `lib.rs`, like `/api/messages`.
 ///
-/// Verification diversion: the shared accept service
-/// (`verification.accept`, design §10) has no Rust owner on this
-/// base yet, so this route screens the caption, transcript, and
-/// display text itself (`screen_audio_verification`). An
-/// extractable code diverts to a masked receipt — the stored
-/// message and turn text are the masked constant only, on an
-/// already-cancelled turn so no worker runs — and never submits
-/// as an ordinary message; the remaining presented-id and
-/// question-answer cases fail closed with the upstream
-/// `securityCodeOnly` 409. No code is persisted or echoed on
-/// either branch. Swapping the masked branch for the core accept
-/// call (pending match, fingerprint, `submitPayment`) is the
-/// recorded dependency on the `chat_verification` slice. The
-/// model-ready pre-check likewise defers to the worker's
-/// fail-closed settle.
+/// Code-like dictation without a matching request continues to ordinary
+/// intake. A matched code uses the shared accept service and the existing
+/// payment turn. Only the masked receipt and speech usage are persisted from
+/// the audio route in that case.
 async fn submit_audio_message(
     State(state): State<AppState>,
     mut multipart: Multipart,
@@ -1925,13 +1897,10 @@ async fn submit_audio_message(
     }
     let audio_caption = (!input.text.is_empty()).then(|| input.text.clone());
 
-    // --- Verification diversion (before Phase B) ---
-    // Screen every text part that Phase B would persist: the
-    // typed caption, the transcript, and the display text. Any
-    // extractable code diverts fail-closed; the code itself is
-    // never stored, echoed, or logged on this path.
+    // Screen before Phase B can store the recording or its text.
     match screen_audio_verification(
         &[
+            merged_text.as_str(),
             input.text.as_str(),
             transcript.as_str(),
             input.display_text.as_deref().unwrap_or(""),
@@ -1944,65 +1913,58 @@ async fn submit_audio_message(
         AudioVerificationScreen::SecurityCodeOnly => {
             return Err(ApiError::new(
                 crate::status_code(409),
-                VERIFICATION_SECURITY_CODE_ONLY_MESSAGE,
+                chat_verification::SECURITY_CODE_ONLY,
             ));
         }
-        AudioVerificationScreen::MaskedUnavailable => {
-            let holder: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
-            let stop = CancellationToken::new();
-            stop.cancel();
-            let options = crate::thread::SubmitUserMessageOptions {
-                chat_cleared_at: input.chat_cleared_at,
-                thread_id: Some(input.thread_id),
-                channel: Some("web".to_string()),
-                reply_to_message_id: input.reply_to_message_id,
-                client_message_id: Some(input.client_message_id),
-                stop: Some(stop),
-                persist_submission: Some(Arc::new(AudioVerificationPersist {
-                    owner_id: state.owner_id.clone(),
-                    message_id: input.client_message_id,
-                    usage_ids: Arc::clone(&usage_ids),
-                    response_holder: Arc::clone(&holder),
-                })),
-                ..crate::thread::SubmitUserMessageOptions::default()
-            };
-            let outcome = crate::thread::submit_user_message_with_options(
+        AudioVerificationScreen::Candidate => {
+            let payments = state.payments.as_ref();
+            let shutdown = &state.shutdown_token;
+            let audio_token = &token;
+            let submit =
+                |payment_id, turn_id, code: String| -> chat_verification::SubmitCodeFuture<'_> {
+                    Box::pin(async move {
+                        let cancelled = || audio_token.is_cancelled() || shutdown.is_cancelled();
+                        if let Some(payments) = payments {
+                            payments
+                                .submit_code(turn_id, &code, payment_id, &cancelled)
+                                .await
+                        } else {
+                            Ok(crate::payments::SubmitCodeOutcome {
+                                status: "unavailable",
+                                not_entered: false,
+                            })
+                        }
+                    })
+                };
+            let receipt = chat_verification::accept_audio_verification(
                 &pool,
-                &state.owner_id,
-                VERIFICATION_MASKED_TEXT,
-                &options,
-                state.burst_coalesce_ms,
+                state.vault_keys.as_deref(),
+                &submit,
+                &AcceptInput {
+                    owner_id: &state.owner_id,
+                    channel: "web",
+                    text: &merged_text,
+                    client_message_id: Some(input.client_message_id),
+                    thread_id: Some(input.thread_id),
+                    reply_to_message_id: input.reply_to_message_id,
+                    verification_request_id: input.verification_request_id,
+                    bot_id: None,
+                    has_attachments: !input.attachment_ids.is_empty(),
+                    question_answer: input.question_answer.as_ref(),
+                    chat_cleared_at: input.chat_cleared_at,
+                },
+                &AudioVerificationPersist {
+                    owner_id: state.owner_id.clone(),
+                    usage_ids: Arc::clone(&usage_ids),
+                },
             )
-            .await
-            .map_err(|error| match error {
-                crate::thread::IntakeError::Conflict(message) => {
-                    ApiError::new(crate::status_code(409), &message)
-                }
-                crate::thread::IntakeError::BadRequest(message) => {
-                    ApiError::new(crate::status_code(400), &message)
-                }
-                crate::thread::IntakeError::Db(db_error) => {
-                    ApiError::internal("audio_verification_submit", db_error)
-                }
-            })?;
-            drop(guard);
-            state.events.refresh();
-            let response = match holder.lock() {
-                Ok(holder) => holder.clone(),
-                Err(poisoned) => poisoned.into_inner().clone(),
-            };
-            return Ok(Json(response.unwrap_or_else(|| {
-                json!({
-                    "messageId": outcome.message_id,
-                    "turnId": outcome.turn_id,
-                    "threadId": outcome.thread_id,
-                    "messageText": VERIFICATION_MASKED_TEXT,
-                    "verificationStatus": VERIFICATION_UNAVAILABLE_STATUS,
-                    "displayText": Value::Null,
-                    "audioCaption": Value::Null,
-                })
-            }))
-            .into_response());
+            .await?;
+            if let Some(receipt) = receipt {
+                drop(guard);
+                state.events.refresh();
+                state.wake.notify_waiters();
+                return Ok(Json(audio_verification_response(&receipt)).into_response());
+            }
         }
     }
 
@@ -3053,10 +3015,8 @@ mod tests {
         assert!(body.get("transcriptionFormat").is_none());
     }
 
-    // Verification diversion screening (design §2 gate, speech
-    // side): extractable codes in any persisted part divert to
-    // the masked receipt; presented-id and question-answer cases
-    // fail closed; ordinary dictation stays ordinary.
+    // The preliminary screen diverts candidates in each text part
+    // to the accept service and rejects incompatible requests.
     #[test]
     fn audio_verification_screen_diverts_codes_and_preserves_prose() {
         let screen = |parts: &[&str], id: bool, att: bool, qa: bool| {
@@ -3065,24 +3025,24 @@ mod tests {
         // Bare, labelled, and wrapped codes in the transcript.
         assert_eq!(
             screen(&["", "7395", ""], false, false, false),
-            AudioVerificationScreen::MaskedUnavailable
+            AudioVerificationScreen::Candidate
         );
         assert_eq!(
             screen(&["", "CVV 987", ""], false, false, false),
-            AudioVerificationScreen::MaskedUnavailable
+            AudioVerificationScreen::Candidate
         );
         assert_eq!(
             screen(&["", "the code is 1234", ""], false, false, false),
-            AudioVerificationScreen::MaskedUnavailable
+            AudioVerificationScreen::Candidate
         );
         // A code in the typed caption or display text diverts too.
         assert_eq!(
             screen(&["7395", "hello transcript", ""], false, false, false),
-            AudioVerificationScreen::MaskedUnavailable
+            AudioVerificationScreen::Candidate
         );
         assert_eq!(
             screen(&["", "hello transcript", "7395"], false, false, false),
-            AudioVerificationScreen::MaskedUnavailable
+            AudioVerificationScreen::Candidate
         );
         // Ordinary dictation, including numbered prose, is ordinary.
         assert_eq!(
@@ -3107,16 +3067,32 @@ mod tests {
             screen(&["", "7395", ""], true, true, false),
             AudioVerificationScreen::SecurityCodeOnly
         );
-        // Presented id with an extractable code still masks.
+        // A presented id with an extractable code reaches the accept service.
         assert_eq!(
             screen(&["", "7395", ""], true, false, false),
-            AudioVerificationScreen::MaskedUnavailable
+            AudioVerificationScreen::Candidate
         );
         // A code arriving as a question answer never masks.
         assert_eq!(
             screen(&["", "7395", ""], false, false, true),
             AudioVerificationScreen::SecurityCodeOnly
         );
+    }
+
+    #[test]
+    fn audio_verification_screen_holds_back_labelled_code_in_prose() {
+        for parts in [
+            ["", "my code is 739", ""],
+            ["", "pin 1234 thanks", ""],
+            ["OTP 739 thanks", "hello transcript", ""],
+            ["", "hello transcript", "verification code 739 thanks"],
+        ] {
+            assert_ne!(
+                screen_audio_verification(&parts, false, false, false),
+                AudioVerificationScreen::Ordinary,
+                "code-bearing part must reach the verification screen"
+            );
+        }
     }
 
     #[test]

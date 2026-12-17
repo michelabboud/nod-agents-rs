@@ -29,6 +29,10 @@ use nod_server::payments::{
     CardFill, DeterministicPaymentPresenter, FillFailure, NoopAnalytics, PaymentBrowser,
     PaymentResumeAdapter, Payments,
 };
+use nod_server::speech::{
+    CancellationToken, GeneratedAudio, SpeechAudioInput, SpeechProvider, SpeechProviderError,
+    SpeechRouter, SpeechService, SpeechSynthesisOptions, SpeechUsageReporter,
+};
 use nod_server::vault::{CheckedKeyStore, EnvKeyStore, save_card};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -239,7 +243,21 @@ fn make_app(
     browser: Arc<FakeBrowser>,
     keys: Arc<CheckedKeyStore>,
 ) -> axum::Router {
-    let payments = Arc::new(Payments::new(
+    wired_app(
+        pool,
+        owner,
+        test_payments(pool, owner, browser, &keys),
+        Some(keys),
+    )
+}
+
+fn test_payments(
+    pool: &PgPool,
+    owner: &str,
+    browser: Arc<FakeBrowser>,
+    keys: &Arc<CheckedKeyStore>,
+) -> Arc<Payments> {
+    Arc::new(Payments::new(
         pool.clone(),
         owner.to_string(),
         Some(keys.clone()),
@@ -247,8 +265,7 @@ fn make_app(
         Arc::new(DeterministicPaymentPresenter),
         Arc::new(PaymentResumeAdapter::new(owner.to_string())),
         Arc::new(NoopAnalytics),
-    ));
-    wired_app(pool, owner, payments, Some(keys))
+    ))
 }
 
 struct Seed {
@@ -389,6 +406,271 @@ async fn payment_status(pool: &PgPool, request_id: Uuid) -> String {
 
 fn filled(codes: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
     codes.lock().expect("codes lock").clone()
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn verification_accept_ordinary_when_no_payment_is_waiting() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    for text in ["What does HTTP code 404 mean?", "58291", "58291647"] {
+        let owner = fresh_owner(&pool, "code-like-ordinary").await;
+        let (browser, codes) = FakeBrowser::new();
+        let app = make_app(&pool, &owner, browser, good_keys(&pool, &owner));
+        let message = payload(text, Uuid::new_v4(), None, None, None);
+        for _ in 0..2 {
+            let (status, body, _) = call(&app, &message).await;
+            assert_eq!(status, StatusCode::OK, "ordinary text {text:?}: {body}");
+            assert!(body.get("verificationStatus").is_none(), "{body}");
+        }
+        assert_eq!(user_texts(&pool, &owner).await, vec![text.to_string()]);
+        assert!(filled(&codes).is_empty());
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn verification_accept_recent_payment_uses_turn_lifecycle() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    for (turn_status, finished_minutes_ago, expect_conflict) in [
+        ("queued", None, true),
+        ("running", None, true),
+        ("waiting", None, true),
+        ("succeeded", Some(2_i32), true),
+        ("succeeded", Some(12), false),
+    ] {
+        let owner = fresh_owner(&pool, "old-payment").await;
+        let (thread_id, turn_id) = seed_thread_waiting_turn(&pool, &owner, None).await;
+        let request_id = insert_payment(&pool, &owner, thread_id, turn_id, "missing-card").await;
+        sqlx::query(
+            "UPDATE turns SET status=$2, bot_id=$3, created_at=now()-interval '30 minutes', \
+             started_at=now()-interval '30 minutes', \
+             finished_at=now()-$4::int*interval '1 minute' WHERE id=$1",
+        )
+        .bind(turn_id)
+        .bind(turn_status)
+        .bind(Uuid::new_v4())
+        .bind(finished_minutes_ago)
+        .execute(&pool)
+        .await
+        .expect("set turn lifecycle in the other chat");
+        sqlx::query("UPDATE vault_payments SET created_at=now()-interval '30 minutes' WHERE id=$1")
+            .bind(request_id)
+            .execute(&pool)
+            .await
+            .expect("age the pending payment");
+        let (browser, codes) = FakeBrowser::new();
+        let app = make_app(&pool, &owner, browser, good_keys(&pool, &owner));
+        let (status, body, raw) =
+            call(&app, &payload(CODE, Uuid::new_v4(), None, None, None)).await;
+        if expect_conflict {
+            assert_eq!(status, StatusCode::CONFLICT, "{turn_status}: {body}");
+            assert_eq!(error_text(&body), nod_server::chat_verification::WRONG_CHAT);
+            assert!(!raw.contains(CODE));
+            assert!(user_texts(&pool, &owner).await.is_empty());
+        } else {
+            assert_eq!(status, StatusCode::OK, "expired turn: {body}");
+            assert!(body.get("verificationStatus").is_none(), "{body}");
+            assert_eq!(user_texts(&pool, &owner).await, vec![CODE.to_string()]);
+        }
+        assert!(filled(&codes).is_empty());
+        assert_eq!(submission_count(&pool, request_id).await, 0);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn verification_accept_recent_payment_checks_channel_for_bare_long_numbers() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    let owner = fresh_owner(&pool, "recent-channel").await;
+    let keys = good_keys(&pool, &owner);
+    let seed = seed_pending(&pool, &owner, &keys, false, Some(Uuid::new_v4())).await;
+    let never_submit = |_, _, _| -> nod_server::chat_verification::SubmitCodeFuture<'_> {
+        panic!("wrong channel must not enter a code")
+    };
+    for (text, error) in [
+        ("58291", None),
+        (CODE, Some(nod_server::chat_verification::WRONG_CHANNEL)),
+    ] {
+        let result = nod_server::chat_verification::accept_verification(
+            &pool,
+            &keys,
+            &never_submit,
+            &nod_server::chat_verification::AcceptInput {
+                owner_id: &owner,
+                channel: "telegram",
+                text,
+                client_message_id: Some(Uuid::new_v4()),
+                thread_id: Some(seed.thread_id),
+                reply_to_message_id: None,
+                verification_request_id: None,
+                bot_id: None,
+                has_attachments: false,
+                question_answer: None,
+                chat_cleared_at: None,
+            },
+        )
+        .await;
+        match (error, result) {
+            (None, Ok(None)) => {}
+            (Some(expected), Err(error)) => assert_eq!(error.message(), expected),
+            _ => panic!("unexpected verification gate result"),
+        }
+    }
+    assert!(user_texts(&pool, &owner).await.is_empty());
+    assert_eq!(submission_count(&pool, seed.request_id).await, 0);
+}
+
+struct AudioTranscript(&'static str);
+
+#[async_trait::async_trait]
+impl SpeechProvider for AudioTranscript {
+    fn id(&self) -> &str {
+        "verification-test-transcriber"
+    }
+
+    fn configured(&self) -> bool {
+        true
+    }
+
+    async fn synthesize(
+        &self,
+        _: &str,
+        _: CancellationToken,
+        _: Option<SpeechUsageReporter>,
+        _: SpeechSynthesisOptions,
+    ) -> Result<GeneratedAudio, SpeechProviderError> {
+        panic!("audio verification needs only transcription")
+    }
+
+    async fn transcribe(
+        &self,
+        _: SpeechAudioInput,
+        _: CancellationToken,
+        _: Option<SpeechUsageReporter>,
+    ) -> Result<String, SpeechProviderError> {
+        Ok(self.0.to_string())
+    }
+}
+
+async fn call_audio(app: &axum::Router, thread_id: Uuid, message_id: Uuid) -> (StatusCode, Value) {
+    const BOUNDARY: &str = "verification-test-audio";
+    let message = json!({ "clientMessageId": message_id, "threadId": thread_id });
+    let body = format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.ogg\"\r\n\
+         Content-Type: audio/ogg\r\n\r\nfixture audio\r\n\
+         --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"message\"\r\n\r\n{message}\r\n--{BOUNDARY}--\r\n"
+    );
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/messages/audio")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn audio_verification_accepts_matched_codes_and_preserves_unmatched_dictation() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to disposable Postgres");
+    for (transcript, pending, expected_status) in [
+        ("meet me at gate 1204", false, StatusCode::OK),
+        ("pin 7395 thanks", true, StatusCode::CONFLICT),
+        (CODE, true, StatusCode::OK),
+    ] {
+        let owner = fresh_owner(&pool, "audio").await;
+        let keys = good_keys(&pool, &owner);
+        let seed = if pending {
+            Some(seed_pending(&pool, &owner, &keys, true, None).await)
+        } else {
+            None
+        };
+        let thread_id = nod_server::thread::active_thread(&pool, &owner)
+            .await
+            .unwrap();
+        let (browser, codes) = FakeBrowser::new();
+        let provider = Arc::new(AudioTranscript(transcript));
+        let speech = SpeechService::new(SpeechRouter::new(
+            provider.clone(),
+            provider.clone(),
+            provider.clone(),
+            provider,
+        ));
+        let mut state = nod_server::AppState::new(
+            Some(pool.clone()),
+            nod_shared::Configuration::default(),
+            PathBuf::from("dist/web"),
+        );
+        state.owner_id = owner.clone();
+        state.rate_limit_enabled = false;
+        state.data_root = std::env::temp_dir().join(format!("nod-{owner}"));
+        state.speech = Some(Arc::new(speech));
+        state.payments = Some(test_payments(&pool, &owner, browser, &keys));
+        state.vault_keys = Some(keys);
+        let app = nod_server::router(state);
+        let message_id = Uuid::new_v4();
+        let (status, body) = call_audio(&app, thread_id, message_id).await;
+        assert_eq!(status, expected_status, "{body}");
+        if let Some(seed) = seed {
+            let artifacts: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE owner_id=$1")
+                    .bind(&owner)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(artifacts, 0, "verification recording must not be stored");
+            if status == StatusCode::OK {
+                assert_eq!(body["verificationStatus"], "submitted");
+                assert_eq!(body["messageText"], MASKED);
+                assert!(body["displayText"].is_null());
+                assert!(body["audioCaption"].is_null());
+                assert_eq!(user_texts(&pool, &owner).await, vec![MASKED.to_string()]);
+                assert_eq!(submission_count(&pool, seed.request_id).await, 1);
+                let (status, replay) = call_audio(&app, thread_id, message_id).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(replay, body, "replays the masked audio receipt");
+                assert_eq!(filled(&codes), vec![CODE.to_string()]);
+            } else {
+                assert_eq!(error_text(&body), SECURITY_ONLY);
+                assert!(!body.to_string().contains(CODE));
+                assert!(user_texts(&pool, &owner).await.is_empty());
+                assert_eq!(submission_count(&pool, seed.request_id).await, 0);
+                assert!(filled(&codes).is_empty());
+            }
+        } else {
+            assert_eq!(body["messageText"], transcript);
+            assert!(body.get("verificationStatus").is_none());
+            assert_eq!(
+                user_texts(&pool, &owner).await,
+                vec![transcript.to_string()]
+            );
+            assert!(filled(&codes).is_empty());
+        }
+    }
 }
 
 #[tokio::test]

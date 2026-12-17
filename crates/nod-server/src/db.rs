@@ -646,13 +646,12 @@ pub struct ChatVerificationMatch {
     pub turn_id: Uuid,
 }
 
-/// A recent pending payment (last 10 minutes), for the
-/// elsewhere-branch directing 409s when no pending request matches.
+/// A pending payment on an active or recently finished turn, used
+/// to direct a reply when no waiting request matches.
 #[derive(Debug, Clone)]
 pub struct ChatVerificationRecent {
     pub channel: String,
-    pub bot_id: Option<Uuid>,
-    pub thread_id: Uuid,
+    pub elsewhere: bool,
 }
 
 /// A previous message found by `clientMessageId` for replay checks.
@@ -844,33 +843,47 @@ pub async fn pending_chat_verification_matches(
         .collect())
 }
 
-/// Recent (10 minute) pending payments for the owner, any turn
-/// status: used only to direct a held-back code when nothing
-/// matched, never to accept.
-pub async fn recent_pending_chat_verifications(
+/// Active or recently finished turns can still account for a
+/// misdirected reply. Match the upstream channel and supersession
+/// checks and prefer the submitted bot when choosing the response.
+pub async fn recent_pending_chat_verification(
     conn: &mut PgConnection,
     owner_id: &str,
-) -> Result<Vec<ChatVerificationRecent>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT u.channel AS channel, u.bot_id AS bot_id, p.thread_id AS thread_id \
+    channel: &str,
+    thread_id: Uuid,
+    code_like: bool,
+    reply_turn: Option<Uuid>,
+    bot_id: Option<Uuid>,
+) -> Result<Option<ChatVerificationRecent>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT u.channel, u.bot_id IS DISTINCT FROM $6::uuid AS elsewhere \
          FROM vault_payments p \
-         JOIN turns u ON u.id=p.turn_id AND u.owner_id=p.owner_id \
+         JOIN turns u ON u.id=p.turn_id AND u.owner_id=p.owner_id AND u.thread_id=p.thread_id \
          JOIN threads th ON th.id=p.thread_id AND th.owner_id=p.owner_id \
          WHERE p.owner_id=$1 AND p.status='pending' AND th.archived_at IS NULL \
-           AND p.created_at >= now() - interval '10 minutes' \
-         LIMIT 5",
+           AND p.thread_id=$3 \
+           AND (u.status IN ('queued','running','waiting') \
+                OR COALESCE(u.finished_at,u.created_at)>now()-interval '10 minutes') \
+           AND (p.turn_id=$5::uuid OR NOT EXISTS ( \
+               SELECT 1 FROM turns newer WHERE newer.owner_id=u.owner_id \
+                 AND newer.session_id=u.session_id AND newer.id<>u.id \
+                 AND newer.created_at>u.created_at \
+                 AND newer.created_at<now()-interval '10 minutes')) \
+           AND ($4::boolean OR u.channel=$2) \
+         ORDER BY elsewhere,u.created_at DESC,p.id LIMIT 1",
     )
     .bind(owner_id)
-    .fetch_all(&mut *conn)
+    .bind(channel)
+    .bind(thread_id)
+    .bind(code_like)
+    .bind(reply_turn)
+    .bind(bot_id)
+    .fetch_optional(&mut *conn)
     .await?;
-    Ok(rows
-        .iter()
-        .map(|row| ChatVerificationRecent {
-            channel: row.get("channel"),
-            bot_id: row.get("bot_id"),
-            thread_id: row.get("thread_id"),
-        })
-        .collect())
+    Ok(row.map(|row| ChatVerificationRecent {
+        channel: row.get("channel"),
+        elsewhere: row.get("elsewhere"),
+    }))
 }
 
 /// Distinct reserves recorded for one request (the attempt-cap
