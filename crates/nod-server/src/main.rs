@@ -2234,6 +2234,153 @@ enum DecisionKind {
     Trust,
 }
 
+/// Whether a composition decision instance runs inside the
+/// automatic-preparation scope and so reserves against the
+/// monthly preparation allowance: `Main` (the mail check and
+/// the review bridge) does; `Trust` (owner-approval trust
+/// checks) never does, so an exhausted allowance cannot block
+/// the owner's own approval decisions.
+fn decision_kind_reserves(kind: DecisionKind) -> bool {
+    matches!(kind, DecisionKind::Main)
+}
+
+/// Maps a ledger reserve refusal onto the ports refusal: a
+/// decline forwards the monthly allowance it did not fit
+/// (`limit_usd`) as the ports `maximum_usd` — never the ledger
+/// `maximum_usd`, which is the refused estimate itself. Every
+/// other failure proves no headroom and records no decline, so
+/// it maps to `Unavailable`. (A decline is already durable
+/// inside `try_reserve_preparation` before it errors.)
+fn preparation_refusal_from_ledger(
+    error: nod_server::ledger::PreparationReserveError,
+) -> nod_ports::agent::PreparationRefusal {
+    use nod_server::ledger::PreparationReserveError;
+    match error {
+        PreparationReserveError::Declined { limit_usd, .. } => {
+            nod_ports::agent::PreparationRefusal::Declined {
+                maximum_usd: limit_usd,
+            }
+        }
+        PreparationReserveError::InvalidEstimate => {
+            nod_ports::agent::PreparationRefusal::Unavailable(
+                "Automatic preparation stopped because this model has no cost estimate."
+                    .to_string(),
+            )
+        }
+        PreparationReserveError::Database(error) => {
+            nod_ports::agent::PreparationRefusal::Unavailable(error.to_string())
+        }
+    }
+}
+
+/// Stamps the preparation scope keys the ledger reads
+/// (`details->>'preparation'`, `details->>'preparationId'`)
+/// onto a settled-usage details map. `None` (ungated kinds)
+/// stamps nothing.
+fn stamp_preparation(
+    details: &mut serde_json::Map<String, serde_json::Value>,
+    preparation_id: Option<uuid::Uuid>,
+) {
+    if let Some(id) = preparation_id {
+        details.insert("preparation".to_string(), serde_json::json!(true));
+        details.insert(
+            "preparationId".to_string(),
+            serde_json::json!(id.to_string()),
+        );
+    }
+}
+
+/// Ledger-backed preparation gate for one decisions check
+/// scope: one `pinned_model` mints one scope id (a fresh
+/// `Uuid` per check) and the decisions provider reserves
+/// exactly once per check, so the reservation id and the id
+/// stamped on the settled usage row agree by construction.
+/// Settlement and release stay idempotent per handle.
+struct LedgerDecisionReserve {
+    pool: sqlx::PgPool,
+    owner_id: String,
+    scope_id: uuid::Uuid,
+}
+
+struct LedgerDecisionReservation {
+    pool: sqlx::PgPool,
+    owner_id: String,
+    granted: nod_server::ledger::PreparationReservation,
+    id: String,
+    settled: std::sync::atomic::AtomicBool,
+    released: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl nod_ports::agent::PreparationReservation for LedgerDecisionReservation {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn settle(&self, spent_usd: Option<f64>) {
+        use std::sync::atomic::Ordering;
+        if self
+            .settled
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let _ = nod_server::ledger::settle_preparation_reservation(
+            &self.pool,
+            &self.owner_id,
+            &self.granted,
+            spent_usd,
+        )
+        .await;
+    }
+
+    async fn release(&self) {
+        use std::sync::atomic::Ordering;
+        if self
+            .released
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let _ = nod_server::ledger::release_preparation_reservation(
+            &self.pool,
+            &self.owner_id,
+            &self.granted,
+        )
+        .await;
+    }
+}
+
+#[async_trait::async_trait]
+impl nod_ports::agent::PreparationReserve for LedgerDecisionReserve {
+    async fn reserve(
+        &self,
+        estimate_usd: f64,
+    ) -> Result<
+        std::sync::Arc<dyn nod_ports::agent::PreparationReservation>,
+        nod_ports::agent::PreparationRefusal,
+    > {
+        let granted = nod_server::ledger::try_reserve_preparation(
+            &self.pool,
+            &self.owner_id,
+            self.scope_id,
+            Some(estimate_usd),
+        )
+        .await
+        .map_err(preparation_refusal_from_ledger)?;
+        Ok(std::sync::Arc::new(LedgerDecisionReservation {
+            pool: self.pool.clone(),
+            owner_id: self.owner_id.clone(),
+            id: granted.id.to_string(),
+            granted,
+            settled: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+}
+
 /// Composition decision model (upstream `createDecisionModel`
 /// `resolve`/`configured` closures + the `ledger.decisions`
 /// wrapper): resolves the connection per check (or per pinned
@@ -2430,6 +2577,7 @@ impl ResolvingDecisionModel {
 
     fn usage_sink(
         &self,
+        preparation_id: Option<uuid::Uuid>,
     ) -> std::sync::Arc<dyn Fn(nod_providers::decisions::DecisionUsageReport) + Send + Sync> {
         let pool = self.pool.clone();
         let owner_id = self.owner_id.clone();
@@ -2457,6 +2605,13 @@ impl ResolvingDecisionModel {
                 put("outputTokens", serde_json::json!(tokens));
             }
             put("pricing", serde_json::json!(report.pricing));
+            // Settled preparation spend carries this check's
+            // reservation id so the ledger can net held amounts
+            // against tagged usage. The provider settles and
+            // releases before reporting, so the release's
+            // conditional delete no-ops here and the retained
+            // row is netted by `preparation_limit` instead.
+            stamp_preparation(&mut details, preparation_id);
             let usage = nod_server::ledger::UsageEvent {
                 id: report.id.clone(),
                 turn_id: None,
@@ -2479,9 +2634,36 @@ impl ResolvingDecisionModel {
         &self,
         connection: nod_providers::decisions::DecisionConnection,
     ) -> nod_providers::decisions::HttpDecisionModel {
-        nod_providers::decisions::HttpDecisionModel::new(connection)
+        // Preparation gate by kind (the only production
+        // `HttpDecisionModel` construction, so both `check`
+        // and the `select` clone funnel through here): `Main`
+        // reserves per check under a fresh scope id and its
+        // usage sink stamps that id; `Trust` never reserves.
+        // The usage report carries no preparation id on this
+        // base, so the sink stamps the captured scope id,
+        // which equals the reservation id by construction
+        // (exactly one reserve per check in the provider).
+        let (preparation_id, reserve) = if decision_kind_reserves(self.kind) {
+            let scope_id = uuid::Uuid::new_v4();
+            (
+                Some(scope_id),
+                Some(std::sync::Arc::new(LedgerDecisionReserve {
+                    pool: self.pool.clone(),
+                    owner_id: self.owner_id.clone(),
+                    scope_id,
+                })
+                    as std::sync::Arc<dyn nod_ports::agent::PreparationReserve>),
+            )
+        } else {
+            (None, None)
+        };
+        let model = nod_providers::decisions::HttpDecisionModel::new(connection)
             .with_catalog(self.catalog.clone())
-            .with_usage_sink(self.usage_sink())
+            .with_usage_sink(self.usage_sink(preparation_id));
+        match reserve {
+            Some(reserve) => model.with_preparation_reserve(reserve),
+            None => model,
+        }
     }
 }
 
@@ -3862,6 +4044,172 @@ mod tests {
         let pool = sqlx::PgPool::connect_lazy("postgres://nod:nod-local@127.0.0.1:1/nod").unwrap();
         assert!(preparation_reached(&pool, "owner").await);
         assert!(preparation_exhausted(&pool, "owner").await);
+    }
+
+    #[test]
+    fn only_main_decision_kind_reserves_preparation() {
+        assert!(decision_kind_reserves(DecisionKind::Main));
+        assert!(!decision_kind_reserves(DecisionKind::Trust));
+    }
+
+    #[test]
+    fn declined_refusal_forwards_allowance_not_refused_estimate() {
+        // Ledger `Declined.maximum_usd` is the refused estimate
+        // (999.0 here); the ports refusal must carry the monthly
+        // allowance it did not fit (`limit_usd`, 5.0).
+        let refusal = preparation_refusal_from_ledger(
+            nod_server::ledger::PreparationReserveError::Declined {
+                month: time::OffsetDateTime::UNIX_EPOCH,
+                maximum_usd: 999.0,
+                limit_usd: 5.0,
+            },
+        );
+        assert_eq!(
+            refusal,
+            nod_ports::agent::PreparationRefusal::Declined { maximum_usd: 5.0 }
+        );
+        assert_eq!(
+            refusal.to_string(),
+            nod_ports::agent::preparation_limit_message(5.0)
+        );
+    }
+
+    #[test]
+    fn invalid_estimate_maps_to_unavailable() {
+        let refusal = preparation_refusal_from_ledger(
+            nod_server::ledger::PreparationReserveError::InvalidEstimate,
+        );
+        assert_eq!(
+            refusal,
+            nod_ports::agent::PreparationRefusal::Unavailable(
+                "Automatic preparation stopped because this model has no cost estimate."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            refusal.to_string(),
+            nod_ports::agent::PREPARATION_UNAVAILABLE_MESSAGE
+        );
+    }
+
+    #[tokio::test]
+    async fn ledger_decision_reserve_invalid_estimate_is_unavailable_without_store() {
+        // A non-finite estimate refuses before any store access.
+        let pool = sqlx::PgPool::connect_lazy("postgres://nod:nod-local@127.0.0.1:1/nod").unwrap();
+        let reserve = LedgerDecisionReserve {
+            pool,
+            owner_id: "owner".to_string(),
+            scope_id: Uuid::new_v4(),
+        };
+        let refusal = nod_ports::agent::PreparationReserve::reserve(&reserve, f64::NAN)
+            .await
+            .err()
+            .expect("reserve must refuse");
+        assert_eq!(
+            refusal,
+            nod_ports::agent::PreparationRefusal::Unavailable(
+                "Automatic preparation stopped because this model has no cost estimate."
+                    .to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn ledger_decision_reserve_unavailable_when_headroom_unprovable() {
+        // Database failures fail closed as `Unavailable`.
+        let pool = sqlx::PgPool::connect_lazy("postgres://nod:nod-local@127.0.0.1:1/nod").unwrap();
+        let reserve = LedgerDecisionReserve {
+            pool,
+            owner_id: "owner".to_string(),
+            scope_id: Uuid::new_v4(),
+        };
+        let refusal = nod_ports::agent::PreparationReserve::reserve(&reserve, 0.01)
+            .await
+            .err()
+            .expect("reserve must refuse");
+        assert!(matches!(
+            refusal,
+            nod_ports::agent::PreparationRefusal::Unavailable(_)
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn ledger_decision_reserve_settles_stamped_usage_against_allowance() {
+        // End-to-end adapter seam in production order: the
+        // provider settles and releases before the usage sink
+        // records the stamped row, so the release no-ops and
+        // the retained row nets to zero reserved once tagged.
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+        let pool = sqlx::pool::PoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect to disposable Postgres");
+        let owner = format!("decision-preparation-{}", Uuid::new_v4());
+        nod_server::db::initialize_database(&pool, &owner)
+            .await
+            .expect("initialize full schema");
+        nod_server::ledger::set_limits(&pool, &owner, &json!({ "preparationUsd": 5 }))
+            .await
+            .expect("set preparation limit");
+        let scope_id = Uuid::new_v4();
+        let reserve = LedgerDecisionReserve {
+            pool: pool.clone(),
+            owner_id: owner.clone(),
+            scope_id,
+        };
+        let refused = nod_ports::agent::PreparationReserve::reserve(&reserve, 6.0)
+            .await
+            .err()
+            .expect("over-allowance reserve must refuse");
+        assert_eq!(
+            refused,
+            nod_ports::agent::PreparationRefusal::Declined { maximum_usd: 5.0 }
+        );
+        let granted = nod_ports::agent::PreparationReserve::reserve(&reserve, 0.02)
+            .await
+            .expect("within allowance");
+        assert_eq!(granted.id(), scope_id.to_string());
+        granted.settle(Some(0.01)).await;
+        granted.release().await;
+        // Repeated settle/release stay no-ops per handle.
+        granted.settle(Some(0.01)).await;
+        granted.release().await;
+        let mut details = serde_json::Map::new();
+        stamp_preparation(&mut details, Some(scope_id));
+        nod_server::ledger::record_usage(
+            &pool,
+            &owner,
+            &nod_server::ledger::UsageEvent {
+                id: Uuid::new_v4().to_string(),
+                turn_id: None,
+                cost_usd: Some(0.01),
+                run_id: None,
+                parent_run_id: None,
+                session_id: None,
+                browser_id: None,
+                details: serde_json::Value::Object(details),
+            },
+        )
+        .await
+        .expect("record stamped usage");
+        let limit = nod_server::ledger::preparation_limit(&pool, &owner)
+            .await
+            .expect("limit");
+        assert_eq!(limit["spentUsd"], json!(0.01), "{limit}");
+        assert_eq!(limit["reservedUsd"], json!(0.0), "{limit}");
+    }
+
+    #[test]
+    fn stamp_preparation_marks_only_gated_usage() {
+        let id = Uuid::new_v4();
+        let mut gated = serde_json::Map::new();
+        stamp_preparation(&mut gated, Some(id));
+        assert_eq!(gated["preparation"], json!(true));
+        assert_eq!(gated["preparationId"], json!(id.to_string()));
+        let mut plain = serde_json::Map::new();
+        stamp_preparation(&mut plain, None);
+        assert!(plain.is_empty());
     }
 
     #[tokio::test]
