@@ -11,11 +11,18 @@
 //! slice-4 research: `shouldStop` first, then `nextMessages`) is
 //! honored between steps: after a tool round passes the stop
 //! checks, the executor drains the turn's `SteerQueue` and the
-//! texts ride the next step's request as user messages. When the
-//! stop check ends the loop, on a waiting pause, on failure, or
-//! after a terminal text step, the queue is not drained — steered
-//! messages arriving that late are dropped for this turn.
-//! Cancellation and lease loss still win over any pending steer.
+//! texts ride the next step's request as user messages. Messages
+//! that arrive after the last between-steps drain — during the
+//! terminal text step, on a waiting pause, on failure, or when
+//! the stop check ends the loop — are not delivered to any step
+//! of this turn; instead they are surfaced in
+//! [`SettlePlan::undrained_steers`] so the server can run them as
+//! their own turns (upstream `takeQueuedMessages` semantics:
+//! anything the running turn does not pull still runs as its own
+//! turn). Ruling (B2): cancellation and lease loss still win
+//! over any pending steer — a cancelled or interrupted plan
+//! carries no undrained steers and the queue is drained and
+//! discarded, never resurrected.
 //! No production producer pushes yet (the session layer lands in
 //! slice 5); tests push through fake producers. It owns no
 //! SQL: the DB halves in `nod-server` apply the plan under the turn
@@ -158,6 +165,18 @@ pub struct SettlePlan {
     /// records them with the fenced settlement; empty when no
     /// compaction ran.
     pub session_entries_appended: Vec<SessionEntry>,
+    /// Steered messages still in the turn's `SteerQueue` when the
+    /// loop ended without a further between-steps drain (queued
+    /// during the terminal text step, a waiting pause, a failure,
+    /// or a stop-check ending). They were never delivered to a
+    /// model step of this turn. The DB half must run them as
+    /// their own turns instead of recording them as answered by
+    /// this turn (upstream `takeQueuedMessages`: anything not
+    /// pulled still runs as its own turn). Snapshot of the queue
+    /// at loop exit. Always empty on `Cancelled`/`Interrupted`:
+    /// cancellation and lease loss win over any pending steer
+    /// (B2 ruling; see the module doc).
+    pub undrained_steers: Vec<SteeredMessage>,
 }
 
 impl SettlePlan {
@@ -176,6 +195,7 @@ impl SettlePlan {
             write_outcome_unknown: false,
             tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
+            undrained_steers: Vec::new(),
         }
     }
 
@@ -194,6 +214,7 @@ impl SettlePlan {
             write_outcome_unknown: false,
             tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
+            undrained_steers: Vec::new(),
         }
     }
 
@@ -212,6 +233,7 @@ impl SettlePlan {
             write_outcome_unknown: false,
             tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
+            undrained_steers: Vec::new(),
         }
     }
 
@@ -230,6 +252,7 @@ impl SettlePlan {
             write_outcome_unknown: false,
             tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
+            undrained_steers: Vec::new(),
         }
     }
 
@@ -248,6 +271,7 @@ impl SettlePlan {
             write_outcome_unknown: false,
             tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
+            undrained_steers: Vec::new(),
         }
     }
 
@@ -266,7 +290,24 @@ impl SettlePlan {
             write_outcome_unknown: false,
             tool_exchange: Vec::new(),
             session_entries_appended: Vec::new(),
+            undrained_steers: Vec::new(),
         }
+    }
+}
+
+/// Surface whatever the loop left in `steer_queue` on the plan
+/// (B2): every ending except cancellation/lease loss carries the
+/// undrained steers so the DB half can run them as their own
+/// turns. On `Cancelled`/`Interrupted` the queue is still drained
+/// but discarded — cancellation and lease loss win over any
+/// pending steer and never resurrect it (module-doc ruling).
+fn attach_undrained_steers(plan: &mut SettlePlan, steer_queue: &SteerQueue) {
+    let undrained = steer_queue.drain();
+    if !matches!(
+        plan.status,
+        SettleStatus::Cancelled | SettleStatus::Interrupted
+    ) {
+        plan.undrained_steers = undrained;
     }
 }
 
@@ -630,10 +671,12 @@ impl TurnExecutor {
     ///
     /// Steering (`nextMessages`): between steps, after the stop
     /// checks pass, `steer_queue` is drained and its messages ride
-    /// the next step's request. A stop, waiting pause, or failure
-    /// returns before the drain, so late steered messages are
-    /// dropped for this turn (upstream parity: Pi's wrapper ends
-    /// the turn on `shouldStop` without consulting `nextMessages`).
+    /// the next step's request. A stop, waiting pause, failure,
+    /// or terminal text step returns before that drain; messages
+    /// still queued then surface in
+    /// [`SettlePlan::undrained_steers`] for the DB half to run as
+    /// their own turns. Cancellation and lease loss instead win:
+    /// their plans carry no undrained steers.
     ///
     /// `delegate_child` runs a fresh failure tracker plus the
     /// 6-evaluation stop cap. `on_event`, when supplied, receives
@@ -662,6 +705,7 @@ impl TurnExecutor {
         let mut appended: Vec<SessionEntry> = Vec::new();
         let mut write_outcome_unknown = false;
         let mut exchange = Vec::new();
+        let queue_handle = steer_queue.clone();
         let mut plan = self
             .execute_loop(
                 agent,
@@ -681,6 +725,7 @@ impl TurnExecutor {
                 &mut exchange,
             )
             .await;
+        attach_undrained_steers(&mut plan, &queue_handle);
         plan.write_outcome_unknown = write_outcome_unknown;
         plan.tool_exchange = exchange;
         plan
@@ -713,6 +758,7 @@ impl TurnExecutor {
         let mut appended: Vec<SessionEntry> = Vec::new();
         let mut write_outcome_unknown = false;
         let mut exchange = Vec::new();
+        let queue_handle = steer_queue.clone();
         let mut plan = self
             .execute_loop(
                 agent,
@@ -732,6 +778,7 @@ impl TurnExecutor {
                 &mut exchange,
             )
             .await;
+        attach_undrained_steers(&mut plan, &queue_handle);
         plan.write_outcome_unknown = write_outcome_unknown;
         plan.tool_exchange = exchange;
         plan.session_entries_appended = appended;
@@ -3756,7 +3803,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn steered_after_final_step_is_dropped_for_this_turn() {
+    async fn steer_queued_during_final_text_step_surfaces_undrained() {
+        // B2: a steer arriving during the terminal text step is
+        // never delivered to a step of this turn, but it must
+        // surface in the plan so the DB half runs it as its own
+        // turn instead of recording it as answered.
         let queue = SteerQueue::new();
         let agent = ScriptedAgent::new(vec![AgentOutcome::succeeded("done", None)])
             .pushing_steer_on(1, queue.clone(), "too late");
@@ -3777,10 +3828,53 @@ mod tests {
             .await;
         assert_eq!(plan.status, SettleStatus::Succeeded);
         assert_eq!(plan.assistant_text.as_deref(), Some("done"));
-        // The terminal text step ended the loop before any drain:
-        // one model call, and the steered text was never delivered.
         assert_eq!(agent.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(queue.pending(), 1);
+        let seen = agent.seen_steered.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].is_empty());
+        drop(seen);
+        assert_eq!(plan.undrained_steers, vec![SteeredMessage::new("too late")]);
+        assert!(queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn steer_queued_during_waiting_step_surfaces_undrained() {
+        // B2: the waiting pause returns before any drain; a steer
+        // queued during that step surfaces undrained.
+        let queue = SteerQueue::new();
+        let agent = ScriptedAgent::new(vec![AgentOutcome::waiting(
+            WaitingOutcome {
+                reason: WaitingReason::Credentials,
+                message: Some("card needed".to_string()),
+                browser_handoff: false,
+                pending_call: Some(tool_call("c9", "pay")),
+                blocked_calls: Vec::new(),
+            },
+            None,
+        )])
+        .pushing_steer_on(1, queue.clone(), "while you wait");
+        let registry = registry_with("pay", ToolDispatch::completed("unused"));
+        let plan = TurnExecutor::default()
+            .execute_with_tools_and_steering(
+                &agent,
+                &registry,
+                &ctx(),
+                CancellationToken::new(),
+                None,
+                &[test_def("pay", false)],
+                false,
+                None,
+                None,
+                queue.clone(),
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Waiting);
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            plan.undrained_steers,
+            vec![SteeredMessage::new("while you wait")]
+        );
+        assert!(queue.is_empty());
     }
 
     #[tokio::test]
@@ -3788,7 +3882,8 @@ mod tests {
         // Upstream order: shouldStop ends the turn without
         // consulting nextMessages. The fifth counted failure stops
         // the loop; a steer pushed during that fifth step must
-        // stay queued (dropped for this turn), never delivered.
+        // never be delivered to a step, and surfaces undrained
+        // on the failed plan (B2).
         let queue = SteerQueue::new();
         let agent = ScriptedAgent::repeating(AgentOutcome::tool_calls(
             vec![tool_call("c1", "memory")],
@@ -3821,7 +3916,12 @@ mod tests {
         assert_eq!(agent.calls.load(Ordering::SeqCst), 5);
         let seen = agent.seen_steered.lock().unwrap();
         assert!(seen.iter().all(Vec::is_empty));
-        assert_eq!(queue.pending(), 1);
+        drop(seen);
+        assert_eq!(
+            plan.undrained_steers,
+            vec![SteeredMessage::new("never reached")]
+        );
+        assert!(queue.is_empty());
     }
 
     #[tokio::test]
@@ -3863,6 +3963,54 @@ mod tests {
             .await;
         assert_eq!(plan.status, SettleStatus::Cancelled);
         assert_eq!(agent.calls.load(Ordering::SeqCst), 1);
+        // B2 ruling: cancellation wins over any pending steer —
+        // the cancelled plan resurrects nothing.
+        assert!(plan.undrained_steers.is_empty());
+        assert!(queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lease_loss_does_not_resurrect_undrained_steers() {
+        // B2 ruling, lease-loss half: lease loss landing during
+        // the final step settles interrupted and surfaces no
+        // undrained steers, even though one was queued mid-step.
+        struct LeaseLosingAgent {
+            lease: CancellationToken,
+            queue: SteerQueue,
+        }
+        #[async_trait::async_trait]
+        impl Agent for LeaseLosingAgent {
+            async fn run_turn(&self, _request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+                self.queue.push("during lease loss");
+                self.lease.cancel();
+                Ok(AgentOutcome::succeeded("done", None))
+            }
+        }
+
+        let queue = SteerQueue::new();
+        let lease = CancellationToken::new();
+        let agent = LeaseLosingAgent {
+            lease: lease.clone(),
+            queue: queue.clone(),
+        };
+        let registry = registry_with("memory", ToolDispatch::completed("fact"));
+        let plan = TurnExecutor::default()
+            .execute_with_tools_and_steering(
+                &agent,
+                &registry,
+                &ctx(),
+                CancellationToken::new(),
+                Some(lease),
+                &[test_def("memory", true)],
+                false,
+                None,
+                None,
+                queue.clone(),
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Interrupted);
+        assert!(plan.undrained_steers.is_empty());
+        assert!(queue.is_empty());
     }
 
     #[test]
