@@ -12126,4 +12126,3 @@ async fn undrained_steer_after_terminal_text_becomes_queued_turn() {
 async fn undrained_steer_single_shot_path_becomes_queued_turn() {
     undrained_steer_scenario(true).await;
 }
-
