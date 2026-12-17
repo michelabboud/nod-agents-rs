@@ -17107,7 +17107,7 @@ async fn execute_claimed_registered(
     // Drained steers the model actually saw persist as fenced
     // `steered` rows (upstream steered execution event), before
     // the settle moves the fence. Texts the loop never drained are
-    // carried on the append as `plan.undrained` and requeued onto
+    // carried on the append as `plan.undrained_steers` and requeued onto
     // their own queued turns inside the settle transaction (B2);
     // bound rows the capture never saw (single-shot path, arrivals
     // after the outcome) requeue by the same settle-time matching.
@@ -17133,7 +17133,7 @@ async fn execute_claimed_registered(
             || plan.status == SettleStatus::Interrupted,
         steer_tracked: true,
         drained_steers: &steered,
-        undrained_steers: &plan.undrained,
+        undrained_steers: &plan.undrained_steers,
     };
     let failure = plan.failure;
     let mut outcome = ExecuteOutcome::default();
