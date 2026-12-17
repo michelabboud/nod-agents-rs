@@ -1,6 +1,6 @@
 # Handoff
 
-Current: [docs/handoffs/2026-12-16-backlog-ports-paused.md](docs/handoffs/2026-12-16-backlog-ports-paused.md) (2026-12-16)
+Current: [docs/handoffs/2026-12-17-1.36.11-done.md](docs/handoffs/2026-12-17-1.36.11-done.md) (2026-12-17)
 
-- Plans 01–06 are done and released as 1.36.10 (`checkpoint/1.36.10`).
-- Backlog ports (prep reserve, verification accept, coverage, residuals) are paused mid-flight; slice commits are preserved in retained worktrees. Resume steps and commit inventory are in the current handoff.
+- Backlog ports are done and released as 1.36.11 (`checkpoint/1.36.11`): preparation reserve enforcement, verification-code acceptance, coverage debts, bot isolation hardening, and memory dedup.
+- `thinkingLevelMap` and the GPUI bot themes picker remain as spec'd follow-ups in [BACKLOG.md](BACKLOG.md).

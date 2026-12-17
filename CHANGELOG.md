@@ -2,6 +2,22 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.11 — 2026-12-17
+
+The remaining code-finishable backlog ports from the 1.36.10 close-out, executed as workflow slices and merged onto `main`. Open follow-ups that remain are in [BACKLOG.md](BACKLOG.md).
+
+### Added
+- **Verification-code acceptance.** Sending a bare or labelled card security code to `POST /api/messages` now completes the waiting payment instead of answering 409: the code is fingerprinted (HMAC, never stored), reserved under the thread lock, entered once, and answered with a masked receipt (`Security code sent securely.`) whose text never echoes the code. Replays by message id return the stored receipt, wrong-owner/thread/bot codes get the same 409 as an unknown id, wrapped prose codes are held back, and at most three distinct attempts are allowed per request before it expires (a stricter-than-upstream cap, recorded in [BACKLOG.md](BACKLOG.md) notes and the design in [docs/plans/2026-12-15-verification-accept-security-test-design.md](docs/plans/2026-12-15-verification-accept-security-test-design.md)). Code-like audio transcripts are masked on the audio route but not entered (see [BACKLOG.md](BACKLOG.md)).
+- **Preparation reserve enforcement.** Automatic preparation (observer/restricted turns and main decision checks) now estimates each request, reserves against the monthly preparation allowance before dispatch, records declines durably when a request does not fit, and settles against actual spend. Check-ins pause on a recorded decline (`reached`) while other preparation pauses only when the allowance is exhausted (`exhausted`).
+
+### Fixed
+- **Memory dedup:** a bot note identical to another chat's note at the same path is silently dropped as a duplicate (the original is kept); differing content still errors.
+- **Bot workspace reads:** moved-aside bot folders are quarantined under a 700 ancestor, and `share_file` from a bot session cannot read another bot's `.home` (lexical or symlink path). Folder-root sync, owner files, team notes, and staged attachments remain shared by documented design.
+- **Coverage:** the Wave-2 test debts are pinned — integrations recovery/backoff, spoofed trust-args stripping, restricted `max_tokens` wiring, docker-proxy bot gate, approvals/schedules bot scoping, `/api/bots` HTTP layer, and skill-import refusals — plus prep-reserve, verification-accept, and bot-isolation regression suites.
+
+### Changed
+- `thinkingLevelMap` and the GPUI bot themes picker shipped as reviewed specs, not code: the map source is models.dev `reasoning_options` behind the wire-API gate ([docs/plans/2026-12-17-resid2-thinkingmap-source.md](docs/plans/2026-12-17-resid2-thinkingmap-source.md)), and the picker is a staged no-go because the server never serializes theme `suggestions` and the desktop has no bot surface ([docs/plans/2026-12-17-gpui-bot-themes-picker-no-go.md](docs/plans/2026-12-17-gpui-bot-themes-picker-no-go.md)).
+
 ## 1.36.10 — 2026-12-15
 
 Plans 01–06 from [PLAN.md](PLAN.md), executed as slices with independent reviews after each wave. Follow-ups that remain open are in [BACKLOG.md](BACKLOG.md).
