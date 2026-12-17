@@ -10,15 +10,10 @@
 //! The `nextMessages` steering hook (upstream order pinned in the
 //! slice-4 research: `shouldStop` first, then `nextMessages`) is
 //! honored between steps: after a tool round passes the stop
-//! checks, the executor drains the turn's `SteerQueue` and the
-//! texts ride the next step's request as user messages. When the
-//! stop check ends the loop, on a waiting pause, on failure, or
-//! after a terminal text step, the queue is not drained — steered
-//! messages arriving that late are dropped for this turn.
-//! Cancellation and lease loss still win over any pending steer.
-//! No production producer pushes yet (the session layer lands in
-//! slice 5); tests push through fake producers. It owns no
-//! SQL: the DB halves in `nod-server` apply the plan under the turn
+//! checks, the next step can pull queued owner messages. A terminal
+//! text step, waiting pause, failure, or stop leaves unread messages
+//! in storage for the server to claim as independent turns.
+//! The executor owns no SQL: the DB halves in `nod-server` apply the plan under the turn
 //! fence, insert `started`/terminal `turn_events` rows, and publish
 //! `refresh()` after settle (plan §3.2 — Slice 1 is refresh-only; no
 //! token streaming exists yet).
@@ -40,6 +35,28 @@ use crate::guard::{
     is_invalid_tool_call_error, is_ordered_tool, is_time_annotated_tool,
 };
 use crate::tools::{ToolDispatch, ToolDispatchContext, ToolRegistry, UnavailableToolRegistry};
+
+/// Owner messages available to a continuing model step. Production
+/// implements this with a fenced pull from the session's durable queue.
+#[async_trait::async_trait]
+pub trait TurnSteering: Send {
+    async fn take_messages(&mut self) -> Vec<SteeredMessage>;
+
+    fn request_queue(&self) -> SteerQueue {
+        SteerQueue::new()
+    }
+}
+
+#[async_trait::async_trait]
+impl TurnSteering for SteerQueue {
+    async fn take_messages(&mut self) -> Vec<SteeredMessage> {
+        self.drain()
+    }
+
+    fn request_queue(&self) -> SteerQueue {
+        self.clone()
+    }
+}
 
 /// Wall-clock bound for one turn execution (upstream
 /// `turnMaxWallClockMs`, plan §2.2 item 5): 30 minutes.
@@ -588,11 +605,7 @@ impl TurnExecutor {
         .await
     }
 
-    /// Run the Slice 4 step loop with a fresh, empty steer queue
-    /// (no producer). Production steering callers use
-    /// `execute_with_tools_and_steering` with their own queue
-    /// handle; until the slice-5 session producer lands, only
-    /// tests supply one.
+    /// Run the tool loop without a queued-message producer.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_with_tools(
         &self,
@@ -629,11 +642,8 @@ impl TurnExecutor {
     /// (shared across steps), or the round bound.
     ///
     /// Steering (`nextMessages`): between steps, after the stop
-    /// checks pass, `steer_queue` is drained and its messages ride
-    /// the next step's request. A stop, waiting pause, or failure
-    /// returns before the drain, so late steered messages are
-    /// dropped for this turn (upstream parity: Pi's wrapper ends
-    /// the turn on `shouldStop` without consulting `nextMessages`).
+    /// checks pass, `steering` supplies messages for the next step.
+    /// A terminal step returns before the next pull.
     ///
     /// `delegate_child` runs a fresh failure tracker plus the
     /// 6-evaluation stop cap. `on_event`, when supplied, receives
@@ -641,8 +651,7 @@ impl TurnExecutor {
     /// in dispatch order. `time_annotator` formats the local-time
     /// annotation for annotated tools' results (composition owns
     /// the time zone; the runtime only prepends its output).
-    /// [`Self::execute_with_tools_and_steering`] without
-    /// compaction: session history still projects from
+    /// Session history still projects from
     /// `ctx.session_entries`, but no summarizer runs and the
     /// plan's `session_entries_appended` stays empty.
     #[allow(clippy::too_many_arguments)]
@@ -657,7 +666,7 @@ impl TurnExecutor {
         delegate_child: bool,
         on_event: Option<&(dyn Fn(ToolLoopEvent) + Send + Sync)>,
         time_annotator: Option<&(dyn Fn(&str) -> String + Send + Sync)>,
-        steer_queue: SteerQueue,
+        mut steering: impl TurnSteering,
     ) -> SettlePlan {
         let mut appended: Vec<SessionEntry> = Vec::new();
         let mut write_outcome_unknown = false;
@@ -673,7 +682,7 @@ impl TurnExecutor {
                 delegate_child,
                 on_event,
                 time_annotator,
-                steer_queue,
+                &mut steering,
                 None,
                 None,
                 &mut appended,
@@ -706,7 +715,7 @@ impl TurnExecutor {
         delegate_child: bool,
         on_event: Option<&(dyn Fn(ToolLoopEvent) + Send + Sync)>,
         time_annotator: Option<&(dyn Fn(&str) -> String + Send + Sync)>,
-        steer_queue: SteerQueue,
+        mut steer_queue: SteerQueue,
         summarizer: &dyn Summarizer,
         summary_instructions: Option<&str>,
     ) -> SettlePlan {
@@ -724,7 +733,7 @@ impl TurnExecutor {
                 delegate_child,
                 on_event,
                 time_annotator,
-                steer_queue,
+                &mut steer_queue,
                 Some(summarizer),
                 summary_instructions,
                 &mut appended,
@@ -750,7 +759,7 @@ impl TurnExecutor {
         delegate_child: bool,
         on_event: Option<&(dyn Fn(ToolLoopEvent) + Send + Sync)>,
         time_annotator: Option<&(dyn Fn(&str) -> String + Send + Sync)>,
-        steer_queue: SteerQueue,
+        steering: &mut dyn TurnSteering,
         summarizer: Option<&dyn Summarizer>,
         summary_instructions: Option<&str>,
         appended: &mut Vec<SessionEntry>,
@@ -813,9 +822,9 @@ impl TurnExecutor {
         let mut ran_non_read_tool = false;
         let mut uncertain_calls: Vec<nod_ports::ToolCall> = Vec::new();
         let mut dispatch_rounds = 0usize;
-        // Steered messages drained after the previous tool round;
-        // taken into the next step's request, then cleared.
-        let mut pending_steered: Vec<SteeredMessage> = Vec::new();
+        let steer_queue = steering.request_queue();
+        let mut steered = Vec::new();
+        let mut pull_before_step = false;
 
         loop {
             if cancel.is_cancelled() {
@@ -828,21 +837,39 @@ impl TurnExecutor {
                 return SettlePlan::interrupted(ran_non_read_tool);
             }
 
-            let step_steered = std::mem::take(&mut pending_steered);
+            let mut lease_wait: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+                match &lease_lost {
+                    Some(token) => Box::pin(token.cancelled()),
+                    None => Box::pin(std::future::pending::<()>()),
+                };
+            if std::mem::take(&mut pull_before_step) {
+                let incoming = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return SettlePlan::cancelled(ran_non_read_tool),
+                    _ = &mut lease_wait => return SettlePlan::interrupted(ran_non_read_tool),
+                    result = tokio::time::timeout_at(deadline, steering.take_messages()) => {
+                        match result {
+                            Ok(messages) => messages,
+                            Err(_) => return classify_failure(
+                                ModelFailure::simple(ModelFailureKind::Timeout),
+                                total_usage,
+                                ctx,
+                                ran_non_read_tool,
+                            ),
+                        }
+                    }
+                };
+                steered.extend(incoming);
+            }
             let request = build_step_request_with_history(
                 ctx,
                 cancel.clone(),
                 loop_history(ctx, &entries),
                 tool_defs,
                 exchange,
-                &step_steered,
+                &steered,
                 &steer_queue,
             );
-            let mut lease_wait: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
-                match &lease_lost {
-                    Some(token) => Box::pin(token.cancelled()),
-                    None => Box::pin(std::future::pending::<()>()),
-                };
             let step = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return SettlePlan::cancelled(ran_non_read_tool),
@@ -1419,11 +1446,9 @@ impl TurnExecutor {
                 );
             }
 
-            // nextMessages (upstream order: shouldStop already
-            // passed above, so only now drain). Cancellation and
-            // lease loss are re-checked at the loop top before the
-            // steered texts reach a model step.
-            pending_steered = steer_queue.drain();
+            // shouldStop has passed. The next model step pulls new inputs
+            // after compaction, cancellation and lease checks.
+            pull_before_step = true;
 
             // Slice 5 between-steps budget check over the session
             // log (live tool exchange is not yet in the log; the

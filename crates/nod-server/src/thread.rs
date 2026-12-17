@@ -29,8 +29,8 @@ use nod_ports::agent::{
 };
 use nod_ports::{
     Agent, AgentError, AgentOutcome, AgentOutcomeStatus, ModelFailure, ModelFailureKind,
-    SteerQueue, ToolCall, ToolDef, ToolExchange, ToolLoopEvent, TurnRequest, Usage, WaitingOutcome,
-    WaitingReason,
+    SteeredMessage, ToolCall, ToolDef, ToolExchange, ToolLoopEvent, TurnRequest, Usage,
+    WaitingOutcome, WaitingReason,
 };
 use nod_runtime::compaction::{
     CompactionOutcome, bounding_edits, budget_for_window, compact_for_overflow, compact_if_needed,
@@ -39,7 +39,7 @@ use nod_runtime::compaction::{
 use nod_runtime::executor::{
     BotAccountResolver, BrowserToolRegistry, DelegateToolRegistry, ExecutorDelegateSpawner,
     HISTORY_LIMIT, MINIMAL_SYSTEM_PROMPT, SANDBOX_TOOLS, SettleStatus, TurnContext, TurnExecutor,
-    WorkspaceToolRegistry, browser_is_committing_action, terminal_turn_event,
+    TurnSteering, WorkspaceToolRegistry, browser_is_committing_action, terminal_turn_event,
 };
 use nod_runtime::prompt::{
     PromptRole, SystemPromptOptions, compact_history, compact_memory_index, system_prompt,
@@ -424,11 +424,8 @@ pub struct SubmitOutcome {
     /// `inserted == false` (upstream `onAccepted` gating,
     /// thread.ts:1146).
     pub inserted: bool,
-    /// True when the message was steered into the already-running
-    /// turn named by `turn_id` instead of queueing a new turn
-    /// (Slice 5 steer producer): the message row is bound to the
-    /// running turn and its text was pushed to that turn's steer
-    /// queue for the executor's between-steps drain.
+    /// Retained for callers of the old submit result. Intake always
+    /// creates a turn; a later pull may merge it into a running turn.
     pub steered: bool,
 }
 
@@ -660,13 +657,7 @@ pub fn burst_coalesce_applies(
         && !source_id.unwrap_or("").starts_with("reaction-reply:")
 }
 
-/// Steer gate (Slice 5 producer): a submission may steer the
-/// running turn only when it is a live, plain main-session chat
-/// message — never an approval/question answer (those resume their
-/// own session), never behind a waiting question, never a
-/// background or stopped arrival. The same-channel + live-queue
-/// conditions are checked against the DB/registry at submit time.
-/// Pure so the truth table is unit-testable without a DB.
+/// Eligibility for pulling a plain owner message into a running chat.
 pub fn steer_applies(
     live: bool,
     has_question_answer: bool,
@@ -675,41 +666,6 @@ pub fn steer_applies(
     session_is_main: bool,
 ) -> bool {
     live && !has_question_answer && !has_approval_answer && !has_waiting_question && session_is_main
-}
-
-/// Live steer queues by running turn id (Slice 5 producer). The
-/// executor registers its queue when a turn starts and unregisters
-/// at settle; chat submit looks the running turn's queue up here
-/// and pushes. Server-side state only: a queue exists only while
-/// its turn executes in this process, so steering can never target
-/// a turn another process (or a queued turn) owns.
-fn steer_queues() -> &'static Mutex<HashMap<Uuid, SteerQueue>> {
-    static QUEUES: OnceLock<Mutex<HashMap<Uuid, SteerQueue>>> = OnceLock::new();
-    QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn register_steer_queue(turn_id: Uuid, queue: SteerQueue) {
-    let mut queues = steer_queues()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    queues.insert(turn_id, queue);
-}
-
-fn unregister_steer_queue(turn_id: Uuid) {
-    let mut queues = steer_queues()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    queues.remove(&turn_id);
-}
-
-/// The live steer queue of a running turn, when its executor runs
-/// in this process. Producers (chat submit) push through this.
-pub fn steer_queue_for_turn(turn_id: Uuid) -> Option<SteerQueue> {
-    steer_queues()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&turn_id)
-        .cloned()
 }
 
 /// Parsed `questionAnswer` (upstream `questionAnswerSchema`,
@@ -895,6 +851,7 @@ pub(crate) fn parse_answer_choices(
 /// alias `u` bound by the enclosing query.
 pub(crate) const LATER_SUPERSEDING_TURN_SQL: &str = "EXISTS(SELECT 1 FROM turns n WHERE n.owner_id=u.owner_id \
      AND n.session_id=u.session_id AND (n.created_at,n.id)>(u.created_at,u.id) \
+     AND n.status<>'merged' \
      AND NOT (n.status='succeeded' AND n.started_at IS NULL AND n.message_id IS NOT NULL \
        AND n.source IN ('user','task')))";
 
@@ -908,6 +865,7 @@ const PENDING_ANSWER_CHOICES_SQL: &str = "m.role='assistant' AND m.answer_choice
          ORDER BY q.created_at DESC,q.id DESC LIMIT 1) \
        AND NOT EXISTS(SELECT 1 FROM turns n WHERE n.owner_id=u.owner_id AND n.session_id=u.session_id \
          AND (n.created_at,n.id)>(u.created_at,u.id) \
+         AND n.status<>'merged' \
          AND NOT (n.status='succeeded' AND n.started_at IS NULL AND n.message_id IS NOT NULL \
            AND n.source IN ('user','task'))))";
 
@@ -1006,20 +964,6 @@ pub async fn submit_user_message_on_conn(
     burst_coalesce_ms: u64,
 ) -> Result<SubmitOutcome, IntakeError> {
     let outcome = submit_core_on_conn(conn, owner_id, text, options, burst_coalesce_ms).await?;
-    // Steer delivery: the message row is in (this transaction) and
-    // the running turn is live in-process, so push its text to the
-    // turn's queue for the executor's between-steps drain. A push
-    // the loop never drains (stop/waiting/terminal step) is not
-    // lost: the row is bound to the running turn, so the next
-    // turn's session append records it (delayed, not dropped).
-    // On a caller-owned transaction that later rolls back, the
-    // push is a phantom the settle append cannot see; the pool
-    // path commits right after this call.
-    if outcome.steered
-        && let Some(queue) = steer_queue_for_turn(outcome.turn_id)
-    {
-        queue.push(options.prompt.as_deref().unwrap_or(text));
-    }
     if let Some(hook) = &options.persist_submission {
         hook.persist(conn, &outcome).await?;
     }
@@ -1335,41 +1279,6 @@ async fn submit_core_on_conn(
         Some((turn, session, bg)) => (session, bg, Some(turn)),
         None => (chat_session, false, None),
     };
-    // Slice 5 steer producer (upstream `takeQueuedMessages` +
-    // `nextMessages` → `session.steer`, research §5): a plain
-    // main-session follow-up arriving while a turn of the same
-    // channel is running in this process steers that turn between
-    // its model steps instead of queueing a new turn. The message
-    // row binds to the running turn (single delivery: the running
-    // turn's own loader excludes its rows, and the session append
-    // at settle records them). Approval/question answers, waiting
-    // questions, background sessions, stopped arrivals, and
-    // cross-channel messages never steer; burst coalescing only
-    // applies to queued turns, so a steered message ignores it.
-    let steer_turn_id: Option<Uuid> = if steer_applies(
-        live,
-        options.question_answer.is_some(),
-        options.approval_answer.is_some(),
-        has_question,
-        session_id == chat_session,
-    ) {
-        let running: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT id FROM turns WHERE owner_id = $1 AND thread_id = $2 \
-             AND session_id = $3 AND status = 'running' AND background = false \
-             AND channel = $4 ORDER BY created_at, id LIMIT 1",
-        )
-        .bind(owner_id)
-        .bind(thread_id)
-        .bind(session_id)
-        .bind(channel)
-        .fetch_optional(&mut *conn)
-        .await?;
-        running
-            .map(|(id,)| id)
-            .filter(|turn_id| steer_queue_for_turn(*turn_id).is_some())
-    } else {
-        None
-    };
     let coalesce = burst_coalesce_applies(
         live,
         burst_coalesce_ms,
@@ -1386,58 +1295,47 @@ async fn submit_core_on_conn(
     let message_id = options.client_message_id.unwrap_or_else(Uuid::new_v4);
     let turn_id = Uuid::new_v4();
     let status = if live { "queued" } else { "cancelled" };
-    // Steered arrivals insert no turn row: the message below binds
-    // to the running turn (`steer_turn_id`), and the queue push
-    // happens in `submit_user_message_on_conn` after this core.
-    let inserted_turn: Option<(Uuid,)> = if steer_turn_id.is_some() {
-        None
-    } else {
-        sqlx::query_as(
-            "INSERT INTO turns(id,owner_id,thread_id,source,source_id,message_id,prompt,channel,\
+    let inserted = sqlx::query(
+        "INSERT INTO turns(id,owner_id,thread_id,source,source_id,message_id,prompt,channel,\
          session_id,background,parent_turn_id,status,finished_at,withdrawn,start_after,bot_id) \
          VALUES($1,$2,$3,'user',$4,$5,$6,$7,$8,$9,$10,$11,\
          CASE WHEN $11='cancelled' THEN now() END,$11='cancelled',$12,$13) \
-         ON CONFLICT (owner_id,source_id) WHERE source_id IS NOT NULL DO NOTHING RETURNING id",
+         ON CONFLICT (owner_id,source_id) WHERE source_id IS NOT NULL DO NOTHING",
+    )
+    .bind(turn_id)
+    .bind(owner_id)
+    .bind(thread_id)
+    .bind(options.source_id.as_deref())
+    .bind(message_id)
+    .bind(options.prompt.as_deref().unwrap_or(text))
+    .bind(channel)
+    .bind(session_id)
+    .bind(background)
+    .bind(parent_turn_id)
+    .bind(status)
+    .bind(start_after)
+    .bind(bot_id)
+    .execute(&mut *conn)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        let prior: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id, message_id FROM turns WHERE owner_id = $1 AND source_id = $2",
         )
-        .bind(turn_id)
         .bind(owner_id)
-        .bind(thread_id)
         .bind(options.source_id.as_deref())
-        .bind(message_id)
-        .bind(options.prompt.as_deref().unwrap_or(text))
-        .bind(channel)
-        .bind(session_id)
-        .bind(background)
-        .bind(parent_turn_id)
-        .bind(status)
-        .bind(start_after)
-        .bind(bot_id)
         .fetch_optional(&mut *conn)
-        .await?
-    };
-    let turn_id = match (steer_turn_id, inserted_turn) {
-        (Some(running_turn), _) => running_turn,
-        (None, Some((id,))) => id,
-        (None, None) => {
-            let prior: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
-                "SELECT id, message_id FROM turns WHERE owner_id = $1 AND source_id = $2",
-            )
-            .bind(owner_id)
-            .bind(options.source_id.as_deref())
-            .fetch_optional(&mut *conn)
-            .await?;
-            return match prior {
-                Some((prior_turn, prior_message)) => Ok(SubmitOutcome {
-                    message_id: prior_message.unwrap_or(message_id),
-                    turn_id: prior_turn,
-                    thread_id,
-                    inserted: false,
-                    steered: false,
-                }),
-                None => Err(message_id_in_use()),
-            };
-        }
-    };
+        .await?;
+        return match prior {
+            Some((prior_turn, prior_message)) => Ok(SubmitOutcome {
+                message_id: prior_message.unwrap_or(message_id),
+                turn_id: prior_turn,
+                thread_id,
+                inserted: false,
+                steered: false,
+            }),
+            None => Err(message_id_in_use()),
+        };
+    }
 
     if live {
         if let (Some(ids), Some(reply_to)) = (&choice_ids, options.reply_to_message_id) {
@@ -1506,7 +1404,7 @@ async fn submit_core_on_conn(
         turn_id,
         thread_id,
         inserted: true,
-        steered: steer_turn_id.is_some(),
+        steered: false,
     })
 }
 
@@ -3493,7 +3391,8 @@ pub async fn react_to_assistant_message(
 /// Claim at most one queued turn per eligible session, in one
 /// transaction under the thread lock — the upstream `claimTurns` rule.
 /// A session with any future-queued turn (`start_after > now`) is
-/// skipped entirely, and sessions with a running turn are busy.
+/// skipped entirely, and sessions with a running turn are busy. A
+/// burst claim also takes the compatible messages already queued.
 pub async fn claim_turns(
     pool: &PgPool,
     owner_id: &str,
@@ -3543,7 +3442,7 @@ pub async fn claim_turns(
         .bind(owner_id)
         .fetch_one(tx.as_mut())
         .await?;
-        claimed.push(ClaimedTurn {
+        let turn = ClaimedTurn {
             id: turn_id,
             thread_id,
             session_id,
@@ -3551,10 +3450,143 @@ pub async fn claim_turns(
             proactive,
             background,
             task_id,
-        });
+        };
+        take_queued_messages(tx.as_mut(), owner_id, &turn, true).await?;
+        claimed.push(turn);
     }
     tx.commit().await?;
     Ok(claimed)
+}
+
+#[derive(sqlx::FromRow)]
+struct QueuedMessage {
+    id: Uuid,
+    text: String,
+    plain: bool,
+    question_answer: bool,
+    approval_answer: bool,
+    resumes_waiting: bool,
+}
+
+/// Take the compatible prefix of the session queue under the owner lock.
+/// The caller holds that lock through commit, as do intake, claim and Stop.
+/// Moving messages and retiring their queue rows is atomic. A merged row
+/// preserves its intake identity and the message follows the active turn's
+/// result, including a failure or pause.
+async fn take_queued_messages(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    claimed: &ClaimedTurn,
+    burst: bool,
+) -> Result<Vec<SteeredMessage>, sqlx::Error> {
+    let running: Option<(String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT u.channel,u.bot_id FROM turns u
+         WHERE u.owner_id=$1 AND u.id=$2 AND u.thread_id=$3 AND u.session_id=$4
+           AND u.status='running' AND u.fence_token=$5
+           AND u.lease_expires_at > clock_timestamp()
+           AND NOT u.background AND NOT u.proactive
+           AND u.session_id=COALESCE(u.bot_id,u.thread_id)
+           AND (NOT $6 OR (u.source='user' AND u.start_after IS NOT NULL AND u.retry_count=0))
+           AND (u.channel='web' OR EXISTS (
+               SELECT 1 FROM channel_inbox i WHERE i.turn_id=u.id
+                 AND i.owner_id=u.owner_id AND i.state='submitted'))
+         FOR UPDATE",
+    )
+    .bind(owner_id)
+    .bind(claimed.id)
+    .bind(claimed.thread_id)
+    .bind(claimed.session_id)
+    .bind(claimed.fence_token)
+    .bind(burst)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((channel, bot_id)) = running else {
+        return Ok(Vec::new());
+    };
+
+    // Stop at the first incompatible turn. Rich inputs and task or
+    // confirmation routes keep their own turns and their normal loaders.
+    let queued: Vec<QueuedMessage> = sqlx::query_as(
+        "SELECT q.id,q.prompt AS text,
+                (q.channel=$4 AND q.bot_id IS NOT DISTINCT FROM $5::uuid AND q.source='user'
+                 AND q.task_id IS NULL AND NOT q.background AND NOT q.proactive AND NOT q.withdrawn
+                 AND q.retry_count=0 AND NOT starts_with(COALESCE(q.source_id,''),'reaction-reply:')
+                 AND m.id IS NOT NULL AND m.hidden_at IS NULL AND q.prompt=m.text
+                 AND m.attachments='[]'::jsonb AND m.audio_caption IS NULL
+                 AND m.reply_to_message_id IS NULL AND NOT m.card_choice) AS plain,
+                m.question_answer IS NOT NULL AS question_answer,
+                m.approval_answer IS NOT NULL AS approval_answer,
+                q.parent_turn_id IS NOT NULL AS resumes_waiting
+         FROM turns q LEFT JOIN messages m ON m.id=q.message_id AND m.owner_id=q.owner_id
+           AND m.thread_id=q.thread_id AND m.turn_id=q.id AND m.role='user'
+         WHERE q.owner_id=$1 AND q.thread_id=$2 AND q.session_id=$3 AND q.status='queued'
+         ORDER BY q.created_at,q.id FOR UPDATE OF q",
+    )
+    .bind(owner_id)
+    .bind(claimed.thread_id)
+    .bind(claimed.session_id)
+    .bind(&channel)
+    .bind(bot_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let taken: Vec<_> = queued
+        .into_iter()
+        .take_while(|row| {
+            steer_applies(
+                row.plain,
+                row.question_answer,
+                row.approval_answer,
+                row.resumes_waiting,
+                true,
+            )
+        })
+        .collect();
+    if taken.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<_> = taken.iter().map(|row| row.id).collect();
+    sqlx::query("UPDATE messages SET turn_id=$1 WHERE owner_id=$2 AND turn_id=ANY($3)")
+        .bind(claimed.id)
+        .bind(owner_id)
+        .bind(&ids)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("UPDATE turns SET status='merged',finished_at=now() WHERE owner_id=$1 AND id=ANY($2)")
+        .bind(owner_id)
+        .bind(&ids)
+        .execute(&mut *conn)
+        .await?;
+    Ok(taken.into_iter().map(|row| SteeredMessage::new(row.text)).collect())
+}
+
+struct QueuedTurnSteering<'a> {
+    pool: &'a PgPool,
+    owner_id: &'a str,
+    claimed: &'a ClaimedTurn,
+}
+
+#[async_trait::async_trait]
+impl TurnSteering for QueuedTurnSteering<'_> {
+    async fn take_messages(&mut self) -> Vec<SteeredMessage> {
+        let pull = async {
+            let mut tx = self.pool.begin().await?;
+            lock_thread(&mut tx, self.owner_id).await?;
+            let messages = take_queued_messages(tx.as_mut(), self.owner_id, self.claimed, false).await?;
+            tx.commit().await?;
+            Ok::<_, sqlx::Error>(messages)
+        };
+        match pull.await {
+            Ok(messages) => messages,
+            Err(error) => {
+                tracing::warn!(
+                    event = "queued_message_pull_failed",
+                    turn_id = %self.claimed.id,
+                    error = %error,
+                );
+                Vec::new()
+            }
+        }
+    }
 }
 
 /// Session-runtime configuration for one execution (Slice 5):
