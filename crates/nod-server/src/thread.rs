@@ -15887,6 +15887,30 @@ async fn settle_waiting_with_append(
             .await?;
         }
     }
+    // Bind a credentials question to its single pending payment
+    // (upstream `bindQuestion`, design §8): replies then resolve
+    // the bound request instead of guessing by turn alone.
+    if waiting.reason == WaitingReason::Credentials
+        && message_text.is_some_and(|text| !text.trim().is_empty())
+    {
+        let stream_id = format!("waiting:{}", claimed.id);
+        let message_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM messages WHERE owner_id = $1 AND stream_id = $2",
+        )
+        .bind(owner_id)
+        .bind(&stream_id)
+        .fetch_optional(tx.as_mut())
+        .await?;
+        if let Some(message_id) = message_id {
+            crate::db::bind_chat_verification_question(
+                &mut tx,
+                owner_id,
+                claimed.id,
+                message_id,
+            )
+            .await?;
+        }
+    }
     queue_session_append(
         &mut tx,
         owner_id,

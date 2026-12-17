@@ -102,125 +102,73 @@ fn key_unavailable() -> ApiError {
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, KEY_UNAVAILABLE)
 }
 
-/// Extract the code from a diverted reply: a bare code
-/// (`classify_verification_reply`), a labelled code
-/// (`security_code_in` plus the upstream label set), or the sole
-/// trailing number of a wrapped reply. Ordinary prose, including
-/// numbered prose that is not code-like, yields `None`.
+/// Extract the code from a diverted reply: upstream `code`
+/// (`chat-verification.ts` accept) is exactly `securityCodeIn` —
+/// a bare 3-4 digit code or a single security-code/cvv/cvc
+/// labelled code. Wrapped prose (`my code is 7395`) yields `None`
+/// here and is held back with the security-code-only 409 once the
+/// gate diverts it; it is never entered.
 pub fn extracted_verification_code(text: &str) -> Option<String> {
-    match classify_verification_reply(text) {
-        VerificationReply::Code(code) => Some(code),
-        VerificationReply::Wrapped => security_code_in(text)
-            .or_else(|| labelled_code_in(text))
-            .or_else(|| trailing_code(text)),
-        VerificationReply::Invalid | VerificationReply::Ordinary => {
-            security_code_in(text).or_else(|| labelled_code_in(text))
-        }
-    }
+    security_code_in(text)
 }
 
-/// Whether the text carries an extractable verification code and
-/// should be screened by the accept leg before ordinary intake.
+/// Whether the text should be screened by the accept leg before
+/// ordinary intake (upstream gate): a bare classify code, an
+/// extractable code, or a code-bearing payment reply.
 pub fn looks_like_verification_code(text: &str) -> bool {
-    extracted_verification_code(text).is_some()
+    matches!(
+        classify_verification_reply(text),
+        VerificationReply::Code(_)
+    ) || extracted_verification_code(text).is_some()
+        || code_bearing_payment_reply(text)
 }
 
-/// A 3-4 digit number labelled code/pin/otp/passcode/verification
-/// (upstream `codeBearingPaymentReply`); `security_code_in` covers
-/// the security-code/cvv/cvc labels.
-fn labelled_code_in(text: &str) -> Option<String> {
+/// Upstream `codeBearingPaymentReply`: a standalone 3-4 digit
+/// number anywhere alongside a standalone payment-code label
+/// (code/codigo/pin/otp/passcode/verification/cvv/cvc). Diverts
+/// the gate; extraction still requires `security_code_in`.
+fn code_bearing_payment_reply(text: &str) -> bool {
     let lower = text.to_lowercase();
     let chars: Vec<char> = lower.chars().collect();
-    let mut found: Vec<String> = Vec::new();
+    let boundary = |c: char| !c.is_alphanumeric();
+    let mut has_number = false;
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let before_ok = start == 0 || boundary(chars[start - 1]);
+            let after_ok = i >= chars.len() || boundary(chars[i]);
+            if before_ok && after_ok && (3..=4).contains(&(i - start)) {
+                has_number = true;
+                break;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if !has_number {
+        return false;
+    }
     for keyword in [
-        "security code",
-        "passcode",
-        "verification",
-        "code",
-        "pin",
-        "otp",
-        "cvv",
-        "cvc",
+        "code", "código", "pin", "otp", "passcode", "verification", "cvv", "cvc",
     ] {
         let kw: Vec<char> = keyword.chars().collect();
         let mut from = 0;
         while from + kw.len() <= chars.len() {
-            let Some(rel) = chars[from..]
-                .windows(kw.len())
-                .position(|window| window == kw.as_slice())
-            else {
-                break;
-            };
-            let start = from + rel;
-            let boundary = |c: char| !(c.is_ascii_alphanumeric() || c == '_');
-            let before_ok = start == 0 || boundary(chars[start - 1]);
-            let after_ok = chars.get(start + kw.len()).is_none_or(|c| boundary(*c));
-            let mut pos = start + kw.len();
-            // Optional "is" after whitespace.
-            let mut probe = pos;
-            while probe < chars.len() && chars[probe].is_whitespace() {
-                probe += 1;
-            }
-            if probe > pos
-                && chars.get(probe) == Some(&'i')
-                && chars.get(probe + 1) == Some(&'s')
-                && !chars
-                    .get(probe + 2)
-                    .is_some_and(|c| c.is_ascii_alphanumeric())
-            {
-                pos = probe + 2;
-            }
-            let mut p = pos;
-            while p < chars.len()
-                && (chars[p].is_whitespace() || chars[p] == ':' || chars[p] == '=')
-            {
-                p += 1;
-            }
-            if before_ok && after_ok && p > pos {
-                let digit_start = p;
-                while p < chars.len() && chars[p].is_ascii_digit() {
-                    p += 1;
-                }
-                let digits: String = chars[digit_start..p].iter().collect();
-                let followed_by_digit = p < chars.len() && chars[p].is_ascii_digit();
-                if (3..=4).contains(&digits.len()) && !followed_by_digit && !found.contains(&digits)
-                {
-                    found.push(digits);
+            if chars[from..from + kw.len()] == kw[..] {
+                let before_ok = from == 0 || boundary(chars[from - 1]);
+                let after_ok = chars.get(from + kw.len()).is_none_or(|c| boundary(*c));
+                if before_ok && after_ok {
+                    return true;
                 }
             }
-            from = start + 1;
+            from += 1;
         }
     }
-    if found.len() == 1 {
-        found.into_iter().next()
-    } else {
-        None
-    }
-}
-
-/// The sole trailing number of a wrapped reply (`my code is 1234`,
-/// `O código é 739`): digits and inner spaces at the very end.
-fn trailing_code(text: &str) -> Option<String> {
-    let trimmed = text.trim().trim_end_matches(['.', '!']).trim_end();
-    let chars: Vec<char> = trimmed.chars().collect();
-    let mut start = chars.len();
-    while start > 0
-        && (chars[start - 1].is_ascii_digit()
-            || chars[start - 1] == ' '
-            || chars[start - 1] == '\t')
-    {
-        start -= 1;
-    }
-    let digits: String = chars[start..]
-        .iter()
-        .filter(|c| c.is_ascii_digit())
-        .collect();
-    let has_prefix_word = chars[..start].iter().any(|c| c.is_alphanumeric());
-    if (3..=8).contains(&digits.len()) && has_prefix_word {
-        Some(digits)
-    } else {
-        None
-    }
+    false
 }
 
 /// Hex HMAC fingerprint of a code (design §5, byte-identical to
@@ -291,8 +239,20 @@ pub async fn accept_verification(
     input: &AcceptInput<'_>,
 ) -> Result<Option<VerificationReceipt>, ApiError> {
     let presented = input.verification_request_id;
+    // Upstream gate (chat-verification.ts `accept`): ordinary only
+    // when the reply is neither a bare classify code nor code-like
+    // and no id is presented. A diverted reply with no extractable
+    // code (`securityCodeIn` is `None`) is held back 409, never
+    // entered and never routed ordinary. Fail-closed divergence:
+    // a bare 5-8 digit classify code with nothing pending answers
+    // 409 here; upstream falls through ordinary in that one case.
+    let bare = matches!(
+        classify_verification_reply(input.text),
+        VerificationReply::Code(_)
+    );
     let code = extracted_verification_code(input.text);
-    if presented.is_none() && code.is_none() {
+    let code_like = code.is_some() || code_bearing_payment_reply(input.text);
+    if !bare && !code_like && presented.is_none() {
         return Ok(None);
     }
     if presented.is_some() && (code.is_none() || input.has_attachments) {
@@ -302,7 +262,7 @@ pub async fn accept_verification(
         return Err(conflict(SECURITY_CODE_ONLY));
     }
     let Some(code) = code else {
-        return Ok(None);
+        return Err(conflict(SECURITY_CODE_ONLY));
     };
     // Fingerprint first: a key failure is a constant 503 raised
     // before any insert and before ordinary fall-through.

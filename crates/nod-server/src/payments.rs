@@ -1210,6 +1210,13 @@ impl Payments {
                     .is_some_and(|e| e.status == 502)
                 {
                     let prompt = self.fail(&row, &error).await?;
+                    // The 502 prompt can carry browser error detail
+                    // that echoes the entered field (design §6):
+                    // scrub the code at its true 3-char minimum
+                    // before the prompt resumes the turn.
+                    let prompt =
+                        crate::redaction::TextRedactor::with_minimum(&[code.to_string()], 3)
+                            .redact(&prompt);
                     let mut conn = self.pool.acquire().await.map_err(|e| e.to_string())?;
                     self.resume
                         .resume(&mut conn, row.thread_id, row.turn_id, &prompt)
