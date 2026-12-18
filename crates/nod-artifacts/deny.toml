@@ -1,0 +1,63 @@
+# Supply-chain gate for the nod-artifacts tool (ADR 0003, plan
+# docs/plans/2026-12-18-rust-artifact-tool.md). Run:
+#   cargo deny --manifest-path crates/nod-artifacts/Cargo.toml check --config crates/nod-artifacts/deny.toml
+# Every ignore names the crate that pulls it in and why the advisory is not
+# reachable from this tool, with the date it was reviewed. RustSec alone misses
+# some GitHub-only advisories (comrak, lopdf): the pins in
+# docs/reports/2026-12-18-nod-artifacts-dependency-pins.md were checked against
+# both feeds on 2026-12-18.
+
+[graph]
+all-features = false
+
+[advisories]
+ignore = [
+    # Unmaintained, no vulnerability. Pulled in by typst 0.15.1 (fonts,
+    # syntax highlighting, bibliography) and lopdf/icalendar (chrono).
+    # Review again when typst moves to skrifa/harfrust. 2026-12-18.
+    { id = "RUSTSEC-2025-0141", reason = "bincode via syntect via typst; unmaintained only" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono via icalendar and lopdf; unmaintained only" },
+    { id = "RUSTSEC-2024-0436", reason = "paste via biblatex via typst; build-time macro, unmaintained only" },
+    { id = "RUSTSEC-2026-0206", reason = "rustybuzz via typst; unmaintained only" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser via typst and charts-rs; unmaintained only" },
+    { id = "RUSTSEC-2024-0320", reason = "yaml-rust via syntect via typst; unmaintained only" },
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml via serde_yaml via hayagriva via typst; unmaintained only" },
+    # quick-xml 0.38 inside typst's bibliography stack (hayagriva/citationberg)
+    # parses only Typst's bundled CSL styles; the tool never loads a .bib, .csl
+    # or bibliography file from a spec, so no attacker-controlled XML reaches it.
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.38 via typst bibliography; only bundled CSL parsed" },
+    { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.38 via typst bibliography; only bundled CSL parsed" },
+    # zip 8.6 inside docx-rs: the advisories are in the extraction and reading
+    # paths (extract, ZipStreamReader, AES, legacy decoders). The tool only
+    # writes DOCX with docx-rs and never calls its reader.
+    { id = "RUSTSEC-2026-0367", reason = "zip 8.6 via docx-rs; extraction/reading path never called, write only" },
+    { id = "RUSTSEC-2026-0368", reason = "zip 8.6 via docx-rs; extraction/reading path never called, write only" },
+    { id = "RUSTSEC-2026-0369", reason = "zip 8.6 via docx-rs; extraction/reading path never called, write only" },
+    { id = "RUSTSEC-2026-0429", reason = "zip 8.6 via docx-rs; extraction/reading path never called, write only" },
+    { id = "RUSTSEC-2026-0545", reason = "zip 8.6 via docx-rs; extraction/reading path never called, write only" },
+    { id = "RUSTSEC-2026-0546", reason = "zip 8.6 via docx-rs; extraction/reading path never called, write only" },
+    { id = "RUSTSEC-2026-0547", reason = "zip 8.6 via docx-rs; extraction/reading path never called, write only" },
+    { id = "RUSTSEC-2026-0548", reason = "zip 8.6 via docx-rs; extraction/reading path never called, write only" },
+]
+
+[licenses]
+allow = [
+    "MIT", "MIT-0", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause",
+    "ISC", "Zlib", "Unlicense", "0BSD", "CC0-1.0", "Unicode-3.0", "Unicode-DFS-2016", "BSL-1.0",
+    # File-level copyleft, used unmodified (cssparser, dtoa-short via typst/resvg CSS).
+    "MPL-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+deny = [
+    # Engines that embed a JavaScript runtime or a browser (report, security section).
+    { name = "deno_core" }, { name = "v8" }, { name = "plotly_static" }, { name = "vl-convert-rs" },
+    # C image codecs with exploited history.
+    { name = "libwebp-sys" }, { name = "mozjpeg" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

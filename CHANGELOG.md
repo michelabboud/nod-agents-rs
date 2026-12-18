@@ -2,6 +2,17 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.22 — 2026-12-18
+
+First task of the Rust artifact tool plan (`docs/plans/2026-12-18-rust-artifact-tool.md`, ADR 0003): the `nod-artifacts` crate and its safety frame. Nothing in the agent uses it yet.
+
+### Added
+- **`nod-artifacts` binary** (`crates/nod-artifacts`): `kinds`, `schema KIND` and `make SPEC.json`. A spec is one JSON object with `kind`, `output` and the kind's own fields; unknown fields are refused with their JSON path (`cues[0].txt`), so a model's typo gets a precise error. Results are JSON on stdout; errors are one JSON object on stderr, exit 2 when the spec can be fixed and 1 otherwise.
+- **Path confinement:** every path in a spec is relative to the working folder; `..`, absolute paths, NUL bytes, symlinks that resolve outside, a folder or symlink as the output, a wrong extension, and an output that would overwrite the spec are refused. Files are written atomically.
+- **Resource limits** the tool sets on its own process (memory, CPU time, output size, spec size), overridable through `NOD_ARTIFACTS_MAX_MEMORY_MB` and `NOD_ARTIFACTS_MAX_CPU_SECONDS`.
+- **First kind, `subtitles`** (.srt and .vtt), the reference for the kinds that follow.
+- **Supply-chain gate:** `crates/nod-artifacts/deny.toml` (`cargo deny` passes: advisories, bans, licences, sources), and the pin record `docs/reports/2026-12-18-nod-artifacts-dependency-pins.md`. Two corrections to the research: merman's default `layout-elk` feature pulls in EPL-2.0 code and is switched off, and `epub-builder` is dropped because it bundles a `zip` with nine advisories.
+
 ## 1.36.21 — 2026-12-18
 
 Research only: no code changes. A discovery of Rust libraries that could replace the Python scripts the agent uses to make artifacts, done before building a Rust artifact tool (Rust first, Python as the fallback).

@@ -7,6 +7,7 @@ members = [
     "crates/nod-providers",
     "crates/nod-server",
     "crates/nod-desktop",
+    "crates/nod-artifacts",
 ]
 
 [workspace.package]

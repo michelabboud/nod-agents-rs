@@ -1,0 +1,73 @@
+//! Command line of `nod-artifacts`. Output is JSON on stdout; errors are one
+//! JSON object on stderr with exit code 2 (fix the spec) or 1 (failure).
+
+use std::process::ExitCode;
+
+use nod_artifacts::error::ArtifactError;
+use nod_artifacts::{limits, paths::Root, registry};
+
+const USAGE: &str = "\
+nod-artifacts — make artifact files from a JSON spec (Python stays the fallback)
+
+USAGE:
+  nod-artifacts kinds              list the kinds and their file extensions
+  nod-artifacts schema KIND        print the JSON Schema of KIND's spec file
+  nod-artifacts make SPEC.json     make the file SPEC.json describes
+
+Paths in a spec are relative to the current folder and may not leave it.";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{}", error.to_json());
+            ExitCode::from(error.exit_code() as u8)
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<String, ArtifactError> {
+    limits::apply()?;
+    let to_json = |value: &dyn erased::Json| value.json();
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["kinds"] => Ok(to_json(&registry::list())),
+        ["schema", kind] => registry::schema(kind)
+            .map(|schema| serde_json::to_string_pretty(&schema).unwrap_or_default())
+            .ok_or_else(|| {
+                ArtifactError::spec(
+                    "kind",
+                    format!("unknown kind `{kind}`; run `nod-artifacts kinds`"),
+                )
+            }),
+        ["make", spec] => {
+            let root = Root::new(&std::env::current_dir()?)?;
+            let made = nod_artifacts::make_from_file(spec, &root)?;
+            Ok(to_json(&made))
+        }
+        ["help"] | ["--help"] | ["-h"] | [] => Ok(USAGE.to_string()),
+        _ => Err(ArtifactError::spec(
+            "",
+            format!("unknown command\n\n{USAGE}"),
+        )),
+    }
+}
+
+mod erased {
+    pub trait Json {
+        fn json(&self) -> String;
+    }
+    impl<T: serde::Serialize> Json for T {
+        fn json(&self) -> String {
+            serde_json::to_string_pretty(self).unwrap_or_default()
+        }
+    }
+}

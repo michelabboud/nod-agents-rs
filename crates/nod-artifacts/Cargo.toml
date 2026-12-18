@@ -1,0 +1,53 @@
+[package]
+name = "nod-artifacts"
+edition.workspace = true
+rust-version = "1.95"
+version.workspace = true
+license.workspace = true
+description = "Rust-first artifact maker for the agent workspace: JSON spec in, file out (ADR 0003). Python stays as the fallback."
+
+# Every dependency below is vetted in docs/reports/2026-12-18-rust-artifact-crates-discovery.md;
+# the exact pins and their reasons are in docs/reports/2026-12-18-nod-artifacts-dependency-pins.md.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+schemars = "=1.2.3"
+serde_path_to_error = "0.1.20"
+libc = "0.2"
+# Documents
+typst = "=0.15.1"
+typst-pdf = "=0.15.1"
+typst-assets = { version = "=0.15.1", features = ["fonts"] }
+comrak = { version = "=1.4.0", default-features = false }
+maud = "=0.28.0"
+# Data
+rust_xlsxwriter = "=0.106.0"
+calamine = "=0.40.0"
+csv = "=1.4.0"
+docx-rs = "=0.4.22"
+# Visuals
+charts-rs = "=2.7.0"
+resvg = "=0.51.0"
+merman = { version = "=0.12.5", default-features = false, features = ["all-diagrams", "svg", "layout-cytoscape", "layout-dagre"] }  # no layout-elk: EPL-2.0
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+fast_image_resize = "=6.2.0"
+qrcode = "=0.15.0"
+gif = "=0.14.2"
+# Files
+zip = { version = "=9.10.0", default-features = false, features = ["deflate"] }
+tar = "=0.4.47"
+flate2 = "1.1.11"
+icalendar = "=0.17.17"
+mail-builder = "=2.0.2"
+geojson = "=1.0.0"
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+# Inspect (untrusted input, run under limits)
+lopdf = "=0.48.0"
+hayro = "=0.10.0"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
