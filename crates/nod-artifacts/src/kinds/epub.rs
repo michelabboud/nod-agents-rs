@@ -221,15 +221,20 @@ struct Chapter {
     xhtml: String,
 }
 
-fn check(spec: &Spec) -> Result<(String, u8)> {
-    let language = spec.language.clone().unwrap_or_else(|| "en".to_string());
-    let valid_language = language.len() <= MAX_LANGUAGE_LEN
-        && language.split('-').enumerate().all(|(i, part)| {
+/// Whether `tag` has the shape of a BCP 47 language tag: a 2 to 8 letter
+/// primary subtag, then `-`-separated subtags of 1 to 8 letters or digits.
+pub(super) fn is_language_tag(tag: &str) -> bool {
+    tag.len() <= MAX_LANGUAGE_LEN
+        && tag.split('-').enumerate().all(|(i, part)| {
             (1..=8).contains(&part.len())
                 && part.bytes().all(|b| b.is_ascii_alphanumeric())
                 && (i > 0 || (part.len() >= 2 && part.bytes().all(|b| b.is_ascii_alphabetic())))
-        });
-    if !valid_language {
+        })
+}
+
+fn check(spec: &Spec) -> Result<(String, u8)> {
+    let language = spec.language.clone().unwrap_or_else(|| "en".to_string());
+    if !is_language_tag(&language) {
         return Err(ArtifactError::spec(
             "language",
             format!("`{language}` is not a BCP 47 language tag such as \"en\" or \"pt-BR\""),

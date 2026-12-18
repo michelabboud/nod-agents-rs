@@ -11,6 +11,11 @@ pub struct Timestamp {
     fraction: String,
 }
 
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
 fn is_leap(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
@@ -154,6 +159,23 @@ impl Timestamp {
         let (year, month, day, hour, minute, second) = self.parts();
         format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
     }
+
+    /// RFC 822 as RSS 2.0 wants it: `Fri, 18 Dec 2026 09:30:00 GMT`.
+    pub fn rfc822(&self) -> String {
+        let (year, month, day, hour, minute, second) = self.parts();
+        let weekday = (self.unix.div_euclid(86_400) + 4).rem_euclid(7);
+        let weekday = usize::try_from(weekday)
+            .ok()
+            .and_then(|i| WEEKDAYS.get(i))
+            .copied()
+            .unwrap_or("Thu");
+        let month = usize::try_from(month - 1)
+            .ok()
+            .and_then(|i| MONTHS.get(i))
+            .copied()
+            .unwrap_or("Jan");
+        format!("{weekday}, {day:02} {month} {year:04} {hour:02}:{minute:02}:{second:02} GMT")
+    }
 }
 
 #[cfg(test)]
@@ -165,11 +187,15 @@ mod tests {
         let t = Timestamp::parse("2026-12-18T10:30:00.250+01:00").unwrap();
         assert_eq!(t.rfc3339(), "2026-12-18T09:30:00.25Z");
         assert_eq!(t.rfc3339_seconds(), "2026-12-18T09:30:00Z");
+        assert_eq!(t.rfc822(), "Fri, 18 Dec 2026 09:30:00 GMT");
         let date = Timestamp::parse("2024-02-29").unwrap();
         assert_eq!(date.rfc3339(), "2024-02-29T00:00:00Z");
+        assert_eq!(date.rfc822(), "Thu, 29 Feb 2024 00:00:00 GMT");
         let epoch = Timestamp::parse("1970-01-01T00:00:00Z").unwrap();
         let early = Timestamp::parse("1969-12-31T23:59:59-00:00").unwrap();
         assert!(early < epoch);
+        assert_eq!(epoch.rfc822(), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(early.rfc822(), "Wed, 31 Dec 1969 23:59:59 GMT");
     }
 
     #[test]

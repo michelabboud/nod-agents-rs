@@ -50,6 +50,24 @@ pub fn escape_attr(text: &str) -> String {
     out
 }
 
+/// Escapes text for HTML that a consumer will decode once more before
+/// rendering (an RSS `<description>` holds entity-encoded HTML): the result
+/// of `escape_text(&escape_html(s))` shows `s` literally in a feed reader.
+pub fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Builds an XML document element by element. Open elements are kept on a
 /// stack, so every element is closed in order and the output is well-formed
 /// by construction.
@@ -214,5 +232,11 @@ mod tests {
         let text = xml.finish();
         assert!(text.ends_with("<a><b>x</b></a>\n"), "{text}");
         parse(&text);
+    }
+
+    #[test]
+    fn html_escaping_survives_one_extra_decode() {
+        let once = escape_text(&escape_html("<b>bold</b> & co"));
+        assert_eq!(once, "&amp;lt;b&amp;gt;bold&amp;lt;/b&amp;gt; &amp;amp; co");
     }
 }

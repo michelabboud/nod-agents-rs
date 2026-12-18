@@ -95,6 +95,7 @@ kinds! {
     kinds::geo::Geo,
     kinds::epub::Epub,
     kinds::notebook::Notebook,
+    kinds::feed::Feed,
 }
 
 #[cfg(test)]
