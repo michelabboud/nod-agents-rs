@@ -2670,7 +2670,10 @@ impl ChatView {
             crate::state::SetupStep::Done => String::new(),
         };
         let mut panel = div()
+            .id("setup-panel")
             .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .items_center()
@@ -2938,8 +2941,14 @@ impl Render for ChatView {
                 .on_click(cx.listener(|this, _, _, cx| this.refresh_all(cx)))
                 .child("Refresh")
         };
+        // The sidebar scrolls on its own when it is taller than the
+        // window, instead of stretching the body past the bottom edge.
         let sidebar = div()
+            .id("sidebar")
             .w(ui_rem(232.))
+            .flex_shrink_0()
+            .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_3()
@@ -3060,6 +3069,7 @@ impl Render for ChatView {
         let messages = div()
             .id("messages")
             .flex_1()
+            .min_h_0()
             .overflow_scroll()
             .flex()
             .flex_col()
@@ -3347,17 +3357,21 @@ impl Render for ChatView {
         let main_column = if self.setup.is_active() || self.setup.failed_message().is_some() {
             div()
                 .flex_1()
+                .min_w_0()
+                .min_h_0()
                 .flex()
                 .flex_row()
                 .child(self.render_setup_panel(cx))
         } else {
             div()
                 .flex_1()
+                .min_w_0()
+                .min_h_0()
                 .flex()
                 .flex_col()
                 .child(messages)
-                .child(feedback_panel)
-                .child(compose)
+                .child(div().flex_shrink_0().child(feedback_panel))
+                .child(div().flex_shrink_0().child(compose))
         };
 
         let content = div()
@@ -3366,11 +3380,15 @@ impl Render for ChatView {
             .flex_col()
             .bg(rgb(BG_APP))
             .text_color(rgb(TEXT_PRIMARY))
-            .child(titlebar)
-            .child(banner)
+            .child(div().flex_shrink_0().child(titlebar))
+            .child(div().flex_shrink_0().child(banner))
             .child(
+                // Flex items default to their content's height; min 0 lets
+                // the body shrink to the window so its parts scroll.
                 div()
                     .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_row()
                     .child(sidebar)

@@ -2,6 +2,11 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.19 — 2026-12-18
+
+### Fixed
+- **The desktop window no longer cuts off its bottom.** The body row and its columns kept their content's height (a flex item's default minimum), so when the sidebar or the setup panel was taller than the window it pushed the layout past the bottom edge: the sidebar's last items and the whole message composer were cut off, with nothing to scroll. The body now shrinks to the window; the sidebar and setup panel scroll on their own, the message list scrolls, and the title bar, banner, feedback panel and composer keep their size.
+
 ## 1.36.18 — 2026-12-18
 
 ### Fixed
