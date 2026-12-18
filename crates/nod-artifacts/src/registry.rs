@@ -94,6 +94,7 @@ kinds! {
     kinds::subtitles::Subtitles,
     kinds::image::Image,
     kinds::qr::Qr,
+    kinds::gif::Gif,
 }
 
 #[cfg(test)]
