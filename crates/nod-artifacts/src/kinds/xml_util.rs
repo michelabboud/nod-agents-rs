@@ -74,6 +74,11 @@ impl XmlWriter {
         }
     }
 
+    /// Writes a fixed line from code (a DOCTYPE), never spec text.
+    pub fn raw_static(&mut self, markup: &'static str) {
+        self.out.push_str(markup);
+    }
+
     fn indent(&mut self) {
         if self.pretty {
             for _ in 0..self.stack.len() {
@@ -140,6 +145,16 @@ impl XmlWriter {
         self.newline();
     }
 
+    /// Escaped character data at the current position.
+    pub fn text(&mut self, text: &str) {
+        self.out.push_str(&escape_text(text));
+    }
+
+    /// A line break in the output, for readability of compact documents.
+    pub fn line_break(&mut self) {
+        self.out.push('\n');
+    }
+
     /// Closes every open element and returns the document.
     pub fn finish(mut self) -> String {
         while !self.stack.is_empty() {
@@ -195,9 +210,9 @@ mod tests {
         let mut xml = XmlWriter::new(false);
         xml.open("a", &[]);
         xml.open("b", &[]);
-        xml.element("c", &[], "x");
+        xml.text("x");
         let text = xml.finish();
-        assert!(text.ends_with("<a><b><c>x</c></b></a>\n"), "{text}");
+        assert!(text.ends_with("<a><b>x</b></a>\n"), "{text}");
         parse(&text);
     }
 }

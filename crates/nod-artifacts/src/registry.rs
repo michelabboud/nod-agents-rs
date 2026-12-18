@@ -93,6 +93,7 @@ macro_rules! kinds {
 kinds! {
     kinds::subtitles::Subtitles,
     kinds::geo::Geo,
+    kinds::epub::Epub,
 }
 
 #[cfg(test)]

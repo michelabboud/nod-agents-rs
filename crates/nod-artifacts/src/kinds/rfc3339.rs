@@ -147,6 +147,13 @@ impl Timestamp {
         };
         format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{fraction}Z")
     }
+
+    /// RFC 3339 in UTC without fractional seconds, as EPUB's
+    /// `dcterms:modified` requires: `2026-12-18T09:30:00Z`.
+    pub fn rfc3339_seconds(&self) -> String {
+        let (year, month, day, hour, minute, second) = self.parts();
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    }
 }
 
 #[cfg(test)]
@@ -157,6 +164,7 @@ mod tests {
     fn parses_offsets_and_fractions_into_utc() {
         let t = Timestamp::parse("2026-12-18T10:30:00.250+01:00").unwrap();
         assert_eq!(t.rfc3339(), "2026-12-18T09:30:00.25Z");
+        assert_eq!(t.rfc3339_seconds(), "2026-12-18T09:30:00Z");
         let date = Timestamp::parse("2024-02-29").unwrap();
         assert_eq!(date.rfc3339(), "2024-02-29T00:00:00Z");
         let epoch = Timestamp::parse("1970-01-01T00:00:00Z").unwrap();
