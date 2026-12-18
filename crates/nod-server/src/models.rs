@@ -5951,6 +5951,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configuration_for_preserves_readiness_flags() {
+        let models = test_models();
+        let base = nod_shared::Configuration {
+            integrations_ready: true,
+            conversation_reset_enabled: true,
+            ..nod_shared::Configuration::default()
+        };
+        let out = models.configuration_for(&base);
+        assert!(out.integrations_ready);
+        assert!(out.conversation_reset_enabled);
+    }
+
+    #[tokio::test]
     async fn keyless_endpoint_credential_is_a_chat_candidate() {
         let models = test_models();
         let definition = json!({

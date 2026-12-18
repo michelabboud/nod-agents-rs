@@ -31,6 +31,12 @@ use url::Url;
 use crate::model_error::encode_uri_component;
 
 pub const DEFAULT_CONNECTION_SERVICE: &str = "https://composio.n8n.cloud";
+
+/// Product user agent for the integration proxy client. The
+/// connection service sits behind bot protection that rejects
+/// requests without a client user agent (Cloudflare 1010),
+/// surfacing downstream as an unavailable app catalog.
+pub const INTEGRATION_PROXY_USER_AGENT: &str = concat!("nod/", env!("CARGO_PKG_VERSION"));
 const PKCS8_ED25519_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
@@ -513,6 +519,7 @@ impl ComposioProxy {
         }
         Ok(Self {
             http: reqwest::Client::builder()
+                .user_agent(INTEGRATION_PROXY_USER_AGENT)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
@@ -2681,5 +2688,130 @@ mod tests {
         assert_eq!(opened, b"plaintext-data");
         assert!(open_identity(&[9u8; 32], b"aad", &sealed).is_none());
         assert!(open_identity(&key, b"other-aad", &sealed).is_none());
+    }
+
+    #[test]
+    fn proxy_user_agent_is_versioned_product_id() {
+        assert_eq!(
+            INTEGRATION_PROXY_USER_AGENT,
+            format!("nod/{}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    struct HeaderKeyStore;
+
+    impl CredentialKeyStore for HeaderKeyStore {
+        fn id(&self) -> &str {
+            "test"
+        }
+        fn configured(&self) -> bool {
+            true
+        }
+        fn get_key(&self) -> Result<Vec<u8>, nod_ports::KeyStoreError> {
+            Ok(vec![7u8; 32])
+        }
+    }
+
+    struct HeaderCheckpoint;
+
+    #[async_trait::async_trait]
+    impl IntegrationIdentityCheckpoint for HeaderCheckpoint {
+        async fn read(&self) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        async fn commit(&self, _public_key: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_client_sends_user_agent() {
+        use std::sync::Mutex;
+        use tokio::io::AsyncWriteExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "nod-ua-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&root)
+                .expect("private root");
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&root).expect("root");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let seen_task = seen.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                use tokio::io::AsyncReadExt;
+                let read = stream.read(&mut chunk).await.expect("read");
+                if read == 0 {
+                    break;
+                }
+                head.extend_from_slice(&chunk[..read]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&head);
+            for line in text.lines().skip(1) {
+                let line = line.trim_end_matches('\r');
+                if let Some(value) = line.strip_prefix("user-agent: ") {
+                    *seen_task.lock().expect("lock") = Some(value.to_string());
+                } else if let Some(value) = line.strip_prefix("User-Agent: ") {
+                    *seen_task.lock().expect("lock") = Some(value.to_string());
+                }
+            }
+            let body = r#"{"state":"enabled","userId":"mismatch"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.expect("write");
+        });
+
+        let proxy = ComposioProxy::new(
+            Some(&format!("http://127.0.0.1:{port}")),
+            "owner-ua-test".to_string(),
+            root.clone(),
+            Arc::new(HeaderKeyStore),
+            Arc::new(HeaderCheckpoint),
+            None,
+        )
+        .expect("proxy");
+        proxy.initialize().await.expect("identity");
+        let _ = proxy
+            .request(
+                "POST",
+                "/v2/access/enroll",
+                Some(b"{}".to_vec()),
+                Some("application/json"),
+                Duration::from_secs(10),
+            )
+            .await;
+        server.await.expect("server");
+        std::fs::remove_dir_all(&root).ok();
+
+        assert_eq!(
+            seen.lock().expect("lock").as_deref(),
+            Some(INTEGRATION_PROXY_USER_AGENT)
+        );
     }
 }

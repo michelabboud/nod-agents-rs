@@ -9,5 +9,6 @@
 | Plans 01–06: effort wiring, onboarding follow-ups, server ops, runtime safety, strict routes/CI, upstream catch-up with bots | Done 2026-12-15 in 1.36.10, see [CHANGELOG.md](CHANGELOG.md) |
 | Backlog ports: preparation reserve enforcement, verification-code acceptance, coverage debts, bot isolation, memory dedup | Done 2026-12-17 in 1.36.11, see [CHANGELOG.md](CHANGELOG.md) |
 | Full code review of 1.36.11 and fix lane 1 (both blockers, verification gate, Gemini accounting) | Done 2026-12-17 in 1.36.12, see [CHANGELOG.md](CHANGELOG.md) |
+| Live-testing fix: integration proxy user agent, app catalog 503 → 200 | Done 2026-12-17 in 1.36.13, see [CHANGELOG.md](CHANGELOG.md) |
 
 **Next:** choose from [BACKLOG.md](BACKLOG.md). Open follow-ups include the `thinkingLevelMap` implementation slice and the staged GPUI bot themes picker.

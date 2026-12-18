@@ -427,6 +427,8 @@ struct StateResponse {
     messages: Vec<thread::MessageView>,
     has_more: bool,
     bots: Vec<nod_shared::Bot>,
+    turns: Vec<thread::TurnView>,
+    configuration: Configuration,
 }
 
 async fn chat_state(State(state): State<AppState>) -> ApiResult<StateResponse> {
@@ -452,11 +454,17 @@ async fn chat_state(State(state): State<AppState>) -> ApiResult<StateResponse> {
     let bots = bots::list_bots(pool, &state.owner_id, None)
         .await
         .map_err(|e| ApiError::internal("state_bots", e))?;
+    let message_turn_ids: Vec<Uuid> = messages.iter().filter_map(|m| m.turn_id).collect();
+    let turns = thread::state_turns(pool, &state.owner_id, thread_id, &message_turn_ids)
+        .await
+        .map_err(|e| ApiError::internal("state_turns", e))?;
     Ok(Json(StateResponse {
         thread_id,
         messages,
         has_more,
         bots,
+        turns,
+        configuration: effective_configuration(&state),
     }))
 }
 

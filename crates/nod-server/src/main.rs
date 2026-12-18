@@ -896,6 +896,11 @@ async fn run() -> anyhow::Result<()> {
             .context("initialize integration identity")?;
         let integration_provider: std::sync::Arc<dyn nod_ports::IntegrationProvider> =
             nod_providers::composio_provider::ComposioProvider::new(integration_proxy);
+        // Upstream `configuration()` reports `integrationsReady`
+        // from the live provider (`adapters.integrations.configured`):
+        // without this the client shows "App connections are
+        // unavailable" even though the catalog and connects work.
+        state.configuration.integrations_ready = integration_provider.configured();
         // Slice 9 workspace engine, built here (before the
         // integrations service) so `build_local_files` below can
         // bind the production EXPORT workspace reader over the

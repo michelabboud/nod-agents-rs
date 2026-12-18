@@ -2,6 +2,13 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.13 — 2026-12-17
+
+### Fixed
+- **App catalog no longer 503s.** The integration proxy client sent no `User-Agent`, so the connection service's bot protection (Cloudflare 1010) rejected enrollment and the catalog call before they reached the app; the failure surfaced as `GET /api/apps/catalog → 503`. The client now sends a versioned `nod/<version>` product agent, verified against the live service. `GET /api/apps/catalog` returns 200 with the full toolkit list; two regression tests (agent format, header on the wire) cover the fix.
+- **Main page no longer crashes.** `GET /api/state` omitted `turns` and `configuration` and dropped empty `attachments`, while the client reads all three unguarded, so every page showed an error boundary. State now returns the real turn slice (50 most recent plus turns behind visible messages, with handoff pointers), the effective configuration, and always-present attachment lists; serialization and query tests cover the shape.
+- **Apps page no longer claims connections are unavailable.** `integrationsReady` was stuck at its static default instead of the live provider state; it now follows the integration provider like upstream, so the setup notice clears once the broker is reachable.
+
 ## 1.36.12 — 2026-12-17
 
 Fixes from the full code review of 1.36.11 ([docs/code-review-1.36.11.md](docs/code-review-1.36.11.md): 2 blockers, 18 major, 18 minor, 9 nits). This release takes the two blockers, the verification-gate majors, and the Gemini thinking-token accounting; the remaining findings stay in [BACKLOG.md](BACKLOG.md) and the review for later lanes.

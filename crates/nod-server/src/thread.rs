@@ -446,7 +446,10 @@ pub struct MessageView {
     pub reply_to_message_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub presentation: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Always serialized (possibly `[]`): the client reads
+    /// `message.attachments` unguarded (upstream `messageFields`
+    /// always selects the column).
+    #[serde(default)]
     pub attachments: Vec<serde_json::Value>,
     pub turn_id: Option<Uuid>,
     pub created_at: String,
@@ -3180,6 +3183,113 @@ async fn message_rows(
         .await?;
     let chronological: Vec<PublicMessageRow> = rows.into_iter().rev().collect();
     row_views(pool, owner_id, chronological).await
+}
+
+/// Chat turn view for `/api/state` (upstream app.ts `turnFields`).
+/// Nullable fields serialize as null, never omitted: the client
+/// reads the turn list unguarded.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnView {
+    pub id: Uuid,
+    pub status: String,
+    pub source: String,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+    pub handoff_message_id: Option<Uuid>,
+}
+
+/// Turn columns for `/api/state` (upstream `turnFields`): the
+/// handoff message is the latest assistant message of a turn that
+/// waits on an interactive browser handoff.
+fn state_turn_fields_sql() -> String {
+    format!(
+        "u.id,u.status,u.source,u.error,u.created_at,u.finished_at, \
+         CASE WHEN u.status='waiting' AND u.waiting_reason='question' \
+         AND u.handoff_browser_id IS NOT NULL AND NOT {} \
+         THEN (SELECT m.id FROM messages m WHERE m.turn_id=u.id AND m.owner_id=u.owner_id \
+         AND m.role='assistant' ORDER BY m.created_at DESC,m.id DESC LIMIT 1) END",
+        LATER_SUPERSEDING_TURN_SQL
+    )
+}
+
+#[allow(clippy::type_complexity)]
+type StateTurnRow = (
+    Uuid,
+    String,
+    String,
+    Option<String>,
+    OffsetDateTime,
+    Option<OffsetDateTime>,
+    Option<Uuid>,
+);
+
+fn turn_view(row: StateTurnRow) -> TurnView {
+    let (id, status, source, error, created_at, finished_at, handoff_message_id) = row;
+    TurnView {
+        id,
+        status,
+        source,
+        error,
+        created_at: created_at
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default(),
+        finished_at: finished_at.map(|at| {
+            at.format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default()
+        }),
+        handoff_message_id,
+    }
+}
+
+/// Turn ids behind the visible messages that the recent slice does
+/// not already cover (upstream `messageTurns` argument).
+fn missing_turn_ids(recent: &[StateTurnRow], message_turn_ids: &[Uuid]) -> Vec<Uuid> {
+    let recent_ids: std::collections::HashSet<Uuid> = recent.iter().map(|row| row.0).collect();
+    let mut wanted: Vec<Uuid> = message_turn_ids
+        .iter()
+        .copied()
+        .filter(|id| !recent_ids.contains(id))
+        .collect();
+    wanted.sort();
+    wanted.dedup();
+    wanted
+}
+
+/// Turns slice for `/api/state` (upstream app.ts): the 50 most
+/// recent turns plus any older turns backing the visible messages.
+pub async fn state_turns(
+    pool: &PgPool,
+    owner_id: &str,
+    thread_id: Uuid,
+    message_turn_ids: &[Uuid],
+) -> Result<Vec<TurnView>, sqlx::Error> {
+    let fields = state_turn_fields_sql();
+    let recent_sql = format!(
+        "SELECT {fields} FROM turns u WHERE u.owner_id=$1 AND u.thread_id=$2 \
+         ORDER BY u.created_at DESC LIMIT 50"
+    );
+    let recent: Vec<StateTurnRow> = sqlx::query_as(sqlx::AssertSqlSafe(recent_sql.as_str()))
+        .bind(owner_id)
+        .bind(thread_id)
+        .fetch_all(pool)
+        .await?;
+    let wanted = missing_turn_ids(&recent, message_turn_ids);
+    let mut rows = recent;
+    if !wanted.is_empty() {
+        let older_sql = format!(
+            "SELECT {fields} FROM turns u WHERE u.owner_id=$1 AND u.thread_id=$2 AND u.id=ANY($3::uuid[])"
+        );
+        let older: Vec<StateTurnRow> = sqlx::query_as(sqlx::AssertSqlSafe(older_sql.as_str()))
+            .bind(owner_id)
+            .bind(thread_id)
+            .bind(&wanted)
+            .fetch_all(pool)
+            .await?;
+        rows.extend(older);
+    }
+    Ok(rows.into_iter().map(turn_view).collect())
 }
 
 /// Latest saved chat state slice (upstream caps `/api/state` at 151
@@ -18176,6 +18286,145 @@ pub async fn run_worker_with_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_view_always_serializes_attachments() {
+        // The client reads `message.attachments` unguarded: an
+        // omitted field crashes every page (upstream `messageFields`
+        // always selects the column).
+        let view = MessageView {
+            approval: None,
+            id: Uuid::nil(),
+            role: "assistant".to_string(),
+            text: "hi".to_string(),
+            display_text: None,
+            reply_to_message_id: None,
+            presentation: None,
+            attachments: Vec::new(),
+            turn_id: None,
+            created_at: "2026-12-17T00:00:00Z".to_string(),
+            bot_id: None,
+            passed: false,
+        };
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["attachments"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn turn_view_serializes_nullable_fields() {
+        let view = TurnView {
+            id: Uuid::nil(),
+            status: "queued".to_string(),
+            source: "chat".to_string(),
+            error: None,
+            created_at: "2026-12-17T00:00:00Z".to_string(),
+            finished_at: None,
+            handoff_message_id: None,
+        };
+        let json = serde_json::to_value(&view).unwrap();
+        for key in ["error", "finishedAt", "handoffMessageId"] {
+            assert!(json.get(key).is_some(), "{key} must be present");
+            assert!(json[key].is_null(), "{key} must be null");
+        }
+    }
+
+    #[test]
+    fn missing_turn_ids_covers_only_unseen_message_turns() {
+        let row = |id: Uuid| -> StateTurnRow {
+            (
+                id,
+                "queued".to_string(),
+                "chat".to_string(),
+                None,
+                time::OffsetDateTime::now_utc(),
+                None,
+                None,
+            )
+        };
+        let seen = Uuid::new_v4();
+        let old = Uuid::new_v4();
+        let recent = vec![row(seen)];
+        assert!(missing_turn_ids(&recent, &[]).is_empty());
+        assert!(missing_turn_ids(&recent, &[seen, seen]).is_empty());
+        assert_eq!(missing_turn_ids(&recent, &[seen, old, old]), vec![old]);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn state_turns_returns_recent_plus_message_backing_turns() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("state-turns-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let thread = active_thread(&pool, &owner).await.unwrap();
+        assert!(
+            state_turns(&pool, &owner, thread, &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut ids = Vec::new();
+        for i in 0..55 {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,created_at) \
+                 VALUES($1,$2,$3,$4,'chat',$5,'queued',now() + ($6 || ' seconds')::interval)",
+            )
+            .bind(id)
+            .bind(&owner)
+            .bind(thread)
+            .bind(Uuid::new_v4())
+            .bind(format!("work {i}"))
+            .bind(i.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+            ids.push(id);
+        }
+        let recent = state_turns(&pool, &owner, thread, &[]).await.unwrap();
+        assert_eq!(recent.len(), 50);
+        assert!(!recent.iter().any(|turn| turn.id == ids[0]));
+        let with_old = state_turns(&pool, &owner, thread, &ids[..1]).await.unwrap();
+        assert_eq!(with_old.len(), 51);
+        assert!(with_old.iter().any(|turn| turn.id == ids[0]));
+        assert!(
+            with_old
+                .iter()
+                .all(|turn| turn.handoff_message_id.is_none())
+        );
+        let handoff_turn = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status, \
+             waiting_reason,handoff_browser_id,created_at) \
+             VALUES($1,$2,$3,$4,'chat','handoff','waiting','question','browser-1',now() + interval '1 hour')",
+        )
+        .bind(handoff_turn)
+        .bind(&owner)
+        .bind(thread)
+        .bind(Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let handoff_message = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text) \
+             VALUES($1,$2,$3,$4,'assistant','waiting on the browser')",
+        )
+        .bind(handoff_message)
+        .bind(&owner)
+        .bind(thread)
+        .bind(handoff_turn)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let turns = state_turns(&pool, &owner, thread, &[]).await.unwrap();
+        let found = turns
+            .iter()
+            .find(|turn| turn.id == handoff_turn)
+            .expect("handoff turn listed");
+        assert_eq!(found.handoff_message_id, Some(handoff_message));
+    }
 
     #[test]
     fn apps_call_parsing_rejects_files_and_computer_families() {
