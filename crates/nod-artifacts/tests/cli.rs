@@ -85,3 +85,25 @@ fn kinds_and_schema_are_listed() {
     assert_eq!(schema["properties"]["kind"]["const"], "subtitles");
     assert_eq!(run(dir.path(), &["schema", "nope"]).status.code(), Some(2));
 }
+
+#[test]
+fn inspect_reports_a_file_and_refuses_one_outside_the_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data.csv"), "a,b\n1,2\n").unwrap();
+    let out = run(dir.path(), &["inspect", "data.csv"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = json(&out.stdout);
+    assert_eq!(report["rows"], 2);
+    assert_eq!(report["type"], "csv");
+
+    let out = run(dir.path(), &["inspect", "../etc/passwd"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(json(&out.stderr)["error"], "path");
+
+    let out = run(dir.path(), &["inspect", "data.csv", "--preview", "0"]);
+    assert_eq!(out.status.code(), Some(2));
+}

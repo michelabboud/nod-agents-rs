@@ -29,6 +29,7 @@
 | rusqlite | =0.43.0, bundled | SQLite files | **differs from the report (0.44):** the workspace already links `libsqlite3-sys` 0.40 through `whatsapp-rust`, and only one SQLite may be linked; 0.43 uses 0.40, which is past the October 2026 SQLite CVE fix (≥0.39) |
 | lopdf | =0.48.0 | PDF checks in `inspect` and in tests | two GitHub-only high-severity advisories have no stated fix version; it only parses under the process limits |
 | hayro | =0.10.0 | PDF page previews in `inspect` | |
+| quick-xml | =0.42.0 | text of Word and PowerPoint parts in `inspect` | **added with task 10:** tafia/quick-xml, MIT, 650M downloads, latest stable (2026-08-22), releases in May, June and August 2026; both 2026 advisories (RUSTSEC-2026-0194 and 0195, denial of service) are patched from 0.41.0; already in the lockfile through `docx-rs`, so no new code enters the build. `roxmltree` was the alternative; quick-xml's streaming reader stops early once the text cap is reached instead of building the whole tree |
 | schemars | =1.2.3 | JSON Schemas for `nod-artifacts schema` | **not in the report:** GREsau/schemars, MIT, 791M downloads, 3 releases in 2026, no RustSec advisory |
 | serde_path_to_error | 0.1.20 | the JSON path of a bad spec field | already in the lockfile through axum |
 | libc | 0.2 | `setrlimit` | the Rust project's own crate |

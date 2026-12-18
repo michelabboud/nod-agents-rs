@@ -67,7 +67,7 @@ Fonts come from the container's `/usr/share/fonts` (Noto, Liberation) through `N
 | 7 | `image`, `qr`, `gif` | lane D | 1 | `src/kinds/image.rs`, `qr.rs`, `gif.rs` | tests: dimensions, decode back, frame count |
 | 8 | `pptx` spike then kind | lane B | 1 | `src/kinds/pptx.rs` | spike: decks open and convert cleanly in LibreOffice; failure keeps Python first and is recorded |
 | 9 | `archive`, `calendar`, `contact`, `email`, `geo`, `sqlite`, `epub`, `notebook`, `feed`, `subtitles` | lane D | 1 | `src/kinds/*.rs` | tests: each read back with its parser |
-| 10 | `inspect` under resource limits | coordinator | 3, 5, 6 | `src/inspect.rs` | tests on generated files and a crafted bad file |
+| 10 | `inspect` under resource limits — **done 1.36.24** | coordinator | 3, 5, 6 | `src/inspect.rs` | tests on generated files and a crafted bad file |
 | 11 | Workspace image builds the tool; skill text and reference; live check of every kind through an agent turn; Python fallback check | coordinator | 2–10 | `docker/Dockerfile.workspace`, `assets/builtin_skills/artifacts/**`, `thread.rs` allowlist | live run log, Artifacts page check |
 | 12 | HTML artifact titles from `<title>` (lol_html, capped) | coordinator | 1 | `crates/nod-server/src/artifacts.rs`, `thread.rs` | unit tests incl. huge and malformed input |
 

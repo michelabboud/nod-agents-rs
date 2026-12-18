@@ -2,6 +2,15 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.24 — 2026-12-18
+
+Rust artifact tool, task 10: checking a file before sharing it.
+
+### Added
+- **`nod-artifacts inspect FILE [--preview PAGES]`**: reports what a file in the working folder holds, as JSON. PDF: page count, title, author and the text of the first 20 pages; `--preview 1,3-4` renders those pages as PNG under `.nod/preview/` so the agent can look at its own layout. Spreadsheets (xlsx, xls, ods): every sheet's size, formula count and first rows. CSV/TSV: rows, columns and first rows. Word: paragraphs, tables, images and text. PowerPoint: slide count and each slide's text. Images: format and size. Text formats (Markdown, HTML, SVG, JSON, calendar, contact, subtitles, maps, feeds, notebooks): the first 20,000 characters.
+- Files may come from the web, so `inspect` never extracts anything to disk: Office parts are read through a 32 MB cap whatever size the archive claims, entries are capped at 10,000, images are decoded with side and allocation limits, PDF text extraction has a decompression cap, at most 10 pages are previewed per call, and the process limits of 1.36.22 still apply. A corrupt file is reported as a failure (exit 1), never a crash.
+- `quick-xml` 0.42.0 is now a direct dependency (it was already in the tree); see the dependency pins report.
+
 ## 1.36.23 — 2026-12-18
 
 Rust artifact tool, foundation for the document kinds.

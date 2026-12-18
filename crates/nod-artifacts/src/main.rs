@@ -4,7 +4,7 @@
 use std::process::ExitCode;
 
 use nod_artifacts::error::ArtifactError;
-use nod_artifacts::{limits, paths::Root, registry};
+use nod_artifacts::{inspect, limits, paths::Root, registry};
 
 const USAGE: &str = "\
 nod-artifacts — make artifact files from a JSON spec (Python stays the fallback)
@@ -13,6 +13,10 @@ USAGE:
   nod-artifacts kinds              list the kinds and their file extensions
   nod-artifacts schema KIND        print the JSON Schema of KIND's spec file
   nod-artifacts make SPEC.json     make the file SPEC.json describes
+  nod-artifacts inspect FILE [--preview PAGES]
+                                   report what FILE holds (pages, text, sheets,
+                                   slides, size); --preview 1,3-4 renders those
+                                   PDF pages as PNG under .nod/preview/
 
 Paths in a spec are relative to the current folder and may not leave it.";
 
@@ -52,6 +56,15 @@ fn run(args: &[String]) -> Result<String, ArtifactError> {
             let root = Root::new(&std::env::current_dir()?)?;
             let made = nod_artifacts::make_from_file(spec, &root)?;
             Ok(to_json(&made))
+        }
+        ["inspect", file] => {
+            let root = Root::new(&std::env::current_dir()?)?;
+            Ok(to_json(&inspect::inspect(file, &root, &[])?))
+        }
+        ["inspect", file, "--preview", pages] => {
+            let root = Root::new(&std::env::current_dir()?)?;
+            let pages = inspect::parse_pages(pages)?;
+            Ok(to_json(&inspect::inspect(file, &root, &pages)?))
         }
         ["help"] | ["--help"] | ["-h"] | [] => Ok(USAGE.to_string()),
         _ => Err(ArtifactError::spec(

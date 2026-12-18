@@ -45,6 +45,7 @@ rusqlite = { version = "=0.43.0", features = ["bundled"] }
 # Inspect (untrusted input, run under limits)
 lopdf = "=0.48.0"
 hayro = "=0.10.0"
+quick-xml = "=0.42.0"
 
 [dev-dependencies]
 tempfile = "3"

@@ -5,6 +5,7 @@
 pub mod doc;
 pub mod error;
 pub mod fonts;
+pub mod inspect;
 pub mod kind;
 pub mod kinds;
 pub mod limits;
