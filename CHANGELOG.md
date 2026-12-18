@@ -2,6 +2,14 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.21 — 2026-12-18
+
+Research only: no code changes. A discovery of Rust libraries that could replace the Python scripts the agent uses to make artifacts, done before building a Rust artifact tool (Rust first, Python as the fallback).
+
+### Added
+- **Report: `docs/reports/2026-12-18-rust-artifact-crates-discovery.md`.** For each artifact kind it names a first-choice and a backup Rust crate, with evidence of maintenance, user feedback, security advisories and licences, all read on 2026-12-18. It also covers the gaps where Python or LibreOffice must stay, new artifact kinds that Rust makes possible (diagrams, self-contained HTML dashboards, Typst templates, QR codes, EPUB, map files, animation, image generation), a security section, and 15 verification spikes to run before relying on the weakest picks (PPTX, DOCX editing, Office-to-PDF, charts, OCR).
+- **The seven research notes behind it**, under `docs/research_notes/2026-12-18-rust-artifact-crates-discovery/`.
+
 ## 1.36.20 — 2026-12-18
 
 Agent artifacts (the docs, slides, data, images and files an agent makes in its workspace and shares) now work end to end. Each kind was checked live: the agent wrote the file in the workspace container, shared it, the API served it, and the Artifacts page opened it.
