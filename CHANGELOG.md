@@ -2,6 +2,15 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.30 — 2026-12-18
+
+Second re-check of the marker fix (Opus 5.5, focused re-review of 1.36.29).
+
+### Fixed
+- **A line starting with `<` switched marker escaping off** until the next blank line, so "<3 love" followed by "1. first" lost the "1." again (a regression of 1.36.29). HTML blocks are no longer guessed: every line outside a code fence is escaped, and an HTML block the Markdown parser finds is printed from the original text's lines. An HTML comment holding a blank line now prints without stray backslashes too.
+- "```x``` is code" is inline code, not the start of a fence.
+- A quantity or unit price with more than 12 decimal places is refused against its own field.
+
 ## 1.36.29 — 2026-12-18
 
 Fixes from the focused re-review of 1.36.27–1.36.28 (Opus 5.5), which confirmed every earlier fix but one.

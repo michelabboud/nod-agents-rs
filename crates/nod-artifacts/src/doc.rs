@@ -246,7 +246,17 @@ pub fn spans(text: &str) -> Vec<Span> {
         let before = out.iter().map(|s| s.text.len()).sum::<usize>();
         let value = block.data.borrow().value.clone();
         match value {
-            NodeValue::HtmlBlock(_) | NodeValue::CodeBlock(_) => {
+            // Escaping inserts backslashes but never adds or removes a line,
+            // so an HTML block's lines are read from the original text.
+            NodeValue::HtmlBlock(_) => {
+                let position = block.data.borrow().sourcepos;
+                push(
+                    &mut out,
+                    &source_lines(text, position.start.line, position.end.line),
+                    &Span::default(),
+                );
+            }
+            NodeValue::CodeBlock(_) => {
                 literal_block(&value, &Span::default(), &mut out);
             }
             _ => collect_inline(block, &Span::default(), &mut out),
@@ -280,10 +290,10 @@ pub fn spans(text: &str) -> Vec<Span> {
 /// them literally already.
 fn escape_block_starts(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
-    // An open code fence (its character and length) or raw HTML block: their
-    // lines are shown literally by `spans`, so a backslash would show too.
+    // An open code fence (its character and length): its lines are shown
+    // literally by `spans`, so a backslash would show too. Raw HTML blocks
+    // are not guessed here; `spans` prints them from the original text.
     let mut fence: Option<(u8, usize)> = None;
-    let mut in_html = false;
     let mut after_cr = false;
     // Comrak ends a line at LF, CR or CRLF; so does this loop.
     for line in text.split_inclusive(['\n', '\r']) {
@@ -306,27 +316,20 @@ fn escape_block_starts(text: &str) -> String {
             out.push_str(line);
             continue;
         }
-        if in_html {
-            in_html = !body.trim().is_empty();
-            out.push_str(line);
-            continue;
-        }
         if indent > 3 {
             out.push_str(line);
             continue;
         }
         if let Some(marker) = body.bytes().next().filter(|b| *b == b'`' || *b == b'~') {
             let length = fence_run(body, marker);
-            if length >= 3 {
+            // A backtick fence's info string has no backtick (CommonMark):
+            // "```x``` is code" is inline code, not a fence.
+            let info = &body[length..];
+            if length >= 3 && !(marker == b'`' && info.contains('`')) {
                 fence = Some((marker, length));
                 out.push_str(line);
                 continue;
             }
-        }
-        if body.starts_with('<') {
-            in_html = true;
-            out.push_str(line);
-            continue;
         }
         out.push_str(lead);
         if let Some(at) = block_marker(body) {
@@ -379,7 +382,14 @@ fn block_marker(body: &str) -> Option<usize> {
 
 /// Lines `first..=last` (1-based, as comrak counts) of `text`, trimmed.
 fn source_lines(text: &str, first: usize, last: usize) -> String {
-    text.lines()
+    text.split_inclusive(['\n', '\r'])
+        .scan(false, |after_cr, piece| {
+            // CRLF is one line end, as in comrak and `escape_block_starts`.
+            let joined = piece == "\n" && *after_cr;
+            *after_cr = piece.ends_with('\r');
+            Some((!joined).then(|| piece.trim_end_matches(['\n', '\r'])))
+        })
+        .flatten()
         .skip(first.saturating_sub(1))
         .take(last.saturating_sub(first) + 1)
         .collect::<Vec<_>>()
@@ -804,6 +814,15 @@ mod tests {
             "{html:?}"
         );
         assert_eq!(text("Title\n---"), "Title ---");
+        // A line starting with `<` is not taken for HTML: markers after it stay.
+        assert_eq!(text("<3 love\n1. first"), "<3 love 1. first");
+        assert_eq!(text("<= 5 items\n- milk"), "<= 5 items - milk");
+        assert_eq!(
+            text("Text\n<b>bold</b> next\n- item"),
+            "Text <b>bold</b> next - item"
+        );
+        assert_eq!(text("```x``` is code\n- item"), "x is code - item");
+        assert_eq!(text("<!--\n\n# x\n-->"), "<!--\n\n# x\n-->");
         // Styling still works after an escaped marker.
         let styled = spans("- **bold** stays");
         assert!(

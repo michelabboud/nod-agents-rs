@@ -448,11 +448,19 @@ fn exact_line_minor(quantity: f64, unit_price: f64, decimals: u8) -> Option<i128
     Some(round_div(numerator, 10i128.checked_pow(q_exp + p_exp)?))
 }
 
+/// Decimal places a quantity or unit price may have.
+const MAX_DECIMAL_PLACES: usize = 12;
+
 /// A finite f64 as `mantissa x 10^-exponent`, from its shortest round-trip
 /// form: the decimal the JSON spec wrote (`1.005` -> (1005, 3)).
 fn decimal(value: f64) -> Option<(i128, u32)> {
     let text = value.to_string();
     let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    // More decimals than any price or quantity has; also keeps 10^exponent
+    // and the product inside i128.
+    if fraction.len() > MAX_DECIMAL_PLACES {
+        return None;
+    }
     let exponent = u32::try_from(fraction.len()).ok()?;
     let mantissa = format!("{whole}{fraction}").parse::<i128>().ok()?;
     Some((mantissa, exponent))
@@ -769,6 +777,7 @@ mod tests {
         assert_eq!(exact_line_minor(1.0, -1.005, 2), Some(-101));
         assert_eq!(exact_line_minor(12.5, 120.0, 0), Some(1500));
         assert_eq!(decimal(1e20), Some((100_000_000_000_000_000_000, 0)));
+        assert_eq!(decimal(1e-300), None);
     }
 
     #[test]
