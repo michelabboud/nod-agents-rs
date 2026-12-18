@@ -77,9 +77,9 @@ pub struct Spec {
     /// high-density screens). A 800×480 chart at scale 2 is 1600×960.
     #[serde(default)]
     pub scale: Option<u32>,
-    /// Colour theme (default light).
+    /// Colour theme (default light; on a dark HTML dashboard, dark).
     #[serde(default)]
-    pub theme: Theme,
+    pub theme: Option<Theme>,
     /// Show the legend. Default: shown when there is more than one series,
     /// and always for pie and donut.
     #[serde(default)]
@@ -558,7 +558,7 @@ fn values_json(values: &[Option<f64>]) -> Value {
 fn charts_options(spec: &Spec, family: &str) -> (&'static str, Value) {
     let t = spec.chart_type;
     let mut o = Map::new();
-    o.insert("theme".into(), json!(spec.theme.name()));
+    o.insert("theme".into(), json!(spec.theme.unwrap_or_default().name()));
     o.insert("font_family".into(), json!(family));
     o.insert(
         "width".into(),

@@ -94,6 +94,7 @@ kinds! {
     kinds::subtitles::Subtitles,
     kinds::chart::Chart,
     kinds::diagram::Diagram,
+    kinds::html::HtmlPage,
 }
 
 #[cfg(test)]
