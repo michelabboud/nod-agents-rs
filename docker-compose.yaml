@@ -1,6 +1,10 @@
-# Local development database for the Rust server.
-# Phase 1 adds the browser/workspace services back alongside the
-# original images; today only PostgreSQL (same port as upstream).
+# Local development services for the Rust server: PostgreSQL and the
+# agent's workspace sandbox (upstream compose.yaml shape). The
+# workspace's /workspace is the server's <NOD_DATA_ROOT>/workspaces,
+# so files the agent writes there can be shared as artifacts. Start
+# the server with NOD_WORKSPACE_CONTAINER=nod-workspace-local and the
+# same NOD_DATA_ROOT. The browser sidecar still needs its external
+# bundle (deployment/self-host/README.md).
 name: nod-agents-rs-local
 services:
   postgres:
@@ -19,5 +23,50 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+  workspace:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.workspace
+    image: nod-local-workspace
+    container_name: nod-workspace-local
+    restart: unless-stopped
+    init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 4096
+    mem_limit: 8g
+    cpus: ${NOD_WORKSPACE_CPUS:-4}
+    volumes:
+      # Must be the server's NOD_DATA_ROOT; .local is the default.
+      - ${NOD_DATA_ROOT:-./.local}/workspaces:/workspace
+      - workspace-tools:/home/node
+    network_mode: service:workspace-network
+    depends_on:
+      workspace-network:
+        condition: service_healthy
+        restart: true
+    command: ['sleep', 'infinity']
+  workspace-network:
+    image: nod-local-workspace
+    restart: unless-stopped
+    pull_policy: never
+    dns: [1.1.1.1, 8.8.8.8]
+    user: root
+    init: true
+    entrypoint: /usr/local/bin/nod-workspace-network
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs:
+      - /tmp:size=1m
+    pids_limit: 32
+    mem_limit: 64m
+    healthcheck:
+      test: ['CMD', 'test', '-f', '/tmp/network-ready']
+      interval: 2s
+      timeout: 3s
+      retries: 10
 volumes:
   postgres-data:
+  workspace-tools:

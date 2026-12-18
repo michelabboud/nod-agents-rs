@@ -149,6 +149,44 @@ pub fn artifact_type(name: &str, mime: &str) -> Option<&'static str> {
     }
 }
 
+/// Longest library title, in characters (upstream `artifactTitle`).
+pub const ARTIFACT_TITLE_LIMIT: usize = 200;
+
+/// Library title for a published file (upstream `artifactTitle`): the
+/// stored name without its extension, so the viewer's
+/// "title (version N).ext" names carry the extension once. A name that
+/// is only an extension (`.bashrc`) keeps itself.
+///
+/// TODO(parity): upstream titles an HTML page by its `<title>` element
+/// first; that needs an HTML parser and is logged in BACKLOG.md.
+pub fn artifact_title(file_name: &str) -> String {
+    let stored = stored_name(file_name);
+    let stem = strip_title_extension(&stored);
+    crate::schedules::shorten(
+        if stem.is_empty() { &stored } else { stem },
+        ARTIFACT_TITLE_LIMIT,
+    )
+}
+
+/// Upstream's `/(?:\.n8n\.json|\.tar\.gz|\.[a-z0-9]{1,10})$/i`.
+fn strip_title_extension(name: &str) -> &str {
+    let lower = name.to_ascii_lowercase();
+    for compound in [".n8n.json", ".tar.gz"] {
+        if lower.ends_with(compound) {
+            return &name[..name.len() - compound.len()];
+        }
+    }
+    match name.rfind('.') {
+        Some(dot)
+            if (1..=10).contains(&(name.len() - dot - 1))
+                && name[dot + 1..].bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            &name[..dot]
+        }
+        _ => name,
+    }
+}
+
 pub fn stored_name(raw: &str) -> String {
     let base = raw
         .rsplit(['/', '\\'])
@@ -450,12 +488,37 @@ fn rfc3339(value: OffsetDateTime) -> String {
         .unwrap_or_default()
 }
 
+/// The live row an artifact API id names. Upstream's `/api/artifacts`
+/// list hands out the version-group id, and its versions and delete
+/// routes take that id (`readArtifactVersions`, `deleteArtifact`), so
+/// the group is tried first: newest version. This port's internal
+/// callers and ungrouped uploads hold a file id, which still resolves
+/// when no group carries the id.
+async fn read_group_or_file(
+    pool: &PgPool,
+    owner_id: &str,
+    id: Uuid,
+) -> Result<Option<ArtifactRow>, ArtifactError> {
+    let grouped = sqlx::query(
+        "SELECT * FROM artifacts WHERE owner_id=$1 AND artifact_group_id=$2 AND deleting_at IS NULL \
+         ORDER BY artifact_version DESC LIMIT 1",
+    )
+    .bind(owner_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    match grouped {
+        Some(row) => Ok(Some(ArtifactRow::from_pgrow(&row))),
+        None => read_row(pool, owner_id, id).await,
+    }
+}
+
 pub async fn read_versions(
     pool: &PgPool,
     owner_id: &str,
     id: Uuid,
 ) -> Result<Vec<ArtifactEntry>, ArtifactError> {
-    let Some(first) = read_row(pool, owner_id, id).await? else {
+    let Some(first) = read_group_or_file(pool, owner_id, id).await? else {
         return Ok(Vec::new());
     };
     let rows = match first.artifact_group_id {
@@ -553,7 +616,7 @@ pub async fn delete_artifact(
     owner_id: &str,
     id: Uuid,
 ) -> Result<bool, ArtifactError> {
-    let Some(first) = read_row(pool, owner_id, id).await? else {
+    let Some(first) = read_group_or_file(pool, owner_id, id).await? else {
         return Ok(false);
     };
     let group_key = first.artifact_group_id.unwrap_or(first.id).to_string();
@@ -1206,6 +1269,27 @@ fn parse_single_range(range: &str, size: i64) -> Option<(i64, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_title_drops_one_extension_like_upstream() {
+        assert_eq!(artifact_title("nod-test-slides.pptx"), "nod-test-slides");
+        assert_eq!(
+            artifact_title("/workspace/t/Report.Final.MD"),
+            "Report.Final"
+        );
+        assert_eq!(artifact_title("backup.tar.gz"), "backup");
+        assert_eq!(artifact_title("flow.N8N.json"), "flow");
+        assert_eq!(artifact_title(".bashrc"), ".bashrc");
+        assert_eq!(artifact_title("notes"), "notes");
+        // Not an extension: too long, or not alphanumeric.
+        assert_eq!(artifact_title("a.abcdefghijk"), "a.abcdefghijk");
+        assert_eq!(artifact_title("v1.2-beta"), "v1.2-beta");
+        assert_eq!(artifact_title("café.été"), "café.été");
+        let long = format!("{}.md", "x".repeat(250));
+        let title = artifact_title(&long);
+        assert_eq!(title.chars().count(), ARTIFACT_TITLE_LIMIT);
+        assert!(title.ends_with('…'));
+    }
 
     #[test]
     fn artifact_scrub_keeps_labels_and_detects_independent_text() {

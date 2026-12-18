@@ -19,6 +19,15 @@ fn build_memory_curator(
     ))
 }
 
+/// A container name from the environment: the `NOD_` name first,
+/// then the upstream name (`BROWSER_CONTAINER`,
+/// `WORKSPACE_CONTAINER`) that upstream's compose file and this
+/// repo's self-host compose set. Blank values count as unset.
+fn container_setting(primary: Option<String>, upstream: Option<String>) -> Option<String> {
+    let present = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
+    present(primary).or_else(|| present(upstream))
+}
+
 /// Construct the browser computer from settings (Phase 4
 /// Slice 8 Part B bootstrap): `NOD_BROWSER_CONTAINER` (the
 /// `nod-browser[-suffix]` container name; Part A validates
@@ -32,13 +41,14 @@ fn build_memory_curator(
 async fn build_browser_engine(
     data_root: std::path::PathBuf,
 ) -> Option<std::sync::Arc<dyn nod_ports::Computer>> {
-    let container = std::env::var("NOD_BROWSER_CONTAINER")
-        .ok()
-        .filter(|value| !value.trim().is_empty());
+    let container = container_setting(
+        std::env::var("NOD_BROWSER_CONTAINER").ok(),
+        std::env::var("BROWSER_CONTAINER").ok(),
+    );
     let Some(container) = container else {
         tracing::info!(
             event = "browser_engine_unconfigured",
-            "no browser container configured (NOD_BROWSER_CONTAINER unset); browser tools fail closed"
+            "no browser container configured (NOD_BROWSER_CONTAINER and BROWSER_CONTAINER unset); browser tools fail closed"
         );
         return None;
     };
@@ -80,18 +90,14 @@ async fn build_browser_engine(
 async fn build_workspace_engine(
     data_root: std::path::PathBuf,
 ) -> Option<std::sync::Arc<dyn nod_ports::Workspace>> {
-    let container = std::env::var("NOD_WORKSPACE_CONTAINER")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| {
-            std::env::var("WORKSPACE_CONTAINER")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        });
+    let container = container_setting(
+        std::env::var("NOD_WORKSPACE_CONTAINER").ok(),
+        std::env::var("WORKSPACE_CONTAINER").ok(),
+    );
     let Some(container) = container else {
         tracing::info!(
             event = "workspace_engine_unconfigured",
-            "no workspace container configured (NOD_WORKSPACE_CONTAINER unset); sandbox tools fail closed"
+            "no workspace container configured (NOD_WORKSPACE_CONTAINER and WORKSPACE_CONTAINER unset); sandbox tools fail closed"
         );
         return None;
     };
@@ -4048,6 +4054,28 @@ impl nod_server::approvals::ActionExecutor for PersonalApprovalExecutor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn container_setting_prefers_nod_name_then_upstream_name() {
+        let some = |v: &str| Some(v.to_string());
+        // Compose sets only the upstream names (BROWSER_CONTAINER /
+        // WORKSPACE_CONTAINER): they must still select the container.
+        assert_eq!(
+            super::container_setting(None, some("nod-browser-x")),
+            some("nod-browser-x")
+        );
+        assert_eq!(
+            super::container_setting(some("nod-browser"), some("nod-browser-x")),
+            some("nod-browser")
+        );
+        // Blank values are unset, so a blank NOD_ name falls through.
+        assert_eq!(
+            super::container_setting(some("  "), some("nod-workspace")),
+            some("nod-workspace")
+        );
+        assert_eq!(super::container_setting(some(""), some(" ")), None);
+        assert_eq!(super::container_setting(None, None), None);
+    }
+
     use super::*;
     use nod_server::approvals::{ActionExecutor, ExecContext};
     use serde_json::json;

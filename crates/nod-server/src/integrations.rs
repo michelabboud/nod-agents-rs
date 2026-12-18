@@ -6203,6 +6203,22 @@ impl crate::approvals::ActionExecutor for IntegrationsActionExecutor {
 /// `personal.validateReview` counterpart belongs with the
 /// approvals-core personal handler wiring, and this slice
 /// executes no `NOD_*` family, so nothing runs unvalidated.
+/// `NOD_*` actions whose approval needs no preflight, exactly as
+/// upstream's composition preflight (`composition.ts`, the
+/// `['NOD_browser', 'NOD_vault_allow', 'NOD_bug_report_send',
+/// 'NOD_workspace_command'].includes(action)` early return): their
+/// arguments are validated by their own executors at run time.
+/// Refusing them blocked every workspace `write`/`bash`/`edit`, so
+/// the agent could create no file and therefore no artifact.
+/// Upstream also passes desktop computer-use actions; this runtime
+/// binds no computer-use tool, so none can reach here.
+pub const PREFLIGHT_PASS_THROUGH: [&str; 4] = [
+    "NOD_browser",
+    "NOD_vault_allow",
+    "NOD_bug_report_send",
+    "NOD_workspace_command",
+];
+
 pub struct IntegrationsPreflight {
     integrations: Arc<Integrations>,
 }
@@ -6226,7 +6242,7 @@ impl crate::approvals::ApprovalPreflight for IntegrationsPreflight {
         if owner_id != self.integrations.owner_id {
             return Err("This account is unavailable.".to_string());
         }
-        if action == "SEARCH_TOOLS" {
+        if action == "SEARCH_TOOLS" || PREFLIGHT_PASS_THROUGH.contains(&action) {
             return Ok(());
         }
         if action.starts_with("NOD_") {
@@ -10089,6 +10105,40 @@ mod integrations_backoff_tests {
             None,
         )
         .expect("integrations")
+    }
+
+    #[tokio::test]
+    async fn preflight_passes_workspace_browser_vault_and_bug_report_actions() {
+        use crate::approvals::ApprovalPreflight as _;
+        let integrations = Arc::new(integrations_with_backoff(None));
+        let preflight = IntegrationsPreflight::new(integrations);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nod:invalid@127.0.0.1:1/nod")
+            .expect("lazy pool");
+        let args = serde_json::json!({"command": "printf ok > note.md"});
+        for action in PREFLIGHT_PASS_THROUGH {
+            assert_eq!(
+                preflight
+                    .preflight(&pool, "owner-1", action, &args, None)
+                    .await,
+                Ok(()),
+                "{action} must pass preflight like upstream"
+            );
+        }
+        // Other NOD_ actions still fail closed until their review
+        // validators exist, and another owner is still refused.
+        assert!(
+            preflight
+                .preflight(&pool, "owner-1", "NOD_schedule_create", &args, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            preflight
+                .preflight(&pool, "owner-2", "NOD_workspace_command", &args, None)
+                .await,
+            Err("This account is unavailable.".to_string())
+        );
     }
 
     #[test]

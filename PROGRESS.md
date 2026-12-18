@@ -16,5 +16,6 @@
 | Desktop window and text scale with the screen resolution (auto scale x zoom) | Done 2026-12-18 in 1.36.17, see [CHANGELOG.md](CHANGELOG.md) |
 | Desktop window movable, resizable and closable without a system frame; closing quits | Done 2026-12-18 in 1.36.18, see [CHANGELOG.md](CHANGELOG.md) |
 | Desktop window body fits the window (sidebar and setup panel scroll, composer stays visible) | Done 2026-12-18 in 1.36.19, see [CHANGELOG.md](CHANGELOG.md) |
+| Live-testing fix: agent artifacts work end to end (all five kinds checked, Artifacts page viewer fixed) | Done 2026-12-18 in 1.36.20, see [CHANGELOG.md](CHANGELOG.md) |
 
 **Next:** choose from [BACKLOG.md](BACKLOG.md). Open follow-ups include the `thinkingLevelMap` implementation slice and the staged GPUI bot themes picker.

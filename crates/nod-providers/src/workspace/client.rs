@@ -1301,6 +1301,26 @@ impl WorkspaceSession for DockerWorkspaceSession {
     }
 }
 
+/// Create the thread's folder on the host side of the workspace mount
+/// (`<workspace_root>/<threadId>`, owner-only), like upstream's
+/// runtime does before every turn (`mkdir(workspacePath, {recursive:
+/// true, mode: 0o700})`). Every command runs with `--workdir
+/// /workspace/<threadId>`, and docker refuses to start a process in a
+/// folder that does not exist, so without this the first command of a
+/// new thread failed as an invalid supervisor response.
+async fn ensure_thread_folder(path: &Path) -> WorkspaceResult<()> {
+    let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path).await.map_err(|error| {
+        WorkspaceError::not_run(
+            WorkspaceErrorCode::Failed,
+            format!("The task workspace folder could not be created ({error})."),
+        )
+    })
+}
+
 #[async_trait]
 impl Workspace for DockerWorkspace {
     fn connected_cli_available(&self) -> bool {
@@ -1330,6 +1350,7 @@ impl Workspace for DockerWorkspace {
                 "The task workspace does not match its configured root.",
             ));
         }
+        ensure_thread_folder(&expected).await?;
         Ok(Arc::new(DockerWorkspaceSession {
             inner: Arc::clone(&self.inner),
             thread_id: thread_id.to_string(),
@@ -1364,6 +1385,7 @@ impl Workspace for DockerWorkspace {
                 "The task workspace does not match its configured root.",
             ));
         }
+        ensure_thread_folder(&expected).await?;
         Ok(Arc::new(DockerWorkspaceSession {
             inner: Arc::clone(&self.inner),
             thread_id: thread_id.to_string(),

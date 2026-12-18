@@ -81,7 +81,7 @@ services:
       args:
         NOD_BROWSER_BUNDLE_URL: ${NOD_BROWSER_BUNDLE_URL:-}
         NOD_BROWSER_BUNDLE_SHA256: ${NOD_BROWSER_BUNDLE_SHA256:-}
-    image: nod-browser:${NOD_VERSION:-1.36.19}
+    image: nod-browser:${NOD_VERSION:-1.36.20}
     container_name: nod-browser-${COMPOSE_PROJECT_NAME:-nod-agents-rs}
     hostname: nod-browser
     restart: unless-stopped
@@ -113,11 +113,15 @@ services:
   # P6 workspace sidecar + its netns guardian (upstream shapes:
   # workspace runs on workspace-network's namespace; only the
   # guardian holds NET_ADMIN).
+  # Built from docker/Dockerfile.workspace, the full pinned port:
+  # it carries the /opt/nod-artifacts Python tools (ReportLab,
+  # python-pptx, openpyxl, pandas...) the agent is told exist and
+  # needs for PDF, Office and data artifacts.
   workspace:
     build:
       context: .
-      dockerfile: deployment/self-host/Dockerfile.workspace
-    image: nod-workspace:${NOD_VERSION:-1.36.19}
+      dockerfile: docker/Dockerfile.workspace
+    image: nod-workspace:${NOD_VERSION:-1.36.20}
     container_name: nod-workspace-${COMPOSE_PROJECT_NAME:-nod-agents-rs}
     hostname: nod-workspace
     restart: unless-stopped
@@ -139,8 +143,8 @@ services:
   workspace-network:
     build:
       context: .
-      dockerfile: deployment/self-host/Dockerfile.workspace
-    image: nod-workspace:${NOD_VERSION:-1.36.19}
+      dockerfile: docker/Dockerfile.workspace
+    image: nod-workspace:${NOD_VERSION:-1.36.20}
     pull_policy: never
     dns: [1.1.1.1, 8.8.8.8]
     user: root
@@ -168,12 +172,12 @@ services:
       dockerfile: Dockerfile
       args:
         # compose.sh passes VERSION for both this label and the image tag.
-        NOD_VERSION: ${NOD_VERSION:-1.36.19}
+        NOD_VERSION: ${NOD_VERSION:-1.36.20}
         # P2 fail-closed web assets (see Dockerfile web-assets stage).
         NOD_WEB_ARTIFACT_URL: ${NOD_WEB_ARTIFACT_URL:-}
         NOD_WEB_ARTIFACT_SHA256: ${NOD_WEB_ARTIFACT_SHA256:-}
         NOD_WEB_VERSION: ${NOD_WEB_VERSION:-}
-    image: nod-agents-rs:${NOD_VERSION:-1.36.19}
+    image: nod-agents-rs:${NOD_VERSION:-1.36.20}
     restart: unless-stopped
     init: true
     stop_grace_period: 15s

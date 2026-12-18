@@ -801,6 +801,78 @@ async fn http_artifacts_flow() {
         .await
         .expect("final sweep check");
     assert_eq!(count, 0, "sweep should delete the row after file removal");
+
+    // The library hands out the version-group id, and the viewer asks
+    // for versions and deletes with it (upstream `readArtifactVersions`,
+    // `deleteArtifact`). Two uploads become versions 1 and 2 of a group.
+    let group = Uuid::new_v4();
+    let mut files = Vec::new();
+    for (version, body) in [
+        (1, b"first draft".as_slice()),
+        (2, b"second draft".as_slice()),
+    ] {
+        let (status, _, bytes) =
+            call_raw(&app, upload_request("report.md", body, "text/markdown")).await;
+        assert_eq!(status, StatusCode::OK);
+        let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let file = Uuid::parse_str(view["id"].as_str().unwrap()).unwrap();
+        sqlx::query(
+            "UPDATE artifacts SET artifact_group_id=$2, artifact_version=$3, artifact_type='docs', \
+             artifact_title='report.md' WHERE id=$1",
+        )
+        .bind(file)
+        .bind(group)
+        .bind(version)
+        .execute(&pool)
+        .await
+        .expect("group the upload");
+        files.push(file);
+    }
+    let get = |uri: String| {
+        Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, _, bytes) = call_raw(&app, get("/api/artifacts?q=report".into())).await;
+    assert_eq!(status, StatusCode::OK);
+    let list: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(list["artifacts"][0]["id"], group.to_string());
+
+    let (status, _, bytes) = call_raw(&app, get(format!("/api/artifacts/{group}/versions"))).await;
+    assert_eq!(status, StatusCode::OK, "versions by group id");
+    let versions: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(versions["versions"][0]["version"], 2);
+    assert_eq!(
+        versions["versions"][0]["artifact"]["id"],
+        files[1].to_string()
+    );
+    assert_eq!(
+        versions["versions"][1]["artifact"]["id"],
+        files[0].to_string()
+    );
+
+    // A file id still names its group (this port's internal callers).
+    let (status, _, bytes) =
+        call_raw(&app, get(format!("/api/artifacts/{}/versions", files[0]))).await;
+    assert_eq!(status, StatusCode::OK, "versions by file id");
+    let by_file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(by_file["versions"].as_array().unwrap().len(), 2);
+
+    let request = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/api/artifacts/{group}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = call_raw(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "delete by group id");
+    for file in &files {
+        let (status, _, _) = call_raw(&app, get(format!("/api/artifacts/{file}/metadata"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "every version is gone");
+    }
+    let (status, _, _) = call_raw(&app, get(format!("/api/artifacts/{group}/versions"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

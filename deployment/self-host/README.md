@@ -47,11 +47,11 @@ inputs. There is deliberately no placeholder/stub fallback:
   step from upstream sources (W5 SEAM-DESIGN keeps the TS
   frontend upstream).
 
-Workspace image remainders: upstream's `rtk` Rust build and
-yt-dlp/workspace-artifact Python venvs build from input files
-in its `src/providers/docker/` tree; they land as pinned
-build-arg fetches when that extraction exists (never host
-copies). Base tooling + the network guardian are ported.
+Workspace image: compose builds `docker/Dockerfile.workspace`, the
+full pinned port of upstream's image (hash-locked artifact and
+yt-dlp Python venvs, `rtk`, `save-video`, the network guardian).
+The earlier trimmed copy here lacked the artifact tools and was
+removed in 1.36.20.
 
 ## Rows closed / classified here
 

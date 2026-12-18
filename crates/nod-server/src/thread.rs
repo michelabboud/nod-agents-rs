@@ -14393,7 +14393,7 @@ impl ServerToolRegistry {
             version_plan = Some((
                 group_id,
                 next_version,
-                crate::artifacts::stored_name(&resolved.file_name),
+                crate::artifacts::artifact_title(&resolved.file_name),
                 resolved.source_path.clone(),
                 kind.to_string(),
             ));

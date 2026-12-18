@@ -2,6 +2,25 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.20 — 2026-12-18
+
+Agent artifacts (the docs, slides, data, images and files an agent makes in its workspace and shares) now work end to end. Each kind was checked live: the agent wrote the file in the workspace container, shared it, the API served it, and the Artifacts page opened it.
+
+### Fixed
+- **Workspace commands were refused before they could ask for approval.** The integrations preflight refused every `NOD_*` action with "Nod management actions are not available yet.", including `NOD_workspace_command`, so an agent could never write a file. Upstream lets `NOD_browser`, `NOD_vault_allow`, `NOD_bug_report_send` and `NOD_workspace_command` through preflight unchecked (`composition.ts`); the port now does the same (`PREFLIGHT_PASS_THROUGH`). Other `NOD_*` actions are still refused (see BACKLOG).
+- **An approved command failed with "the supervisor sent an invalid response".** The task's folder under `/workspace` was never created, so `docker exec --workdir` could not enter it. Opening a workspace session now creates the folder, owner-only (0700), as upstream's runtime does.
+- **Approved `bash` commands could not see the artifact tools.** The session shell swaps in a fixed system `PATH` for its wrapper lines and never gave the command the container's own `PATH` back, so `import pptx` failed and `pip install` hit the managed-environment guard. The command now runs with the container's `PATH` (upstream `sandbox.ts`), and it travels to the shell as an argument rather than being spliced into the script.
+- **Opening an artifact in the Artifacts page showed nothing.** The page asks for an artifact's versions, and deletes it, by the version-group id that the list hands out; the port looked both up by file id and answered 404. Both routes now take the group id (upstream `readArtifactVersions`, `deleteArtifact`), and a file id still works for the port's internal callers.
+- **Artifact titles kept their extension**, so the viewer showed names like "report.pptx (version 1).pptx". Published files are now titled without the extension, capped at 200 characters, as upstream's `artifactTitle` does. Titles of artifacts published before this version are unchanged.
+- **`BROWSER_CONTAINER` is read** when `NOD_BROWSER_CONTAINER` is unset, as `WORKSPACE_CONTAINER` already was (upstream names).
+
+### Changed
+- **The self-host compose builds the full workspace image** (`docker/Dockerfile.workspace`, with the artifact tools, `yt-dlp`, `rtk` and `save-video`) instead of a trimmed copy. The trimmed `deployment/self-host/Dockerfile.workspace` and its `workspace-network.sh` are removed.
+- **Local development runs a workspace.** `docker-compose.yaml` gains the `workspace` container (`nod-workspace-local`) and its network guard, mirroring upstream's compose, and `.env.example` explains that artifacts need it.
+
+### Tests
+- Regression tests, each shown failing on the old code: the preflight pass-through list, the thread folder's creation and mode, the replay running with the container's `PATH`, versions and delete by group id (Postgres-backed), and the title rule. A live workspace test (`crates/nod-providers/tests/workspace_live.rs`) runs a command and writes a file in a real container when `NOD_TEST_WORKSPACE_CONTAINER` and `NOD_TEST_WORKSPACE_ROOT` are set.
+
 ## 1.36.19 — 2026-12-18
 
 ### Fixed

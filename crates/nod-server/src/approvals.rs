@@ -568,11 +568,7 @@ impl ActionExecutor for WorkspaceApprovalExecutor {
                     .and_then(Value::as_u64)
                     .unwrap_or(3540)
                     .max(1);
-                let script = format!(
-                    "cd -- {} || exit 1\nexport RTK_TELEMETRY_DISABLED=1\n{}",
-                    nod_runtime::executor::shell_quote(&cwd),
-                    command
-                );
+                let script = workspace_bash_script(&cwd, command);
                 let options = nod_ports::WorkspaceExecOptions {
                     timeout_ms: Some((seconds + 30) * 1000),
                     session_notice: true,
@@ -3296,9 +3292,71 @@ pub async fn approval_view(
     Ok(Some(view))
 }
 
+/// The approved `bash` replay script (upstream `sandbox.ts` `bash`).
+///
+/// The session shell (`shell_args`) saves the container's own `PATH`
+/// in `nod_workspace_path` and swaps in the fixed system `PATH` for
+/// the wrapper lines. The agent's command must run with the
+/// container's `PATH` again, or the image's tools
+/// (`/opt/nod-artifacts/bin` with python-pptx, openpyxl and the
+/// artifact helpers) are invisible to it. The command travels as an
+/// argument, never spliced into the wrapper, and reads no stdin.
+fn workspace_bash_script(cwd: &str, command: &str) -> String {
+    let quote = nod_runtime::executor::shell_quote;
+    format!(
+        "nod_path=${{nod_workspace_path-$PATH}}\n\
+         cd -- {cwd} || exit 1\n\
+         export RTK_TELEMETRY_DISABLED=1\n\
+         nod_command={command}\n\
+         /bin/bash --noprofile --norc -p -c {inner} bash \"$nod_path\" \"$nod_command\" < /dev/null",
+        cwd = quote(cwd),
+        command = quote(command),
+        inner = quote(r#"PATH="$1"; export PATH; exec /bin/bash -c "$2""#),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs the replay script the way the session shell does: the
+    /// container PATH saved in `nod_workspace_path`, the fixed system
+    /// PATH exported over it.
+    fn run_replay(command: &str, container_path: &str) -> std::process::Output {
+        let dir = std::env::temp_dir();
+        let script = format!(
+            "nod_workspace_path='{container_path}'\nexport PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'\n{}",
+            workspace_bash_script(dir.to_str().expect("utf-8 temp dir"), command)
+        );
+        std::process::Command::new("/bin/bash")
+            .args(["--noprofile", "--norc", "-p", "-c", &script])
+            .output()
+            .expect("bash runs")
+    }
+
+    #[test]
+    fn bash_replay_runs_the_command_with_the_container_path() {
+        let output = run_replay(
+            "printf %s \"$PATH\"",
+            "/opt/nod-artifacts/bin:/usr/bin:/bin",
+        );
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "/opt/nod-artifacts/bin:/usr/bin:/bin"
+        );
+    }
+
+    #[test]
+    fn bash_replay_keeps_the_command_out_of_the_wrapper() {
+        // Quotes and a status survive as the command's own; nothing
+        // after the command in the wrapper runs it twice.
+        let output = run_replay("printf '%s' \"it's\"; exit 7", "/usr/bin:/bin");
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "it's");
+        let missing = run_replay("pptx-only-tool", "/usr/bin:/bin");
+        assert_eq!(missing.status.code(), Some(127));
+    }
 
     #[test]
     fn titles_match_upstream_rules() {
@@ -4012,7 +4070,11 @@ mod tests {
             "command runs inside the thread workspace: {}",
             recorded[0]
         );
-        assert!(recorded[0].contains("\nls"), "{}", recorded[0]);
+        assert!(
+            recorded[0].contains("\nnod_command='ls'\n"),
+            "the command travels quoted, as an argument: {}",
+            recorded[0]
+        );
     }
 
     #[tokio::test]
