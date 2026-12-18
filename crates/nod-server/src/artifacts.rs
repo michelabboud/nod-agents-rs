@@ -152,20 +152,102 @@ pub fn artifact_type(name: &str, mime: &str) -> Option<&'static str> {
 /// Longest library title, in characters (upstream `artifactTitle`).
 pub const ARTIFACT_TITLE_LIMIT: usize = 200;
 
-/// Library title for a published file (upstream `artifactTitle`): the
-/// stored name without its extension, so the viewer's
-/// "title (version N).ext" names carry the extension once. A name that
-/// is only an extension (`.bashrc`) keeps itself.
-///
-/// TODO(parity): upstream titles an HTML page by its `<title>` element
-/// first; that needs an HTML parser and is logged in BACKLOG.md.
-pub fn artifact_title(file_name: &str) -> String {
+/// Library title for a published file (upstream `artifactTitle`). An HTML
+/// page (`page` holds its bytes) is titled by its `<title>` element first;
+/// otherwise, or when that is empty, the title is the stored name without
+/// its extension, so the viewer's "title (version N).ext" names carry the
+/// extension once. A name that is only an extension (`.bashrc`) keeps
+/// itself.
+pub fn artifact_title(file_name: &str, page: Option<&[u8]>) -> String {
+    if let Some(title) = page.and_then(page_title) {
+        return crate::schedules::shorten(&title, ARTIFACT_TITLE_LIMIT);
+    }
     let stored = stored_name(file_name);
     let stem = strip_title_extension(&stored);
     crate::schedules::shorten(
         if stem.is_empty() { &stored } else { stem },
         ARTIFACT_TITLE_LIMIT,
     )
+}
+
+/// Bytes of a page read for its title (upstream `pageTitle` parses the
+/// first 8 KiB). The page is agent-written and may be hostile, so the
+/// parser also gets a hard memory cap; lol_html's default is unlimited.
+pub const PAGE_TITLE_SCAN_BYTES: usize = 8192;
+/// Most memory the title parser may hold. Far above what 8 KiB of input
+/// needs, so hitting it means a pathological page, which falls back to the
+/// file name.
+const PAGE_TITLE_PARSER_MEMORY: usize = 256 * 1024;
+const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
+
+/// Text of the first HTML-namespace `<title>` in the first
+/// [`PAGE_TITLE_SCAN_BYTES`] of `bytes`, whitespace collapsed; `None` when
+/// there is none or it is blank. An SVG or MathML `<title>` does not count,
+/// as upstream.
+fn page_title(bytes: &[u8]) -> Option<String> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use lol_html::html_content::{Element, TextChunk};
+    use lol_html::{HtmlRewriter, MemorySettings, Settings, element, text};
+
+    #[derive(Default)]
+    struct State {
+        seen: bool,
+        foreign: bool,
+        capturing: bool,
+        text: String,
+    }
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(PAGE_TITLE_SCAN_BYTES)]);
+    let state = Rc::new(RefCell::new(State::default()));
+    let on_foreign = Rc::clone(&state);
+    let on_element = Rc::clone(&state);
+    let on_text = Rc::clone(&state);
+    // lol_html reports an SVG `<title>` in the HTML namespace (it is an
+    // HTML integration point, whose children are HTML), so foreign titles
+    // are marked by ancestry. Handlers for one element run in the order
+    // they are registered, so the mark is set before the `title` handler.
+    let settings = Settings::new()
+        .append_element_content_handler(element!("svg title, math title", move |_: &mut Element| {
+            on_foreign.borrow_mut().foreign = true;
+            Ok(())
+        }))
+        .append_element_content_handler(element!("title", move |el: &mut Element| {
+            let mut state = on_element.borrow_mut();
+            if std::mem::take(&mut state.foreign) {
+                return Ok(());
+            }
+            if !state.seen && el.namespace_uri() == HTML_NAMESPACE {
+                state.seen = true;
+                state.capturing = true;
+            }
+            Ok(())
+        }))
+        .append_element_content_handler(text!("title", move |chunk: &mut TextChunk| {
+            let mut state = on_text.borrow_mut();
+            if state.capturing {
+                state.text.push_str(chunk.as_str());
+                if chunk.last_in_text_node() {
+                    state.capturing = false;
+                }
+            }
+            Ok(())
+        }))
+        .with_memory_settings(
+            MemorySettings::new().with_max_allowed_memory_usage(PAGE_TITLE_PARSER_MEMORY),
+        );
+    let mut rewriter = HtmlRewriter::new(settings, |_: &[u8]| {});
+    let parsed = rewriter.write(head.as_bytes()).and_then(|()| rewriter.end());
+    if let Err(error) = parsed {
+        tracing::debug!(%error, "page title not read; using the file name");
+        return None;
+    }
+    let raw = std::mem::take(&mut state.borrow_mut().text);
+    // lol_html passes text through undecoded; a title is RCDATA, whose
+    // character references the browser decodes (`&amp;` -> `&`).
+    let text = htmlize::unescape(raw);
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
 }
 
 /// Upstream's `/(?:\.n8n\.json|\.tar\.gz|\.[a-z0-9]{1,10})$/i`.
@@ -1271,22 +1353,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn artifact_title_drops_one_extension_like_upstream() {
-        assert_eq!(artifact_title("nod-test-slides.pptx"), "nod-test-slides");
+    fn an_html_page_is_titled_by_its_title_element() {
+        let page = |html: &str| artifact_title("report.html", Some(html.as_bytes()));
         assert_eq!(
-            artifact_title("/workspace/t/Report.Final.MD"),
+            page("<html><head><title>\n  Q4   sales &amp; costs </title></head></html>"),
+            "Q4 sales & costs"
+        );
+        // An SVG title is not the page's title; the HTML one after it is.
+        assert_eq!(
+            page("<body><svg><title>icon</title></svg><title>Real</title></body>"),
+            "Real"
+        );
+        // Blank, missing, or past the first 8 KiB: the file name.
+        assert_eq!(page("<title>   </title>"), "report");
+        assert_eq!(page("<p>no title</p>"), "report");
+        let late = format!("<!--{}--><title>Late</title>", "x".repeat(PAGE_TITLE_SCAN_BYTES));
+        assert_eq!(page(&late), "report");
+        // Markup inside a title is text (RCDATA), and long titles are cut.
+        assert_eq!(page("<title><b>x</b></title>"), "<b>x</b>");
+        assert_eq!(page("<title>A &mdash; B &#x26; C</title>"), "A \u{2014} B & C");
+        let long = format!("<title>{}</title>", "a".repeat(500));
+        assert_eq!(page(&long).chars().count(), ARTIFACT_TITLE_LIMIT);
+        // Not a page: the file name, even when the bytes hold a title.
+        assert_eq!(artifact_title("notes.txt", None), "notes");
+        // Invalid UTF-8 and a cut-off end tag do not fail; per the HTML
+        // spec (and parse5 upstream) the unfinished `</title` is text.
+        assert_eq!(
+            artifact_title("x.html", Some(b"<title>caf\xff</title")),
+            "caf\u{fffd}</title"
+        );
+    }
+
+    #[test]
+    fn artifact_title_drops_one_extension_like_upstream() {
+        assert_eq!(artifact_title("nod-test-slides.pptx", None), "nod-test-slides");
+        assert_eq!(
+            artifact_title("/workspace/t/Report.Final.MD", None),
             "Report.Final"
         );
-        assert_eq!(artifact_title("backup.tar.gz"), "backup");
-        assert_eq!(artifact_title("flow.N8N.json"), "flow");
-        assert_eq!(artifact_title(".bashrc"), ".bashrc");
-        assert_eq!(artifact_title("notes"), "notes");
+        assert_eq!(artifact_title("backup.tar.gz", None), "backup");
+        assert_eq!(artifact_title("flow.N8N.json", None), "flow");
+        assert_eq!(artifact_title(".bashrc", None), ".bashrc");
+        assert_eq!(artifact_title("notes", None), "notes");
         // Not an extension: too long, or not alphanumeric.
-        assert_eq!(artifact_title("a.abcdefghijk"), "a.abcdefghijk");
-        assert_eq!(artifact_title("v1.2-beta"), "v1.2-beta");
-        assert_eq!(artifact_title("café.été"), "café.été");
+        assert_eq!(artifact_title("a.abcdefghijk", None), "a.abcdefghijk");
+        assert_eq!(artifact_title("v1.2-beta", None), "v1.2-beta");
+        assert_eq!(artifact_title("café.été", None), "café.été");
         let long = format!("{}.md", "x".repeat(250));
-        let title = artifact_title(&long);
+        let title = artifact_title(&long, None);
         assert_eq!(title.chars().count(), ARTIFACT_TITLE_LIMIT);
         assert!(title.ends_with('…'));
     }

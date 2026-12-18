@@ -81,7 +81,7 @@ services:
       args:
         NOD_BROWSER_BUNDLE_URL: ${NOD_BROWSER_BUNDLE_URL:-}
         NOD_BROWSER_BUNDLE_SHA256: ${NOD_BROWSER_BUNDLE_SHA256:-}
-    image: nod-browser:${NOD_VERSION:-1.36.24}
+    image: nod-browser:${NOD_VERSION:-1.36.25}
     container_name: nod-browser-${COMPOSE_PROJECT_NAME:-nod-agents-rs}
     hostname: nod-browser
     restart: unless-stopped
@@ -121,7 +121,7 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.workspace
-    image: nod-workspace:${NOD_VERSION:-1.36.24}
+    image: nod-workspace:${NOD_VERSION:-1.36.25}
     container_name: nod-workspace-${COMPOSE_PROJECT_NAME:-nod-agents-rs}
     hostname: nod-workspace
     restart: unless-stopped
@@ -144,7 +144,7 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.workspace
-    image: nod-workspace:${NOD_VERSION:-1.36.24}
+    image: nod-workspace:${NOD_VERSION:-1.36.25}
     pull_policy: never
     dns: [1.1.1.1, 8.8.8.8]
     user: root
@@ -172,12 +172,12 @@ services:
       dockerfile: Dockerfile
       args:
         # compose.sh passes VERSION for both this label and the image tag.
-        NOD_VERSION: ${NOD_VERSION:-1.36.24}
+        NOD_VERSION: ${NOD_VERSION:-1.36.25}
         # P2 fail-closed web assets (see Dockerfile web-assets stage).
         NOD_WEB_ARTIFACT_URL: ${NOD_WEB_ARTIFACT_URL:-}
         NOD_WEB_ARTIFACT_SHA256: ${NOD_WEB_ARTIFACT_SHA256:-}
         NOD_WEB_VERSION: ${NOD_WEB_VERSION:-}
-    image: nod-agents-rs:${NOD_VERSION:-1.36.24}
+    image: nod-agents-rs:${NOD_VERSION:-1.36.25}
     restart: unless-stopped
     init: true
     stop_grace_period: 15s

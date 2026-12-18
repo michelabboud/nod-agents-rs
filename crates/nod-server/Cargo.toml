@@ -15,6 +15,8 @@ nod-shared = { path = "../nod-shared" }
 nod-ports = { path = "../nod-ports" }
 nod-providers = { path = "../nod-providers" }
 nod-runtime = { path = "../nod-runtime" }
+lol_html = { version = "=3.0.3", default-features = false }
+htmlize = { version = "=1.1.0", features = ["unescape"] }
 serde.workspace = true
 serde_json.workspace = true
 unicode-normalization.workspace = true

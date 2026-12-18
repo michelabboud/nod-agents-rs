@@ -2,6 +2,18 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.25 — 2026-12-18
+
+Rust artifact tool: the deep review of `inspect` (three blockers) fixed, task 12 (HTML page titles) done, and a text-loss defect in the shared document model fixed.
+
+### Fixed
+- **`inspect` could be crashed or flooded by a hostile file** (review record `docs/reviews/2026-12-18-inspect-deep-review-5f7cdfd.md`). A PDF page with a giant MediaBox asked for a 17 GB preview: previews now have a 40-megapixel budget, the scale is lowered to fit, and the scale used is reported. Sampled CSV and spreadsheet cells, PDF title and author, and sheet names were returned whole (a 150 MB unclosed CSV quote went to stdout): every string is now cut at 200 characters and sampled rows at 30 columns. A few-KB spreadsheet with one far-away cell made the parser build a 100-million-cell grid: xlsx and xlsb sheets are now read as a stream of cells, after the archive's entry count and declared sizes are checked (zip refuses data beyond a declared size); legacy `.xls` and `.ods`, which can only be read by building the grid, are not parsed and the agent is told to convert them.
+- Also from that review: lopdf now uses the 64 MB decompression limit; one unreadable page no longer blanks all PDF text (`text_error` says what failed); text files and Office parts cut mid-character still read; all preview pages are checked before any is rendered, and preview names carry a tag of the file's path so two `report.pdf` files do not overwrite each other's previews; a panic inside any library now ends as the usual JSON error (`make` too); no folder is created through a symlinked `.nod`; the memory and CPU environment variables are clamped (16 GB, 1 hour); Word paragraphs, tables and images and PowerPoint slide numbering are counted correctly; `not_in_text` names comments, tracked deletions, headers, footers and speaker notes that the text leaves out; images too large to edit are still measured.
+- **Text that Markdown reads as an HTML or code block vanished** from PDF, Word, HTML, EPUB and every other document kind (a paragraph starting with `<div>`, `<script>`, four spaces or a code fence). It is now kept as text (found by two lanes).
+
+### Added
+- **HTML artifacts are titled by their `<title>`**, as upstream: the first 8 KiB, the HTML title only (an SVG or MathML `<title>` does not count), entities decoded, whitespace collapsed, falling back to the file name. Uses `lol_html` 3.0.3 with a 256 KiB memory cap and `htmlize` 1.1.0 for entities (vetting: `docs/reports/2026-12-18-page-title-dependencies.md`).
+
 ## 1.36.24 — 2026-12-18
 
 Rust artifact tool, task 10: checking a file before sharing it.

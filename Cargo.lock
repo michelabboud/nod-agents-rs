@@ -1765,15 +1765,38 @@ dependencies = [
 
 [[package]]
 name = "cssparser"
+version = "0.36.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dae61cf9c0abb83bd659dab65b7e4e38d8236824c85f0f804f173567bda257d2"
+dependencies = [
+ "cssparser-macros 0.6.1",
+ "dtoa-short",
+ "itoa",
+ "phf 0.13.1",
+ "smallvec",
+]
+
+[[package]]
+name = "cssparser"
 version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59"
 dependencies = [
- "cssparser-macros",
+ "cssparser-macros 0.7.1",
  "dtoa-short",
  "itoa",
  "phf 0.14.0",
  "smallvec",
+]
+
+[[package]]
+name = "cssparser-macros"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13b588ba4ac1a99f7f2964d24b3d896ddc6bf847ee3855dbd4366f058cfcd331"
+dependencies = [
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3819,6 +3842,7 @@ version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
+ "allocator-api2",
  "equivalent",
  "foldhash 0.2.0",
 ]
@@ -5199,6 +5223,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "lol_html"
+version = "3.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "691b898297b684292c8808d0285769fc05fb721a36ee5b62c75c8da83e60d350"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cssparser 0.36.0",
+ "encoding_rs",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.2",
+ "memchr",
+ "mime",
+ "precomputed-hash",
+ "selectors",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "loop9"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5528,7 +5571,7 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8510cb46f593b0db183dd13c51e2ba79c81699bc30bbe7ef53ce48a5c452aa53"
 dependencies = [
- "cssparser",
+ "cssparser 0.38.0",
  "merman-core-flow",
  "merman-core-graph",
  "merman-core-preprocess",
@@ -5590,7 +5633,7 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d78df4ef014f7af293631245b89d499680188d7a8ce0c9d64d44083c286b7d68"
 dependencies = [
- "cssparser",
+ "cssparser 0.38.0",
  "indexmap",
  "merman-core-preprocess",
  "merman-markup",
@@ -5687,7 +5730,7 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81a3e08a0b53cc9863cefb25c53830fec4a62e44076e4917985c6344074a04d2"
 dependencies = [
- "cssparser",
+ "cssparser 0.38.0",
  "indexmap",
  "kurbo",
  "libm",
@@ -5710,7 +5753,7 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "58ddf26af5f9011e6db062e1b314fef9cedf1e9fe60febcb917c83be65ce44e8"
 dependencies = [
- "cssparser",
+ "cssparser 0.38.0",
  "data-url",
  "dugong",
  "euclid",
@@ -5743,7 +5786,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b9e7da37866ad0b7d5c6184b696f07288638c7f76ef28d0d7c3a7a8d252953c"
 dependencies = [
  "base64 0.23.1",
- "cssparser",
+ "cssparser 0.38.0",
  "dugong",
  "indexmap",
  "kurbo",
@@ -5769,7 +5812,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23f7270fd932fcdfea3fca6bb2e74008dd5f5a9951df0d75cf6939995e72e5ae"
 dependencies = [
  "base64 0.23.1",
- "cssparser",
+ "cssparser 0.38.0",
  "dugong",
  "euclid",
  "indexmap",
@@ -5794,7 +5837,7 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "235933ee78871693de1cf23e8c3b2f363f72ecca265c15affed937159fb64fd2"
 dependencies = [
- "cssparser",
+ "cssparser 0.38.0",
  "kurbo",
  "merman-markup",
  "merman-model",
@@ -5814,7 +5857,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ac0ee3e49995b7710cd3353f34a52879d477cd77374b35452c82ea97c2a75ca"
 dependencies = [
  "base64 0.23.1",
- "cssparser",
+ "cssparser 0.38.0",
  "indexmap",
  "kurbo",
  "merman-markup",
@@ -6049,7 +6092,7 @@ dependencies = [
 
 [[package]]
 name = "nod-artifacts"
-version = "1.36.24"
+version = "1.36.25"
 dependencies = [
  "calamine",
  "charts-rs",
@@ -6088,7 +6131,7 @@ dependencies = [
 
 [[package]]
 name = "nod-desktop"
-version = "1.36.24"
+version = "1.36.25"
 dependencies = [
  "base64 0.23.1",
  "fs2",
@@ -6110,7 +6153,7 @@ dependencies = [
 
 [[package]]
 name = "nod-ports"
-version = "1.36.24"
+version = "1.36.25"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -6124,7 +6167,7 @@ dependencies = [
 
 [[package]]
 name = "nod-providers"
-version = "1.36.24"
+version = "1.36.25"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -6155,7 +6198,7 @@ dependencies = [
 
 [[package]]
 name = "nod-runtime"
-version = "1.36.24"
+version = "1.36.25"
 dependencies = [
  "async-trait",
  "nod-ports",
@@ -6168,7 +6211,7 @@ dependencies = [
 
 [[package]]
 name = "nod-server"
-version = "1.36.24"
+version = "1.36.25"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -6178,7 +6221,9 @@ dependencies = [
  "chrono",
  "dotenvy",
  "getrandom 0.4.4",
+ "htmlize",
  "libc",
+ "lol_html",
  "nod-ports",
  "nod-providers",
  "nod-runtime",
@@ -6207,7 +6252,7 @@ dependencies = [
 
 [[package]]
 name = "nod-shared"
-version = "1.36.24"
+version = "1.36.25"
 dependencies = [
  "serde",
  "serde_json",
@@ -8724,6 +8769,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "selectors"
+version = "0.37.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cfaaa6035167f0e604e42723c7650d59ee269ef220d7bbe0565602c8a0173b9"
+dependencies = [
+ "bitflags",
+ "cssparser 0.36.0",
+ "derive_more",
+ "log",
+ "new_debug_unreachable",
+ "phf 0.13.1",
+ "phf_codegen 0.13.1",
+ "precomputed-hash",
+ "rustc-hash 2.1.4",
+ "servo_arc",
+ "smallvec",
+]
+
+[[package]]
 name = "self_cell"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8908,6 +8972,15 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct",
  "serde",
+]
+
+[[package]]
+name = "servo_arc"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "170fb83ab34de17dc69aa7c67482b22218ddb85da56546f9bd6b929e32a05930"
+dependencies = [
+ "stable_deref_trait",
 ]
 
 [[package]]
