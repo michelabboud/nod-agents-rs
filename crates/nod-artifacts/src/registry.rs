@@ -103,6 +103,10 @@ kinds! {
     kinds::contact::ContactCard,
     kinds::email::Email,
     kinds::sqlite::Sqlite,
+    kinds::geo::Geo,
+    kinds::epub::Epub,
+    kinds::notebook::Notebook,
+    kinds::feed::Feed,
 }
 
 #[cfg(test)]
