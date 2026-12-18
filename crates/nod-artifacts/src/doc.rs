@@ -309,7 +309,10 @@ fn escape_block_starts(text: &str) -> String {
         if let Some((marker, length)) = fence {
             if indent <= 3
                 && fence_run(body, marker) >= length
-                && body.trim_start_matches(marker as char).trim().is_empty()
+                && body
+                    .trim_start_matches(marker as char)
+                    .trim_matches([' ', '\t'])
+                    .is_empty()
             {
                 fence = None;
             }
@@ -823,6 +826,10 @@ mod tests {
         );
         assert_eq!(text("```x``` is code\n- item"), "x is code - item");
         assert_eq!(text("<!--\n\n# x\n-->"), "<!--\n\n# x\n-->");
+        // Only spaces and tabs may follow a closing fence (CommonMark): after a
+        // non-breaking space the fence stays open, so the next line is code.
+        let open = text("```\na\n```\u{a0}\n# b");
+        assert!(!open.contains('\\') && open.contains("# b"), "{open:?}");
         // Styling still works after an escaped marker.
         let styled = spans("- **bold** stays");
         assert!(

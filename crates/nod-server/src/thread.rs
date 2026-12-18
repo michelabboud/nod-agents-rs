@@ -7118,6 +7118,11 @@ const BUILT_IN_SKILL_FILES: &[(&str, &str, &str)] = &[
         "references/page-layouts.md",
         include_str!("../assets/builtin_skills/artifacts/references/page-layouts.md"),
     ),
+    (
+        "artifacts",
+        "references/nod-artifacts.md",
+        include_str!("../assets/builtin_skills/artifacts/references/nod-artifacts.md"),
+    ),
 ];
 
 fn built_in_skill_body(name: &str) -> Option<&'static str> {
@@ -18289,6 +18294,48 @@ pub async fn run_worker_with_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Relative `(...md)` link targets in a skill text.
+    fn relative_md_links(text: &str) -> Vec<&str> {
+        text.match_indices("](")
+            .filter_map(|(at, _)| {
+                let rest = &text[at + 2..];
+                let target = &rest[..rest.find(')')?];
+                (target.ends_with(".md") && !target.contains(':')).then_some(target)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_built_in_skill_link_resolves_to_a_served_file() {
+        // A link the skills-read tool cannot serve leaves the agent
+        // without the instructions the skill told it to read.
+        let mut checked = 0;
+        for (name, body) in BUILT_IN_SKILL_BODIES {
+            for target in relative_md_links(body) {
+                assert!(
+                    built_in_skill_file(name, target).is_some(),
+                    "skill {name} links to {target}, which is not in BUILT_IN_SKILL_FILES"
+                );
+                checked += 1;
+            }
+        }
+        for (name, path, body) in BUILT_IN_SKILL_FILES {
+            let folder = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            for target in relative_md_links(body) {
+                let resolved = format!("{folder}/{target}");
+                assert!(
+                    built_in_skill_file(name, &resolved).is_some(),
+                    "{name}/{path} links to {target}, which is not served"
+                );
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 3,
+            "expected the artifacts skill's links, checked {checked}"
+        );
+    }
 
     #[test]
     fn message_view_always_serializes_attachments() {

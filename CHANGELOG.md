@@ -2,6 +2,23 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.31 — 2026-12-18
+
+Rust artifact tool, task 11: the workspace image ships `nod-artifacts`, the artifacts skill puts it first, and every kind was made through a live agent turn ([report](docs/reports/2026-12-18-artifact-tool-live-check.md)).
+
+### Added
+- The workspace image builds `nod-artifacts` in its own build stage and installs it at `/usr/local/bin/nod-artifacts`.
+- The artifacts skill makes files with `nod-artifacts` first and keeps Python, LibreOffice and the CLIs as the fallback; a new reference (`references/nod-artifacts.md`) covers the commands, the shared document blocks, which kind fits which request, results and errors, and when to fall back. A test checks that every link in a built-in skill resolves to a served file.
+- Live workspace test: a command with 200 KB of output comes back whole through the real supervisor.
+
+### Changed
+- **The system prompt sends every file request to the artifacts guide**, not only page requests. Without it the agent never learned the tool exists and wrote ReportLab for a PDF. This differs from upstream's wording on purpose.
+- The skill names the exact Noto Sans font paths for Python, asks for `set -e` in multi-step commands, and says not to share a file whose last step failed; the reference says a document's title is printed at the top and that amounts take at most 12 decimal places.
+- `docker-compose.yml` image tags follow the version again (they had stayed at 1.36.25).
+
+### Fixed
+- A closing code fence followed by a non-breaking space no longer ends the fence for the Markdown marker escaper (CommonMark allows only spaces and tabs there), so the next line is not printed with a backslash inside the code.
+
 ## 1.36.30 — 2026-12-18
 
 Second re-check of the marker fix (Opus 5.5, focused re-review of 1.36.29).

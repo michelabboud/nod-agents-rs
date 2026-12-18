@@ -101,3 +101,34 @@ async fn opening_a_session_creates_the_private_thread_folder() {
     assert!(!stray.exists());
     std::fs::remove_dir_all(&root).expect("remove test root");
 }
+
+/// A command whose output spans many supervisor chunks (the four
+/// `nod-artifacts schema` calls an agent ran printed 45 KB) must come
+/// back whole, not as "its supervisor sent an invalid response".
+#[tokio::test]
+async fn live_workspace_returns_a_large_output_whole() {
+    let Some((container, root)) = live() else {
+        eprintln!("skipped: NOD_TEST_WORKSPACE_CONTAINER / NOD_TEST_WORKSPACE_ROOT unset");
+        return;
+    };
+    let workspace = workspace(&container, &root);
+    let thread_id = uuid::Uuid::new_v4().to_string();
+    let session = workspace
+        .open(&thread_id, &root.join(&thread_id), CancellationToken::new())
+        .await
+        .expect("open session");
+    let options = WorkspaceExecOptions {
+        timeout_ms: Some(60_000),
+        ..Default::default()
+    };
+    let result = session
+        .exec(
+            "yes 'a line of output to fill several frames' | head -c 200000",
+            &options,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("exec with a large output");
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(result.stdout.len(), 200_000);
+}
