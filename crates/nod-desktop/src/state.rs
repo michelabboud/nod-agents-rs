@@ -993,6 +993,75 @@ pub fn initial_window_size(display_width: f32, display_height: f32, scale: f32) 
     )
 }
 
+/// Width (logical pixels at UI scale 1) of the border the app draws
+/// around its window when the compositor gives it no frame (WSLg,
+/// GNOME on Wayland): pressing on it resizes the window.
+pub const UI_RESIZE_BORDER_PX: f32 = 6.0;
+/// Smallest window size at UI scale 1: the sidebar, a readable
+/// message column and the composer still fit.
+pub const UI_MIN_WINDOW: (f32, f32) = (640.0, 420.0);
+
+/// A border or corner of a self-drawn window frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameEdge {
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+    TopLeft,
+}
+
+/// Which frame edge a pointer at (`x`, `y`) inside a `width` x
+/// `height` window is on, for a resize border `border` wide; `None`
+/// inside the content. Sides that are tiled (snapped or maximized)
+/// have no border, so they never resize. Corners take a square of
+/// `border` on each side, widened to 2x so they are easy to hit.
+pub fn frame_edge(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    border: f32,
+    tiled: [bool; 4], // top, right, bottom, left
+) -> Option<FrameEdge> {
+    if !(x.is_finite() && y.is_finite()) || border <= 0.0 {
+        return None;
+    }
+    let [t_tiled, r_tiled, b_tiled, l_tiled] = tiled;
+    let corner = border * 2.0;
+    let top = !t_tiled && y < border;
+    let bottom = !b_tiled && y > height - border;
+    let left = !l_tiled && x < border;
+    let right = !r_tiled && x > width - border;
+    let near_top = !t_tiled && y < corner;
+    let near_bottom = !b_tiled && y > height - corner;
+    let near_left = !l_tiled && x < corner;
+    let near_right = !r_tiled && x > width - corner;
+    let edge = if (top && near_left) || (left && near_top) {
+        FrameEdge::TopLeft
+    } else if (top && near_right) || (right && near_top) {
+        FrameEdge::TopRight
+    } else if (bottom && near_left) || (left && near_bottom) {
+        FrameEdge::BottomLeft
+    } else if (bottom && near_right) || (right && near_bottom) {
+        FrameEdge::BottomRight
+    } else if top {
+        FrameEdge::Top
+    } else if bottom {
+        FrameEdge::Bottom
+    } else if left {
+        FrameEdge::Left
+    } else if right {
+        FrameEdge::Right
+    } else {
+        return None;
+    };
+    Some(edge)
+}
+
 /// GPUI-native desktop preferences (desktop D11): the upstream
 /// settings record's desktop-owned fields (theme, notifications +
 /// quiet hours feeding D6, launch-at-login + keep-awake feeding
@@ -2790,6 +2859,59 @@ mod tests {
         let (w, h) = initial_window_size(1920.0, 1080.0, 3.0);
         assert_eq!((w, h), (1824.0, 1026.0));
         assert_eq!(initial_window_size(0.0, 0.0, 2.0), (2200.0, 1440.0));
+    }
+
+    #[test]
+    fn frame_edge_finds_borders_corners_and_respects_tiling() {
+        let free = [false; 4];
+        let (w, h, b) = (800.0, 600.0, 6.0);
+        // Content and title bar area: no edge, so the click reaches the UI.
+        assert_eq!(frame_edge(400.0, 300.0, w, h, b, free), None);
+        assert_eq!(frame_edge(400.0, 20.0, w, h, b, free), None);
+        // Plain sides.
+        assert_eq!(frame_edge(400.0, 2.0, w, h, b, free), Some(FrameEdge::Top));
+        assert_eq!(
+            frame_edge(400.0, 598.0, w, h, b, free),
+            Some(FrameEdge::Bottom)
+        );
+        assert_eq!(frame_edge(1.0, 300.0, w, h, b, free), Some(FrameEdge::Left));
+        assert_eq!(
+            frame_edge(799.0, 300.0, w, h, b, free),
+            Some(FrameEdge::Right)
+        );
+        // Corners, including the widened grab zone along each side.
+        assert_eq!(
+            frame_edge(1.0, 1.0, w, h, b, free),
+            Some(FrameEdge::TopLeft)
+        );
+        assert_eq!(
+            frame_edge(10.0, 2.0, w, h, b, free),
+            Some(FrameEdge::TopLeft)
+        );
+        assert_eq!(
+            frame_edge(798.0, 10.0, w, h, b, free),
+            Some(FrameEdge::TopRight)
+        );
+        assert_eq!(
+            frame_edge(2.0, 590.0, w, h, b, free),
+            Some(FrameEdge::BottomLeft)
+        );
+        assert_eq!(
+            frame_edge(795.0, 599.0, w, h, b, free),
+            Some(FrameEdge::BottomRight)
+        );
+        // A maximized window (all sides tiled) never resizes from its edge.
+        assert_eq!(frame_edge(0.0, 0.0, w, h, b, [true; 4]), None);
+        // Snapped to the left half: left/top/bottom tiled, right still resizes.
+        let left_half = [true, false, true, true];
+        assert_eq!(frame_edge(1.0, 300.0, w, h, b, left_half), None);
+        assert_eq!(
+            frame_edge(799.0, 2.0, w, h, b, left_half),
+            Some(FrameEdge::Right)
+        );
+        // Bad input never resizes.
+        assert_eq!(frame_edge(f32::NAN, 1.0, w, h, b, free), None);
+        assert_eq!(frame_edge(1.0, 1.0, w, h, 0.0, free), None);
     }
 
     #[test]

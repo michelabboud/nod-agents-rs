@@ -2,6 +2,12 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.18 — 2026-12-18
+
+### Fixed
+- **The desktop window can be moved, resized and closed where the system draws no frame.** Under WSLg (and GNOME on Wayland) the compositor gives windows no title bar or border of its own; GPUI then expects the app to draw them, and the app never did, so its window had no way to be dragged, resized, minimized, maximized or closed. When GPUI reports client-side decorations the app now draws its own: dragging the title bar moves the window, double-clicking it maximizes or restores, right-clicking opens the system window menu, a 6-pixel border (scaled with the UI) resizes from every side and corner with the matching cursor, and minimize, maximize/restore and close buttons sit at the right of the title bar. Snapped or maximized sides get no border. Where the system does draw a frame, nothing changes. The window also now has a title, an application id, and a minimum size (640×420 at scale 1).
+- **Closing the desktop window quits the app and stops its local server.** Before, closing the only window (from any frame, or Alt+F4) left the process and its server running with no window; the tray lives inside that window, so nothing could bring it back. A test covers the frame's edge-and-corner rule, including tiled sides and invalid input.
+
 ## 1.36.17 — 2026-12-18
 
 ### Changed

@@ -14,5 +14,6 @@
 | Live-testing fix: desktop app start-up crash (tray backend moved off GTK) | Done 2026-12-18 in 1.36.15, see [CHANGELOG.md](CHANGELOG.md) |
 | Live-testing fix: desktop local mode starts its server (vault key provided) | Done 2026-12-18 in 1.36.16, see [CHANGELOG.md](CHANGELOG.md) |
 | Desktop window and text scale with the screen resolution (auto scale x zoom) | Done 2026-12-18 in 1.36.17, see [CHANGELOG.md](CHANGELOG.md) |
+| Desktop window movable, resizable and closable without a system frame; closing quits | Done 2026-12-18 in 1.36.18, see [CHANGELOG.md](CHANGELOG.md) |
 
 **Next:** choose from [BACKLOG.md](BACKLOG.md). Open follow-ups include the `thinkingLevelMap` implementation slice and the staged GPUI bot themes picker.

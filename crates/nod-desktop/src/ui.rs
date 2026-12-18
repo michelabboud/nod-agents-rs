@@ -38,6 +38,7 @@ use gpui::{
     UnderlineStyle, Window, WindowBounds, WindowOptions, actions, div, fill, hsla, point,
     prelude::*, px, relative, rgb, rgba, size,
 };
+use gpui::{Decorations, HitboxBehavior, ResizeEdge, TitlebarOptions, WindowDecorations, canvas};
 use gpui_platform::application;
 
 /// A size designed in pixels at UI scale 1, expressed in rems so it
@@ -2844,7 +2845,15 @@ impl Render for ChatView {
             div().id("stop-button")
         };
 
+        let decorations = window.window_decorations();
+        let client_frame = matches!(decorations, Decorations::Client { .. });
+        let window_controls = if client_frame {
+            Some(window_control_buttons(window))
+        } else {
+            None
+        };
         let titlebar = div()
+            .id("titlebar")
             .h(ui_rem(48.))
             .w_full()
             .flex()
@@ -2868,8 +2877,23 @@ impl Render for ChatView {
                             .text_color(status_color)
                             .child(self.status_text()),
                     )
-                    .child(stop_button),
-            );
+                    .child(stop_button)
+                    .children(window_controls)
+                    // Buttons here keep their clicks: no window drag.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+            )
+            .when(client_frame, |bar| {
+                bar.on_mouse_down(MouseButton::Left, |event, window, _| {
+                    if event.click_count >= 2 {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+                .on_mouse_down(MouseButton::Right, |event, window, _| {
+                    window.show_window_menu(event.position);
+                })
+            });
 
         let thread_label = match self.state.thread_id() {
             Some(id) => format!("Conversation {}", short_id(&id.to_string())),
@@ -3336,7 +3360,7 @@ impl Render for ChatView {
                 .child(compose)
         };
 
-        div()
+        let content = div()
             .size_full()
             .flex()
             .flex_col()
@@ -3351,8 +3375,158 @@ impl Render for ChatView {
                     .flex_row()
                     .child(sidebar)
                     .child(main_column),
-            )
+            );
+        window_frame(content, decorations, window)
     }
+}
+
+/// Window title (task switchers, the compositor's own frame).
+const WINDOW_TITLE: &str = "nod";
+/// Wayland/X11 application id: groups the window with its desktop entry.
+const WINDOW_APP_ID: &str = "nod";
+
+/// Wraps the view in a self-drawn frame when the compositor gives
+/// the window none (client-side decorations): a border that resizes
+/// the window from every edge and corner, with the matching cursor.
+/// Tiled (snapped or maximized) sides get no border. With a
+/// compositor frame the content is returned untouched.
+fn window_frame(content: gpui::Div, decorations: Decorations, window: &Window) -> gpui::AnyElement {
+    let Decorations::Client { tiling } = decorations else {
+        return content.into_any_element();
+    };
+    let border = ui_px(window, crate::state::UI_RESIZE_BORDER_PX);
+    let tiled = [tiling.top, tiling.right, tiling.bottom, tiling.left];
+    let edge_at = move |pos: Point<Pixels>, window: &Window| {
+        let size = window.window_bounds().get_bounds().size;
+        crate::state::frame_edge(
+            f32::from(pos.x),
+            f32::from(pos.y),
+            f32::from(size.width),
+            f32::from(size.height),
+            f32::from(border),
+            tiled,
+        )
+        .map(resize_edge)
+    };
+    div()
+        .id("window-frame")
+        .size_full()
+        .bg(rgb(BORDER))
+        .when(!tiling.top, |d| d.pt(border))
+        .when(!tiling.right, |d| d.pr(border))
+        .when(!tiling.bottom, |d| d.pb(border))
+        .when(!tiling.left, |d| d.pl(border))
+        .child(
+            canvas(
+                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                move |_, hitbox, window, _| {
+                    if let Some(edge) = edge_at(window.mouse_position(), window) {
+                        window.set_cursor_style(resize_cursor(edge), &hitbox);
+                    }
+                },
+            )
+            .size_full()
+            .absolute()
+            .top_0()
+            .left_0(),
+        )
+        .on_mouse_move(|_, window, _| window.refresh())
+        .on_mouse_down(MouseButton::Left, move |event, window, _| {
+            if let Some(edge) = edge_at(event.position, window) {
+                window.start_window_resize(edge);
+            }
+        })
+        .child(content)
+        .into_any_element()
+}
+
+fn resize_edge(edge: crate::state::FrameEdge) -> ResizeEdge {
+    use crate::state::FrameEdge;
+    match edge {
+        FrameEdge::Top => ResizeEdge::Top,
+        FrameEdge::TopRight => ResizeEdge::TopRight,
+        FrameEdge::Right => ResizeEdge::Right,
+        FrameEdge::BottomRight => ResizeEdge::BottomRight,
+        FrameEdge::Bottom => ResizeEdge::Bottom,
+        FrameEdge::BottomLeft => ResizeEdge::BottomLeft,
+        FrameEdge::Left => ResizeEdge::Left,
+        FrameEdge::TopLeft => ResizeEdge::TopLeft,
+    }
+}
+
+fn resize_cursor(edge: ResizeEdge) -> CursorStyle {
+    match edge {
+        ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
+        ResizeEdge::Left | ResizeEdge::Right => CursorStyle::ResizeLeftRight,
+        ResizeEdge::TopLeft | ResizeEdge::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+        ResizeEdge::TopRight | ResizeEdge::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+    }
+}
+
+/// Minimize, maximize/restore and close, drawn by the app when the
+/// compositor provides no frame. Close quits (see `run`).
+fn window_control_buttons(window: &Window) -> gpui::Div {
+    let maximized = window.is_maximized();
+    let button = |id: &'static str| {
+        div()
+            .id(id)
+            .w(ui_rem(36.))
+            .h(ui_rem(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+    };
+    let line = |w: f32, h: f32| div().w(ui_rem(w)).h(ui_rem(h)).bg(rgb(TEXT_PRIMARY));
+    let square = |side: f32| {
+        div()
+            .size(ui_rem(side))
+            .border_1()
+            .border_color(rgb(TEXT_PRIMARY))
+    };
+    let maximize_icon = if maximized {
+        // Restore: two overlapping squares.
+        div()
+            .relative()
+            .size(ui_rem(12.))
+            .child(square(9.).absolute().top(ui_rem(0.)).right(ui_rem(0.)))
+            .child(
+                square(9.)
+                    .absolute()
+                    .bottom(ui_rem(0.))
+                    .left(ui_rem(0.))
+                    .bg(rgb(BG_PANEL)),
+            )
+    } else {
+        div().child(square(11.))
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .ml_2()
+        .child(
+            button("window-minimize")
+                .hover(|s| s.bg(rgb(BG_USER_MSG)))
+                .on_click(|_, window, _| window.minimize_window())
+                .child(line(11., 1.5)),
+        )
+        .child(
+            button("window-maximize")
+                .hover(|s| s.bg(rgb(BG_USER_MSG)))
+                .on_click(|_, window, _| window.zoom_window())
+                .child(maximize_icon),
+        )
+        .child(
+            button("window-close")
+                .hover(|s| s.bg(rgb(BG_DANGER)))
+                .on_click(|_, window, _| window.remove_window())
+                .text_color(rgb(TEXT_PRIMARY))
+                .text_lg()
+                .child("\u{00d7}"),
+        )
 }
 
 /// Everything the chat view needs, resolved before the window
@@ -3424,6 +3598,15 @@ pub fn run(seed: RunSeed) {
             KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
+        // The tray and the local server belong to the one chat window,
+        // so closing it (frame button, compositor close, Alt+F4) quits
+        // the app; the server is shut down after `run` returns.
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
 
         // Size the first window from the primary display: the auto
@@ -3441,6 +3624,19 @@ pub fn run(seed: RunSeed) {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(WINDOW_TITLE.into()),
+                    ..Default::default()
+                }),
+                app_id: Some(WINDOW_APP_ID.to_string()),
+                // Ask for the compositor's own frame. Where it has none
+                // (WSLg, GNOME on Wayland) GPUI reports client-side
+                // decorations and `ChatView::render` draws the frame.
+                window_decorations: Some(WindowDecorations::Server),
+                window_min_size: Some(size(
+                    px(crate::state::UI_MIN_WINDOW.0 * scale),
+                    px(crate::state::UI_MIN_WINDOW.1 * scale),
+                )),
                 ..Default::default()
             },
             move |window, cx| {
