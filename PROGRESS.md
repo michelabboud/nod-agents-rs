@@ -11,5 +11,6 @@
 | Full code review of 1.36.11 and fix lane 1 (both blockers, verification gate, Gemini accounting) | Done 2026-12-17 in 1.36.12, see [CHANGELOG.md](CHANGELOG.md) |
 | Live-testing fix: integration proxy user agent, app catalog 503 → 200 | Done 2026-12-17 in 1.36.13, see [CHANGELOG.md](CHANGELOG.md) |
 | Live-testing fix: live event stream wire format, chat replies show without a reload | Done 2026-12-18 in 1.36.14, see [CHANGELOG.md](CHANGELOG.md) |
+| Live-testing fix: desktop app start-up crash (tray backend moved off GTK) | Done 2026-12-18 in 1.36.15, see [CHANGELOG.md](CHANGELOG.md) |
 
 **Next:** choose from [BACKLOG.md](BACKLOG.md). Open follow-ups include the `thinkingLevelMap` implementation slice and the staged GPUI bot themes picker.

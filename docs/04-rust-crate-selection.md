@@ -70,3 +70,20 @@ release candidates are never selected. Re-check before each phase bump;
   completeness against Baileys 7 (LID mapping, pairing, media, app-state
   sync) is unbenchmarked; it earns a spike behind the messaging port,
   not a selection.
+- **Desktop tray backend (2026-12-18, 1.36.15):** `tray-icon` 0.28.0 is
+  built with `default-features = false, features = ["ksni"]`. The default
+  Linux backend (`libappindicator`) makes `muda` build menus through
+  GTK 3, which must be initialized on the calling thread with its own
+  event loop running; GPUI owns the event loop and never starts GTK, so
+  the first live launch panicked in `Menu::new()`. KSNI publishes a
+  StatusNotifierItem over D-Bus from a worker thread (via `ksni` 0.3.9,
+  which uses the `zbus` already in the tree), and `muda` then builds its
+  menu as a plain snapshot. Rejected: calling `gtk::init()` and pumping
+  GTK from GPUI's poll tick (adds a direct dependency on the archived
+  gtk3-rs bindings and a second toolkit loop on the main thread). The
+  switch removed about 25 crates (atk, cairo, gdk, gio, glib, gtk, pango,
+  libappindicator and their `-sys` crates); `cargo audit` shows the same
+  six allowed warnings before and after. Feature flags affect Linux/BSD
+  only. Trade-off: desktops without a StatusNotifier host (plain GNOME
+  without the AppIndicator extension) show no tray icon, and the app
+  runs without one, as before on construction failure.

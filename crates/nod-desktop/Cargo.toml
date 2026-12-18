@@ -37,7 +37,13 @@ tokio = { workspace = true, features = ["io-util"] }
 # crate); tray-icon 0.28.0 (D7 tray), rfd 0.18.0 (D12 file dialogs),
 # fs2 0.4.3 (D15 single-instance flock; successor fork fs4 noted in plan).
 notify-rust = "4.19.0"
-tray-icon = "0.28.0"
+# Linux tray backend: KSNI (StatusNotifierItem over D-Bus, own worker
+# thread), not the default GTK/AppIndicator one. GPUI never starts GTK,
+# and the default backend's menu panics "GTK has not been initialized"
+# before the window opens (found on the first live launch, 2026-12-18).
+# With default features off, muda builds its menu without GTK at all.
+# Features only affect Linux/BSD; macOS and Windows are unchanged.
+tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
 rfd = "0.18.0"
 fs2 = "0.4.3"
 

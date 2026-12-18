@@ -828,4 +828,21 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Regression (live launch 2026-12-18): with tray-icon's
+    /// default GTK/AppIndicator backend, `Menu::new()` panicked
+    /// with "GTK has not been initialized" because GPUI never
+    /// starts GTK, killing the app before its window opened.
+    /// Building the tray must return Ok or a reported Err (the
+    /// caller then runs without a tray), never panic, on a
+    /// process where nobody initialized GTK.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tray_construction_never_panics_without_gtk() {
+        let outcome = std::panic::catch_unwind(Tray::new);
+        assert!(
+            outcome.is_ok(),
+            "Tray::new panicked; the tray must fail soft, not abort startup"
+        );
+    }
 }

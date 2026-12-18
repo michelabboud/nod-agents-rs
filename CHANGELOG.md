@@ -2,6 +2,11 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.15 — 2026-12-18
+
+### Fixed
+- **The desktop app no longer crashes on start on Linux.** Its first live launch panicked with "GTK has not been initialized" before the window opened: the system-tray library's default Linux backend (GTK + AppIndicator) builds its menu through GTK, and the GPUI app never starts GTK. The tray now uses the library's KSNI backend (StatusNotifierItem over D-Bus, on its own thread), so the menu is built without GTK at all and a desktop with no tray host just runs without one. This also drops the whole GTK3 binding stack from the build (924 → 899 crates; no GTK or AppIndicator system libraries needed for the tray). A regression test builds the tray in a process where GTK was never started and fails on the old backend; the rebuilt app launched under WSLg and stayed up.
+
 ## 1.36.14 — 2026-12-18
 
 ### Fixed
