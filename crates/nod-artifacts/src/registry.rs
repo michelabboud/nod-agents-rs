@@ -93,6 +93,7 @@ macro_rules! kinds {
 kinds! {
     kinds::subtitles::Subtitles,
     kinds::xlsx::Xlsx,
+    kinds::csv::Csv,
 }
 
 #[cfg(test)]
