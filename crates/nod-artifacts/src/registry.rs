@@ -98,6 +98,11 @@ kinds! {
     kinds::image::Image,
     kinds::qr::Qr,
     kinds::gif::Gif,
+    kinds::archive::Archive,
+    kinds::calendar::Calendar,
+    kinds::contact::ContactCard,
+    kinds::email::Email,
+    kinds::sqlite::Sqlite,
 }
 
 #[cfg(test)]
