@@ -95,6 +95,9 @@ kinds! {
     kinds::xlsx::Xlsx,
     kinds::csv::Csv,
     kinds::docx::DocxKind,
+    kinds::image::Image,
+    kinds::qr::Qr,
+    kinds::gif::Gif,
 }
 
 #[cfg(test)]
