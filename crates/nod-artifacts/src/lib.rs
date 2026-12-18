@@ -2,7 +2,9 @@
 //! workspace (ADR 0003). The binary in `main.rs` is the only entry point the
 //! agent uses; this library exists so the kinds can be tested directly.
 
+pub mod doc;
 pub mod error;
+pub mod fonts;
 pub mod kind;
 pub mod kinds;
 pub mod limits;

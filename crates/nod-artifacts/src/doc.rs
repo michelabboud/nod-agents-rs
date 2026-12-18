@@ -1,0 +1,589 @@
+//! The document model shared by every document kind (`pdf`, `docx`,
+//! `markdown`, `html`): the agent writes one shape and gets any of them.
+//!
+//! Text fields accept inline Markdown (`**bold**`, `*italic*`, `` `code` ``,
+//! `~~strike~~`, `[link](https://…)`); [`spans`] turns it into styled runs so
+//! every renderer styles text the same way. A `markdown` block holds whole
+//! Markdown and is expanded into ordinary blocks by [`expand`] before any
+//! renderer sees it.
+
+use comrak::nodes::{AstNode, ListType, NodeValue};
+use comrak::{Arena, Options, parse_document};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::error::{ArtifactError, Result};
+
+/// Most blocks in one document, after Markdown is expanded.
+pub const MAX_BLOCKS: usize = 20_000;
+/// Most cells in one table.
+pub const MAX_TABLE_CELLS: usize = 200_000;
+/// Longest Markdown text accepted in one block, in bytes (comrak has had
+/// pathological-input advisories; its authors advise capping input).
+pub const MAX_MARKDOWN_BYTES: usize = 512 * 1024;
+/// Deepest list nesting.
+pub const MAX_LIST_DEPTH: usize = 8;
+
+/// A document: optional front matter and a list of blocks.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Document {
+    /// Document title, shown at the top and stored as the file's title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Line under the title.
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    /// Author, stored in the file's metadata and shown under the title.
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Date shown under the title, as written (for example "18 December 2026").
+    #[serde(default)]
+    pub date: Option<String>,
+    /// The content, top to bottom.
+    pub blocks: Vec<Block>,
+}
+
+/// One block of content.
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Block {
+    /// A heading; level 1 is the largest.
+    Heading {
+        /// 1 to 6.
+        level: u8,
+        /// Heading text (inline Markdown allowed).
+        text: String,
+    },
+    /// A paragraph (inline Markdown allowed).
+    Paragraph { text: String },
+    /// A bulleted or numbered list. An item is a string, or an object with
+    /// `text` and nested `items`.
+    List {
+        items: Vec<ListItem>,
+        /// Numbered instead of bulleted.
+        #[serde(default)]
+        ordered: bool,
+    },
+    /// A table. Cells accept inline Markdown.
+    Table {
+        /// Header row; may be empty.
+        #[serde(default)]
+        header: Vec<String>,
+        rows: Vec<Vec<String>>,
+        /// Caption under the table.
+        #[serde(default)]
+        caption: Option<String>,
+    },
+    /// An image file from the working folder (PNG, JPEG, GIF, WebP or SVG).
+    Image {
+        /// Path relative to the working folder.
+        path: String,
+        #[serde(default)]
+        caption: Option<String>,
+        /// Width as a percentage of the text width, 1 to 100 (default 100).
+        #[serde(default)]
+        width_percent: Option<u8>,
+    },
+    /// A quotation (inline Markdown allowed).
+    Quote { text: String },
+    /// Preformatted code, shown in a monospaced font.
+    Code {
+        text: String,
+        /// Language name, for example "python" (informational).
+        #[serde(default)]
+        language: Option<String>,
+    },
+    /// A horizontal rule.
+    Divider,
+    /// Start the next block on a new page (ignored by formats without pages).
+    PageBreak,
+    /// Whole Markdown (CommonMark plus tables, strikethrough and task lists),
+    /// converted to the blocks above.
+    Markdown { text: String },
+}
+
+/// A list item: plain text, or text with nested items.
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ListItem {
+    Text(String),
+    Nested { text: String, items: Vec<ListItem> },
+}
+
+impl ListItem {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Text(text) | Self::Nested { text, .. } => text,
+        }
+    }
+
+    pub fn children(&self) -> &[ListItem] {
+        match self {
+            Self::Text(_) => &[],
+            Self::Nested { items, .. } => items,
+        }
+    }
+}
+
+/// A run of text with one style.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Span {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub code: bool,
+    /// Link target, when the run is a link.
+    pub link: Option<String>,
+}
+
+fn options() -> Options<'static> {
+    let mut options = Options::default();
+    options.extension.table = true;
+    options.extension.strikethrough = true;
+    options.extension.tasklist = true;
+    options.extension.autolink = false;
+    options.render.r#unsafe = false;
+    options
+}
+
+/// Checks the document and replaces every `markdown` block with the blocks
+/// its Markdown describes.
+pub fn expand(blocks: Vec<Block>) -> Result<Vec<Block>> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for (index, block) in blocks.into_iter().enumerate() {
+        match block {
+            Block::Markdown { text } => {
+                if text.len() > MAX_MARKDOWN_BYTES {
+                    return Err(ArtifactError::limit(format!(
+                        "blocks[{index}].text is longer than {MAX_MARKDOWN_BYTES} bytes"
+                    )));
+                }
+                out.extend(markdown_blocks(&text));
+            }
+            other => {
+                validate(&other, index)?;
+                out.push(other);
+            }
+        }
+        if out.len() > MAX_BLOCKS {
+            return Err(ArtifactError::limit(format!(
+                "more than {MAX_BLOCKS} blocks"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn validate(block: &Block, index: usize) -> Result<()> {
+    let at = |field: &str| format!("blocks[{index}].{field}");
+    match block {
+        Block::Heading { level, .. } if !(1..=6).contains(level) => {
+            Err(ArtifactError::spec(at("level"), "must be 1 to 6"))
+        }
+        Block::Table { header, rows, .. } => {
+            let cells: usize = header.len() + rows.iter().map(Vec::len).sum::<usize>();
+            if cells > MAX_TABLE_CELLS {
+                return Err(ArtifactError::limit(format!(
+                    "{} has more than {MAX_TABLE_CELLS} cells",
+                    at("rows")
+                )));
+            }
+            if rows.is_empty() && header.is_empty() {
+                return Err(ArtifactError::spec(at("rows"), "the table is empty"));
+            }
+            Ok(())
+        }
+        Block::Image {
+            width_percent: Some(width),
+            ..
+        } if !(1..=100).contains(width) => {
+            Err(ArtifactError::spec(at("width_percent"), "must be 1 to 100"))
+        }
+        Block::List { items, .. } => check_depth(items, 1, &at("items")),
+        _ => Ok(()),
+    }
+}
+
+fn check_depth(items: &[ListItem], depth: usize, at: &str) -> Result<()> {
+    if depth > MAX_LIST_DEPTH {
+        return Err(ArtifactError::limit(format!(
+            "{at} nests deeper than {MAX_LIST_DEPTH} levels"
+        )));
+    }
+    items
+        .iter()
+        .try_for_each(|item| check_depth(item.children(), depth + 1, at))
+}
+
+/// Splits inline Markdown into styled runs. Raw HTML is shown as text.
+pub fn spans(text: &str) -> Vec<Span> {
+    let arena = Arena::new();
+    let root = parse_document(&arena, text, &options());
+    let mut out = Vec::new();
+    for paragraph in root.children() {
+        if !out.is_empty() {
+            push(&mut out, "\n", &Span::default());
+        }
+        collect_inline(paragraph, &Span::default(), &mut out);
+    }
+    out
+}
+
+fn push(out: &mut Vec<Span>, text: &str, style: &Span) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = out.last_mut() {
+        let same = last.bold == style.bold
+            && last.italic == style.italic
+            && last.strike == style.strike
+            && last.code == style.code
+            && last.link == style.link;
+        if same {
+            last.text.push_str(text);
+            return;
+        }
+    }
+    out.push(Span {
+        text: text.to_string(),
+        ..style.clone()
+    });
+}
+
+fn collect_inline<'a>(node: &'a AstNode<'a>, style: &Span, out: &mut Vec<Span>) {
+    for child in node.children() {
+        let value = child.data.borrow().value.clone();
+        match value {
+            NodeValue::Text(text) => push(out, &text, style),
+            NodeValue::Code(code) => push(
+                out,
+                &code.literal,
+                &Span {
+                    code: true,
+                    ..style.clone()
+                },
+            ),
+            NodeValue::SoftBreak => push(out, " ", style),
+            NodeValue::LineBreak => push(out, "\n", style),
+            NodeValue::HtmlInline(raw) | NodeValue::Raw(raw) => push(out, &raw, style),
+            NodeValue::Strong(_) => collect_inline(
+                child,
+                &Span {
+                    bold: true,
+                    ..style.clone()
+                },
+                out,
+            ),
+            NodeValue::Emph(_) => collect_inline(
+                child,
+                &Span {
+                    italic: true,
+                    ..style.clone()
+                },
+                out,
+            ),
+            NodeValue::Strikethrough(_) => collect_inline(
+                child,
+                &Span {
+                    strike: true,
+                    ..style.clone()
+                },
+                out,
+            ),
+            NodeValue::Link(link) => collect_inline(
+                child,
+                &Span {
+                    link: safe_link(&link.url),
+                    ..style.clone()
+                },
+                out,
+            ),
+            NodeValue::Image(link) => push(out, &format!("[image: {}]", link.url), style),
+            _ => collect_inline(child, style, out),
+        }
+    }
+}
+
+/// Only web and mail links are kept; `javascript:`, `file:` and the like
+/// become plain text.
+pub fn safe_link(url: &str) -> Option<String> {
+    let lower = url.trim().to_ascii_lowercase();
+    let allowed = ["https://", "http://", "mailto:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme));
+    allowed.then(|| url.trim().to_string())
+}
+
+/// Plain text of inline Markdown (styles dropped).
+pub fn plain(text: &str) -> String {
+    spans(text).into_iter().map(|span| span.text).collect()
+}
+
+/// Converts whole Markdown into blocks.
+pub fn markdown_blocks(text: &str) -> Vec<Block> {
+    let arena = Arena::new();
+    let root = parse_document(&arena, text, &options());
+    let mut out = Vec::new();
+    for node in root.children() {
+        block_from(node, &mut out);
+    }
+    out
+}
+
+fn block_from<'a>(node: &'a AstNode<'a>, out: &mut Vec<Block>) {
+    let value = node.data.borrow().value.clone();
+    match value {
+        NodeValue::Heading(heading) => out.push(Block::Heading {
+            level: heading.level,
+            text: inline_text_markdown(node),
+        }),
+        NodeValue::Paragraph => out.push(Block::Paragraph {
+            text: inline_text_markdown(node),
+        }),
+        NodeValue::List(list) => out.push(Block::List {
+            items: list_items(node, 1),
+            ordered: list.list_type == ListType::Ordered,
+        }),
+        NodeValue::BlockQuote | NodeValue::MultilineBlockQuote(_) => out.push(Block::Quote {
+            text: node
+                .children()
+                .map(inline_text_markdown)
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        }),
+        NodeValue::CodeBlock(code) => out.push(Block::Code {
+            text: code.literal.trim_end_matches('\n').to_string(),
+            language: Some(
+                code.info
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_string(),
+            )
+            .filter(|l| !l.is_empty()),
+        }),
+        NodeValue::ThematicBreak(_) => out.push(Block::Divider),
+        NodeValue::Table(_) => {
+            let mut rows: Vec<Vec<String>> = node
+                .children()
+                .map(|row| row.children().map(inline_text_markdown).collect())
+                .collect();
+            let header = if rows.is_empty() {
+                Vec::new()
+            } else {
+                rows.remove(0)
+            };
+            out.push(Block::Table {
+                header,
+                rows,
+                caption: None,
+            });
+        }
+        NodeValue::HtmlBlock(html) => out.push(Block::Paragraph {
+            text: escape_inline(html.literal.trim()),
+        }),
+        _ => {
+            for child in node.children() {
+                block_from(child, out);
+            }
+        }
+    }
+}
+
+/// The inline Markdown of a block node's children, rebuilt from the parsed
+/// tree, so styles survive into the block's text and [`spans`] reads them
+/// again. Text is escaped so it cannot turn into new markup.
+fn inline_text_markdown<'a>(node: &'a AstNode<'a>) -> String {
+    let mut out = String::new();
+    write_inline(node, &mut out);
+    out.trim().to_string()
+}
+
+fn write_inline<'a>(node: &'a AstNode<'a>, out: &mut String) {
+    for child in node.children() {
+        let value = child.data.borrow().value.clone();
+        match value {
+            NodeValue::Text(text) => out.push_str(&escape_inline(&text)),
+            NodeValue::Code(code) => {
+                let fence = if code.literal.contains('`') {
+                    "`` "
+                } else {
+                    "`"
+                };
+                let close = if code.literal.contains('`') {
+                    " ``"
+                } else {
+                    "`"
+                };
+                out.push_str(fence);
+                out.push_str(&code.literal);
+                out.push_str(close);
+            }
+            NodeValue::SoftBreak => out.push(' '),
+            NodeValue::LineBreak => out.push_str("  \n"),
+            NodeValue::HtmlInline(raw) | NodeValue::Raw(raw) => out.push_str(&escape_inline(&raw)),
+            NodeValue::Strong(_) => wrap(child, "**", out),
+            NodeValue::Emph(_) => wrap(child, "*", out),
+            NodeValue::Strikethrough(_) => wrap(child, "~~", out),
+            NodeValue::Link(link) => {
+                out.push('[');
+                write_inline(child, out);
+                out.push_str("](");
+                out.push_str(&link.url.replace(')', "%29").replace(' ', "%20"));
+                out.push(')');
+            }
+            NodeValue::Image(link) => {
+                out.push_str(&escape_inline(&format!("[image: {}]", link.url)))
+            }
+            NodeValue::Paragraph => {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                write_inline(child, out);
+            }
+            _ => write_inline(child, out),
+        }
+    }
+}
+
+fn wrap<'a>(node: &'a AstNode<'a>, marker: &str, out: &mut String) {
+    out.push_str(marker);
+    write_inline(node, out);
+    out.push_str(marker);
+}
+
+fn escape_inline(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '~') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn list_items<'a>(list: &'a AstNode<'a>, depth: usize) -> Vec<ListItem> {
+    let mut items = Vec::new();
+    for item in list.children() {
+        let mut text = Vec::new();
+        let mut nested = Vec::new();
+        for part in item.children() {
+            let value = part.data.borrow().value.clone();
+            match value {
+                NodeValue::List(_) if depth < MAX_LIST_DEPTH => {
+                    nested.extend(list_items(part, depth + 1))
+                }
+                _ => text.push(inline_text_markdown(part)),
+            }
+        }
+        let text = text.join(" ");
+        items.push(if nested.is_empty() {
+            ListItem::Text(text)
+        } else {
+            ListItem::Nested {
+                text,
+                items: nested,
+            }
+        });
+    }
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_markdown_becomes_styled_spans() {
+        let runs =
+            spans("Plain **bold** *it* `code` [site](https://x.org) [bad](javascript:alert(1))");
+        let bold = runs.iter().find(|s| s.bold).unwrap();
+        assert_eq!(bold.text, "bold");
+        assert!(runs.iter().any(|s| s.italic && s.text == "it"));
+        assert!(runs.iter().any(|s| s.code && s.text == "code"));
+        let link = runs.iter().find(|s| s.link.is_some()).unwrap();
+        assert_eq!(link.link.as_deref(), Some("https://x.org"));
+        assert!(
+            runs.iter()
+                .any(|s| s.text.contains("bad") && s.link.is_none())
+        );
+        assert_eq!(plain("a **b**"), "a b");
+    }
+
+    #[test]
+    fn markdown_expands_into_blocks() {
+        let blocks = expand(vec![Block::Markdown {
+            text: "# Title\n\nSome **bold** text.\n\n- one\n- two\n  - nested\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```rust\nfn main() {}\n```\n\n---\n\n> quoted\n".into(),
+        }])
+        .unwrap();
+        assert_eq!(
+            blocks[0],
+            Block::Heading {
+                level: 1,
+                text: "Title".into()
+            }
+        );
+        assert!(matches!(&blocks[1], Block::Paragraph { text } if text.contains("**bold**")));
+        match &blocks[2] {
+            Block::List { items, ordered } => {
+                assert!(!ordered);
+                assert_eq!(items[0].text(), "one");
+                assert_eq!(items[1].children()[0].text(), "nested");
+            }
+            other => panic!("{other:?}"),
+        }
+        match &blocks[3] {
+            Block::Table { header, rows, .. } => {
+                assert_eq!(header, &vec!["a".to_string(), "b".to_string()]);
+                assert_eq!(rows, &vec![vec!["1".to_string(), "2".to_string()]]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(&blocks[4], Block::Code { language: Some(l), .. } if l == "rust"));
+        assert_eq!(blocks[5], Block::Divider);
+        assert!(matches!(&blocks[6], Block::Quote { text } if text == "quoted"));
+    }
+
+    #[test]
+    fn blocks_parse_from_json_and_bad_fields_are_refused() {
+        let doc: Document = crate::kind::parse_spec(serde_json::json!({
+            "title": "T",
+            "blocks": [
+                { "type": "heading", "level": 2, "text": "H" },
+                { "type": "list", "items": ["a", { "text": "b", "items": ["c"] }] },
+                { "type": "page_break" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(doc.blocks.len(), 3);
+        let error = crate::kind::parse_spec::<Document>(serde_json::json!({
+            "blocks": [{ "type": "paragraph", "txt": "x" }]
+        }))
+        .unwrap_err();
+        assert!(error.to_string().contains("blocks[0]"), "{error}");
+    }
+
+    #[test]
+    fn validation_catches_bad_levels_widths_and_huge_tables() {
+        let bad = expand(vec![Block::Heading {
+            level: 9,
+            text: "x".into(),
+        }]);
+        assert!(bad.unwrap_err().to_string().contains("blocks[0].level"));
+        let wide = expand(vec![Block::Image {
+            path: "a.png".into(),
+            caption: None,
+            width_percent: Some(0),
+        }]);
+        assert!(wide.is_err());
+        let huge = expand(vec![Block::Table {
+            header: vec![],
+            rows: vec![vec![String::new(); 1000]; 201],
+            caption: None,
+        }]);
+        assert!(huge.unwrap_err().to_string().contains("cells"));
+    }
+}

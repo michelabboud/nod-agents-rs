@@ -2,6 +2,14 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.23 — 2026-12-18
+
+Rust artifact tool, foundation for the document kinds.
+
+### Added
+- **Shared document model** (`nod-artifacts` `doc.rs`): one JSON shape — title, subtitle, author, date and blocks (heading, paragraph, list with nesting, table, image, quote, code, divider, page break, Markdown) — that the PDF, Word, Markdown and HTML kinds will all accept. Text fields take inline Markdown, turned into styled runs the same way for every format; links other than `https`, `http` and `mailto` become plain text; a `markdown` block is converted into ordinary blocks. Block count, table size, Markdown length and list depth are capped.
+- **Font locator** (`fonts.rs`): fonts come from `/usr/share/fonts` in the container, or `NOD_ARTIFACTS_FONT_DIRS`, with caps on file count and size.
+
 ## 1.36.22 — 2026-12-18
 
 First task of the Rust artifact tool plan (`docs/plans/2026-12-18-rust-artifact-tool.md`, ADR 0003): the `nod-artifacts` crate and its safety frame. Nothing in the agent uses it yet.
