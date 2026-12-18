@@ -10,6 +10,7 @@ pub mod kinds;
 pub mod limits;
 pub mod paths;
 pub mod registry;
+pub mod typst_world;
 
 use std::path::Path;
 
