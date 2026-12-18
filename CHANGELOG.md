@@ -2,6 +2,17 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.27 — 2026-12-18
+
+Fixes from the batch 1 mechanical review of the Rust artifact tool (tasks 1–6), each validated against source.
+
+### Fixed
+- **A ragged table could exhaust memory with no JSON error.** Renderers pad every row to the widest, so 2,000 real cells (one wide row over many short ones) became about a million, and the 200,000-cell limit counted only the real cells. The limit now counts the padded grid, and tables that come from a `markdown` block are checked too (they skipped validation before).
+- **Invoice unit prices finer than the currency were rounded** (0.2345 EUR printed as 0.23 while the line amount used 0.2345). Unit prices now print with up to four extra decimals, so the line reads correctly.
+- **Text that Markdown reads as a block lost its marker** in headings, paragraphs, table cells and slides: "- 5 items left" printed as "5 items left", "1. first" as "first". Line starts that would open a list, heading, quote, table, rule or link definition are now kept as written; inline styling still works.
+- **Code and HTML inside a quote or a list item vanished** when Markdown was turned into blocks. Their lines are now kept, code as code.
+- **An output past the 1 GB size cap killed the tool mid-write** and left its temporary file behind. The tool now gets an ordinary write error, removes the temporary file and reports the JSON limit error.
+
 ## 1.36.26 — 2026-12-18
 
 Rust artifact tool, tasks 2–9: the artifact kinds themselves. Six lanes worked in parallel worktrees and were merged into main with true merge commits; `nod-artifacts kinds` now lists 23 kinds.

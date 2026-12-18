@@ -160,7 +160,10 @@ pub fn expand(blocks: Vec<Block>) -> Result<Vec<Block>> {
                         "blocks[{index}].text is longer than {MAX_MARKDOWN_BYTES} bytes"
                     )));
                 }
-                out.extend(markdown_blocks(&text));
+                for block in markdown_blocks(&text) {
+                    validate(&block, index)?;
+                    out.push(block);
+                }
             }
             other => {
                 validate(&other, index)?;
@@ -183,10 +186,19 @@ fn validate(block: &Block, index: usize) -> Result<()> {
             Err(ArtifactError::spec(at("level"), "must be 1 to 6"))
         }
         Block::Table { header, rows, .. } => {
-            let cells: usize = header.len() + rows.iter().map(Vec::len).sum::<usize>();
-            if cells > MAX_TABLE_CELLS {
+            // Renderers pad every row to the widest one, so the limit is on
+            // the padded grid: one wide row over many short rows must not
+            // turn 200,000 cells into billions.
+            let columns = rows
+                .iter()
+                .map(Vec::len)
+                .chain([header.len()])
+                .max()
+                .unwrap_or(0);
+            let lines = rows.len() + usize::from(!header.is_empty());
+            if columns.saturating_mul(lines) > MAX_TABLE_CELLS {
                 return Err(ArtifactError::limit(format!(
-                    "{} has more than {MAX_TABLE_CELLS} cells",
+                    "{} has more than {MAX_TABLE_CELLS} cells once every row is as wide as the widest",
                     at("rows")
                 )));
             }
@@ -220,7 +232,8 @@ fn check_depth(items: &[ListItem], depth: usize, at: &str) -> Result<()> {
 /// Splits inline Markdown into styled runs. Raw HTML is shown as text.
 pub fn spans(text: &str) -> Vec<Span> {
     let arena = Arena::new();
-    let root = parse_document(&arena, text, &options());
+    let escaped = escape_block_starts(text);
+    let root = parse_document(&arena, &escaped, &options());
     let mut out = Vec::new();
     for block in root.children() {
         if !out.is_empty() {
@@ -241,7 +254,7 @@ pub fn spans(text: &str) -> Vec<Span> {
             let position = block.data.borrow().sourcepos;
             push(
                 &mut out,
-                &source_lines(text, position.start.line, position.end.line),
+                &source_lines(&escaped, position.start.line, position.end.line),
                 &Span::default(),
             );
         }
@@ -252,6 +265,63 @@ pub fn spans(text: &str) -> Vec<Span> {
         push(&mut out, text.trim(), &Span::default());
     }
     out
+}
+
+/// Escapes the line starts that would make inline text into a block: a
+/// heading (`# `), quote (`>`), bullet (`- `, `+ `, `* `), numbered item
+/// (`1. `, `1) `), rule or underline (`---`, `===`, `***`, `___`), table
+/// row (`|`, `:--|--`) or link definition (`[a]: url`). Text given as a
+/// heading, paragraph or cell is meant literally: "- 5 items left" keeps its
+/// dash. Fences, raw HTML and indented code are left alone; [`spans`] shows
+/// them literally already.
+fn escape_block_starts(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for line in text.split_inclusive('\n') {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent > 3 {
+            out.push_str(line);
+            continue;
+        }
+        let (lead, rest) = line.split_at(indent);
+        let body = rest.trim_end_matches(['\n', '\r']);
+        out.push_str(lead);
+        if let Some(at) = block_marker(body) {
+            out.push_str(&rest[..at]);
+            out.push('\\');
+            out.push_str(&rest[at..]);
+        } else {
+            out.push_str(rest);
+        }
+    }
+    out
+}
+
+/// Where to put the escaping backslash in `body` (a line without its
+/// indent), if the line starts a block.
+fn block_marker(body: &str) -> Option<usize> {
+    let bytes = body.as_bytes();
+    let first = *bytes.first()?;
+    let spaced = |at: usize| bytes.get(at).is_none_or(|b| *b == b' ' || *b == b'\t');
+    match first {
+        b'#' | b'>' | b'|' => Some(0),
+        b'-' | b'+' | b'*' if spaced(1) => Some(0),
+        b'-' | b'*' | b'_' | b'=' if body.bytes().all(|b| b == first || b == b' ') => Some(0),
+        b':' | b'-' if body.contains('|') && body.bytes().all(|b| b"|:- \t".contains(&b)) => {
+            Some(0)
+        }
+        b'0'..=b'9' => {
+            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+            (digits <= 9 && matches!(bytes.get(digits), Some(b'.' | b')')) && spaced(digits + 1))
+                .then_some(digits)
+        }
+        b'[' if body
+            .find("]:")
+            .is_some_and(|end| !body[..end].contains(']')) =>
+        {
+            Some(0)
+        }
+        _ => None,
+    }
 }
 
 /// Lines `first..=last` (1-based, as comrak counts) of `text`, trimmed.
@@ -401,7 +471,7 @@ fn block_from<'a>(node: &'a AstNode<'a>, out: &mut Vec<Block>) {
         NodeValue::BlockQuote | NodeValue::MultilineBlockQuote(_) => out.push(Block::Quote {
             text: node
                 .children()
-                .map(inline_text_markdown)
+                .map(nested_block_text)
                 .collect::<Vec<_>>()
                 .join("\n\n"),
         }),
@@ -495,8 +565,59 @@ fn write_inline<'a>(node: &'a AstNode<'a>, out: &mut String) {
                 }
                 write_inline(child, out);
             }
+            NodeValue::CodeBlock(_) | NodeValue::HtmlBlock(_) => write_literal_lines(&value, out),
             _ => write_inline(child, out),
         }
+    }
+}
+
+/// The text of one block nested in a quote or a list item. A code or HTML
+/// block has no inline children, so its lines are written out directly:
+/// code as code spans, one per line, HTML escaped. Nothing nested in a
+/// quote or a list item vanishes.
+fn nested_block_text<'a>(node: &'a AstNode<'a>) -> String {
+    let value = node.data.borrow().value.clone();
+    match value {
+        NodeValue::CodeBlock(_) | NodeValue::HtmlBlock(_) => {
+            let mut out = String::new();
+            write_literal_lines(&value, &mut out);
+            out.trim().to_string()
+        }
+        _ => inline_text_markdown(node),
+    }
+}
+
+fn write_literal_lines(value: &NodeValue, out: &mut String) {
+    match value {
+        NodeValue::CodeBlock(code) => {
+            for line in code.literal.lines().filter(|l| !l.trim().is_empty()) {
+                separate_line(out);
+                let (open, close) = if line.contains('`') {
+                    ("`` ", " ``")
+                } else {
+                    ("`", "`")
+                };
+                out.push_str(open);
+                out.push_str(line);
+                out.push_str(close);
+            }
+        }
+        NodeValue::HtmlBlock(html) => {
+            for line in html.literal.lines().filter(|l| !l.trim().is_empty()) {
+                separate_line(out);
+                out.push_str(&escape_inline(line));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Ends the current line with a hard break, unless nothing is written yet.
+fn separate_line(out: &mut String) {
+    let trimmed = out.trim_end_matches(' ').len();
+    out.truncate(trimmed);
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str("  \n");
     }
 }
 
@@ -528,7 +649,7 @@ fn list_items<'a>(list: &'a AstNode<'a>, depth: usize) -> Vec<ListItem> {
                 NodeValue::List(_) if depth < MAX_LIST_DEPTH => {
                     nested.extend(list_items(part, depth + 1))
                 }
-                _ => text.push(inline_text_markdown(part)),
+                _ => text.push(nested_block_text(part)),
             }
         }
         let text = text.join(" ");
@@ -563,12 +684,57 @@ mod tests {
             "[ref]: https://example.com"
         );
         assert_eq!(text("a\n\n<div>b</div>"), "a\n<div>b</div>");
+        // Inline text that Markdown would read as a block keeps its marker.
+        for literal in [
+            "- 5 items left",
+            "+ plus",
+            "* star",
+            "# 1 priority",
+            "1. first",
+            "2) second",
+            "> not a quote",
+            "| a | b |",
+            "***",
+            "===",
+            "[^1]: note",
+        ] {
+            assert_eq!(text(literal), literal);
+        }
+        assert_eq!(text("a | b\n--|--"), "a | b --|--");
+        assert_eq!(text("Title\n---"), "Title ---");
+        // Styling still works after an escaped marker.
+        let styled = spans("- **bold** stays");
+        assert!(
+            styled.iter().any(|s| s.bold && s.text == "bold"),
+            "{styled:?}"
+        );
         let fenced = spans("```\nlet x = 1;\n```");
         assert!(
             fenced[0].code && fenced[0].text == "let x = 1;",
             "{fenced:?}"
         );
     }
+    #[test]
+    fn code_and_html_nested_in_quotes_and_lists_are_kept() {
+        let blocks = markdown_blocks("> before\n>\n> ```\n> let x = 1;\n> ```\n");
+        let Block::Quote { text } = &blocks[0] else {
+            panic!("{blocks:?}")
+        };
+        assert!(
+            plain(text).contains("before") && plain(text).contains("let x = 1;"),
+            "{text}"
+        );
+        let blocks = markdown_blocks("- step\n\n  ```\n  run --now\n  ```\n\n  <b>raw</b>\n");
+        let Block::List { items, .. } = &blocks[0] else {
+            panic!("{blocks:?}")
+        };
+        let item = plain(items[0].text());
+        assert!(
+            item.contains("run --now") && item.contains("<b>raw</b>"),
+            "{item}"
+        );
+    }
+
     #[test]
     fn inline_markdown_becomes_styled_spans() {
         let runs =
@@ -658,5 +824,23 @@ mod tests {
             caption: None,
         }]);
         assert!(huge.unwrap_err().to_string().contains("cells"));
+        // 2,000 real cells, but padded to the one wide row: about a million.
+        let mut ragged = vec![vec!["x".to_string()]; 1000];
+        ragged.push(vec!["x".to_string(); 1000]);
+        let ragged = expand(vec![Block::Table {
+            header: vec![],
+            rows: ragged,
+            caption: None,
+        }]);
+        assert!(ragged.unwrap_err().to_string().contains("widest"));
+        // A Markdown table is checked too: Markdown pads rows to the header.
+        let markdown = format!(
+            "{}\n{}\n{}",
+            "|a".repeat(1000),
+            "|-".repeat(1000),
+            "|x\n".repeat(300)
+        );
+        let from_markdown = expand(vec![Block::Markdown { text: markdown }]);
+        assert!(from_markdown.unwrap_err().to_string().contains("widest"));
     }
 }

@@ -145,3 +145,50 @@ fn a_non_utf8_argument_is_a_json_error() {
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(json(&out.stderr)["error"], "spec");
 }
+
+/// An output past the file-size cap must end as the JSON limit error with
+/// the temporary file removed, not as a SIGXFSZ death that leaves it behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_output_past_the_size_cap_is_a_limit_error_and_leaves_no_temp_file() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let rows: Vec<String> = (0..2000)
+        .map(|i| format!(r#"["row {i}","{}"]"#, "x".repeat(40)))
+        .collect();
+    std::fs::write(
+        dir.path().join("spec.json"),
+        format!(
+            r#"{{"kind":"csv","output":"big.csv","rows":[{}]}}"#,
+            rows.join(",")
+        ),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nod-artifacts"));
+    command.args(["make", "spec.json"]).current_dir(dir.path());
+    // SAFETY: only setrlimit runs between fork and exec; it is
+    // async-signal-safe and touches no memory shared with the parent.
+    unsafe {
+        command.pre_exec(|| {
+            let cap = libc::rlimit {
+                rlim_cur: 16 * 1024,
+                rlim_max: 16 * 1024,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &cap) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    let out = command.output().unwrap();
+    let output = format!("{out:?}");
+    assert_eq!(out.status.code(), Some(2), "{output}");
+    assert_eq!(json(&out.stderr)["error"], "limit", "{output}");
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "spec.json")
+        .collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
+}

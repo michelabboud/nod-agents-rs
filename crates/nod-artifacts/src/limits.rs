@@ -40,6 +40,13 @@ pub fn apply() -> Result<()> {
         .min(CEILING_CPU_SECONDS);
     set(libc::RLIMIT_AS, memory)?;
     set(libc::RLIMIT_CPU, cpu)?;
+    // Past the size cap the kernel sends SIGXFSZ, which kills the process
+    // mid-write and leaves the temporary file behind. Ignored, the write
+    // fails with EFBIG instead: the temporary file is removed and the agent
+    // gets the usual JSON limit error.
+    // SAFETY: setting a signal's disposition to SIG_IGN has no handler to
+    // run and no memory to share; it is async-signal-safe by definition.
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
     set(libc::RLIMIT_FSIZE, MAX_OUTPUT_MB * 1024 * 1024)?;
     Ok(())
 }

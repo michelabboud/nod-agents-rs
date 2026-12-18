@@ -443,6 +443,27 @@ fn round_div(numerator: i128, denominator: i128) -> i128 {
 }
 
 /// Formats minor units as an amount: `123456` with 2 decimals → "1,234.56".
+/// Extra decimals a unit price may show beyond the currency's own, so a
+/// price such as 0.2345 EUR is printed as it was given and the line amount
+/// (quantity x unit price, rounded once) can be checked by the reader.
+const MAX_EXTRA_UNIT_DECIMALS: u8 = 4;
+
+/// The unit price in minor units, with the fewest decimals (at least the
+/// currency's, at most [`MAX_EXTRA_UNIT_DECIMALS`] more) that show it exactly.
+fn unit_price_minor(unit_price: f64, decimals: u8) -> (i128, u8) {
+    let mut shown = (0, decimals);
+    for extra in 0..=MAX_EXTRA_UNIT_DECIMALS {
+        let places = decimals + extra;
+        let scale = 10f64.powi(i32::from(places));
+        let minor = (unit_price * scale).round();
+        shown = (minor as i128, places);
+        if (minor / scale - unit_price).abs() <= 1e-9 * unit_price.abs().max(1.0) {
+            break;
+        }
+    }
+    shown
+}
+
 fn format_amount(minor: i128, decimals: u8, style: NumberFormat) -> String {
     let (group, point) = match style {
         NumberFormat::Comma => (",", "."),
@@ -527,11 +548,11 @@ fn invoice_job(invoice: Invoice, ctx: &Ctx<'_>) -> Result<Job> {
                 Some(unit) => format!("{quantity} {unit}"),
                 None => quantity,
             };
-            let unit_minor = (item.unit_price * 10f64.powi(i32::from(decimals))).round() as i128;
+            let (unit_minor, unit_decimals) = unit_price_minor(item.unit_price, decimals);
             json!({
                 "description": pdf::runs(&item.description),
                 "quantity": quantity,
-                "unit_price": format_amount(unit_minor, decimals, style),
+                "unit_price": format_amount(unit_minor, unit_decimals, style),
                 "tax_rate": format!("{}%", format_decimal(item.tax_rate, style)),
                 "amount": format_amount(net, decimals, style),
             })
@@ -711,6 +732,18 @@ mod tests {
             "notes": "Thank you for your **business**.",
             "tax_name": "VAT",
         })
+    }
+
+    #[test]
+    fn unit_prices_finer_than_the_currency_are_shown_as_given() {
+        assert_eq!(unit_price_minor(0.2345, 2), (2345, 4));
+        assert_eq!(unit_price_minor(19.9, 2), (1990, 2));
+        assert_eq!(unit_price_minor(120.0, 0), (120, 0));
+        // Beyond four extra decimals the price is rounded at that precision.
+        assert_eq!(unit_price_minor(0.123456789, 2), (123457, 6));
+        // Quantity 1000 at 0.2345 is 234.50: the printed unit price must
+        // reproduce it, which 0.23 would not.
+        assert_eq!(format_amount(2345, 4, NumberFormat::Comma), "0.2345");
     }
 
     #[test]

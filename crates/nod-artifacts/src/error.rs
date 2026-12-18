@@ -91,6 +91,14 @@ impl std::error::Error for ArtifactError {}
 
 impl From<std::io::Error> for ArtifactError {
     fn from(error: std::io::Error) -> Self {
+        // Writing past the output-size cap fails with EFBIG once SIGXFSZ is
+        // ignored (limits::apply): that is the limit, not a failure.
+        if error.kind() == std::io::ErrorKind::FileTooLarge {
+            return Self::limit(format!(
+                "the output is larger than {} MB",
+                crate::limits::MAX_OUTPUT_MB
+            ));
+        }
         Self::failed(error.to_string())
     }
 }
