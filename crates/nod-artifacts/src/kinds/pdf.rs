@@ -370,7 +370,9 @@ impl Images {
     }
 }
 
-fn check_raster(bytes: &[u8], path: &str) -> Result<()> {
+/// Checks a raster image's header and pixel count without decoding it, and
+/// returns its width and height in pixels.
+pub(crate) fn check_raster(bytes: &[u8], path: &str) -> Result<(u32, u32)> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|error| ArtifactError::path(path, error.to_string()))?;
@@ -383,7 +385,7 @@ fn check_raster(bytes: &[u8], path: &str) -> Result<()> {
             "{path} is {width}×{height} pixels; the limit is {MAX_IMAGE_PIXELS} pixels"
         )));
     }
-    Ok(())
+    Ok((width, height))
 }
 
 #[cfg(test)]

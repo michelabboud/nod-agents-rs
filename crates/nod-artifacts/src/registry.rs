@@ -95,6 +95,7 @@ kinds! {
     kinds::pdf::Pdf,
     kinds::template::Template,
     kinds::markdown::Markdown,
+    kinds::pptx::Pptx,
 }
 
 #[cfg(test)]
