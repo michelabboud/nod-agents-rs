@@ -2256,18 +2256,20 @@ impl tokio_stream::Stream for EventStream {
         }
         if self.send_immediate {
             self.send_immediate = false;
-            return std::task::Poll::Ready(Some(Ok(Event::default().event("refresh").data(""))));
+            return std::task::Poll::Ready(Some(Ok(
+                Event::default().data(events::ServerEvent::Refresh.wire_payload())
+            )));
         }
         loop {
             match self.receiver.poll_recv(cx) {
                 std::task::Poll::Ready(Some(event)) => {
-                    if let Some(name) = event.forward_name(&self.owner_id) {
-                        // Delta events carry their bot chat tag
-                        // (upstream app.ts `botId` spread).
-                        let data = events::delta_data(event.delta_bot_id());
-                        return std::task::Poll::Ready(Some(Ok(Event::default()
-                            .event(name)
-                            .data(data))));
+                    // Unnamed `data: <json>` frames, exactly like
+                    // upstream: the client reads `onmessage` only,
+                    // and browsers drop events with no data line.
+                    if event.forward_name(&self.owner_id).is_some() {
+                        return std::task::Poll::Ready(Some(Ok(
+                            Event::default().data(event.wire_payload())
+                        )));
                     }
                     // Dropped by the forwarding filter: keep polling.
                 }
@@ -2546,6 +2548,71 @@ mod tests {
             Ok(value) => value,
             Err(error) => panic!("{what} failed: {} code={:?}", error.message(), error.code),
         }
+    }
+
+    /// Regression (live chat replies only appeared after a page
+    /// reload): the web client reads `/api/events` through
+    /// `EventSource.onmessage`, which only sees unnamed events, and
+    /// browsers drop any event without a `data:` line. Upstream
+    /// (`app.ts` `/api/events`) writes every event as
+    /// `data: <json with type>` and no `event:` field; this pins
+    /// that wire shape on the real SSE body.
+    #[tokio::test]
+    async fn events_stream_writes_unnamed_json_data_frames() {
+        let bus = events::EventBus::new();
+        let stream = EventStream {
+            receiver: bus.subscribe(),
+            owner_id: "o1".to_string(),
+            send_immediate: true,
+            shutdown: Box::pin(std::future::pending::<()>()),
+        };
+        let bot = Uuid::new_v4();
+        bus.refresh();
+        bus.publish(events::ServerEvent::Working {
+            owner_id: "o1".into(),
+        });
+        bus.publish(events::ServerEvent::Activity {
+            owner_id: "someone-else".into(),
+        });
+        bus.publish(events::ServerEvent::Delta {
+            owner_id: "o1".into(),
+            channel: "web".into(),
+            bot_id: Some(bot),
+        });
+        bus.publish(events::ServerEvent::Trace {
+            owner_id: "o1".into(),
+        });
+        // Dropping the only bus closes the receiver, which ends the
+        // stream so the whole body can be read.
+        drop(bus);
+        let response = Sse::new(stream).into_response();
+        let body = axum::body::to_bytes(response.into_body(), 1_048_576)
+            .await
+            .expect("read SSE body");
+        let text = String::from_utf8(body.to_vec()).expect("utf-8 SSE body");
+        assert!(
+            !text.contains("event:"),
+            "events must be unnamed so onmessage sees them: {text:?}"
+        );
+        let frames: Vec<Value> = text
+            .split("\n\n")
+            .filter(|frame| !frame.trim().is_empty())
+            .map(|frame| {
+                let data = frame
+                    .strip_prefix("data: ")
+                    .unwrap_or_else(|| panic!("frame without data line: {frame:?}"));
+                serde_json::from_str(data).expect("frame data is JSON")
+            })
+            .collect();
+        assert_eq!(
+            frames,
+            vec![
+                json!({ "type": "refresh" }),
+                json!({ "type": "refresh" }),
+                json!({ "type": "delta", "botId": bot }),
+                json!({ "type": "trace" }),
+            ]
+        );
     }
 
     fn pass_presentation(bot_id: Uuid, body: &str) -> Value {

@@ -1,6 +1,7 @@
 # Handoff
 
-Current: [docs/handoffs/2026-12-17-1.36.13-done.md](docs/handoffs/2026-12-17-1.36.13-done.md) (2026-12-17)
+Current: [docs/handoffs/2026-12-18-1.36.14-done.md](docs/handoffs/2026-12-18-1.36.14-done.md) (2026-12-18)
 
-- Live-testing fix released as 1.36.13 (`checkpoint/1.36.13`): integration proxy user agent, app catalog 503 → 200.
-- Remaining review findings, `thinkingLevelMap`, and the GPUI picker stages stay in [BACKLOG.md](BACKLOG.md) and [docs/code-review-1.36.11.md](docs/code-review-1.36.11.md).
+- Live-testing fix released as 1.36.14 (`checkpoint/1.36.14`): live event stream wire format, chat replies show without a reload.
+- Chat runs on the OpenAI API key connection; ChatGPT-subscription models still fail (transport not ported) — see [BACKLOG.md](BACKLOG.md).
+- Access key rotation awaits the owner's word.

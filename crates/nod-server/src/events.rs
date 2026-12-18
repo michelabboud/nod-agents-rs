@@ -30,17 +30,6 @@ pub enum ServerEvent {
     },
 }
 
-/// SSE `data` payload for a delta event (upstream app.ts spreads
-/// `botId` onto the wire event when present). The Rust stream
-/// carries no text deltas, so the payload is the bot tag alone;
-/// main-chat deltas keep the empty payload.
-pub fn delta_data(bot_id: Option<uuid::Uuid>) -> String {
-    match bot_id {
-        Some(bot) => format!("{{\"botId\":\"{bot}\"}}"),
-        None => String::new(),
-    }
-}
-
 impl ServerEvent {
     /// Bot chat tag of a delta event, when the stream must carry one.
     pub fn delta_bot_id(&self) -> Option<uuid::Uuid> {
@@ -49,6 +38,26 @@ impl ServerEvent {
             _ => None,
         }
     }
+    /// JSON `data` of the unnamed SSE frame for this event (upstream
+    /// app.ts `/api/events` writes `data: {"type": ...}` and never an
+    /// `event:` field). The Rust bus carries no delta text, activity
+    /// items or trace turn id, so those payloads hold only `type` (and
+    /// a delta's `botId`); the client guards each field and ignores a
+    /// payload without them, while `refresh` drives its state reload.
+    pub fn wire_payload(&self) -> String {
+        let payload = match self {
+            ServerEvent::Refresh => serde_json::json!({ "type": "refresh" }),
+            ServerEvent::Working { .. } => serde_json::json!({ "type": "working" }),
+            ServerEvent::Delta { bot_id, .. } => match bot_id {
+                Some(bot) => serde_json::json!({ "type": "delta", "botId": bot }),
+                None => serde_json::json!({ "type": "delta" }),
+            },
+            ServerEvent::Activity { .. } => serde_json::json!({ "type": "activity" }),
+            ServerEvent::Trace { .. } => serde_json::json!({ "type": "trace" }),
+        };
+        payload.to_string()
+    }
+
     /// SSE event name for this event as seen by `owner_id`, or `None`
     /// when the stream must drop it (upstream forwarding filter).
     pub fn forward_name(&self, owner_id: &str) -> Option<&'static str> {
@@ -154,8 +163,15 @@ mod tests {
     #[test]
     fn delta_payload_tags_bot_chats_only() {
         let bot = uuid::Uuid::new_v4();
-        assert_eq!(delta_data(None), "");
-        assert_eq!(delta_data(Some(bot)), format!("{{\"botId\":\"{bot}\"}}"));
+        assert_eq!(
+            ServerEvent::Delta {
+                owner_id: "o1".into(),
+                channel: "web".into(),
+                bot_id: None,
+            }
+            .wire_payload(),
+            r#"{"type":"delta"}"#
+        );
         let tagged = ServerEvent::Delta {
             owner_id: "o1".into(),
             channel: "web".into(),
@@ -163,6 +179,13 @@ mod tests {
         };
         assert_eq!(tagged.delta_bot_id(), Some(bot));
         assert_eq!(tagged.forward_name("o1"), Some("delta"));
+        let tagged_payload: serde_json::Value =
+            serde_json::from_str(&tagged.wire_payload()).expect("delta payload is JSON");
+        assert_eq!(
+            tagged_payload,
+            serde_json::json!({ "type": "delta", "botId": bot })
+        );
         assert_eq!(ServerEvent::Refresh.delta_bot_id(), None);
+        assert_eq!(ServerEvent::Refresh.wire_payload(), r#"{"type":"refresh"}"#);
     }
 }

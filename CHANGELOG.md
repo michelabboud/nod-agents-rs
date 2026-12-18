@@ -2,6 +2,11 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.14 — 2026-12-18
+
+### Fixed
+- **Chat replies now appear without reloading the page.** `GET /api/events` wrote named events (`event: refresh`) with an empty body, while upstream writes unnamed `data: {"type":"refresh"}` frames. Browsers drop events that have no `data:` line, and the web client listens through `EventSource.onmessage`, which only sees unnamed events, so no live update ever reached the page: a reply was saved but showed only after a reload. Every event is now an unnamed JSON `data:` frame with its `type` (and a delta's `botId`), matching upstream. A regression test reads the real SSE body; a Playwright check on the live server saw the reply appear 4.8 s after sending, with no reload.
+
 ## 1.36.13 — 2026-12-17
 
 ### Fixed
