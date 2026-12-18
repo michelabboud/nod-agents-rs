@@ -107,3 +107,26 @@ fn inspect_reports_a_file_and_refuses_one_outside_the_folder() {
     let out = run(dir.path(), &["inspect", "data.csv", "--preview", "0"]);
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn hostile_files_end_in_json_never_a_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("bad.xlsx"), b"PK\x03\x04garbage").unwrap();
+    std::fs::write(
+        dir.path().join("flood.csv"),
+        format!("\"{}", "x".repeat(2_000_000)),
+    )
+    .unwrap();
+    for (file, expected) in [("bad.xlsx", Some(1)), ("flood.csv", Some(0))] {
+        let out = run(dir.path(), &["inspect", file]);
+        assert_eq!(out.status.code(), expected, "{file}: {out:?}");
+        let report = if expected == Some(0) {
+            &out.stdout
+        } else {
+            &out.stderr
+        };
+        let value = json(report);
+        assert!(report.len() < 4_000, "{file}: {} bytes", report.len());
+        assert!(value.is_object());
+    }
+}

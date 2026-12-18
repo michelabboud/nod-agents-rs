@@ -15,6 +15,10 @@ pub const DEFAULT_MAX_MEMORY_MB: u64 = 4096;
 pub const DEFAULT_MAX_CPU_SECONDS: u64 = 300;
 /// Largest file the process may write, in MiB.
 pub const MAX_OUTPUT_MB: u64 = 1024;
+/// Highest values the environment may set: the variables tune the caps,
+/// they cannot switch them off (and the product cannot overflow).
+pub const CEILING_MEMORY_MB: u64 = 16 * 1024;
+pub const CEILING_CPU_SECONDS: u64 = 3600;
 
 fn env_number(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -28,8 +32,12 @@ fn env_number(name: &str, default: u64) -> u64 {
 /// process already has below ours is kept (never raised).
 #[cfg(unix)]
 pub fn apply() -> Result<()> {
-    let memory = env_number("NOD_ARTIFACTS_MAX_MEMORY_MB", DEFAULT_MAX_MEMORY_MB) * 1024 * 1024;
-    let cpu = env_number("NOD_ARTIFACTS_MAX_CPU_SECONDS", DEFAULT_MAX_CPU_SECONDS);
+    let memory = env_number("NOD_ARTIFACTS_MAX_MEMORY_MB", DEFAULT_MAX_MEMORY_MB)
+        .min(CEILING_MEMORY_MB)
+        * 1024
+        * 1024;
+    let cpu = env_number("NOD_ARTIFACTS_MAX_CPU_SECONDS", DEFAULT_MAX_CPU_SECONDS)
+        .min(CEILING_CPU_SECONDS);
     set(libc::RLIMIT_AS, memory)?;
     set(libc::RLIMIT_CPU, cpu)?;
     set(libc::RLIMIT_FSIZE, MAX_OUTPUT_MB * 1024 * 1024)?;

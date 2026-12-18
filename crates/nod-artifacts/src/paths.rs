@@ -109,6 +109,24 @@ impl Root {
         let parent = joined
             .parent()
             .ok_or_else(|| ArtifactError::path(raw, "the path names no file"))?;
+        // Check the deepest folder that already exists before creating any:
+        // a symlinked folder (`.nod -> /elsewhere`) must not get new
+        // folders made through it.
+        let mut existing = parent;
+        while !existing.exists() {
+            existing = existing
+                .parent()
+                .ok_or_else(|| ArtifactError::path(raw, "the path names no folder"))?;
+        }
+        let real_existing = existing
+            .canonicalize()
+            .map_err(|error| ArtifactError::path(raw, error.to_string()))?;
+        if !real_existing.starts_with(&self.base) {
+            return Err(ArtifactError::path(
+                raw,
+                "the folder resolves outside the working folder",
+            ));
+        }
         fs::create_dir_all(parent).map_err(|error| ArtifactError::path(raw, error.to_string()))?;
         let real_parent = parent
             .canonicalize()

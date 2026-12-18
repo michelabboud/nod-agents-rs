@@ -36,6 +36,7 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<String, ArtifactError> {
     limits::apply()?;
+    nod_artifacts::install_panic_hook();
     let to_json = |value: &dyn erased::Json| value.json();
     match args
         .iter()
@@ -54,17 +55,21 @@ fn run(args: &[String]) -> Result<String, ArtifactError> {
             }),
         ["make", spec] => {
             let root = Root::new(&std::env::current_dir()?)?;
-            let made = nod_artifacts::make_from_file(spec, &root)?;
+            let made = nod_artifacts::guarded(|| nod_artifacts::make_from_file(spec, &root))?;
             Ok(to_json(&made))
         }
         ["inspect", file] => {
             let root = Root::new(&std::env::current_dir()?)?;
-            Ok(to_json(&inspect::inspect(file, &root, &[])?))
+            Ok(to_json(&nod_artifacts::guarded(|| {
+                inspect::inspect(file, &root, &[])
+            })?))
         }
         ["inspect", file, "--preview", pages] => {
             let root = Root::new(&std::env::current_dir()?)?;
             let pages = inspect::parse_pages(pages)?;
-            Ok(to_json(&inspect::inspect(file, &root, &pages)?))
+            Ok(to_json(&nod_artifacts::guarded(|| {
+                inspect::inspect(file, &root, &pages)
+            })?))
         }
         ["help"] | ["--help"] | ["-h"] | [] => Ok(USAGE.to_string()),
         _ => Err(ArtifactError::spec(

@@ -12,7 +12,9 @@ pub mod limits;
 pub mod paths;
 pub mod registry;
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::Mutex;
 
 use error::{ArtifactError, Result};
 use paths::Root;
@@ -50,4 +52,45 @@ fn same_file(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
+}
+
+/// The last panic message, kept by the hook [`install_panic_hook`] installs
+/// so [`guarded`] can report it as JSON instead of the default stderr text.
+static LAST_PANIC: Mutex<Option<String>> = Mutex::new(None);
+
+/// Replaces the default panic printer: the binary's error contract is one
+/// JSON object on stderr, so a panic's text is kept for [`guarded`] to
+/// report instead of being printed.
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let location = info
+            .location()
+            .map(|l| format!(" at {}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        if let Ok(mut last) = LAST_PANIC.lock() {
+            *last = Some(format!("{message}{location}"));
+        }
+    }));
+}
+
+/// Runs `work`, turning a panic inside a parser or renderer into a
+/// `Failed` error. Libraries reading hostile files have panicked before;
+/// a panic must not escape the JSON contract.
+pub fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| {
+        let detail = LAST_PANIC
+            .lock()
+            .ok()
+            .and_then(|mut last| last.take())
+            .unwrap_or_else(|| "no detail".to_string());
+        Err(ArtifactError::failed(format!(
+            "the file could not be processed (internal error: {detail})"
+        )))
+    })
 }
