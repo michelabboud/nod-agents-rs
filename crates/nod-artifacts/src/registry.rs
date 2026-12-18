@@ -94,6 +94,7 @@ kinds! {
     kinds::subtitles::Subtitles,
     kinds::archive::Archive,
     kinds::calendar::Calendar,
+    kinds::contact::ContactCard,
 }
 
 #[cfg(test)]
