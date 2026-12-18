@@ -110,6 +110,10 @@ kinds! {
     kinds::chart::Chart,
     kinds::diagram::Diagram,
     kinds::html::HtmlPage,
+    kinds::pdf::Pdf,
+    kinds::template::Template,
+    kinds::markdown::Markdown,
+    kinds::pptx::Pptx,
 }
 
 #[cfg(test)]

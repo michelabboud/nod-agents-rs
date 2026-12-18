@@ -26,6 +26,10 @@ rust_xlsxwriter = "=0.106.0"
 calamine = "=0.40.0"
 csv = "=1.4.0"
 docx-rs = "=0.4.22"
+# PowerPoint: generation only, no renderer (spike 2026-12-18, see src/kinds/pptx.rs). `system-fonts`
+# is only there so oxml-layout compiles when fontdb's `fs` feature is on (typst already enables it);
+# the tool never asks rpptx to load or render fonts.
+rpptx = { version = "=0.16.0", default-features = false, features = ["default-template", "system-fonts"] }
 # Visuals
 charts-rs = "=2.7.0"
 resvg = "=0.51.0"

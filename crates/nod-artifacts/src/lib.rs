@@ -12,6 +12,7 @@ pub mod limits;
 pub mod paths;
 pub mod registry;
 pub mod render;
+pub mod typst_world;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
