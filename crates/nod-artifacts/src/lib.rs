@@ -11,6 +11,7 @@ pub mod kinds;
 pub mod limits;
 pub mod paths;
 pub mod registry;
+pub mod render;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;

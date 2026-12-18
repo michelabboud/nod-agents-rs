@@ -107,6 +107,9 @@ kinds! {
     kinds::epub::Epub,
     kinds::notebook::Notebook,
     kinds::feed::Feed,
+    kinds::chart::Chart,
+    kinds::diagram::Diagram,
+    kinds::html::HtmlPage,
 }
 
 #[cfg(test)]
