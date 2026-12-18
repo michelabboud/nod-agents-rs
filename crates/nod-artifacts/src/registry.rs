@@ -95,6 +95,7 @@ kinds! {
     kinds::archive::Archive,
     kinds::calendar::Calendar,
     kinds::contact::ContactCard,
+    kinds::email::Email,
 }
 
 #[cfg(test)]
