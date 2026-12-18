@@ -96,6 +96,7 @@ kinds! {
     kinds::calendar::Calendar,
     kinds::contact::ContactCard,
     kinds::email::Email,
+    kinds::sqlite::Sqlite,
 }
 
 #[cfg(test)]
