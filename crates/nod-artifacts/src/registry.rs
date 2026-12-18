@@ -94,6 +94,7 @@ kinds! {
     kinds::subtitles::Subtitles,
     kinds::geo::Geo,
     kinds::epub::Epub,
+    kinds::notebook::Notebook,
 }
 
 #[cfg(test)]
