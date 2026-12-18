@@ -93,6 +93,7 @@ macro_rules! kinds {
 kinds! {
     kinds::subtitles::Subtitles,
     kinds::archive::Archive,
+    kinds::calendar::Calendar,
 }
 
 #[cfg(test)]
