@@ -2,6 +2,16 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.29 — 2026-12-18
+
+Fixes from the focused re-review of 1.36.27–1.36.28 (Opus 5.5), which confirmed every earlier fix but one.
+
+### Fixed
+- **Code inside a fence or an HTML block gained visible backslashes** (`\# a comment`), a regression of the 1.36.27 marker fix. Lines inside a fence or a raw HTML block are now left as written; only lines outside them are escaped.
+- Line-start markers after a lone carriage return, and a `---` underline followed by a tab, are kept too.
+- A list nested exactly eight levels deep (the documented maximum) was refused as "deeper than 8 levels".
+- An invoice quantity with too many digits is reported against `quantity`, not `unit_price`.
+
 ## 1.36.28 — 2026-12-18
 
 Fixes from the batch 1 deep review and the batch 2 deep and mechanical reviews of the Rust artifact tool, each validated against source (the deep reviews reproduced theirs on a release build).

@@ -412,6 +412,8 @@ fn compute(items: &[LineItem], decimals: u8) -> Result<Totals> {
                 "the line amount is out of range",
             ));
         }
+        decimal(item.quantity)
+            .ok_or_else(|| ArtifactError::spec(at("quantity"), "has too many digits"))?;
         let net = exact_line_minor(item.quantity, item.unit_price, decimals)
             .ok_or_else(|| ArtifactError::spec(at("unit_price"), "has too many digits"))?;
         lines.push(net);

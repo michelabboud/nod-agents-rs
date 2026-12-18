@@ -223,7 +223,7 @@ fn validate(block: &Block, index: usize) -> Result<()> {
 }
 
 fn check_depth(items: &[ListItem], depth: usize, at: &str) -> Result<()> {
-    if depth > MAX_LIST_DEPTH {
+    if !items.is_empty() && depth > MAX_LIST_DEPTH {
         return Err(ArtifactError::limit(format!(
             "{at} nests deeper than {MAX_LIST_DEPTH} levels"
         )));
@@ -280,14 +280,54 @@ pub fn spans(text: &str) -> Vec<Span> {
 /// them literally already.
 fn escape_block_starts(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
-    for line in text.split_inclusive('\n') {
+    // An open code fence (its character and length) or raw HTML block: their
+    // lines are shown literally by `spans`, so a backslash would show too.
+    let mut fence: Option<(u8, usize)> = None;
+    let mut in_html = false;
+    let mut after_cr = false;
+    // Comrak ends a line at LF, CR or CRLF; so does this loop.
+    for line in text.split_inclusive(['\n', '\r']) {
+        if line == "\n" && after_cr {
+            out.push_str(line);
+            after_cr = false;
+            continue;
+        }
+        after_cr = line.ends_with('\r');
         let indent = line.len() - line.trim_start_matches(' ').len();
+        let (lead, rest) = line.split_at(indent);
+        let body = rest.trim_end_matches(['\n', '\r']);
+        if let Some((marker, length)) = fence {
+            if indent <= 3
+                && fence_run(body, marker) >= length
+                && body.trim_start_matches(marker as char).trim().is_empty()
+            {
+                fence = None;
+            }
+            out.push_str(line);
+            continue;
+        }
+        if in_html {
+            in_html = !body.trim().is_empty();
+            out.push_str(line);
+            continue;
+        }
         if indent > 3 {
             out.push_str(line);
             continue;
         }
-        let (lead, rest) = line.split_at(indent);
-        let body = rest.trim_end_matches(['\n', '\r']);
+        if let Some(marker) = body.bytes().next().filter(|b| *b == b'`' || *b == b'~') {
+            let length = fence_run(body, marker);
+            if length >= 3 {
+                fence = Some((marker, length));
+                out.push_str(line);
+                continue;
+            }
+        }
+        if body.starts_with('<') {
+            in_html = true;
+            out.push_str(line);
+            continue;
+        }
         out.push_str(lead);
         if let Some(at) = block_marker(body) {
             out.push_str(&rest[..at]);
@@ -300,6 +340,11 @@ fn escape_block_starts(text: &str) -> String {
     out
 }
 
+/// How many `marker` characters `body` starts with.
+fn fence_run(body: &str, marker: u8) -> usize {
+    body.bytes().take_while(|b| *b == marker).count()
+}
+
 /// Where to put the escaping backslash in `body` (a line without its
 /// indent), if the line starts a block.
 fn block_marker(body: &str) -> Option<usize> {
@@ -309,7 +354,11 @@ fn block_marker(body: &str) -> Option<usize> {
     match first {
         b'#' | b'>' | b'|' => Some(0),
         b'-' | b'+' | b'*' if spaced(1) => Some(0),
-        b'-' | b'*' | b'_' | b'=' if body.bytes().all(|b| b == first || b == b' ') => Some(0),
+        b'-' | b'*' | b'_' | b'='
+            if body.bytes().all(|b| b == first || b == b' ' || b == b'\t') =>
+        {
+            Some(0)
+        }
         b':' | b'-' if body.contains('|') && body.bytes().all(|b| b"|:- \t".contains(&b)) => {
             Some(0)
         }
@@ -743,6 +792,17 @@ mod tests {
             assert_eq!(text(literal), literal);
         }
         assert_eq!(text("a | b\n--|--"), "a | b --|--");
+        assert_eq!(text("Intro\r1. item"), "Intro 1. item");
+        assert_eq!(text("Title\n---\t"), "Title ---");
+        // Lines inside a fence or an HTML block are shown as written, with no
+        // escaping backslash.
+        let code = text("```\n# a comment\n- item\n1. step\n```");
+        assert_eq!(code, "# a comment\n- item\n1. step");
+        let html = text("<div>\n# not a heading\n</div>\n\n- after");
+        assert!(
+            html.contains("\n# not a heading\n") && html.ends_with("- after"),
+            "{html:?}"
+        );
         assert_eq!(text("Title\n---"), "Title ---");
         // Styling still works after an escaped marker.
         let styled = spans("- **bold** stays");
@@ -867,6 +927,33 @@ mod tests {
         }))
         .unwrap_err();
         assert!(error.to_string().contains("blocks[0]"), "{error}");
+    }
+
+    #[test]
+    fn lists_may_nest_exactly_max_list_depth_levels() {
+        let nested = |levels: usize| {
+            (0..levels)
+                .map(|level| format!("{}- level {}\n", "  ".repeat(level), level + 1))
+                .collect::<String>()
+        };
+        assert!(
+            expand(vec![Block::Markdown {
+                text: nested(MAX_LIST_DEPTH)
+            }])
+            .is_ok()
+        );
+        let mut item = ListItem::Text("deepest".into());
+        for _ in 0..MAX_LIST_DEPTH {
+            item = ListItem::Nested {
+                text: "x".into(),
+                items: vec![item],
+            };
+        }
+        let too_deep = expand(vec![Block::List {
+            items: vec![item],
+            ordered: false,
+        }]);
+        assert!(too_deep.unwrap_err().to_string().contains("deeper"));
     }
 
     #[test]
