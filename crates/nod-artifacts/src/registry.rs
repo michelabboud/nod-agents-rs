@@ -94,6 +94,7 @@ kinds! {
     kinds::subtitles::Subtitles,
     kinds::pdf::Pdf,
     kinds::template::Template,
+    kinds::markdown::Markdown,
 }
 
 #[cfg(test)]
