@@ -11,10 +11,12 @@
 //! `resources_dir`, and `<image>` elements may only carry `data:` URIs, so an
 //! SVG can never make the tool read a file or reach the network.
 
-use std::sync::{Arc, LazyLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use resvg::tiny_skia;
 use resvg::usvg::{self, fontdb};
+use typst::text::{Coverage, FontInfo};
 
 use crate::error::{ArtifactError, Result};
 
@@ -45,6 +47,27 @@ pub const MONO_FAMILIES: &[&str] = &[
     "Noto Mono",
 ];
 
+/// Families tried first, in this order, for a character the chosen font
+/// lacks, before every other face in load order. Without this list the
+/// fallback would depend on file names (a monochrome DejaVu emoji sorts
+/// before Noto Color Emoji).
+pub const FALLBACK_FAMILIES: &[&str] = &[
+    "Noto Sans",
+    "Noto Sans CJK SC",
+    "Noto Sans CJK JP",
+    "Noto Sans CJK KR",
+    "Noto Sans CJK TC",
+    "Noto Sans CJK HK",
+    "Noto Color Emoji",
+    "Noto Sans Symbols",
+    "Noto Sans Symbols 2",
+    "Noto Sans Math",
+    "Liberation Sans",
+    "DejaVu Sans",
+];
+/// The colour emoji family, tried before all others for emoji characters.
+pub const EMOJI_FAMILY: &str = "Noto Color Emoji";
+
 /// The process-wide font database and the families chosen for the generic
 /// CSS names.
 struct Fonts {
@@ -54,14 +77,12 @@ struct Fonts {
 
 static FONTS: LazyLock<Fonts> = LazyLock::new(build_fonts);
 
-static RESOLVER: LazyLock<usvg::FontdbResolver> =
-    LazyLock::new(|| usvg::FontdbResolver::new(|| Arc::clone(&FONTS.db)));
+static RESOLVER: LazyLock<Resolver> = LazyLock::new(|| Resolver::new(Arc::clone(&FONTS.db)));
 
 fn build_fonts() -> Fonts {
     let mut db = fontdb::Database::new();
-    // System fonts first: per-character fallback walks the database in load
-    // order, so the container's Noto CJK and colour emoji win over the
-    // bundled fonts, which only cover Latin.
+    // System fonts first, then the bundled ones (Latin only), so the
+    // container's fonts win wherever both could serve.
     for path in crate::fonts::font_files() {
         // A broken font file is skipped; the others still load.
         let _ = db.load_font_file(&path);
@@ -88,6 +109,123 @@ fn build_fonts() -> Fonts {
     Fonts {
         db: Arc::new(db),
         sans,
+    }
+}
+
+/// Characters that should come from the colour emoji font when the chosen
+/// font lacks them: pictographs, dingbats, flags and the joiners and
+/// selectors of emoji sequences.
+fn is_emoji(c: char) -> bool {
+    matches!(u32::from(c),
+        0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0xFE0F | 0x200D | 0x20E3 | 0xE0020..=0xE007F)
+}
+
+/// Selects faces from the shared database: the families the SVG names (then
+/// the sans-serif default), and for a missing character the
+/// [`FALLBACK_FAMILIES`] first, then any face that has it.
+struct Resolver {
+    db: Arc<fontdb::Database>,
+    ids: Vec<fontdb::ID>,
+    keys: HashMap<fontdb::ID, usvg::FontKey>,
+    /// Each face's character coverage, read the first time it is needed.
+    coverage: Vec<OnceLock<Option<Coverage>>>,
+}
+
+impl Resolver {
+    fn new(db: Arc<fontdb::Database>) -> Self {
+        let ids: Vec<fontdb::ID> = db.faces().map(|face| face.id).collect();
+        let keys = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (*id, usvg::FontKey(index as u64)))
+            .collect();
+        let coverage = ids.iter().map(|_| OnceLock::new()).collect();
+        Self {
+            db,
+            ids,
+            keys,
+            coverage,
+        }
+    }
+
+    fn id(&self, key: usvg::FontKey) -> Option<fontdb::ID> {
+        self.ids.get(usize::try_from(key.0).ok()?).copied()
+    }
+
+    fn covers(&self, key: usvg::FontKey, c: char) -> bool {
+        let Some(index) = usize::try_from(key.0).ok() else {
+            return false;
+        };
+        let (Some(slot), Some(id)) = (self.coverage.get(index), self.id(key)) else {
+            return false;
+        };
+        slot.get_or_init(|| {
+            self.db
+                .with_face_data(id, |data, face| {
+                    FontInfo::new(data, face).map(|info| info.coverage)
+                })
+                .flatten()
+        })
+        .as_ref()
+        .is_some_and(|coverage| coverage.contains(u32::from(c)))
+    }
+
+    fn query(&self, families: &[fontdb::Family<'_>], font: &usvg::Font) -> Option<usvg::FontKey> {
+        let query = fontdb::Query {
+            families,
+            weight: fontdb::Weight(font.weight()),
+            stretch: font.stretch().into(),
+            style: font.style().into(),
+        };
+        self.db
+            .query(&query)
+            .and_then(|id| self.keys.get(&id).copied())
+    }
+}
+
+impl usvg::FontResolver for Resolver {
+    fn select_font(&self, font: &usvg::Font) -> Option<usvg::FontKey> {
+        let mut families: Vec<fontdb::Family<'_>> = font
+            .families()
+            .iter()
+            .map(|family| match family {
+                usvg::FontFamily::Serif => fontdb::Family::Serif,
+                usvg::FontFamily::SansSerif => fontdb::Family::SansSerif,
+                usvg::FontFamily::Cursive => fontdb::Family::Cursive,
+                usvg::FontFamily::Fantasy => fontdb::Family::Fantasy,
+                usvg::FontFamily::Monospace => fontdb::Family::Monospace,
+                usvg::FontFamily::Named(name) => fontdb::Family::Name(name),
+            })
+            .collect();
+        families.push(fontdb::Family::SansSerif);
+        self.query(&families, font)
+    }
+
+    fn select_fallback(
+        &self,
+        c: char,
+        font: &usvg::Font,
+        used: &[usvg::FontKey],
+    ) -> Option<usvg::FontKey> {
+        let emoji_first = is_emoji(c).then_some(EMOJI_FAMILY);
+        let preferred = emoji_first
+            .into_iter()
+            .chain(FALLBACK_FAMILIES.iter().copied())
+            .filter_map(|family| self.query(&[fontdb::Family::Name(family)], font));
+        let any = (0..self.ids.len()).map(|index| usvg::FontKey(index as u64));
+        preferred
+            .chain(any)
+            .find(|key| !used.contains(key) && self.covers(*key, c))
+    }
+
+    fn load(&self, key: usvg::FontKey) -> Option<usvg::FontData> {
+        let id = self.id(key)?;
+        match self.db.face_source(id)? {
+            (fontdb::Source::Binary(data), index) => Some(usvg::FontData { data, index }),
+            _ => self
+                .db
+                .with_face_data(id, |data, index| usvg::FontData::new(data.to_vec(), index)),
+        }
     }
 }
 
@@ -259,6 +397,22 @@ mod tests {
         assert!(w <= MAX_PNG_SIDE && h <= MAX_PNG_SIDE);
         assert!(u64::from(w) * u64::from(h) <= MAX_PNG_PIXELS);
         assert_eq!(w, 2 * h);
+    }
+
+    #[test]
+    fn emoji_fall_back_to_the_colour_emoji_font() {
+        if !families().iter().any(|f| f == EMOJI_FAMILY) {
+            return; // nothing to prove on a host without the colour emoji font
+        }
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="60"><text x="5" y="50" font-size="40" font-family="sans-serif">🚀</text></svg>"#;
+        let png = decode(&svg_to_png(svg, None).unwrap());
+        // A colour glyph has saturated pixels; a monochrome fallback has none.
+        let colourful = png.pixels().any(|p| {
+            let [r, g, b, a] = p.0;
+            a > 200 && (i16::from(r) - i16::from(g)).abs() > 60
+                || a > 200 && (i16::from(g) - i16::from(b)).abs() > 60
+        });
+        assert!(colourful, "the emoji was not drawn in colour");
     }
 
     #[test]
