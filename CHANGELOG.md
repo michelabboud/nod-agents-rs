@@ -2,6 +2,11 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.17 — 2026-12-18
+
+### Changed
+- **The desktop window and its text now fit the screen.** The window opened at a fixed 1100×720 with 15-pixel text, which on a 4K screen reported at scale 1 (as WSLg and many X11 setups do) took a quarter of the screen with tiny text. The app now derives a UI scale from the display (its logical size against a 1080p reference, in quarter steps, never below 1, so an OS that already scales is not scaled twice), multiplies it by the stored zoom preference (which was saved but never applied), and sets GPUI's base text size from it every frame, so moving the window to another monitor rescales it. The remaining hard-coded pixel sizes (input, title bar, sidebar, buttons, image previews, cursor) now follow the same scale. The first window takes 70 % × 80 % of the screen, at least the scaled base size, at most 95 %. On a 3840×2160 screen: scale 2, window 2688×1728. Two tests cover the scale rule (4K, 1080p, 1440p, small, ultrawide, 8K, invalid sizes, zoom) and the window-size rule.
+
 ## 1.36.16 — 2026-12-18
 
 ### Fixed

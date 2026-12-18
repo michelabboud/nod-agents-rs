@@ -4281,7 +4281,7 @@ dependencies = [
 
 [[package]]
 name = "nod-desktop"
-version = "1.36.16"
+version = "1.36.17"
 dependencies = [
  "base64 0.23.1",
  "fs2",
@@ -4303,7 +4303,7 @@ dependencies = [
 
 [[package]]
 name = "nod-ports"
-version = "1.36.16"
+version = "1.36.17"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4317,7 +4317,7 @@ dependencies = [
 
 [[package]]
 name = "nod-providers"
-version = "1.36.16"
+version = "1.36.17"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -4348,7 +4348,7 @@ dependencies = [
 
 [[package]]
 name = "nod-runtime"
-version = "1.36.16"
+version = "1.36.17"
 dependencies = [
  "async-trait",
  "nod-ports",
@@ -4361,7 +4361,7 @@ dependencies = [
 
 [[package]]
 name = "nod-server"
-version = "1.36.16"
+version = "1.36.17"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4400,7 +4400,7 @@ dependencies = [
 
 [[package]]
 name = "nod-shared"
-version = "1.36.16"
+version = "1.36.17"
 dependencies = [
  "serde",
  "serde_json",

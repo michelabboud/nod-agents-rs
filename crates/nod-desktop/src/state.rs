@@ -924,6 +924,75 @@ pub fn clamped_zoom(zoom: f32) -> f32 {
     }
 }
 
+/// Screen size (logical pixels) the desktop UI's base sizes were
+/// designed for: a 1080p display at platform scale 1.
+pub const UI_REFERENCE_SIZE: (f32, f32) = (1920.0, 1080.0);
+/// Largest automatic UI scale (an 8K display at platform scale 1).
+pub const UI_AUTO_SCALE_MAX: f32 = 4.0;
+/// Automatic scale moves in quarter steps so text stays on crisp,
+/// predictable sizes instead of tracking odd resolutions exactly.
+pub const UI_AUTO_SCALE_STEP: f32 = 0.25;
+/// GPUI's default rem: every `text_sm()`, `p_2()` etc. derives
+/// from it, so scaling the rem scales the whole UI.
+pub const UI_BASE_REM_PX: f32 = 16.0;
+/// Window size at scale 1, before the screen-share rule applies.
+pub const UI_BASE_WINDOW: (f32, f32) = (1100.0, 720.0);
+/// Share of the screen a new window takes (width, height).
+pub const UI_WINDOW_SCREEN_SHARE: (f32, f32) = (0.7, 0.8);
+/// A new window never covers more than this share of the screen.
+pub const UI_WINDOW_SCREEN_MAX: f32 = 0.95;
+
+/// Automatic UI scale for a display whose size GPUI reports in
+/// logical pixels. When the OS already scales (a 4K screen at 200 %
+/// reports 1920x1080 logical), this stays 1; when it does not (WSLg
+/// and many X11 setups report a 4K screen as 3840x2160 at scale 1),
+/// it scales text and layout up so they keep their 1080p size. The
+/// smaller of the two axis ratios wins (ultrawide screens do not get
+/// taller text), floored to [`UI_AUTO_SCALE_STEP`], never below 1.
+pub fn auto_ui_scale(display_width: f32, display_height: f32) -> f32 {
+    if !(display_width.is_finite() && display_height.is_finite())
+        || display_width <= 0.0
+        || display_height <= 0.0
+    {
+        return 1.0;
+    }
+    let ratio = (display_width / UI_REFERENCE_SIZE.0).min(display_height / UI_REFERENCE_SIZE.1);
+    let stepped = (ratio / UI_AUTO_SCALE_STEP).floor() * UI_AUTO_SCALE_STEP;
+    stepped.clamp(1.0, UI_AUTO_SCALE_MAX)
+}
+
+/// Effective UI scale: the automatic display scale times the
+/// user's stored zoom preference (clamped like upstream).
+pub fn effective_ui_scale(display_width: f32, display_height: f32, zoom: f32) -> f32 {
+    auto_ui_scale(display_width, display_height) * clamped_zoom(zoom)
+}
+
+/// Initial window size for a display: the scaled base size or the
+/// screen share, whichever is larger, capped at
+/// [`UI_WINDOW_SCREEN_MAX`] of the screen. Unknown display: base size.
+pub fn initial_window_size(display_width: f32, display_height: f32, scale: f32) -> (f32, f32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    if !(display_width.is_finite() && display_height.is_finite())
+        || display_width <= 0.0
+        || display_height <= 0.0
+    {
+        return (UI_BASE_WINDOW.0 * scale, UI_BASE_WINDOW.1 * scale);
+    }
+    let fit = |base: f32, share: f32, screen: f32| {
+        (base * scale)
+            .max(screen * share)
+            .min(screen * UI_WINDOW_SCREEN_MAX)
+    };
+    (
+        fit(UI_BASE_WINDOW.0, UI_WINDOW_SCREEN_SHARE.0, display_width),
+        fit(UI_BASE_WINDOW.1, UI_WINDOW_SCREEN_SHARE.1, display_height),
+    )
+}
+
 /// GPUI-native desktop preferences (desktop D11): the upstream
 /// settings record's desktop-owned fields (theme, notifications +
 /// quiet hours feeding D6, launch-at-login + keep-awake feeding
@@ -2685,6 +2754,42 @@ mod tests {
         assert!(!should_notify(&prefs2, "23:00", false));
         prefs2.notifications = false;
         assert!(!should_notify(&prefs2, "12:00", false));
+    }
+
+    /// Live launch 2026-12-18: WSLg reports a 4K screen as
+    /// 3840x2160 at platform scale 1, so the fixed 1100x720 window
+    /// and 15 px text came out a quarter-screen and tiny.
+    #[test]
+    fn auto_ui_scale_tracks_unscaled_high_resolution_displays() {
+        assert_eq!(auto_ui_scale(3840.0, 2160.0), 2.0);
+        assert_eq!(auto_ui_scale(1920.0, 1080.0), 1.0);
+        // OS-scaled 4K at 200 % reports 1080p logical: no double scaling.
+        assert_eq!(auto_ui_scale(1920.0, 1080.0), 1.0);
+        assert_eq!(auto_ui_scale(2560.0, 1440.0), 1.25);
+        assert_eq!(auto_ui_scale(1366.0, 768.0), 1.0, "never below 1");
+        assert_eq!(
+            auto_ui_scale(5120.0, 1440.0),
+            1.25,
+            "ultrawide: height decides"
+        );
+        assert_eq!(auto_ui_scale(15360.0, 8640.0), UI_AUTO_SCALE_MAX);
+        assert_eq!(auto_ui_scale(0.0, 1080.0), 1.0);
+        assert_eq!(auto_ui_scale(f32::NAN, 1080.0), 1.0);
+        assert_eq!(effective_ui_scale(3840.0, 2160.0, 1.5), 3.0);
+        assert_eq!(effective_ui_scale(3840.0, 2160.0, f32::NAN), 2.0);
+    }
+
+    #[test]
+    fn initial_window_size_follows_the_screen() {
+        assert_eq!(initial_window_size(3840.0, 2160.0, 2.0), (2688.0, 1728.0));
+        assert_eq!(initial_window_size(1920.0, 1080.0, 1.0), (1344.0, 864.0));
+        // Small screen: base size, but never past 95 % of it.
+        let (w, h) = initial_window_size(1280.0, 720.0, 1.0);
+        assert_eq!((w, h), (1100.0, 684.0));
+        // A large zoom cannot push the window off the screen.
+        let (w, h) = initial_window_size(1920.0, 1080.0, 3.0);
+        assert_eq!((w, h), (1824.0, 1026.0));
+        assert_eq!(initial_window_size(0.0, 0.0, 2.0), (2200.0, 1440.0));
     }
 
     #[test]

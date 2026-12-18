@@ -82,8 +82,8 @@
 //!   events are wired); pixel scrolling to the D15 anchor (the
 //!   message list exposes no scroll handle yet — the anchor
 //!   highlights once); local-time basis for quiet hours (UTC
-//!   interim in `ui.rs`); GPUI zoom/theme application of the
-//!   stored D11 values; keep-awake upstream gates beyond
+//!   interim in `ui.rs`); GPUI theme application of the stored
+//!   D11 value (zoom now applies: auto display scale x zoom); keep-awake upstream gates beyond
 //!   preference + engine-working (waiting/battery signals).
 
 // The client/state APIs and a few view helpers are exercised by the

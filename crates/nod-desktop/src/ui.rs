@@ -40,6 +40,18 @@ use gpui::{
 };
 use gpui_platform::application;
 
+/// A size designed in pixels at UI scale 1, expressed in rems so it
+/// follows the window's rem size (auto display scale x zoom).
+fn ui_rem(px_at_scale_1: f32) -> gpui::Rems {
+    gpui::rems(px_at_scale_1 / crate::state::UI_BASE_REM_PX)
+}
+
+/// A paint-time length designed in pixels at UI scale 1, scaled by
+/// the window's current rem size.
+fn ui_px(window: &Window, px_at_scale_1: f32) -> gpui::Pixels {
+    window.rem_size() * (px_at_scale_1 / crate::state::UI_BASE_REM_PX)
+}
+
 use crate::client::{
     ApprovalAnswer, ApprovalState, ApprovalView, AttachmentView, Auth, ClientError, MessageRole,
     NodClient, StateResponse,
@@ -677,7 +689,7 @@ impl Element for TextElement {
                     len: marked_range.end - marked_range.start,
                     underline: Some(UnderlineStyle {
                         color: Some(run.color),
-                        thickness: px(1.0),
+                        thickness: ui_px(window, 1.0),
                         wavy: false,
                     }),
                     ..run.clone()
@@ -706,7 +718,7 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::new(
                         point(bounds.left() + cursor_pos, bounds.top()),
-                        size(px(2.), bounds.bottom() - bounds.top()),
+                        size(ui_px(window, 2.), bounds.bottom() - bounds.top()),
                     ),
                     rgb(BG_ACCENT),
                 )),
@@ -805,14 +817,14 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .text_color(rgb(TEXT_PRIMARY))
-            .line_height(px(22.))
-            .text_size(px(15.))
+            .line_height(ui_rem(22.))
+            .text_size(ui_rem(15.))
             .child(
                 div()
-                    .h(px(38.))
+                    .h(ui_rem(38.))
                     .w_full()
-                    .px(px(12.))
-                    .py(px(8.))
+                    .px(ui_rem(12.))
+                    .py(ui_rem(8.))
                     .rounded_md()
                     .bg(rgb(BG_INPUT))
                     .border_1()
@@ -1916,7 +1928,7 @@ impl ChatView {
                 card = card.child(
                     gpui::img(Arc::clone(image))
                         .w_full()
-                        .h(px(300.))
+                        .h(ui_rem(300.))
                         .with_fallback(|| {
                             div()
                                 .child("This image could not be displayed.")
@@ -2354,9 +2366,8 @@ impl ChatView {
     /// with the platform toggles (D6 quiet hours, D7 login item
     /// + keep-awake), feedback entry (D14), and the honest
     ///   update check (D8 seam). Theme/zoom/computer-directory
-    ///   are stored values shown read-only here; applying zoom
-    ///   scaling needs a GPUI window-scale hook (manual-smoke
-    ///   remainder in `main.rs`).
+    ///   are stored values shown read-only here; the stored zoom
+    ///   multiplies the automatic display scale in `render`.
     fn render_settings_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let on_off = |value: bool| if value { "On" } else { "Off" }.to_string();
         let mut section = div()
@@ -2776,6 +2787,21 @@ impl ChatView {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Auto UI scale: re-derived every frame from the display the
+        // window is on (it may move between monitors) times the
+        // stored zoom; every rem-based size follows the rem.
+        let scale = match window.display(cx) {
+            Some(display) => {
+                let screen = display.bounds().size;
+                crate::state::effective_ui_scale(
+                    f32::from(screen.width),
+                    f32::from(screen.height),
+                    self.prefs.zoom,
+                )
+            }
+            None => clamped_zoom(self.prefs.zoom),
+        };
+        window.set_rem_size(px(crate::state::UI_BASE_REM_PX * scale));
         // Foreground-suppression proxy for D6 (see AppState
         // window_focused docs) and the D15 scroll anchor: both
         // are consumed once per render without notifying.
@@ -2819,7 +2845,7 @@ impl Render for ChatView {
         };
 
         let titlebar = div()
-            .h(px(48.))
+            .h(ui_rem(48.))
             .w_full()
             .flex()
             .flex_row()
@@ -2889,7 +2915,7 @@ impl Render for ChatView {
                 .child("Refresh")
         };
         let sidebar = div()
-            .w(px(232.))
+            .w(ui_rem(232.))
             .flex()
             .flex_col()
             .gap_3()
@@ -3275,7 +3301,7 @@ impl Render for ChatView {
             .child(div().flex_1().child(self.input.clone()))
             .child(
                 send_button
-                    .h(px(38.))
+                    .h(ui_rem(38.))
                     .px_4()
                     .flex()
                     .items_center()
@@ -3400,7 +3426,18 @@ pub fn run(seed: RunSeed) {
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
 
-        let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
+        // Size the first window from the primary display: the auto
+        // UI scale (x stored zoom) and a share of the screen.
+        let (scale, screen) = match cx.primary_display() {
+            Some(display) => {
+                let screen = display.bounds().size;
+                let (w, h) = (f32::from(screen.width), f32::from(screen.height));
+                (crate::state::effective_ui_scale(w, h, prefs.zoom), (w, h))
+            }
+            None => (clamped_zoom(prefs.zoom), (0.0, 0.0)),
+        };
+        let (width, height) = crate::state::initial_window_size(screen.0, screen.1, scale);
+        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
