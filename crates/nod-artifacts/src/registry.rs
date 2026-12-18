@@ -92,6 +92,7 @@ macro_rules! kinds {
 
 kinds! {
     kinds::subtitles::Subtitles,
+    kinds::archive::Archive,
 }
 
 #[cfg(test)]
