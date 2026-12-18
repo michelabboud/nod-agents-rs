@@ -412,7 +412,8 @@ fn compute(items: &[LineItem], decimals: u8) -> Result<Totals> {
                 "the line amount is out of range",
             ));
         }
-        let net = net.round() as i128;
+        let net = exact_line_minor(item.quantity, item.unit_price, decimals)
+            .ok_or_else(|| ArtifactError::spec(at("unit_price"), "has too many digits"))?;
         lines.push(net);
         let rate_key = (item.tax_rate * 1000.0).round() as i64;
         taxes.entry(rate_key).or_default().0 += net;
@@ -430,6 +431,29 @@ fn compute(items: &[LineItem], decimals: u8) -> Result<Totals> {
         subtotal,
         total: subtotal + tax_total,
     })
+}
+
+/// `quantity x unit_price` in minor units, computed on the decimals the spec
+/// wrote and rounded once, half away from zero. In floating point 1.005 is
+/// 1.00499999...: an f64 product rounds half-cent lines the wrong way.
+/// `None` if the digits do not fit (the f64 range check runs first).
+fn exact_line_minor(quantity: f64, unit_price: f64, decimals: u8) -> Option<i128> {
+    let (q, q_exp) = decimal(quantity)?;
+    let (p, p_exp) = decimal(unit_price)?;
+    let numerator = q
+        .checked_mul(p)?
+        .checked_mul(10i128.checked_pow(u32::from(decimals))?)?;
+    Some(round_div(numerator, 10i128.checked_pow(q_exp + p_exp)?))
+}
+
+/// A finite f64 as `mantissa x 10^-exponent`, from its shortest round-trip
+/// form: the decimal the JSON spec wrote (`1.005` -> (1005, 3)).
+fn decimal(value: f64) -> Option<(i128, u32)> {
+    let text = value.to_string();
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    let exponent = u32::try_from(fraction.len()).ok()?;
+    let mantissa = format!("{whole}{fraction}").parse::<i128>().ok()?;
+    Some((mantissa, exponent))
 }
 
 /// `numerator / denominator` rounded half away from zero (denominator > 0).
@@ -732,6 +756,17 @@ mod tests {
             "notes": "Thank you for your **business**.",
             "tax_name": "VAT",
         })
+    }
+
+    #[test]
+    fn half_cent_lines_round_half_away_from_zero() {
+        assert_eq!(exact_line_minor(1.0, 1.005, 2), Some(101));
+        assert_eq!(exact_line_minor(1.0, 0.145, 2), Some(15));
+        assert_eq!(exact_line_minor(10.0, 0.125, 2), Some(125));
+        assert_eq!(exact_line_minor(3.0, 19.9, 2), Some(5970));
+        assert_eq!(exact_line_minor(1.0, -1.005, 2), Some(-101));
+        assert_eq!(exact_line_minor(12.5, 120.0, 0), Some(1500));
+        assert_eq!(decimal(1e20), Some((100_000_000_000_000_000_000, 0)));
     }
 
     #[test]

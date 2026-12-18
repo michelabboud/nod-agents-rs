@@ -21,6 +21,10 @@ pub const MAX_TABLE_CELLS: usize = 200_000;
 /// Longest Markdown text accepted in one block, in bytes (comrak has had
 /// pathological-input advisories; its authors advise capping input).
 pub const MAX_MARKDOWN_BYTES: usize = 512 * 1024;
+
+/// Nested inline styles (emphasis in a link in bold...) followed with their
+/// style; deeper ones keep their text unstyled. Bounds the recursion.
+pub const MAX_INLINE_DEPTH: usize = 100;
 /// Deepest list nesting.
 pub const MAX_LIST_DEPTH: usize = 8;
 
@@ -357,6 +361,14 @@ fn push(out: &mut Vec<Span>, text: &str, style: &Span) {
 }
 
 fn collect_inline<'a>(node: &'a AstNode<'a>, style: &Span, out: &mut Vec<Span>) {
+    collect_inline_at(node, style, out, 0);
+}
+
+fn collect_inline_at<'a>(node: &'a AstNode<'a>, style: &Span, out: &mut Vec<Span>, depth: usize) {
+    if depth > MAX_INLINE_DEPTH {
+        push(out, &flat_text(node), style);
+        return;
+    }
     for child in node.children() {
         let value = child.data.borrow().value.clone();
         match value {
@@ -372,41 +384,45 @@ fn collect_inline<'a>(node: &'a AstNode<'a>, style: &Span, out: &mut Vec<Span>) 
             NodeValue::SoftBreak => push(out, " ", style),
             NodeValue::LineBreak => push(out, "\n", style),
             NodeValue::HtmlInline(raw) | NodeValue::Raw(raw) => push(out, &raw, style),
-            NodeValue::Strong(_) => collect_inline(
+            NodeValue::Strong(_) => collect_inline_at(
                 child,
                 &Span {
                     bold: true,
                     ..style.clone()
                 },
                 out,
+                depth + 1,
             ),
-            NodeValue::Emph(_) => collect_inline(
+            NodeValue::Emph(_) => collect_inline_at(
                 child,
                 &Span {
                     italic: true,
                     ..style.clone()
                 },
                 out,
+                depth + 1,
             ),
-            NodeValue::Strikethrough(_) => collect_inline(
+            NodeValue::Strikethrough(_) => collect_inline_at(
                 child,
                 &Span {
                     strike: true,
                     ..style.clone()
                 },
                 out,
+                depth + 1,
             ),
-            NodeValue::Link(link) => collect_inline(
+            NodeValue::Link(link) => collect_inline_at(
                 child,
                 &Span {
                     link: safe_link(&link.url),
                     ..style.clone()
                 },
                 out,
+                depth + 1,
             ),
             NodeValue::Image(link) => push(out, &format!("[image: {}]", link.url), style),
             NodeValue::HtmlBlock(_) | NodeValue::CodeBlock(_) => literal_block(&value, style, out),
-            _ => collect_inline(child, style, out),
+            _ => collect_inline_at(child, style, out, depth + 1),
         }
     }
 }
@@ -524,6 +540,14 @@ fn inline_text_markdown<'a>(node: &'a AstNode<'a>) -> String {
 }
 
 fn write_inline<'a>(node: &'a AstNode<'a>, out: &mut String) {
+    write_inline_at(node, out, 0);
+}
+
+fn write_inline_at<'a>(node: &'a AstNode<'a>, out: &mut String, depth: usize) {
+    if depth > MAX_INLINE_DEPTH {
+        out.push_str(&escape_inline(&flat_text(node)));
+        return;
+    }
     for child in node.children() {
         let value = child.data.borrow().value.clone();
         match value {
@@ -546,12 +570,12 @@ fn write_inline<'a>(node: &'a AstNode<'a>, out: &mut String) {
             NodeValue::SoftBreak => out.push(' '),
             NodeValue::LineBreak => out.push_str("  \n"),
             NodeValue::HtmlInline(raw) | NodeValue::Raw(raw) => out.push_str(&escape_inline(&raw)),
-            NodeValue::Strong(_) => wrap(child, "**", out),
-            NodeValue::Emph(_) => wrap(child, "*", out),
-            NodeValue::Strikethrough(_) => wrap(child, "~~", out),
+            NodeValue::Strong(_) => wrap(child, "**", out, depth + 1),
+            NodeValue::Emph(_) => wrap(child, "*", out, depth + 1),
+            NodeValue::Strikethrough(_) => wrap(child, "~~", out, depth + 1),
             NodeValue::Link(link) => {
                 out.push('[');
-                write_inline(child, out);
+                write_inline_at(child, out, depth + 1);
                 out.push_str("](");
                 out.push_str(&link.url.replace(')', "%29").replace(' ', "%20"));
                 out.push(')');
@@ -563,10 +587,10 @@ fn write_inline<'a>(node: &'a AstNode<'a>, out: &mut String) {
                 if !out.is_empty() {
                     out.push(' ');
                 }
-                write_inline(child, out);
+                write_inline_at(child, out, depth + 1);
             }
             NodeValue::CodeBlock(_) | NodeValue::HtmlBlock(_) => write_literal_lines(&value, out),
-            _ => write_inline(child, out),
+            _ => write_inline_at(child, out, depth + 1),
         }
     }
 }
@@ -621,10 +645,28 @@ fn separate_line(out: &mut String) {
     }
 }
 
-fn wrap<'a>(node: &'a AstNode<'a>, marker: &str, out: &mut String) {
+fn wrap<'a>(node: &'a AstNode<'a>, marker: &str, out: &mut String, depth: usize) {
     out.push_str(marker);
-    write_inline(node, out);
+    write_inline_at(node, out, depth);
     out.push_str(marker);
+}
+
+/// The text under `node`, unstyled, gathered without recursion: past
+/// [`MAX_INLINE_DEPTH`] nested styles, deeper text is kept but not styled,
+/// so 60,000 nested `*` cannot overflow the stack.
+fn flat_text<'a>(node: &'a AstNode<'a>) -> String {
+    let mut text = String::new();
+    for descendant in node.descendants().skip(1) {
+        match &descendant.data.borrow().value {
+            NodeValue::Text(literal) => text.push_str(literal),
+            NodeValue::Code(code) => text.push_str(&code.literal),
+            NodeValue::HtmlInline(raw) | NodeValue::Raw(raw) => text.push_str(raw),
+            NodeValue::SoftBreak => text.push(' '),
+            NodeValue::LineBreak => text.push('\n'),
+            _ => {}
+        }
+    }
+    text
 }
 
 fn escape_inline(text: &str) -> String {
@@ -714,6 +756,28 @@ mod tests {
             "{fenced:?}"
         );
     }
+    #[test]
+    fn deeply_nested_styles_keep_their_text_without_overflowing_the_stack() {
+        // About 120 KB: 60,000 nested emphasis markers each side. Run on a
+        // 1 MiB stack, smaller than any the tool runs on.
+        let text = format!("{}deep{}", "*".repeat(60_000), "*".repeat(60_000));
+        let handle = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let inline = plain(&text);
+                let blocks = markdown_blocks(&format!("> {text}\n\n- {text}\n"));
+                (inline, blocks)
+            })
+            .unwrap();
+        let (inline, blocks) = handle.join().expect("no stack overflow");
+        assert!(
+            inline.contains("deep"),
+            "{}",
+            &inline[..inline.len().min(80)]
+        );
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+    }
+
     #[test]
     fn code_and_html_nested_in_quotes_and_lists_are_kept() {
         let blocks = markdown_blocks("> before\n>\n> ```\n> let x = 1;\n> ```\n");

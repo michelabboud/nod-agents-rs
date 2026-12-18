@@ -1,7 +1,9 @@
 //! Resource limits the tool sets on its own process before it reads a spec
 //! or an input file. Parsers of untrusted files (PDF, spreadsheets, images,
 //! archives) have had crash and exhaustion advisories; a limit turns a hostile
-//! file into a clean failure of one short-lived process.
+//! file into the failure of one short-lived process. The output-size limit
+//! ends as the usual JSON error; the memory and CPU limits end the process by
+//! abort or signal, with no JSON (the skill text tells the agent so).
 
 use crate::error::{ArtifactError, Result};
 

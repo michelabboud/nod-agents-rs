@@ -1,5 +1,8 @@
 //! Command line of `nod-artifacts`. Output is JSON on stdout; errors are one
 //! JSON object on stderr with exit code 2 (fix the spec) or 1 (failure).
+//! One exception: hitting the memory or CPU-time limit (or overflowing the
+//! stack inside a library) ends the process by signal or abort with no
+//! JSON; callers read a non-zero exit without JSON as "input rejected".
 
 use std::io::Write;
 use std::process::ExitCode;

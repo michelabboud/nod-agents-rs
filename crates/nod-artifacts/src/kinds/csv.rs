@@ -3,8 +3,11 @@
 //! Spreadsheet programs run a cell that starts with `=`, `+`, `-` or `@` as a
 //! formula when they open a CSV file (CSV or formula injection). Text cells
 //! that start with one of those, or with a tab or carriage return, get a
-//! leading apostrophe by default, which spreadsheets show as plain text.
-//! JSON numbers are written as numbers and never changed.
+//! leading apostrophe by default, and every text field is quoted so that a
+//! spreadsheet using another list separator (`;` in much of Europe) cannot
+//! split a formula out of the middle of one.
+//! JSON numbers are written as numbers: integers up to 2^64 exactly, and
+//! decimals to the 17 significant digits a JSON number keeps.
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -79,7 +82,7 @@ impl Delimiter {
 pub enum CsvCell {
     /// Text.
     Text(String),
-    /// A number, written exactly as given.
+    /// A number: integers up to 2^64 exactly, decimals to 17 significant digits.
     Number(serde_json::Number),
     /// Written as true or false.
     Bool(bool),
@@ -181,7 +184,16 @@ fn render(spec: &Spec, default: Delimiter) -> Result<Vec<u8>> {
     let mut writer = csv::WriterBuilder::new()
         .delimiter(delimiter.byte())
         .terminator(csv::Terminator::CRLF)
-        .quote_style(csv::QuoteStyle::Necessary)
+        // Quoting only where this file's delimiter needs it leaves `a;=1+1`
+        // bare in a comma file, and a spreadsheet whose list separator is `;`
+        // (common in Europe) splits it there and runs the formula. Without
+        // formulas, every non-numeric field is quoted, so no other separator
+        // can cut one open.
+        .quote_style(if spec.allow_formulas {
+            csv::QuoteStyle::Necessary
+        } else {
+            csv::QuoteStyle::NonNumeric
+        })
         .from_writer(out);
     let failed = |error: csv::Error| ArtifactError::failed(format!("writing CSV failed: {error}"));
     if !spec.header.is_empty() {
@@ -207,6 +219,13 @@ fn render(spec: &Spec, default: Delimiter) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_formula_after_another_separator_cannot_be_split_out() {
+        let spec = spec(serde_json::json!({ "rows": [["a;=1+1", 12, "b\t+cmd", "plain"]] }));
+        let text = String::from_utf8(render(&spec, Delimiter::Comma).unwrap()).unwrap();
+        assert_eq!(text, "\"a;=1+1\",12,\"b\t+cmd\",\"plain\"\r\n");
+    }
 
     fn spec(value: serde_json::Value) -> Spec {
         crate::kind::parse_spec(value).unwrap()
@@ -237,7 +256,7 @@ mod tests {
         )
         .unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
-        assert!(text.starts_with("name,amount,ok\r\n"), "{text}");
+        assert!(text.starts_with("\"name\",\"amount\",\"ok\"\r\n"), "{text}");
         let rows = read(&bytes, b',');
         assert_eq!(rows[1], vec!["Smith, \"Jo\"", "1200.5", "true"]);
         assert_eq!(rows[2], vec!["line\nbreak", "-3", ""]);
@@ -307,7 +326,7 @@ mod tests {
             Delimiter::Tab,
         )
         .unwrap();
-        assert_eq!(tab, b"a\tb c\r\n");
+        assert_eq!(tab, b"\"a\"\t\"b c\"\r\n");
     }
 
     #[test]

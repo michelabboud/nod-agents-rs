@@ -203,15 +203,19 @@ fn page_title(bytes: &[u8]) -> Option<String> {
     let on_foreign = Rc::clone(&state);
     let on_element = Rc::clone(&state);
     let on_text = Rc::clone(&state);
+    let on_end = Rc::clone(&state);
     // lol_html reports an SVG `<title>` in the HTML namespace (it is an
     // HTML integration point, whose children are HTML), so foreign titles
     // are marked by ancestry. Handlers for one element run in the order
     // they are registered, so the mark is set before the `title` handler.
     let settings = Settings::new()
-        .append_element_content_handler(element!("svg title, math title", move |_: &mut Element| {
-            on_foreign.borrow_mut().foreign = true;
-            Ok(())
-        }))
+        .append_element_content_handler(element!(
+            "svg title, math title",
+            move |_: &mut Element| {
+                on_foreign.borrow_mut().foreign = true;
+                Ok(())
+            }
+        ))
         .append_element_content_handler(element!("title", move |el: &mut Element| {
             let mut state = on_element.borrow_mut();
             if std::mem::take(&mut state.foreign) {
@@ -220,6 +224,15 @@ fn page_title(bytes: &[u8]) -> Option<String> {
             if !state.seen && el.namespace_uri() == HTML_NAMESPACE {
                 state.seen = true;
                 state.capturing = true;
+                // Capture ends with this element, so an empty first title
+                // (no text chunk to end it) never captures a later one.
+                let on_end = Rc::clone(&on_end);
+                if let Some(handlers) = el.end_tag_handlers() {
+                    handlers.push(Box::new(move |_| {
+                        on_end.borrow_mut().capturing = false;
+                        Ok(())
+                    }));
+                }
             }
             Ok(())
         }))
@@ -237,7 +250,9 @@ fn page_title(bytes: &[u8]) -> Option<String> {
             MemorySettings::new().with_max_allowed_memory_usage(PAGE_TITLE_PARSER_MEMORY),
         );
     let mut rewriter = HtmlRewriter::new(settings, |_: &[u8]| {});
-    let parsed = rewriter.write(head.as_bytes()).and_then(|()| rewriter.end());
+    let parsed = rewriter
+        .write(head.as_bytes())
+        .and_then(|()| rewriter.end());
     if let Err(error) = parsed {
         tracing::debug!(%error, "page title not read; using the file name");
         return None;
@@ -1364,14 +1379,27 @@ mod tests {
             page("<body><svg><title>icon</title></svg><title>Real</title></body>"),
             "Real"
         );
-        // Blank, missing, or past the first 8 KiB: the file name.
+        // Blank, missing, or past the first 8 KiB: the file name. An empty
+        // first title is the page's title (browsers show none), so a later
+        // title, SVG or HTML, never takes its place.
         assert_eq!(page("<title>   </title>"), "report");
+        assert_eq!(
+            page("<title></title><svg><title>Evil</title></svg>"),
+            "report"
+        );
+        assert_eq!(page("<title></title><title>Second</title>"), "report");
         assert_eq!(page("<p>no title</p>"), "report");
-        let late = format!("<!--{}--><title>Late</title>", "x".repeat(PAGE_TITLE_SCAN_BYTES));
+        let late = format!(
+            "<!--{}--><title>Late</title>",
+            "x".repeat(PAGE_TITLE_SCAN_BYTES)
+        );
         assert_eq!(page(&late), "report");
         // Markup inside a title is text (RCDATA), and long titles are cut.
         assert_eq!(page("<title><b>x</b></title>"), "<b>x</b>");
-        assert_eq!(page("<title>A &mdash; B &#x26; C</title>"), "A \u{2014} B & C");
+        assert_eq!(
+            page("<title>A &mdash; B &#x26; C</title>"),
+            "A \u{2014} B & C"
+        );
         let long = format!("<title>{}</title>", "a".repeat(500));
         assert_eq!(page(&long).chars().count(), ARTIFACT_TITLE_LIMIT);
         // Not a page: the file name, even when the bytes hold a title.
@@ -1386,7 +1414,10 @@ mod tests {
 
     #[test]
     fn artifact_title_drops_one_extension_like_upstream() {
-        assert_eq!(artifact_title("nod-test-slides.pptx", None), "nod-test-slides");
+        assert_eq!(
+            artifact_title("nod-test-slides.pptx", None),
+            "nod-test-slides"
+        );
         assert_eq!(
             artifact_title("/workspace/t/Report.Final.MD", None),
             "Report.Final"

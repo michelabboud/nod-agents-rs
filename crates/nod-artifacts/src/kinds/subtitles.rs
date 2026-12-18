@@ -71,13 +71,17 @@ fn render(mut spec: Spec, vtt: bool) -> Result<String> {
     }
     for (index, cue) in spec.cues.iter().enumerate() {
         // A blank line ends a cue, and `-->` starts a timing line: neither may
-        // appear inside the text.
+        // appear inside the text. A lone CR is a line break in both formats,
+        // so it is one here too. WebVTT cue text is markup: `<` opens a tag
+        // and `&` a character reference, so text is escaped to stay text.
         let text = cue
             .text
             .replace("\r\n", "\n")
+            .replace('\r', "\n")
             .lines()
             .filter(|line| !line.trim().is_empty())
             .map(|line| line.replace("-->", "->"))
+            .map(|line| if vtt { escape_vtt(&line) } else { line })
             .collect::<Vec<_>>()
             .join("\n");
         if !vtt {
@@ -91,6 +95,13 @@ fn render(mut spec: Spec, vtt: bool) -> Result<String> {
         ));
     }
     Ok(out)
+}
+
+/// Escapes WebVTT cue text: `&`, `<` and `>` as character references.
+fn escape_vtt(line: &str) -> String {
+    line.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn timestamp(seconds: f64, vtt: bool) -> String {
@@ -108,6 +119,23 @@ fn timestamp(seconds: f64, vtt: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webvtt_text_stays_text_and_a_lone_cr_cannot_end_a_cue() {
+        let spec = || -> Spec {
+            serde_json::from_value(serde_json::json!({
+                "cues": [{ "start": 0.0, "end": 1.0, "text": "I <3 you & x < y\r\rafter" }]
+            }))
+            .unwrap()
+        };
+        let vtt = render(spec(), true).unwrap();
+        assert!(
+            vtt.contains("\nI &lt;3 you &amp; x &lt; y\nafter\n\n"),
+            "{vtt}"
+        );
+        let srt = render(spec(), false).unwrap();
+        assert!(srt.contains("\nI <3 you & x < y\nafter\n\n"), "{srt}");
+    }
 
     fn spec(cues: serde_json::Value) -> Spec {
         crate::kind::parse_spec(serde_json::json!({ "cues": cues })).unwrap()

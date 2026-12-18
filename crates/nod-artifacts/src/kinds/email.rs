@@ -421,8 +421,9 @@ fn content_type_for(name: &str) -> &'static str {
 }
 
 /// A MIME boundary derived from the content that occurs in no text part.
-/// Attachments are base64, whose alphabet has no `_`, so they cannot hold
-/// it either.
+/// Binary attachments are base64, whose alphabet has no `_`; text
+/// attachments go out as 7-bit text, and the boundary carries a hash of the
+/// whole content, so none of them can hold it by chance.
 fn unique_boundary(digest: u128, text: &str, html: Option<&str>) -> String {
     let mut attempt: u32 = 0;
     loop {

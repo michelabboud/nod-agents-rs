@@ -821,16 +821,15 @@ fn add_image(
     limits::check_size(&real, limits::MAX_INPUT_BYTES, path)?;
     let mut bytes =
         std::fs::read(&real).map_err(|error| ArtifactError::path(path, error.to_string()))?;
-    *image_bytes += bytes.len() as u64;
-    if *image_bytes > MAX_TOTAL_IMAGE_BYTES {
-        return Err(ArtifactError::limit(format!(
-            "the images add up to more than {MAX_TOTAL_IMAGE_BYTES} bytes"
-        )));
-    }
     let (pixels_wide, pixels_high) = pdf::check_raster(&bytes, path)?;
     let mut name = format!("image{index}.{extension}");
-    if extension == "webp" {
-        // PowerPoint does not read WebP everywhere; store it as PNG.
+    // The part's name and content type come from the extension, so the
+    // bytes must be that format. PowerPoint does not read WebP everywhere,
+    // and a file whose bytes are another format than its name says (a JPEG
+    // saved as .png) would be stored mislabelled: both become PNG.
+    let sniffed = image::guess_format(&bytes).ok();
+    let named = image::ImageFormat::from_extension(&extension);
+    if extension == "webp" || sniffed != named {
         let decoded = image::load_from_memory(&bytes)
             .map_err(|error| ArtifactError::path(path, format!("not a readable image: {error}")))?;
         let mut png = Vec::new();
@@ -839,6 +838,13 @@ fn add_image(
             .map_err(|error| ArtifactError::failed(format!("could not convert {path}: {error}")))?;
         bytes = png;
         name = format!("image{index}.png");
+    }
+    // Counted as stored: a WebP photo can be ten times larger as PNG.
+    *image_bytes += bytes.len() as u64;
+    if *image_bytes > MAX_TOTAL_IMAGE_BYTES {
+        return Err(ArtifactError::limit(format!(
+            "the images add up to more than {MAX_TOTAL_IMAGE_BYTES} bytes once stored in the deck"
+        )));
     }
     let (left, top, width, mut height) = area(has_title);
     let caption = slide.caption.as_deref().map(runs).filter(|r| !r.is_empty());
@@ -1173,6 +1179,34 @@ mod tests {
         assert!(media.iter().all(|n| n.ends_with(".png")), "{media:?}");
         let texts = slide_texts(&bytes);
         assert!(texts[0].contains("A wide picture"), "{}", texts[0]);
+    }
+
+    #[test]
+    fn a_picture_named_for_another_format_is_stored_as_png() {
+        let dir = tempfile::tempdir().unwrap();
+        // JPEG bytes under a .png name.
+        image::RgbImage::from_pixel(40, 30, image::Rgb([200, 20, 30]))
+            .save_with_format(dir.path().join("photo.png"), image::ImageFormat::Jpeg)
+            .unwrap();
+        let bytes = make_in(
+            serde_json::json!({ "title": "T", "slides": [
+                { "layout": "image", "image": "photo.png" },
+            ]}),
+            dir.path(),
+        )
+        .unwrap();
+        let name = entry_names(&bytes)
+            .into_iter()
+            .find(|n| n.starts_with("ppt/media/"))
+            .unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut stored = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name(&name).unwrap(), &mut stored).unwrap();
+        assert!(name.ends_with(".png"), "{name}");
+        assert_eq!(
+            image::guess_format(&stored).unwrap(),
+            image::ImageFormat::Png
+        );
     }
 
     #[test]

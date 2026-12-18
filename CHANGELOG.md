@@ -2,6 +2,19 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.28 — 2026-12-18
+
+Fixes from the batch 1 deep review and the batch 2 deep and mechanical reviews of the Rust artifact tool, each validated against source (the deep reviews reproduced theirs on a release build).
+
+### Fixed
+- **Deeply nested Markdown styling crashed the tool** with a stack overflow and no JSON error (about 50,000 nested `*` in a title, paragraph or e-mail body). Styles are now followed 100 levels deep; deeper text is kept, unstyled, and gathered without recursion.
+- **A CSV formula could be split out of a cell** by a spreadsheet whose list separator is `;`: `a;=1+1` in a comma file was written unquoted. Without `allow_formulas`, every text field is now quoted.
+- **Invoice line amounts were rounded in floating point**, so a unit price of 1.005 printed 1.00 instead of 1.01. Line amounts are now computed from the decimals the spec wrote, rounded once, half away from zero.
+- **A PowerPoint deck of WebP photos outgrew its image budget tenfold**: the budget counted the WebP files, but each is stored as PNG. The budget now counts what is stored. A picture whose bytes are another format than its name says (a JPEG saved as `.png`) is converted to PNG instead of being stored mislabelled.
+- **WebVTT captions lost text after a `<` or `&`** ("I <3 you"), and a lone carriage return could end a cue early. Cue text is now escaped and line breaks normalised.
+- **An empty first `<title>` let a later SVG or HTML title name an HTML artifact.** The first title now ends at its end tag.
+- Comments that overstated the error contract (memory and CPU limits end without JSON), the exactness of CSV numbers, and the encoding of e-mail attachments now say what the code does.
+
 ## 1.36.27 — 2026-12-18
 
 Fixes from the batch 1 mechanical review of the Rust artifact tool (tasks 1–6), each validated against source.
