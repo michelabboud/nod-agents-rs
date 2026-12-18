@@ -2,6 +2,11 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.16 — 2026-12-18
+
+### Fixed
+- **The desktop app's local mode now starts its server.** Choosing "local" launched the bundled server, which exited at once with "Unlock or configure Nod's key store before connecting apps": in desktop mode the server expects the shell to provide the credential-vault key (`NOD_VAULT_KEY`), as upstream's Electron shell does, and the Rust shell never did. The shell now creates a random 32-byte key once in the profile folder (`vault-key`, owner-only, validated with the server's own key check), reuses it on every launch, and passes it to the server. A corrupt key file is reported, never replaced, since replacing it would make saved credentials unreadable. Decision record: [docs/adr/0002-desktop-vault-key-file.md](docs/adr/0002-desktop-vault-key-file.md). Three tests cover creation, reuse, permissions, the corrupt-file error, and that the key never shows in debug output; the relaunched app's server answered `/api/health` with `{"ok":true}`.
+
 ## 1.36.15 — 2026-12-18
 
 ### Fixed

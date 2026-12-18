@@ -17,6 +17,11 @@ path = "src/main.rs"
 
 [dependencies]
 nod-shared = { path = "../nod-shared" }
+# Vault key for the local server: `parse_credential_key` (the server's own
+# key-format check), OS randomness and base64, all existing workspace deps.
+nod-ports = { path = "../nod-ports" }
+getrandom.workspace = true
+base64.workspace = true
 # Official GPUI channel, pinned exact (see docs/desktop-decision.md and the
 # crate research): gpui 0.3.0 + gpui_platform 0.3.0, published 2026-12-09.
 # gpui_platform defaults enable neither Wayland nor X11 (its linux dep is

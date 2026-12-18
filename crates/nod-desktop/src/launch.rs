@@ -166,6 +166,22 @@ pub enum LaunchError {
         #[source]
         source: io::Error,
     },
+    /// Reading or atomically creating the persisted credential
+    /// vault key (`{profile_root}/vault-key`) failed.
+    #[error("could not read or create the credential vault key at {path}: {source}")]
+    VaultKeyIo {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    /// The persisted vault key exists but is not a valid key. It is
+    /// never replaced automatically: credentials sealed under it
+    /// would become unreadable.
+    #[error(
+        "the credential vault key at {path} is invalid ({reason}); restore it from a backup. \
+         Replacing it makes every saved credential unreadable"
+    )]
+    VaultKeyInvalid { path: PathBuf, reason: String },
     /// Reading or atomically creating the persisted owner
     /// identity (`{profile_root}/profile.json`) failed.
     #[error("could not read or create the desktop owner identity at {path}: {source}")]
@@ -413,6 +429,58 @@ pub fn load_or_create_owner_id(profile_root: &Path) -> Result<Uuid, LaunchError>
     let owner = Uuid::new_v4();
     write_owner_atomic(profile_root, owner)?;
     Ok(owner)
+}
+
+/// File (inside the profile root) holding the local server's
+/// credential-vault master key.
+pub const VAULT_KEY_FILE: &str = "vault-key";
+
+/// Returns the persisted credential-vault key for the local
+/// server, creating `{profile_root}/vault-key` (standard base64 of
+/// 32 OS-random bytes, mode `0600`, atomic create) on first use.
+///
+/// The desktop server runs with the environment key store, so the
+/// shell must inject `NOD_VAULT_KEY` (upstream
+/// `settings.mjs environment()`); without it the server refuses to
+/// boot ("Unlock or configure Nod's key store"). Upstream seals
+/// the key with Electron `safeStorage`; here it is an owner-only
+/// file in the owner-only profile directory, the same protection
+/// the server's own Linux `filesystem` key store gives. OS keychain
+/// sealing is a recorded follow-up.
+///
+/// Unlike the owner id, a present but **invalid** key is an error,
+/// never silently replaced: every credential sealed under the old
+/// key would become unreadable.
+pub fn load_or_create_vault_key(profile_root: &Path) -> Result<String, LaunchError> {
+    ensure_profile_root(profile_root)?;
+    let path = profile_root.join(VAULT_KEY_FILE);
+    match fs::read_to_string(&path) {
+        Ok(raw) => {
+            let key = raw.trim().to_string();
+            nod_ports::parse_credential_key(&key)
+                .map_err(|reason| LaunchError::VaultKeyInvalid { path, reason })?;
+            return Ok(key);
+        }
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => return Err(LaunchError::VaultKeyIo { path, source }),
+    }
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| LaunchError::VaultKeyIo {
+        path: path.clone(),
+        source: io::Error::other(format!("no OS randomness for the vault key: {error}")),
+    })?;
+    let key = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    };
+    match write_bytes_atomic_0600(&path, key.as_bytes(), StateFileWrite::Create) {
+        Ok(()) => Ok(key),
+        // Lost a creation race with another launcher: use theirs.
+        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+            load_or_create_vault_key(profile_root)
+        }
+        Err(source) => Err(LaunchError::VaultKeyIo { path, source }),
+    }
 }
 
 fn check_server_binary(path: PathBuf) -> Result<PathBuf, LaunchError> {
@@ -1710,8 +1778,11 @@ pub async fn launch_local() -> Result<LaunchedServer, LaunchError> {
         }
     };
 
+    let vault_key = load_or_create_vault_key(&profile_root)?;
     let mut spec = LaunchSpec::new(binary, profile_root, web_root, owner_id)?;
-    spec = spec.with_database_url(database_url);
+    spec = spec
+        .with_database_url(database_url)
+        .with_extra_env("NOD_VAULT_KEY", vault_key);
     let mut process = ServerProcess::spawn(spec)?;
     process.wait_ready(DEFAULT_READY_TIMEOUT).await?;
     let client = process.client()?;
@@ -2004,6 +2075,79 @@ mod tests {
         let regenerated = load_or_create_owner_id(&profile).unwrap();
         let stable = load_or_create_owner_id(&profile).unwrap();
         assert_eq!(regenerated, stable);
+    }
+
+    /// Regression (live launch 2026-12-18): local mode never gave
+    /// its server `NOD_VAULT_KEY`, so the desktop-mode server (which
+    /// uses the environment key store) exited with "Unlock or
+    /// configure Nod's key store". The key must exist, be a valid
+    /// credential key the server accepts, be owner-only, and stay
+    /// the same across launches (sealed credentials depend on it).
+    #[test]
+    fn vault_key_created_valid_private_and_stable() {
+        let dir = TestDir::new("vault-key");
+        let profile = dir.path().join("profile");
+
+        let first = load_or_create_vault_key(&profile).unwrap();
+        nod_ports::parse_credential_key(&first).expect("server must accept the key");
+        let second = load_or_create_vault_key(&profile).unwrap();
+        assert_eq!(first, second, "key must be stable across launches");
+
+        let other = TestDir::new("vault-key-other");
+        let fresh = load_or_create_vault_key(&other.path().join("profile")).unwrap();
+        assert_ne!(first, fresh, "each profile gets its own random key");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(profile.join(VAULT_KEY_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn vault_key_invalid_is_reported_not_replaced() {
+        let dir = TestDir::new("vault-key-bad");
+        let profile = dir.path().join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let path = profile.join(VAULT_KEY_FILE);
+        fs::write(&path, "too-short").unwrap();
+
+        let error = load_or_create_vault_key(&profile).unwrap_err();
+        assert!(
+            matches!(error, LaunchError::VaultKeyInvalid { .. }),
+            "{error}"
+        );
+        assert!(
+            !error.to_string().contains("too-short"),
+            "error must not echo key material: {error}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "too-short");
+    }
+
+    #[test]
+    fn launch_spec_debug_hides_vault_key() {
+        let dir = TestDir::new("vault-key-debug");
+        let spec = LaunchSpec::new(
+            PathBuf::from("/bin/true"),
+            dir.path().join("profile"),
+            dir.path().join("web"),
+            Uuid::new_v4(),
+        )
+        .unwrap()
+        .with_extra_env("NOD_VAULT_KEY", "c2VjcmV0LXZhdWx0LWtleS12YWx1ZQ==");
+        let rendered = format!("{spec:?}");
+        assert!(
+            !rendered.contains("c2VjcmV0"),
+            "vault key leaked: {rendered}"
+        );
+        assert_eq!(
+            spec.build_env().get("NOD_VAULT_KEY").map(String::as_str),
+            Some("c2VjcmV0LXZhdWx0LWtleS12YWx1ZQ==")
+        );
     }
 
     #[cfg(unix)]

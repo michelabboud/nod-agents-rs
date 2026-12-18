@@ -4281,11 +4281,14 @@ dependencies = [
 
 [[package]]
 name = "nod-desktop"
-version = "1.36.15"
+version = "1.36.16"
 dependencies = [
+ "base64 0.23.1",
  "fs2",
+ "getrandom 0.4.4",
  "gpui",
  "gpui_platform",
+ "nod-ports",
  "nod-shared",
  "notify-rust",
  "reqwest",
@@ -4300,7 +4303,7 @@ dependencies = [
 
 [[package]]
 name = "nod-ports"
-version = "1.36.15"
+version = "1.36.16"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4314,7 +4317,7 @@ dependencies = [
 
 [[package]]
 name = "nod-providers"
-version = "1.36.15"
+version = "1.36.16"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -4345,7 +4348,7 @@ dependencies = [
 
 [[package]]
 name = "nod-runtime"
-version = "1.36.15"
+version = "1.36.16"
 dependencies = [
  "async-trait",
  "nod-ports",
@@ -4358,7 +4361,7 @@ dependencies = [
 
 [[package]]
 name = "nod-server"
-version = "1.36.15"
+version = "1.36.16"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4397,7 +4400,7 @@ dependencies = [
 
 [[package]]
 name = "nod-shared"
-version = "1.36.15"
+version = "1.36.16"
 dependencies = [
  "serde",
  "serde_json",
