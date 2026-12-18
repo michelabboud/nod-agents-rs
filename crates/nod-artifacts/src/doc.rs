@@ -222,13 +222,42 @@ pub fn spans(text: &str) -> Vec<Span> {
     let arena = Arena::new();
     let root = parse_document(&arena, text, &options());
     let mut out = Vec::new();
-    for paragraph in root.children() {
+    for block in root.children() {
         if !out.is_empty() {
             push(&mut out, "\n", &Span::default());
         }
-        collect_inline(paragraph, &Span::default(), &mut out);
+        let before = out.iter().map(|s| s.text.len()).sum::<usize>();
+        let value = block.data.borrow().value.clone();
+        match value {
+            NodeValue::HtmlBlock(_) | NodeValue::CodeBlock(_) => {
+                literal_block(&value, &Span::default(), &mut out);
+            }
+            _ => collect_inline(block, &Span::default(), &mut out),
+        }
+        let after = out.iter().map(|s| s.text.len()).sum::<usize>();
+        // A block whose text is not in child nodes (a thematic break, or
+        // anything comrak adds later) must not vanish: show its source.
+        if after == before {
+            let position = block.data.borrow().sourcepos;
+            push(
+                &mut out,
+                &source_lines(text, position.start.line, position.end.line),
+                &Span::default(),
+            );
+        }
     }
     out
+}
+
+/// Lines `first..=last` (1-based, as comrak counts) of `text`, trimmed.
+fn source_lines(text: &str, first: usize, last: usize) -> String {
+    text.lines()
+        .skip(first.saturating_sub(1))
+        .take(last.saturating_sub(first) + 1)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
 }
 
 fn push(out: &mut Vec<Span>, text: &str, style: &Span) {
@@ -301,8 +330,26 @@ fn collect_inline<'a>(node: &'a AstNode<'a>, style: &Span, out: &mut Vec<Span>) 
                 out,
             ),
             NodeValue::Image(link) => push(out, &format!("[image: {}]", link.url), style),
+            NodeValue::HtmlBlock(_) | NodeValue::CodeBlock(_) => literal_block(&value, style, out),
             _ => collect_inline(child, style, out),
         }
+    }
+}
+
+/// Text Markdown reads as block HTML (`<div>…`) or as code (an indented
+/// line, a fence) has no child nodes; it is kept, shown as text.
+fn literal_block(value: &NodeValue, style: &Span, out: &mut Vec<Span>) {
+    match value {
+        NodeValue::HtmlBlock(html) => push(out, html.literal.trim_end(), style),
+        NodeValue::CodeBlock(code) => push(
+            out,
+            code.literal.trim_end(),
+            &Span {
+                code: code.fenced || style.code,
+                ..style.clone()
+            },
+        ),
+        _ => {}
     }
 }
 
@@ -496,6 +543,23 @@ fn list_items<'a>(list: &'a AstNode<'a>, depth: usize) -> Vec<ListItem> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn text_markdown_reads_as_blocks_is_never_dropped() {
+        let text = |input: &str| spans(input).into_iter().map(|s| s.text).collect::<String>();
+        assert_eq!(text("<div>hello</div>"), "<div>hello</div>");
+        assert_eq!(
+            text("<script>alert(1)</script>"),
+            "<script>alert(1)</script>"
+        );
+        assert_eq!(text("    indented"), "indented");
+        assert_eq!(text("---"), "---");
+        assert_eq!(text("a\n\n<div>b</div>"), "a\n<div>b</div>");
+        let fenced = spans("```\nlet x = 1;\n```");
+        assert!(
+            fenced[0].code && fenced[0].text == "let x = 1;",
+            "{fenced:?}"
+        );
+    }
     #[test]
     fn inline_markdown_becomes_styled_spans() {
         let runs =
