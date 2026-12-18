@@ -37,7 +37,7 @@ Fonts come from the container's `/usr/share/fonts` (Noto, Liberation) through `N
 | `xlsx` | .xlsx with formats, formulas, tables, charts | rust_xlsxwriter |
 | `csv` | .csv | csv |
 | `docx` | .docx | docx-rs |
-| `pptx` | .pptx | ppt-rs or rpptx after the spike in task 8; Python stays first if neither passes |
+| `pptx` | .pptx | rpptx (chosen over ppt-rs by the task 8 spike) |
 | `chart` | .svg / .png | charts-rs, resvg |
 | `diagram` | .svg / .png from Mermaid text | merman, resvg |
 | `image` | resize, crop, convert, compose | image, fast_image_resize |
@@ -59,15 +59,15 @@ Fonts come from the container's `/usr/share/fonts` (Noto, Liberation) through `N
 | # | Task | Owner | Depends on | Files | Evidence |
 |---|---|---|---|---|---|
 | 1 | Crate skeleton: CLI, spec envelope, path confinement, limits, atomic write, `kinds`/`schema`, dependency pins, `cargo deny` config | coordinator | — | `crates/nod-artifacts/**`, root `Cargo.toml`, `deny.toml` | unit tests; `cargo deny check` |
-| 2 | `chart` and `diagram`, shared SVG→PNG rasteriser with bundled fonts | lane A | 1 | `src/kinds/chart.rs`, `diagram.rs`, `src/render.rs` | tests render bar/line/pie and a flowchart to SVG and PNG |
-| 3 | `pdf` and `template` via Typst; `markdown` | lane B | 1 | `src/kinds/pdf.rs`, `template.rs`, `markdown.rs`, `src/typst_world.rs` | tests: PDF text read back with lopdf, CJK + emoji text, page breaks |
-| 4 | `html` page and dashboard | lane A | 2 | `src/kinds/html.rs` | tests: no `<script>`, no external URL, escaped input |
-| 5 | `xlsx`, `csv` | lane C | 1 | `src/kinds/xlsx.rs`, `csv.rs` | tests: read back with calamine |
-| 6 | `docx` | lane C | 1 | `src/kinds/docx.rs` | tests: reopen and text check; LibreOffice conversion in the live check |
-| 7 | `image`, `qr`, `gif` | lane D | 1 | `src/kinds/image.rs`, `qr.rs`, `gif.rs` | tests: dimensions, decode back, frame count |
-| 8 | `pptx` spike then kind | lane B | 1 | `src/kinds/pptx.rs` | spike: decks open and convert cleanly in LibreOffice; failure keeps Python first and is recorded |
-| 9 | `archive`, `calendar`, `contact`, `email`, `geo`, `sqlite`, `epub`, `notebook`, `feed`, `subtitles` | lane D | 1 | `src/kinds/*.rs` | tests: each read back with its parser |
-| 10 | `inspect` under resource limits — **done 1.36.24; deep review blockers fixed 1.36.25, focused re-review pending** | coordinator | 3, 5, 6 | `src/inspect.rs` | tests on generated files and a crafted bad file |
+| 2 | `chart` and `diagram`, shared SVG→PNG rasteriser with bundled fonts — **done 1.36.26** | lane A | 1 | `src/kinds/chart.rs`, `diagram.rs`, `src/render.rs` | tests render bar/line/pie and a flowchart to SVG and PNG |
+| 3 | `pdf` and `template` via Typst; `markdown` — **done 1.36.26** | lane B | 1 | `src/kinds/pdf.rs`, `template.rs`, `markdown.rs`, `src/typst_world.rs` | tests: PDF text read back with lopdf, CJK + emoji text, page breaks |
+| 4 | `html` page and dashboard — **done 1.36.26** | lane A | 2 | `src/kinds/html.rs` | tests: no `<script>`, no external URL, escaped input |
+| 5 | `xlsx`, `csv` — **done 1.36.26** | lane C | 1 | `src/kinds/xlsx.rs`, `csv.rs` | tests: read back with calamine |
+| 6 | `docx` — **done 1.36.26** | lane C | 1 | `src/kinds/docx.rs` | tests: reopen and text check; LibreOffice conversion in the live check |
+| 7 | `image`, `qr`, `gif` — **done 1.36.26** | lane D | 1 | `src/kinds/image.rs`, `qr.rs`, `gif.rs` | tests: dimensions, decode back, frame count |
+| 8 | `pptx` spike then kind — **done 1.36.26** | lane B | 1 | `src/kinds/pptx.rs` | spike: decks open and convert cleanly in LibreOffice; failure keeps Python first and is recorded |
+| 9 | `archive`, `calendar`, `contact`, `email`, `geo`, `sqlite`, `epub`, `notebook`, `feed`, `subtitles` — **done 1.36.26** | lane D | 1 | `src/kinds/*.rs` | tests: each read back with its parser |
+| 10 | `inspect` under resource limits — **done 1.36.24; deep review blockers fixed 1.36.25; focused re-review found no blocker, minors fixed 1.36.26** | coordinator | 3, 5, 6 | `src/inspect.rs` | tests on generated files and a crafted bad file |
 | 11 | Workspace image builds the tool; skill text and reference; live check of every kind through an agent turn; Python fallback check | coordinator | 2–10 | `docker/Dockerfile.workspace`, `assets/builtin_skills/artifacts/**`, `thread.rs` allowlist | live run log, Artifacts page check |
 | 12 | HTML artifact titles from `<title>` (lol_html, capped) — **done 1.36.25** | coordinator | 1 | `crates/nod-server/src/artifacts.rs`, `thread.rs` | unit tests incl. huge and malformed input |
 

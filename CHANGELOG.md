@@ -2,6 +2,30 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.26 — 2026-12-18
+
+Rust artifact tool, tasks 2–9: the artifact kinds themselves. Six lanes worked in parallel worktrees and were merged into main with true merge commits; `nod-artifacts kinds` now lists 23 kinds.
+
+### Added
+- **Pictures and pages:** `chart` (bar, line, pie and more as SVG or PNG, charts-rs and resvg with bundled fonts), `diagram` (Mermaid text to SVG or PNG through merman), `html` (a self-contained page or dashboard: inline CSS and SVG charts, no scripts, no network, every link checked so no `javascript:` survives).
+- **Documents:** `pdf` (document blocks or Markdown, typeset by Typst with its bundled fonts, CJK and emoji included), `template` (invoice, certificate, letter, business card), `markdown`, `docx` (docx-rs, document properties rewritten), `pptx` (rpptx: title, bullet, two-column, table, image, editable chart and section slides, speaker notes, light, dark and ocean themes, fixed dates so output is reproducible).
+- **Data:** `xlsx` (formats, formulas, tables, charts; read back with calamine in the tests), `csv`, `sqlite` (bundled SQLite).
+- **Media:** `image` (resize, crop, convert, compose), `qr`, `gif` (animated, from frames).
+- **Everything else:** `archive` (.zip, .tar.gz from workspace files), `calendar` (.ics), `contact` (.vcf 3.0 and 4.0), `email` (.eml draft), `geo` (GeoJSON, GPX, KML), `epub`, `notebook` (.ipynb, nbformat 4.5), `feed` (RSS 2.0, Atom), `subtitles` (.srt, .vtt).
+- `rpptx` 0.16.0 is a new direct dependency, chosen over ppt-rs by a spike: rpptx decks converted cleanly in LibreOffice and read back whole with python-pptx, while ppt-rs dropped characters and lost a subtitle and a table. Vetting row in `docs/reports/2026-12-18-nod-artifacts-dependency-pins.md`.
+
+### Fixed
+- Minor findings of the focused re-review of `inspect`: preview file names are cut at 160 bytes on a character boundary; `main` runs the whole command under the panic guard, treats a non-UTF-8 argument as a spec error and ignores a closed output pipe; the module comment names every stream the PDF renderer decodes without its own limit.
+- A Markdown link reference definition standing alone no longer loses its text in the shared document model.
+
+### Known limitations
+- `pptx`: links are not clickable and the base design is plain; decks have been opened in LibreOffice and python-pptx, not yet in PowerPoint itself.
+- `docx`: JPEG images are stored as PNG, and table header rows do not repeat across pages.
+- `calendar`: no VTIMEZONE block is written; times are UTC or floating.
+- `epub`: not yet run through epubcheck.
+- `inspect` does not parse legacy `.xls` or `.ods` (it asks the agent to convert them).
+- The workspace image, the skill text and the live check of every kind through an agent turn are task 11, still to come; until then agents use the Python path.
+
 ## 1.36.25 — 2026-12-18
 
 Rust artifact tool: the deep review of `inspect` (three blockers) fixed, task 12 (HTML page titles) done, and a text-loss defect in the shared document model fixed.

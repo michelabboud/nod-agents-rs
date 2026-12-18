@@ -33,6 +33,7 @@
 | schemars | =1.2.3 | JSON Schemas for `nod-artifacts schema` | **not in the report:** GREsau/schemars, MIT, 791M downloads, 3 releases in 2026, no RustSec advisory |
 | serde_path_to_error | 0.1.20 | the JSON path of a bad spec field | already in the lockfile through axum |
 | libc | 0.2 | `setrlimit` | the Rust project's own crate |
+| rpptx | =0.16.0 (`default-template`, `system-fonts`) | the `pptx` kind | **added with task 8, after a spike:** tensorbee/rdocx, MIT/Apache-2.0, latest stable 0.16.0 (crates.io, checked 2026-12-18, published 2026-12-15), no RustSec advisory, but young: created July 2026, 2,776 downloads in total, so it is pinned exactly and the Python path stays as the fallback. The spike against ppt-rs 0.2.39 decided it: rpptx decks converted cleanly in LibreOffice and read back whole with python-pptx (slides, text, table, picture, charts, notes); ppt-rs dropped underscores and asterisks from literal text, lost a subtitle and a table, and does not build without its PDF feature, and it carries an open bug where PowerPoint rejects its `core.xml` date. `system-fonts` is there only so `oxml-layout` compiles once typst turns on fontdb's `fs` feature; the tool never asks rpptx to render. rpptx runs on its own 64 MiB-stack thread. Not yet opened in PowerPoint itself (no Windows/macOS host here) |
 
 **Dropped:** `epub-builder` — it depends on `zip` 6.0, which carries nine 2026 advisories with no update path; EPUB is written in-house on top of `zip` 9.10.
 
