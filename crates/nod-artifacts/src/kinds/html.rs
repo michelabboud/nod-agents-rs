@@ -789,7 +789,18 @@ mod tests {
         assert!(!html.to_ascii_lowercase().contains("<script"), "{html}");
         assert!(!html.contains("<iframe"));
         assert!(!html.contains("<img src=x"));
-        assert!(!html.contains("javascript:"));
+        // The paragraph reads as an HTML block, so it is shown as escaped
+        // text (not dropped); `javascript:` may appear as words, never as a
+        // link or source.
+        assert!(html.contains("&lt;iframe"), "{html}");
+        for attribute in ["href", "src"] {
+            assert!(
+                attribute_values(&html, attribute)
+                    .iter()
+                    .all(|v| !v.trim().to_ascii_lowercase().starts_with("javascript:")),
+                "{html}"
+            );
+        }
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         for src in attribute_values(&html, "src") {
             assert!(src.starts_with("data:"), "external src {src}");
