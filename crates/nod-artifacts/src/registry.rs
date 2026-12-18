@@ -93,6 +93,7 @@ macro_rules! kinds {
 kinds! {
     kinds::subtitles::Subtitles,
     kinds::pdf::Pdf,
+    kinds::template::Template,
 }
 
 #[cfg(test)]
