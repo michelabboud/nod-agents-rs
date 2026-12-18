@@ -1,6 +1,7 @@
 //! Command line of `nod-artifacts`. Output is JSON on stdout; errors are one
 //! JSON object on stderr with exit code 2 (fix the spec) or 1 (failure).
 
+use std::io::Write;
 use std::process::ExitCode;
 
 use nod_artifacts::error::ArtifactError;
@@ -21,14 +22,35 @@ USAGE:
 Paths in a spec are relative to the current folder and may not leave it.";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    nod_artifacts::install_panic_hook();
+    let outcome = nod_artifacts::guarded(|| {
+        let args = std::env::args_os()
+            .skip(1)
+            .map(|arg| {
+                arg.into_string().map_err(|raw| {
+                    ArtifactError::spec(
+                        "",
+                        format!(
+                            "argument `{}` is not valid UTF-8; rename the file",
+                            raw.to_string_lossy()
+                        ),
+                    )
+                })
+            })
+            .collect::<Result<Vec<String>, ArtifactError>>()?;
+        run(&args)
+    });
+    match outcome {
         Ok(text) => {
-            println!("{text}");
+            // A reader that closed stdout early (`| head`) is not an error
+            // worth a panic; the work is done.
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(stdout, "{text}");
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("{}", error.to_json());
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "{}", error.to_json());
             ExitCode::from(error.exit_code() as u8)
         }
     }
@@ -36,7 +58,6 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<String, ArtifactError> {
     limits::apply()?;
-    nod_artifacts::install_panic_hook();
     let to_json = |value: &dyn erased::Json| value.json();
     match args
         .iter()
@@ -55,7 +76,7 @@ fn run(args: &[String]) -> Result<String, ArtifactError> {
             }),
         ["make", spec] => {
             let root = Root::new(&std::env::current_dir()?)?;
-            let made = nod_artifacts::guarded(|| nod_artifacts::make_from_file(spec, &root))?;
+            let made = nod_artifacts::make_from_file(spec, &root)?;
             Ok(to_json(&made))
         }
         ["inspect", file] => {

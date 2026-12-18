@@ -8,11 +8,13 @@
 //! checked against declared sizes before any part is read (zip 9 refuses
 //! data beyond a part's declared size), spreadsheets are read as a stream of
 //! cells instead of a dense grid, and a preview's pixel count is fixed
-//! before rendering. What remains — a compression bomb inside a PDF's own
-//! cross-reference streams, which hayro inflates without a limit — is held
-//! by the memory and CPU caps of `limits.rs`; such a file ends the process
-//! by signal and is reported by the caller as unreadable. Nothing is ever
-//! extracted to disk except the preview PNGs.
+//! before rendering. What remains is held only by the memory and CPU caps
+//! of `limits.rs`: hayro decodes a PDF's streams — cross-reference and
+//! object streams when the file is opened, page content and images (JPEG up
+//! to 65535 px a side) when a preview renders — without an output limit, so
+//! a compression bomb or a giant embedded image can end the process by
+//! signal. The caller (and the skill text) treats a signal death as "file
+//! rejected". Nothing is ever extracted to disk except the preview PNGs.
 
 use std::io::Read;
 use std::path::Path;
@@ -38,8 +40,10 @@ pub const PREVIEW_SCALE: f32 = 2.0;
 /// Most pixels in one preview (40 megapixels, 160 MB of RGBA); a larger
 /// page is rendered at a lower scale, reported with the preview.
 pub const MAX_PREVIEW_PIXELS: f32 = 40_000_000.0;
-/// Longest file-name stem kept in a preview's name.
-const MAX_PREVIEW_STEM_CHARS: usize = 60;
+/// Longest file-name stem kept in a preview's name, in bytes: with the tag,
+/// page suffix and the atomic writer's temporary name it stays well under
+/// the 255-byte file-name limit.
+const MAX_PREVIEW_STEM_BYTES: usize = 160;
 /// Most rows and columns sampled per sheet or CSV.
 pub const MAX_SAMPLE_ROWS: usize = 10;
 pub const MAX_SAMPLE_COLUMNS: usize = 30;
@@ -253,7 +257,13 @@ fn pdf(path: &Path, raw: &str, root: &Root, preview: &[u32]) -> Result<Value> {
         let stem = Path::new(raw)
             .file_stem()
             .and_then(|s| s.to_str())
-            .map(|s| s.chars().take(MAX_PREVIEW_STEM_CHARS).collect::<String>())
+            .map(|s| {
+                let mut end = s.len().min(MAX_PREVIEW_STEM_BYTES);
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s[..end].to_string()
+            })
             .filter(|s| !s.is_empty() && s != "." && s != "..")
             .unwrap_or_else(|| "page".to_string());
         let tag = path_tag(raw);
@@ -998,6 +1008,16 @@ mod tests {
             f64::from(png.width()) * f64::from(png.height())
                 <= f64::from(MAX_PREVIEW_PIXELS) * 1.01
         );
+    }
+
+    #[test]
+    fn a_long_multibyte_name_still_gets_a_preview() {
+        let (dir, root) = root();
+        let name = format!("{}.pdf", "\u{1F642}".repeat(60));
+        std::fs::write(dir.path().join(&name), tiny_pdf([0, 0, 612, 792])).unwrap();
+        let out = inspect(&name, &root, &[1]).unwrap();
+        let file = out["previews"][0]["file"].as_str().unwrap();
+        assert!(Path::new(file).file_name().unwrap().len() < 200, "{file}");
     }
 
     #[test]

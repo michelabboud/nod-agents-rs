@@ -130,3 +130,18 @@ fn hostile_files_end_in_json_never_a_signal() {
         assert!(value.is_object());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_argument_is_a_json_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nod-artifacts"))
+        .arg("inspect")
+        .arg(std::ffi::OsStr::from_bytes(b"bad\xff.csv"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(json(&out.stderr)["error"], "spec");
+}

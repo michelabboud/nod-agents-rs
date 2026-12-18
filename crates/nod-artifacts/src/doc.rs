@@ -246,6 +246,11 @@ pub fn spans(text: &str) -> Vec<Span> {
             );
         }
     }
+    // Some Markdown leaves no block at all (a link reference definition,
+    // `[ref]: https://x`); text must still not vanish.
+    if out.is_empty() && !text.trim().is_empty() {
+        push(&mut out, text.trim(), &Span::default());
+    }
     out
 }
 
@@ -553,6 +558,10 @@ mod tests {
         );
         assert_eq!(text("    indented"), "indented");
         assert_eq!(text("---"), "---");
+        assert_eq!(
+            text("[ref]: https://example.com"),
+            "[ref]: https://example.com"
+        );
         assert_eq!(text("a\n\n<div>b</div>"), "a\n<div>b</div>");
         let fenced = spans("```\nlet x = 1;\n```");
         assert!(
