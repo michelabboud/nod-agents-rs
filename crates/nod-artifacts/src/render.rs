@@ -65,6 +65,18 @@ pub const FALLBACK_FAMILIES: &[&str] = &[
     "Liberation Sans",
     "DejaVu Sans",
 ];
+/// Families that are not installed, and the installed family with the same
+/// glyph widths that stands in for each (what fontconfig does on Linux).
+/// Mermaid's default stack names `arial`; Liberation Sans keeps its layout.
+pub const METRIC_ALIASES: &[(&str, &str)] = &[
+    ("Arial", "Liberation Sans"),
+    ("Helvetica", "Liberation Sans"),
+    ("Helvetica Neue", "Liberation Sans"),
+    ("Times New Roman", "Liberation Serif"),
+    ("Times", "Liberation Serif"),
+    ("Courier New", "Liberation Mono"),
+    ("Courier", "Liberation Mono"),
+];
 /// The colour emoji family, tried before all others for emoji characters.
 pub const EMOJI_FAMILY: &str = "Noto Color Emoji";
 
@@ -185,18 +197,26 @@ impl Resolver {
 
 impl usvg::FontResolver for Resolver {
     fn select_font(&self, font: &usvg::Font) -> Option<usvg::FontKey> {
-        let mut families: Vec<fontdb::Family<'_>> = font
-            .families()
-            .iter()
-            .map(|family| match family {
+        let mut families: Vec<fontdb::Family<'_>> = Vec::new();
+        for family in font.families() {
+            families.push(match family {
                 usvg::FontFamily::Serif => fontdb::Family::Serif,
                 usvg::FontFamily::SansSerif => fontdb::Family::SansSerif,
                 usvg::FontFamily::Cursive => fontdb::Family::Cursive,
                 usvg::FontFamily::Fantasy => fontdb::Family::Fantasy,
                 usvg::FontFamily::Monospace => fontdb::Family::Monospace,
                 usvg::FontFamily::Named(name) => fontdb::Family::Name(name),
-            })
-            .collect();
+            });
+            // A metric-compatible stand-in right after a missing family, as
+            // fontconfig would substitute it.
+            if let usvg::FontFamily::Named(name) = family
+                && let Some((_, alias)) = METRIC_ALIASES
+                    .iter()
+                    .find(|(from, _)| from.eq_ignore_ascii_case(name))
+            {
+                families.push(fontdb::Family::Name(alias));
+            }
+        }
         families.push(fontdb::Family::SansSerif);
         self.query(&families, font)
     }
