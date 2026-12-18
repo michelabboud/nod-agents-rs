@@ -48,7 +48,8 @@ A failure prints one JSON object on stderr:
 
 - Exit 2 means the spec, a path or a limit is wrong. `error` is `spec`, `path` or `limit`; `field` or `path` names the culprit and `message` says what is wrong. Fix the spec and run again.
 - Exit 1 means making the file failed, for example an unreadable input picture. Read `message`, then fix the input or use the Python fallback.
-- An exit of 134, 137, 152 or 153 with no JSON, or "memory allocation failed", means the process hit its memory, CPU-time or file-size limit: the input was rejected as too large or malformed. Do not retry the same input; reduce it, or tell the owner.
+- An output past the file-size limit is an exit-2 `limit` error like any other.
+- An exit of 134, 137 or 152 with no JSON, or a message starting "memory allocation of", means the process hit its memory or CPU-time limit: the input was rejected as too large or malformed. Do not retry the same input; reduce it, or tell the owner.
 
 ## When to fall back to Python
 

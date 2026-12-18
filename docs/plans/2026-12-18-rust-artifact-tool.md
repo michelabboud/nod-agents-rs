@@ -1,6 +1,6 @@
 # Plan: Rust-first artifact tool (`nod-artifacts`), Python as fallback
 
-**Status:** approved 2026-12-18 (owner: "migration approved, please migrate to rust based artifacts keep python as a fallback, also add the new recommended ones"). Tasks run back to back.
+**Status:** done 2026-12-18 in 1.36.32 — all twelve tasks landed; batches 1 and 2 and task 11 reviewed and ruled ([batch 1](../reviews/2026-12-18-artifacts-batch-1-review.md), [batch 2](../reviews/2026-12-18-artifacts-batch-2-review.md), [focused](../reviews/2026-12-18-artifacts-focused-re-review.md), [task 11](../reviews/2026-12-18-artifacts-task-11-review.md)). Approved 2026-12-18 (owner: "migration approved, please migrate to rust based artifacts keep python as a fallback, also add the new recommended ones"). Tasks run back to back.
 
 **Dev mode:** mvp (PLAN.md). **Source of the crate picks:** `docs/reports/2026-12-18-rust-artifact-crates-discovery.md` (the vetting record for every new dependency; addendum with pinned versions in `docs/reports/2026-12-18-nod-artifacts-dependency-pins.md`).
 

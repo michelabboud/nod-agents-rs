@@ -1208,3 +1208,8 @@ after the remainder pass are: none — the final table carries no GAP
 row. Nothing was committed in this pass.
 
 
+
+## Deliberate differences added after 1.36.0
+
+- **Delivery guide, artifacts sentence (1.36.31, SEAM-DESIGN).** Upstream's `deliveryGuide` sends only page requests to the artifacts guide. The port sends every file request there, because that guide is the only place the model learns the Rust `nod-artifacts` tool exists; without it a live agent wrote ReportLab for a PDF ([live check](reports/2026-12-18-artifact-tool-live-check.md)). `crates/nod-runtime/src/prompt.rs` (`RESULT`, `COMPACT_RESULT`) carries it, pinned by `every_prompt_variant_sends_file_requests_to_the_artifacts_guide`. Keep it on an upstream re-sync.
+- **Artifacts skill (1.36.31, SEAM-DESIGN).** `assets/builtin_skills/artifacts/SKILL.md` and `references/nod-artifacts.md` put `nod-artifacts` first and keep upstream's Python route as the fallback (ADR 0003).

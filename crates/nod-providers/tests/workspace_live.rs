@@ -104,7 +104,7 @@ async fn opening_a_session_creates_the_private_thread_folder() {
 
 /// A command whose output spans many supervisor chunks (the four
 /// `nod-artifacts schema` calls an agent ran printed 45 KB) must come
-/// back whole, not as "its supervisor sent an invalid response".
+/// back whole through the real supervisor's chunk frames.
 #[tokio::test]
 async fn live_workspace_returns_a_large_output_whole() {
     let Some((container, root)) = live() else {

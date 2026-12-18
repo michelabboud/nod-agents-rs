@@ -6,7 +6,7 @@ Development stage: mvp (default; the owner decides when to promote to `productio
 
 | Plan | What it does | Status | Written | Approved | Updated |
 |---|---|---|---|---|---|
-| [Rust artifact tool](docs/plans/2026-12-18-rust-artifact-tool.md) | `nod-artifacts`: Rust-first artifact making from JSON specs, Python as fallback, plus new kinds (diagrams, dashboards, templates, QR, EPUB, maps, email, SQLite and more) | running | 2026-12-18 | 2026-12-18 | 2026-12-18 |
+| [Rust artifact tool](docs/plans/2026-12-18-rust-artifact-tool.md) | `nod-artifacts`: Rust-first artifact making from JSON specs, Python as fallback, plus new kinds (diagrams, dashboards, templates, QR, EPUB, maps, email, SQLite and more) | done 2026-12-18 (1.36.32) | 2026-12-18 | 2026-12-18 | 2026-12-18 |
 | [Plan 01: Model effort setting](docs/plans/2026-12-14-plan-01-model-effort-setting.md) | Wires saved model effort levels into every provider request format (`next task`) | done 2026-12-15 | 2026-12-14 | 2026-12-15 | 2026-12-15 |
 | [Plan 02: 1.36.9 onboarding & lease follow-ups](docs/plans/2026-12-14-plan-02-onboarding-and-lease-followups.md) | Closes 1.36.9 review items `I1`/`M1`/`M2`/`I5`/`I6` and flaky job-lease test (`1.36.9 gate`) | done 2026-12-15 | 2026-12-14 | 2026-12-15 | 2026-12-15 |
 | [Plan 03: Server ops & models hygiene](docs/plans/2026-12-14-plan-03-server-ops-and-models-hygiene.md) | Bounded SIGTERM shutdown, keyless local servers, key removal, OAuth refresh durability, sweeps/pruning, schedule cleanup | done 2026-12-15 | 2026-12-14 | 2026-12-15 | 2026-12-15 |

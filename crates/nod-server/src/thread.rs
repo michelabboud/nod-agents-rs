@@ -7075,8 +7075,9 @@ pub struct RuntimeToolServices {
 }
 
 /// Built-in skill guide bodies (Phase 5 slice 2 closeout; upstream
-/// `src/runtime/skills/<name>/SKILL.md`, embedded verbatim under
-/// `assets/builtin_skills/` — the `include_str!` asset pattern of
+/// `src/runtime/skills/<name>/SKILL.md`, embedded under
+/// `assets/builtin_skills/`; verbatim except the artifacts guide, which
+/// puts the Rust `nod-artifacts` tool first since 1.36.31 — the `include_str!` asset pattern of
 /// `payments.rs`/`trust.rs`). One entry per
 /// `learned_skills::BUILT_IN_CATALOG` name; reference files are
 /// allowlisted exactly, which is the embedded-set equivalent of

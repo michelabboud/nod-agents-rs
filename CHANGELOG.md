@@ -2,6 +2,15 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.32 — 2026-12-18
+
+Fixes from the mechanical and deep reviews of 1.36.31 (no blocking findings; [review](docs/reviews/2026-12-18-artifacts-task-11-review.md)).
+
+### Fixed
+- The artifacts reference no longer says a file-size limit ends the tool without JSON (it is an exit-2 `limit` error) and quotes the real allocation-failure message.
+- The artifacts skill says where its fonts come from (the container's Noto, embedded in PDFs), which formats `inspect` sizes, and names GeoJSON map data and subtitle files plainly. It also asks agents to read every schema they need in one command, which shortens the per-command approval loop the live check found.
+- Comments and records corrected: the prompt's deliberate difference from upstream is listed in `docs/parity-audit.md`; the live workspace test (it runs only when `NOD_TEST_WORKSPACE_CONTAINER` and `NOD_TEST_WORKSPACE_ROOT` are set) no longer blames large output for the mount error; the BACKLOG entry on the approval loop matches the live check.
+
 ## 1.36.31 — 2026-12-18
 
 Rust artifact tool, task 11: the workspace image ships `nod-artifacts`, the artifacts skill puts it first, and every kind was made through a live agent turn ([report](docs/reports/2026-12-18-artifact-tool-live-check.md)).
