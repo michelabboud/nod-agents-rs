@@ -18,6 +18,7 @@
 | Desktop window body fits the window (sidebar and setup panel scroll, composer stays visible) | Done 2026-12-18 in 1.36.19, see [CHANGELOG.md](CHANGELOG.md) |
 | Live-testing fix: agent artifacts work end to end (all five kinds checked, Artifacts page viewer fixed) | Done 2026-12-18 in 1.36.20, see [CHANGELOG.md](CHANGELOG.md) |
 | Discovery: Rust crates for a Rust-first artifact tool (Python as fallback), with new artifact kinds | Done 2026-12-18 in 1.36.21, see [the report](docs/reports/2026-12-18-rust-artifact-crates-discovery.md) |
+| CI repaired (Docker manifest, CJK fonts); release workflow compiles for Linux, macOS and Windows | Done 2026-12-19 in 1.36.33, see [CHANGELOG.md](CHANGELOG.md) |
 | Rust artifact tool, task 1: `nod-artifacts` crate, spec envelope, path confinement, limits, `cargo deny` gate, `subtitles` kind | Done 2026-12-18 in 1.36.22, see [CHANGELOG.md](CHANGELOG.md) |
 | Rust artifact tool, tasks 3 and 10: shared document model and font locator (1.36.23); `inspect` for PDF, spreadsheets, CSV, Word, PowerPoint, images and text, with PDF page previews | Done 2026-12-18 in 1.36.24, see [CHANGELOG.md](CHANGELOG.md) |
 | Rust artifact tool, tasks 2–9: six lanes merged, 23 Rust artifact kinds registered (charts, diagrams, HTML pages, PDF and templates via Typst, Markdown, xlsx, csv, docx, pptx on rpptx, image, QR, GIF, archive, calendar, contact, email, SQLite, maps, EPUB, notebook, feed, subtitles) | Done 2026-12-18 in 1.36.26, see [CHANGELOG.md](CHANGELOG.md) |

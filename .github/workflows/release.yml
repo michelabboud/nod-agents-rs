@@ -1,0 +1,188 @@
+name: Release binaries
+
+# Compiles the release binaries (nod-server, nod-desktop, nod-artifacts) for
+# every supported platform. Two triggers:
+#
+# - workflow_dispatch: a build-only run. Archives are kept as workflow
+#   artifacts; nothing is published.
+# - a pushed `v<VERSION>` tag: the same build, then a GitHub release with the
+#   archives and a SHA256SUMS file. The release job refuses a tag that does not
+#   match VERSION, and refuses a commit whose CI run did not pass, so a publish
+#   never runs ahead of the checks that gate it.
+#
+# The archives hold bare, unsigned binaries. Signed desktop bundles (macOS
+# .app, Windows installer, Flatpak) need the pinned PostgreSQL binaries, the
+# web bundle and the owner's signing identities; that stays an owner step
+# (crates/nod-desktop/packaging/README.md).
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-15
+          # Cross-compiled on the Apple Silicon runner; the Xcode SDK carries
+          # both architectures.
+          - target: x86_64-apple-darwin
+            os: macos-15
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+    env:
+      CARGO_INCREMENTAL: '0'
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            build-essential cmake pkg-config \
+            libssl-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev \
+            libxcb1-dev libwayland-dev libasound2-dev libgtk-3-dev \
+            libfontconfig1-dev libfreetype-dev libayatana-appindicator3-dev
+      - name: Install the pinned toolchain and the target
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add "$TARGET"
+          cargo --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            release-${{ matrix.target }}-
+      - name: Build
+        run: |
+          cargo build --release --locked --target "$TARGET" \
+            -p nod-server --bin nod-server \
+            -p nod-desktop \
+            -p nod-artifacts
+      - name: Package
+        id: package
+        run: |
+          version=$(cat VERSION)
+          name="nod-${version}-${TARGET}"
+          stage="dist/${name}"
+          mkdir -p "$stage"
+          exe=""
+          if [ "$RUNNER_OS" = "Windows" ]; then exe=".exe"; fi
+          for bin in nod-server nod-desktop nod-artifacts; do
+            src="target/${TARGET}/release/${bin}${exe}"
+            if [ ! -f "$src" ]; then
+              echo "::error::missing build output $src"
+              exit 1
+            fi
+            cp "$src" "$stage/"
+          done
+          cp LICENSE README.md "$stage/"
+          if [ -f NOTICE ]; then cp NOTICE "$stage/"; fi
+          cd dist
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            archive="${name}.zip"
+            7z a -tzip "$archive" "$name" > /dev/null
+          else
+            archive="${name}.tar.gz"
+            tar -czf "$archive" "$name"
+          fi
+          if command -v sha256sum > /dev/null; then
+            sha256sum "$archive" > "${archive}.sha256"
+          else
+            shasum -a 256 "$archive" > "${archive}.sha256"
+          fi
+          cat "${archive}.sha256"
+          echo "archive=dist/${archive}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nod-${{ matrix.target }}
+          path: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.archive }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish the GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag matches VERSION
+        run: |
+          expected="v$(cat VERSION)"
+          if [ "$TAG" != "$expected" ]; then
+            echo "::error::tag $TAG does not match VERSION ($expected)"
+            exit 1
+          fi
+      - name: Check CI passed for this commit
+        run: |
+          conclusion=$(gh run list --workflow CI --commit "$GITHUB_SHA" --event push \
+            --json conclusion,status --jq '[.[] | select(.status == "completed")][0].conclusion // "none"')
+          if [ "$conclusion" != "success" ]; then
+            echo "::error::CI for $GITHUB_SHA is '$conclusion', not success; refusing to publish"
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          pattern: nod-*
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        run: |
+          cd assets
+          cat ./*.sha256 | sort -k2 > SHA256SUMS
+          rm ./*.sha256
+          cat SHA256SUMS
+      - name: Extract the release notes
+        run: |
+          version="${TAG#v}"
+          awk -v v="$version" '
+            $0 ~ "^## \\[?" v "\\]?" { on = 1; next }
+            on && /^## / { exit }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::error::CHANGELOG.md has no section for $version"
+            exit 1
+          fi
+          {
+            echo
+            echo "Unsigned binaries. Verify downloads against SHA256SUMS."
+          } >> notes.md
+      - name: Create the release
+        run: gh release create "$TAG" assets/* --title "Nod $TAG" --notes-file notes.md --verify-tag

@@ -2,6 +2,17 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.33 — 2026-12-19
+
+CI repair and a build for every platform.
+
+### Added
+- `.github/workflows/release.yml` compiles `nod-server`, `nod-desktop` and `nod-artifacts` for Linux (x86_64, aarch64), macOS (Apple Silicon, Intel) and Windows (x86_64). Run by hand it only builds and keeps the archives as workflow artifacts; a pushed `v<VERSION>` tag also publishes a GitHub release with the archives and `SHA256SUMS`. The release job refuses a tag that does not match `VERSION` and a commit whose CI run did not pass. The binaries are unsigned; signed desktop bundles stay an owner step (`crates/nod-desktop/packaging/README.md`).
+
+### Fixed
+- CI Docker: the image's dependency-planning stage now copies the `nod-artifacts` manifest, so `cargo chef prepare` no longer fails on the new workspace member.
+- CI: the test job installs the Noto fonts (Latin, CJK, colour emoji) the artifact tool uses in the workspace image, so the PDF test that reads Chinese and Japanese text back passes on GitHub's runner.
+
 ## 1.36.32 — 2026-12-18
 
 Fixes from the mechanical and deep reviews of 1.36.31 (no blocking findings; [review](docs/reviews/2026-12-18-artifacts-task-11-review.md)).

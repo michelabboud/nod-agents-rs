@@ -48,12 +48,13 @@ COPY crates/nod-providers/Cargo.toml crates/nod-providers/Cargo.toml
 COPY crates/nod-runtime/Cargo.toml crates/nod-runtime/Cargo.toml
 COPY crates/nod-server/Cargo.toml crates/nod-server/Cargo.toml
 COPY crates/nod-desktop/Cargo.toml crates/nod-desktop/Cargo.toml
+COPY crates/nod-artifacts/Cargo.toml crates/nod-artifacts/Cargo.toml
 # Stub sources so workspace metadata resolution succeeds on manifests alone;
 # the real sources overwrite these in the build stage.
 RUN for crate in nod-shared nod-ports nod-providers nod-runtime; do \
       mkdir -p "crates/$crate/src" && touch "crates/$crate/src/lib.rs"; \
     done \
- && for crate in nod-server nod-desktop; do \
+ && for crate in nod-server nod-desktop nod-artifacts; do \
       mkdir -p "crates/$crate/src" \
       && touch "crates/$crate/src/lib.rs" "crates/$crate/src/main.rs"; \
     done
