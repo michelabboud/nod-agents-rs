@@ -41,7 +41,7 @@ the Rust server).
 
 ## Status
 
-Current version: **1.36.37** (`VERSION`). Development stage: mvp
+Current version: **1.36.38** (`VERSION`). Development stage: mvp
 (default; the owner decides when to promote to `production` — graduation
 criteria are in [docs/release-checklist.md](docs/release-checklist.md)). The
 migration is complete by the parity standard recorded in

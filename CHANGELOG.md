@@ -2,6 +2,11 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.38 — 2026-12-20
+
+### Added
+- Release gate review of candidate `bc04c6a` by Astra and Sol through hexe, with the coordinator's validation: [docs/reviews/2026-12-20-release-gate-review-bc04c6a.md](docs/reviews/2026-12-20-release-gate-review-bc04c6a.md). Verdict: blocking. No `v*` tag until the fixes land.
+
 ## 1.36.37 — 2026-12-19
 
 ### Fixed

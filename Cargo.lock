@@ -6091,7 +6091,7 @@ dependencies = [
 
 [[package]]
 name = "nod-artifacts"
-version = "1.36.37"
+version = "1.36.38"
 dependencies = [
  "calamine",
  "charts-rs",
@@ -6131,7 +6131,7 @@ dependencies = [
 
 [[package]]
 name = "nod-desktop"
-version = "1.36.37"
+version = "1.36.38"
 dependencies = [
  "base64 0.23.1",
  "fs2",
@@ -6153,7 +6153,7 @@ dependencies = [
 
 [[package]]
 name = "nod-ports"
-version = "1.36.37"
+version = "1.36.38"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -6167,7 +6167,7 @@ dependencies = [
 
 [[package]]
 name = "nod-providers"
-version = "1.36.37"
+version = "1.36.38"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -6198,7 +6198,7 @@ dependencies = [
 
 [[package]]
 name = "nod-runtime"
-version = "1.36.37"
+version = "1.36.38"
 dependencies = [
  "async-trait",
  "nod-ports",
@@ -6211,7 +6211,7 @@ dependencies = [
 
 [[package]]
 name = "nod-server"
-version = "1.36.37"
+version = "1.36.38"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -6252,7 +6252,7 @@ dependencies = [
 
 [[package]]
 name = "nod-shared"
-version = "1.36.37"
+version = "1.36.38"
 dependencies = [
  "serde",
  "serde_json",
