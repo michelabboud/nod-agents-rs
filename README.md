@@ -41,7 +41,7 @@ the Rust server).
 
 ## Status
 
-Current version: **1.36.35** (`VERSION`). Development stage: mvp
+Current version: **1.36.36** (`VERSION`). Development stage: mvp
 (default; the owner decides when to promote to `production` — graduation
 criteria are in [docs/release-checklist.md](docs/release-checklist.md)). The
 migration is complete by the parity standard recorded in
@@ -114,7 +114,10 @@ DATABASE_URL=postgresql://nod:nod-local@127.0.0.1:54329/nod cargo run --locked -
 cargo test --workspace
 ```
 
-The server then listens on `127.0.0.1:4310` (`PORT`, `NOD_HOST`). The
+The server then listens on `127.0.0.1:4310` (`PORT`, `NOD_HOST`). That
+port is claimed for this project in the machine's port registry with
+[troll](https://github.com/michelabboud/troll), the port manager; run
+`troll explain 4310` to see who holds it before you pick another. The
 self-host installer builds the Compose stack using the checkout's `VERSION`
 for the image tag and OCI version. [Self-host setup and artifact inputs](docs/self-host.md)
 

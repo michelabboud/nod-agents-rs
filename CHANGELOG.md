@@ -2,6 +2,11 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.36 — 2026-12-19
+
+### Changed
+- README: the Run section says port 4310 is claimed with [troll](https://github.com/michelabboud/troll), the port manager, and links its repository.
+
 ## 1.36.35 — 2026-12-19
 
 ### Changed
