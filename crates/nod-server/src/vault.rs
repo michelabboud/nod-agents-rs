@@ -177,6 +177,7 @@ pub struct FileKeyStore {
     pub can_create: bool,
 }
 
+#[cfg(unix)]
 enum KeyRead {
     Found(Vec<u8>),
     Missing,
@@ -197,7 +198,14 @@ impl FileKeyStore {
             reason,
         }
     }
+}
 
+// The hardened key-file code below needs Unix ownership and mode bits.
+// `main` only selects this store on Linux (upstream composition.ts:
+// Keychain on macOS, filesystem on Linux, environment elsewhere), so
+// other platforms compile a `get_key` that refuses instead.
+#[cfg(unix)]
+impl FileKeyStore {
     fn unsafe_dir(&self) -> KeyStoreError {
         self.invalid("The Vault key directory permissions are unsafe.".to_string())
     }
@@ -419,6 +427,15 @@ impl CredentialKeyStore for FileKeyStore {
     fn configured(&self) -> bool {
         true
     }
+    #[cfg(not(unix))]
+    fn get_key(&self) -> Result<Vec<u8>, KeyStoreError> {
+        // Fail closed: without Unix permissions the key file could not
+        // be checked, so never read or create one here.
+        Err(self.invalid(
+            "The filesystem Vault key store needs Unix file permissions; set NOD_VAULT_KEY on this platform.".to_string(),
+        ))
+    }
+    #[cfg(unix)]
     fn get_key(&self) -> Result<Vec<u8>, KeyStoreError> {
         // No in-process dedupe lock: concurrent creators converge via
         // the unique tmp file + hard-link AlreadyExists path and the

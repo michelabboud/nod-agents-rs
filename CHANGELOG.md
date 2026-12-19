@@ -2,6 +2,11 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.37 — 2026-12-19
+
+### Fixed
+- Windows build: the filesystem Vault key store's hardened key-file code (Unix owner, mode bits, `O_NOFOLLOW`, ancestor fsync) is now compiled only on Unix. The server selects that store only on Linux (Keychain on macOS, environment elsewhere, as upstream does), so nothing changes at run time; on other platforms its `get_key` refuses instead of reading an unchecked key file.
+
 ## 1.36.36 — 2026-12-19
 
 ### Changed
