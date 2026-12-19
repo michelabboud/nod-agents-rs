@@ -2,6 +2,11 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.39 — 2026-12-20
+
+### Added
+- `docs/assets/hero.webp`: a README hero banner generated with genie (OpenAI `gpt-image-2`), with its prompt and provenance in `docs/assets/README.md`.
+
 ## 1.36.38 — 2026-12-20
 
 ### Added
