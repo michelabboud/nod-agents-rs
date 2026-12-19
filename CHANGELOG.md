@@ -2,6 +2,11 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.35 — 2026-12-19
+
+### Changed
+- README: an alpha warning under the introduction (not fully tested; the desktop app untested by hand on macOS and Windows), and the Status section's version brought up to date (it still said 1.36.9).
+
 ## 1.36.34 — 2026-12-19
 
 Fixes found by the first all-platform build and the first CI run that reached the Postgres tests.

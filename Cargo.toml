@@ -13,7 +13,7 @@ members = [
 [workspace.package]
 edition = "2024"
 rust-version = "1.94"
-version = "1.36.34"
+version = "1.36.35"
 license = "Apache-2.0"
 homepage = "https://github.com/michelabboud/nod-agents-rs"
 

@@ -5,6 +5,13 @@ personal agent from [n8n](https://n8n.io). Nod chases invoices, preps calls
 and cancels trials on real websites, runs on your own machine with the model
 you choose, and asks before it acts for you.
 
+> [!WARNING]
+> **Alpha version, not fully tested.** This port is still in alpha. Parts of
+> it have only been checked by automated tests, not used in real life, and
+> the desktop app has not been tested by hand on macOS or Windows. Expect
+> bugs, do not trust it with important accounts or data yet, and report
+> what breaks.
+
 This repository is an independent migration effort. It reimplements Nod's
 server, agent runtime and providers in Rust, subsystem by subsystem, with
 behavior parity against the TypeScript original as the acceptance bar. The
@@ -34,7 +41,7 @@ the Rust server).
 
 ## Status
 
-Current version: **1.36.9** (`VERSION`). Development stage: mvp
+Current version: **1.36.35** (`VERSION`). Development stage: mvp
 (default; the owner decides when to promote to `production` — graduation
 criteria are in [docs/release-checklist.md](docs/release-checklist.md)). The
 migration is complete by the parity standard recorded in
