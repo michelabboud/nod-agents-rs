@@ -493,13 +493,15 @@ mod tests {
             2
         );
 
-        let surviving: Vec<String> = sqlx::query_scalar(
-            "SELECT object_key FROM private_objects WHERE owner_id = $1 ORDER BY object_key",
-        )
-        .bind(&owner)
-        .fetch_all(&pool)
-        .await
-        .unwrap();
+        // Sorted here, not by ORDER BY: the server's collation may order
+        // `.` and `/` differently from the byte order `expected.sort()` uses.
+        let mut surviving: Vec<String> =
+            sqlx::query_scalar("SELECT object_key FROM private_objects WHERE owner_id = $1")
+                .bind(&owner)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        surviving.sort();
         let mut expected = kept_a;
         expected.push(live_a);
         expected.push(live_b);

@@ -4,6 +4,7 @@ Work that was found or postponed and is not done. One line per item: date, sourc
 
 ## Defects and limits
 
+- 2026-12-19 · CI repair · open — **Schema set-up reads `information_schema` without naming a schema.** `initialize_database` looks columns up by table name only, so a database holding the same table in two schemas fails with "more than one row returned by a subquery". Harmless with one schema (today's deployments); qualify the lookups with `table_schema = current_schema()` before anything shares a database between schemas.
 - 2026-12-18 · owner direction after the Rust crate discovery (1.36.21) · open — **Build a Rust-first artifact tool, Python scripts as the fallback, plus new artifact kinds.** Crate picks, gaps and 15 verification spikes are in `docs/reports/2026-12-18-rust-artifact-crates-discovery.md`. Next: the plan in `docs/plans/`, including the design for letting the tool run without a per-step approval (a trust-boundary change that needs the owner's word).
 
 - 2026-12-15 · plans 01-06 close-out · open — **A crash in the refresh-commit window can still need a new sign-in.** The rotated credential is committed to the vault immediately after the exchange (Plan 03 slice 3C), so the loss window is that one commit; a crash inside it loses the replacement and surfaces as a forced reconnect. Nothing durable can exist before the exchange, so this matches the upstream residual shape.

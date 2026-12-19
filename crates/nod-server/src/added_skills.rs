@@ -2482,6 +2482,9 @@ mod tests {
             .await
             .unwrap();
         let owner = format!("added-skills-test-{}", uuid::Uuid::new_v4());
+        // `list` reads `messages` for "in use"; build the full schema here
+        // rather than relying on another test having built it first.
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
         let service = test_service(pool, owner);
         service.ensure_tables().await.unwrap();
 

@@ -1163,6 +1163,7 @@ fn shebang_names_node(line: &str) -> bool {
         })
 }
 
+#[cfg(not(windows))]
 fn node_shebang_target(path: &Path) -> Option<PathBuf> {
     let line = shebang_first_line(path)?;
     let names_node = shebang_names_node(&line);

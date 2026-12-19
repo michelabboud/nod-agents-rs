@@ -19528,8 +19528,28 @@ mod tests {
         // The roster and delete arms are forced with a closed
         // pool. Exact-string pins fail if any arm regresses
         // to interpolating the driver error.
+        //
+        // Renaming `tasks` in the shared database races every other
+        // Postgres test (their schema set-up recreates `tasks`, and the
+        // rename back then fails), so this test gets a database of its
+        // own. A second schema in the shared database is not enough:
+        // schema set-up reads `information_schema` without naming a
+        // schema, so a duplicate table breaks it for everyone else.
         let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
-        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let database = format!("test_sanitize_sites_{}", Uuid::new_v4().simple());
+        let admin = sqlx::PgPool::connect(&url).await.unwrap();
+        // `database` is a server-generated identifier (fixed prefix +
+        // uuid hex); AssertSqlSafe marks the audit.
+        let create_database = format!("CREATE DATABASE {database}");
+        sqlx::query(sqlx::AssertSqlSafe(create_database.as_str()))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let options = url
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .unwrap()
+            .database(&database);
+        let pool = sqlx::PgPool::connect_with(options).await.unwrap();
         let owner = format!("bot-sanitize-sites-{}", Uuid::new_v4());
         crate::db::initialize_database(&pool, &owner).await.unwrap();
         let mut registry = bare_registry();
@@ -19592,6 +19612,12 @@ mod tests {
             }
             other => panic!("expected Failed, got {other:?}"),
         }
+        let drop_database = format!("DROP DATABASE {database} WITH (FORCE)");
+        sqlx::query(sqlx::AssertSqlSafe(drop_database.as_str()))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
     }
 
     #[tokio::test]

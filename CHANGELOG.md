@@ -2,6 +2,18 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.34 — 2026-12-19
+
+Fixes found by the first all-platform build and the first CI run that reached the Postgres tests.
+
+### Fixed
+- Windows build: `nod-providers` called the Unix-only shebang helpers from a function compiled on every platform; that function is now Unix-only too, like both of its callers.
+- Release workflow: a single `--bin nod-server` filter applied to every package, so `nod-desktop` and `nod-artifacts` were never built. Each binary is now named.
+- Postgres tests that failed only when run together, or only on some servers:
+  - the bot sanitization test renamed the shared `tasks` table, so concurrent tests recreated it and the rename back failed; it now uses a throwaway database of its own (a second schema is not enough, because schema set-up reads `information_schema` without naming a schema);
+  - the archive-pruning test compared a list sorted by the server's collation with a byte-sorted list; it now sorts in Rust;
+  - the added-skills round trip read `messages` without building the schema; it now builds it.
+
 ## 1.36.33 — 2026-12-19
 
 CI repair and a build for every platform.

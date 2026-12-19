@@ -82,10 +82,11 @@ jobs:
             release-${{ matrix.target }}-
       - name: Build
         run: |
+          # One --bin per binary: a bare --bin filter applies to every -p,
+          # so it would drop the other packages' binaries.
           cargo build --release --locked --target "$TARGET" \
-            -p nod-server --bin nod-server \
-            -p nod-desktop \
-            -p nod-artifacts
+            -p nod-server -p nod-desktop -p nod-artifacts \
+            --bin nod-server --bin nod-desktop --bin nod-artifacts
       - name: Package
         id: package
         run: |
