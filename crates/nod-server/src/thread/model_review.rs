@@ -92,11 +92,9 @@ impl ReviewModel for ModelsReviewModel {
                 Err(message) => return Err(message),
             }
         }
-        let cache = self.models.snapshot();
-        let selection = cache
-            .selection
-            .clone()
-            .or_else(|| self.models.light_selection_now())
+        let selection = self
+            .models
+            .review_selection()
             .ok_or_else(|| "The review model is not configured.".to_string())?;
         let access = current_candidate_access(&self.models, &selection)
             .await

@@ -502,6 +502,9 @@ fn text_choice_records(records: &[ModelRecord], choice: &Selection) -> ServiceRe
             .find(|model| model.id() == choice.model_id && !model.audio())
     });
     match (row, definition) {
+        (Some(row), Some(model)) if needs_secure_model_url(row, model) => {
+            Err(ServiceError::bad_request(&model_https_reason(row)))
+        }
         (Some(_), Some(definition)) if definition.efforts().iter().any(|e| e == &choice.effort) => {
             Ok(())
         }
@@ -1705,6 +1708,9 @@ impl Models {
                     "Choose an available model and effort.",
                 ));
             };
+            if let Some(row) = row && needs_secure_model_url(row, model) {
+                return Err(ServiceError::bad_request(&model_https_reason(row)));
+            }
             if !model.efforts().iter().any(|e| e == &choice_for_change.effort) {
                 return Err(ServiceError::bad_request(
                     "Choose an available model and effort.",
@@ -2806,6 +2812,13 @@ impl Models {
             }
         }
         selections
+    }
+
+    pub(crate) fn review_selection(&self) -> Option<Selection> {
+        let cache = self.snapshot();
+        self.chat_candidate_selections(&cache)
+            .into_iter()
+            .find(|selection| chat_candidate(&cache, selection).is_some())
     }
 
     fn first_chat_candidate<'a>(
@@ -6108,6 +6121,34 @@ mod tests {
                 .unwrap()
                 .contains("HTTPS")
         );
+        let cache = models.snapshot();
+        let primary = cache.selection.as_ref().unwrap();
+        let err = text_choice_records(&[cache.rows[0].record.clone()], primary).unwrap_err();
+        assert!(err.message.contains("HTTPS"));
+        assert!(models.review_selection().is_none());
+        let mut backup = speech_record(
+            "compatible",
+            "api_key",
+            "connected",
+            Some(json!({"type":"endpoint","url":"http://localhost:1234/v1"})),
+        );
+        backup
+            .record
+            .models
+            .push(ModelDefinition::from_value(&json!({
+                "id":"backup", "api":"openai-completions", "baseUrl":"http://localhost:1234/v1"
+            })));
+        {
+            let mut cache = models.cache.write().unwrap();
+            cache.backups.push(Selection {
+                connection_id: backup.record.id,
+                model_id: "backup".into(),
+                effort: "medium".into(),
+            });
+            cache.rows.push(backup);
+        }
+        assert_eq!(models.review_selection().unwrap().model_id, "backup");
+        assert!(crate::thread::production_agent_factory(Some(models.clone()), None)().is_some());
     }
 
     #[tokio::test]
