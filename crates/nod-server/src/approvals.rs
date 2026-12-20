@@ -1278,7 +1278,7 @@ impl Approvals {
         Ok(done.rows_affected())
     }
 
-    fn failure_reason(&self, message: &str) -> String {
+    pub(crate) fn failure_reason(&self, message: &str) -> String {
         // Upstream `failureReason`: empty falls back, redact first,
         // then NUL replacement and the 4000-char bound.
         let base = if message.is_empty() {
@@ -1286,9 +1286,13 @@ impl Approvals {
         } else {
             message
         };
+        // Mask cached model keys before custom filtering or truncation can
+        // split them. The same text is persisted and sent to the next turn.
+        let secrets = crate::redaction::known_tool_secrets(self.model_store.as_deref());
+        let masked = crate::redaction::redact_tool_text(base, &secrets);
         let redacted = match &self.redactor {
-            Some(redact) => redact(base),
-            None => base.to_string(),
+            Some(redact) => redact(&masked),
+            None => masked,
         };
         let text = redacted.replace('\0', "\u{FFFD}");
         text.chars().take(4000).collect()

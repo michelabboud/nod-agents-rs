@@ -6054,6 +6054,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confirmed_failure_masks_cached_credentials_before_truncation() {
+        let models = test_models();
+        models.cache.write().unwrap().rows = vec![speech_record(
+            "compatible",
+            "api_key",
+            "connected",
+            Some(json!({"type":"api_key", "key":"fixture-credential-37"})),
+        )];
+        let service = crate::approvals::Approvals::new(models.pool.clone(), "owner".into())
+            .with_model_store(Some(models));
+        let prefix = "x".repeat(3990);
+        assert_eq!(
+            service.failure_reason(&format!("{prefix}fixture-credential-37")),
+            format!("{prefix}[redacted]")
+        );
+    }
+
+    #[tokio::test]
     async fn saved_keyed_remote_http_is_not_ready_and_identifies_the_connection() {
         let models = test_models();
         let address = "http://models.example/v1";
