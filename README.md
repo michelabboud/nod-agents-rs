@@ -1,9 +1,14 @@
+<p align="center">
+  <img src="docs/assets/hero.webp" width="840" alt="A white robot nods at its desk beside cards for an invoice, a scheduled call, a trial cancellation, and Approve and Decline buttons.">
+</p>
+
 # nod-agents-rs — Nod in Rust
 
-A Rust migration of [Nod](https://github.com/n8n-io/nod), the open-source
-personal agent from [n8n](https://n8n.io). Nod chases invoices, preps calls
-and cancels trials on real websites, runs on your own machine with the model
-you choose, and asks before it acts for you.
+Nod is a personal AI agent that follows up on invoices, prepares for calls, and asks before it acts for you.
+
+[![CI status on main](https://github.com/michelabboud/nod-agents-rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/michelabboud/nod-agents-rs/actions/workflows/ci.yml)
+[![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Rust toolchain 1.100.0](https://img.shields.io/badge/Rust-1.100.0-CE422B)](rust-toolchain.toml)
 
 > [!WARNING]
 > **Alpha version, not fully tested.** This port is still in alpha. Parts of
@@ -12,87 +17,74 @@ you choose, and asks before it acts for you.
 > bugs, do not trust it with important accounts or data yet, and report
 > what breaks.
 
-This repository is an independent migration effort. It reimplements Nod's
-server, agent runtime and providers in Rust, subsystem by subsystem, with
-behavior parity against the TypeScript original as the acceptance bar. The
-upstream codebase remains the reference implementation; this repo is not
-affiliated with or endorsed by n8n GmbH.
+This repository is an independent Rust port of [Nod](https://github.com/n8n-io/nod),
+the open-source personal agent from [n8n](https://n8n.io). It runs on your
+machine with the model you choose. The TypeScript original is the reference
+for behavior. This repository has no affiliation with or endorsement from
+n8n GmbH.
 
 ## Why this repo exists
 
-- **One native binary.** The Rust server ships as a single binary next to
-  the same PostgreSQL and containers, with no Node runtime to manage.
-- **Type safety where it matters most.** Nod's value is a trust model: one
-  server-side check quotes the owner's own words before any committing
-  action runs, and secrets never reach the model. Rust makes those
-  invariants structural — capabilities are traits, and the port/provider
-  boundary the original enforces with a lint script becomes Cargo
-  dependency rules the compiler enforces.
-- **Performance headroom.** Chat events, browser control, voice
-  transcription and long-running background observers get cheaper and
-  more predictable without a GC.
-- **Longevity.** A Rust core is easier to embed, cross-compile and run
-  headless on a home server for the always-on use cases Nod is built for.
+- **A native server.** Run `nod-server` alongside PostgreSQL and the
+  containers for the tools you use.
+- **Typed capability boundaries.** The runtime calls traits defined in
+  `nod-ports`. The server composes the runtime and providers and owns
+  the approval policy.
 
-What deliberately does not change: the product behavior, the trust and
-Vault security model, the PostgreSQL schema, the HTTP API shape, Vault
-ciphertext compatibility, and the web client (served as static assets by
-the Rust server).
+The port follows the original HTTP application programming interface
+(API), PostgreSQL data model, and trust and Vault design. The Rust
+server serves the upstream web client as static assets. See the
+[parity audit](docs/parity-audit.md) and
+[security invariants](docs/06-security-invariants.md) for the scope and
+known limitations.
 
 ## Status
 
-Current version: **1.36.40** (`VERSION`). Development stage: mvp
-(default; the owner decides when to promote to `production` — graduation
-criteria are in [docs/release-checklist.md](docs/release-checklist.md)). The
-migration is complete by the parity standard recorded in
-[docs/parity-audit.md](docs/parity-audit.md): 310 audited upstream
-surfaces — 267 done in Rust, 43 carried as evidence-backed seams, zero
-gaps. A done surface means the route exists; 1.36.9 found one that ignored
-a request field, so the audit's done rows are being re-checked against the
-web client's requests (see the correction at the top of the audit).
+The checkout's version is in [VERSION](VERSION). The development stage is
+minimum viable product (`mvp`), and current work is tracked in
+[PLAN.md](PLAN.md). The [port audit](docs/parity-audit.md) classified 310
+rows when the migration closed, including cross-references between areas.
+Later checks found gaps in some of the audited features.
+See [BACKLOG.md](BACKLOG.md) for open work and the
+[release checklist](docs/release-checklist.md) for release gates.
 
-Version 1.36.8 fixes the findings of the
-[1.36.6 code review](docs/code-review-1.36.6.md). The fixes were reviewed
-themselves, and what those reviews found was fixed too
-([docs/reviews](docs/reviews/)). Known open items are in
-[BACKLOG.md](BACKLOG.md).
-
-- **Nothing is sent to the upstream vendor.** Analytics, trace sharing,
-  feedback and onboarding email are off, whatever older saved settings or
-  environment variables say. Usage metrics go out only if you set
-  `OTEL_EXPORTER_OTLP_ENDPOINT`, and only to the collector you name.
-- **Conversations and actions survive crashes.** An answer and its session
-  history are saved together. An action whose result is unknown is reported,
-  not repeated.
+- **Upstream analytics, trace sharing, feedback delivery and onboarding
+  email are disabled** regardless of saved settings or environment
+  flags. Optional usage telemetry goes to the OpenTelemetry collector
+  specified by `OTEL_EXPORTER_OTLP_ENDPOINT`.
+- **Durable session history.** The server saves the answer and the pending
+  session append in the same transaction. Recovery can finish writing that
+  append. The runtime reports an uncertain tool outcome and stops retrying it.
 
 What ships today:
 
 | Area | State |
 | --- | --- |
-| Server + API | Full route surface, local access and desktop modes, fresh-database boot |
+| Server + API | Local access and desktop modes, fresh-database boot, and the [route inventory](docs/03-architecture-and-inventory.md#http-api-inventory) |
 | Agent runtime | Turn loop, tool catalog and validation, guard, approvals chain, steering |
 | Sessions | Append-only session logs, checkpoint repair, compaction, cross-model fallback |
-| Providers | LLM catalogs (incl. Bedrock/Vertex), model OAuth, Claude CLI relay, MCP (rmcp + legacy SSE), Composio, n8n |
+| Providers | Large language model catalogs (including Bedrock and Vertex), model OAuth sign-in, Claude command-line relay, Model Context Protocol (MCP) over Streamable HTTP and legacy server-sent events, Composio, n8n |
 | Channels | Telegram (webhook + long-poll), WhatsApp Cloud and Linked, audio messages |
-| Browser + workspace | `agent-browser` worker bridge and Python-supervisor sandbox over `docker exec` |
+| Browser + workspace | `agent-browser` worker bridge, workspace supervisor over `docker exec`, and the Rust-first `nod-artifacts` tool in the workspace image |
 | Desktop | Native GPUI app (`crates/nod-desktop`) with bundled local-server launch |
 | Self-host | Multi-stage Dockerfile, compose stack, Caddy HTTPS profile, operator scripts |
 | Evals | Deterministic recorded-scenario harness (15 fixtures, byte-identical reports) |
 
-Recorded seams — behavior kept fail-closed on purpose, never faked:
+Integration requirements and limits:
 
-- **External binaries:** `agent-browser`, Kokoro TTS and Whisper STT stay
-  separate processes, matching how upstream spawns them. Live execution
-  needs the containers configured (`NOD_BROWSER_CONTAINER`,
-  `NOD_WORKSPACE_CONTAINER`).
-- **Design decisions:** the desktop shell is native GPUI instead of
-  Electron (owner decision, [docs/desktop-decision.md](docs/desktop-decision.md)),
-  and the model provider is non-streaming, so the UI refreshes on settle
-  instead of receiving token deltas.
+- **External workers:** set `NOD_BROWSER_CONTAINER` and
+  `NOD_WORKSPACE_CONTAINER` for a local development server that uses
+  those tools. The self-host stack supplies its container names. The
+  [local speech sidecar](crates/nod-server/sidecars/local-speech/README.md)
+  implements the worker protocol and still needs a real inference bundle.
+- **Desktop and chat:** the desktop uses [GPUI](docs/desktop-decision.md).
+  Model replies appear as a whole when the turn finishes. ChatGPT
+  subscription connections still lack a working transport. See
+  [BACKLOG.md](BACKLOG.md#defects-and-limits).
 - **Unpinned upstream internals:** `web_search`, `browser_run`, the Pi
-  compaction trigger predicate and the codemode JS engine stay
-  fail-closed until their upstream internals are pinned; guessing them
-  would fake parity.
+  compaction trigger predicate and the JavaScript code mode engine
+  remain unavailable until their upstream behavior can be implemented
+  and verified.
 
 Owner-run manual gates (CI cannot perform them, and no result is claimed
 until recorded): the live-model eval subset (see
@@ -104,22 +96,26 @@ sign-off template: [docs/release-checklist.md](docs/release-checklist.md).
 
 **Toolchain:** the workspace is pinned to Rust 1.100.0 by
 `rust-toolchain.toml`, because GPUI 0.3.0 needs `str::trim_prefix`
-(stabilized in 1.100). With rustup, plain `cargo` picks the pin up
-automatically; without it, use `cargo +1.100.0 ...`.
+(stabilized in 1.100). Install Rust with rustup so plain `cargo` uses
+the repository's pin automatically.
 
 ```sh
 # dev database on 127.0.0.1:54329
-docker compose -f docker-compose.yaml up -d postgres
+docker compose -f docker-compose.yaml up -d --wait postgres
 DATABASE_URL=postgresql://nod:nod-local@127.0.0.1:54329/nod cargo run --locked -p nod-server --bin nod-server
-cargo test --workspace
+cargo test --locked --workspace
 ```
 
-The server then listens on `127.0.0.1:4310` (`PORT`, `NOD_HOST`). That
-port is claimed for this project in the machine's port registry with
-[troll](https://github.com/michelabboud/troll), the port manager; run
-`troll explain 4310` to see who holds it before you pick another. The
-self-host installer builds the Compose stack using the checkout's `VERSION`
-for the image tag and OCI version. [Self-host setup and artifact inputs](docs/self-host.md)
+The server listens on `127.0.0.1:4310` by default. Set `NOD_HOST` or
+`PORT` to change that. If you use the [troll](https://github.com/michelabboud/troll)
+port manager, run `troll explain 4310` to check the port claim. The
+[self-host installer](docs/self-host.md) uses the checkout's `VERSION` for
+the image tag and Open Container Initiative (OCI) version label.
+
+For the browser client, point `NOD_WEB_ROOT` at the built upstream web
+bundle (default `dist/web`). The local server can serve the API without
+it. See [the deployment guide](deployment/self-host/README.md) for the
+bundle layout.
 
 The desktop app builds with `cargo build --locked -p nod-desktop` and
 needs the system X11/Wayland libraries on Linux.
@@ -133,8 +129,8 @@ needs the system X11/Wayland libraries on Linux.
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup and the checks a change must pass |
 | [docs/01-original-nod.md](docs/01-original-nod.md) | What Nod is, who built it, and how the original repo is laid out |
 | [docs/02-workflows-and-diagrams.md](docs/02-workflows-and-diagrams.md) | Every user-visible workflow (W1–W14) with Mermaid diagrams |
-| [docs/03-architecture-and-inventory.md](docs/03-architecture-and-inventory.md) | Ports/providers map, full `/api` route inventory, database tables |
-| [docs/04-rust-crate-selection.md](docs/04-rust-crate-selection.md) | Latest-stable Rust crates chosen per subsystem, with rejected alternatives |
+| [docs/03-architecture-and-inventory.md](docs/03-architecture-and-inventory.md) | Ports and providers, API route owners, and database tables |
+| [docs/04-rust-crate-selection.md](docs/04-rust-crate-selection.md) | Dependencies in use and the original crate selection |
 | [docs/05-migration-plan.md](docs/05-migration-plan.md) | Phased migration plan, sidecar policy, parity tests, risks |
 | [docs/06-security-invariants.md](docs/06-security-invariants.md) | Trust/Vault/sandbox invariants that must survive migration verbatim |
 | [docs/parity-audit.md](docs/parity-audit.md) | Full-parity audit vs upstream: per-surface verdicts and seam evidence |
@@ -165,13 +161,11 @@ original is well-factored — its port/provider boundaries, documented trust
 model and parity-friendly test suite make a faithful Rust port possible.
 The upstream `LICENSE` and attribution notices are preserved in this repo
 (see [LICENSE](LICENSE) and [NOTICE](NOTICE)); component attributions from
-the original (including the GPL-3.0-or-later local phoneme processor, kept
-as a separate process in the migration) are documented in
+the original (including the GPL-3.0-or-later local phoneme processor) are documented in
 [docs/01-original-nod.md](docs/01-original-nod.md#licence-and-component-notes).
 
-This is an independent migration effort and is not affiliated with or
-endorsed by n8n GmbH. New code in this repository is licensed under the
-Apache License 2.0, the same terms as the original.
+New code in this repository is licensed under the Apache License 2.0,
+the same terms as the original.
 
 ## Licence
 

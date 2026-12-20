@@ -2,7 +2,7 @@
 
 ## hero.webp
 
-README hero banner, 1536×1024, WebP (quality 86) converted from the PNG the model returned.
+[Hero banner](hero.webp) for the [project README](../../README.md). The 1536 × 1024 WebP image was converted from the original PNG at quality 86.
 
 - Generated 2026-12-20 with genie 0.6.5, route `openai` / `gpt-image-2`, quality high, the second of two variants (about $0.33 for both). The first variant was rejected because it drew the Rust Foundation "R" logo, a trademark; this one uses a gear and a crab instead.
 - The image is AI-generated and contains no third-party artwork supplied as a reference.
