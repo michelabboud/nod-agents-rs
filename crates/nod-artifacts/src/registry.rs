@@ -25,8 +25,9 @@ fn run<K: Kind>(fields: Value, root: &Root, output: &str) -> Result<Made> {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
+    let root = root.with_output(&target);
     let ctx = Ctx {
-        root,
+        root: &root,
         output: &target,
         extension: &extension,
     };

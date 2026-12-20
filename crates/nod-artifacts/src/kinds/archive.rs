@@ -256,15 +256,15 @@ fn collect(spec: &Spec, ctx: &Ctx<'_>) -> Result<BTreeMap<String, Entry>> {
     let mut total: u64 = 0;
     for (index, file) in spec.files.iter().enumerate() {
         let field = format!("files[{index}]");
-        let real = ctx.root.input(&file.path)?;
         let relative = relative_path(&file.path)?;
         refuse_symlinks(base, &relative, &file.path)?;
-        if real == ctx.output {
+        if base.join(&relative) == ctx.output {
             return Err(ArtifactError::path(
                 &file.path,
                 "the archive cannot contain itself",
             ));
         }
+        let real = ctx.root.input(&file.path)?;
         let name = match &file.name_in_archive {
             Some(name) => archive_name(name, &format!("{field}.name_in_archive"))?,
             None => archive_name(&slash_path(&relative), &format!("{field}.path"))?,
@@ -281,15 +281,7 @@ fn collect(spec: &Spec, ctx: &Ctx<'_>) -> Result<BTreeMap<String, Entry>> {
         if !meta.is_dir() {
             return Err(ArtifactError::path(folder, "not a folder"));
         }
-        walk(
-            &start,
-            &relative,
-            0,
-            ctx.output,
-            &field,
-            &mut entries,
-            &mut total,
-        )?;
+        walk(&start, &relative, 0, ctx, &field, &mut entries, &mut total)?;
     }
     if entries.is_empty() {
         return Err(ArtifactError::spec(
@@ -336,7 +328,7 @@ fn walk(
     dir: &Path,
     relative: &Path,
     depth: usize,
-    output: &Path,
+    ctx: &Ctx<'_>,
     field: &str,
     entries: &mut BTreeMap<String, Entry>,
     total: &mut u64,
@@ -370,15 +362,16 @@ fn walk(
                 &path,
                 &child_relative,
                 depth + 1,
-                output,
+                ctx,
                 field,
                 entries,
                 total,
             )?;
         } else if kind.is_file() {
-            if path == output {
+            if path == ctx.output {
                 continue;
             }
+            ctx.root.check_input(&path, &shown)?;
             let name = archive_name(&shown, field)?;
             add(entries, total, name, path, field)?;
         } else {
@@ -838,6 +831,22 @@ mod tests {
             fx.make("a.zip", serde_json::json!({ "folders": ["empty"] }))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn archive_refuses_an_output_hard_linked_to_a_file_in_a_folder() {
+        let fx = Fixture::new();
+        fx.write("source/file.txt", b"original bytes");
+        let input = fx.root.base().join("source/file.txt");
+        let output = fx.root.base().join("output.zip");
+        fs::hard_link(&input, &output).unwrap();
+
+        let error = fx
+            .make("output.zip", serde_json::json!({ "folders": ["source"] }))
+            .unwrap_err();
+        assert!(error.to_string().contains("overwrite"), "{error}");
+        assert_eq!(fs::read(input).unwrap(), b"original bytes");
+        assert_eq!(fs::read(output).unwrap(), b"original bytes");
     }
 
     #[test]

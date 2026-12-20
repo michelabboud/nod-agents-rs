@@ -51,6 +51,9 @@ lopdf = "=0.48.0"
 hayro = "=0.10.0"
 quick-xml = "=0.42.0"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.101.0", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 tempfile = "3"
 

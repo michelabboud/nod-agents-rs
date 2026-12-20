@@ -6126,6 +6126,7 @@ dependencies = [
  "typst",
  "typst-assets",
  "typst-pdf",
+ "windows-sys 0.101.0",
  "zip 9.10.0",
 ]
 

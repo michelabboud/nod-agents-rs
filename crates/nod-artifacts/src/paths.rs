@@ -17,6 +17,8 @@ pub const MAX_PATH_BYTES: usize = 1024;
 pub struct Root {
     /// Canonical absolute path of the working folder.
     base: PathBuf,
+    /// Resolved output of the current artifact, when making a file.
+    output: Option<PathBuf>,
 }
 
 impl Root {
@@ -24,11 +26,18 @@ impl Root {
         let base = base
             .canonicalize()
             .map_err(|error| ArtifactError::path(base.display().to_string(), error.to_string()))?;
-        Ok(Self { base })
+        Ok(Self { base, output: None })
     }
 
     pub fn base(&self) -> &Path {
         &self.base
+    }
+
+    pub(crate) fn with_output(&self, output: &Path) -> Self {
+        Self {
+            base: self.base.clone(),
+            output: Some(output.to_path_buf()),
+        }
     }
 
     /// Checks the shape of a relative spec path: not empty, not absolute,
@@ -71,7 +80,8 @@ impl Root {
     }
 
     /// Resolves a path that must exist and be a regular file inside the
-    /// working folder after following symlinks.
+    /// working folder after following symlinks. Refuses the current artifact's
+    /// output as an input.
     pub fn input(&self, raw: &str) -> Result<PathBuf> {
         let joined = self.lexical(raw)?;
         let real = joined
@@ -86,7 +96,25 @@ impl Root {
         if !real.is_file() {
             return Err(ArtifactError::path(raw, "not a regular file"));
         }
+        self.check_input(&real, raw)?;
         Ok(real)
+    }
+
+    /// Applies the output check to an input a kind has already resolved.
+    pub(crate) fn check_input(&self, path: &Path, raw: &str) -> Result<()> {
+        if let Some(output) = &self.output
+            && matches_output_file(path, output).map_err(|error| {
+                ArtifactError::failed(format!(
+                    "could not compare `{raw}` with the output: {error}"
+                ))
+            })?
+        {
+            return Err(ArtifactError::path(
+                raw,
+                "the output would overwrite this input",
+            ));
+        }
+        Ok(())
     }
 
     /// Resolves an output path: its extension must be one of `extensions`
@@ -151,6 +179,63 @@ impl Root {
         }
         Ok(target)
     }
+}
+
+fn matches_output_file(input: &Path, output: &Path) -> std::io::Result<bool> {
+    if input == output {
+        return Ok(true);
+    }
+    let output_meta = match fs::metadata(output) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !output_meta.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let input_meta = fs::metadata(input)?;
+        Ok(input_meta.dev() == output_meta.dev() && input_meta.ino() == output_meta.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+        let mut options = fs::OpenOptions::new();
+        options.access_mode(FILE_READ_ATTRIBUTES);
+        let input = options.open(input)?;
+        let output = options.open(output)?;
+        Ok(windows_file_id(&input)? == windows_file_id(&output)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    Ok(false)
+}
+
+#[cfg(windows)]
+fn windows_file_id(file: &fs::File) -> std::io::Result<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: The file owns a live handle, and the buffer has the type and
+    // byte size required by FileIdInfo.
+    let success = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if success == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
 /// Writes `bytes` to `target` atomically: a temporary file in the same
