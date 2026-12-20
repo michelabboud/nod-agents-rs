@@ -2648,19 +2648,14 @@ async fn withdraw_on_conn(
 /// Conversation-reset cancel (upstream `resetThread`'s
 /// `cancelTurns(client, threadId, {})`): cancel every live turn in
 /// the thread without withdrawing requests; returns the cancelled
-/// turns' browser ids.
-pub async fn cancel_turns_for_reset(
+/// turns so the caller can signal live workers only after commit.
+pub(crate) async fn cancel_turns_for_reset(
     conn: &mut PgConnection,
     owner_id: &str,
     thread_id: Uuid,
     scope: &CancelScope,
-    registry: Option<&TurnRegistry>,
-) -> Result<Vec<Uuid>, IntakeError> {
-    Ok(
-        cancel_turns_core(conn, owner_id, thread_id, scope, false, registry)
-            .await?
-            .browsers,
-    )
+) -> Result<CancelledTurns, IntakeError> {
+    cancel_turns_core(conn, owner_id, thread_id, scope, false, None).await
 }
 
 async fn cancel_turns_core(
@@ -3036,8 +3031,54 @@ pub async fn clear_chat_context_with_message_on_conn(
     acknowledge: bool,
     registry: Option<&TurnRegistry>,
 ) -> Result<SubmitOutcome, IntakeError> {
+    clear_message(
+        conn,
+        owner_id,
+        message_id,
+        channel,
+        acknowledge,
+        registry,
+        (None, None),
+    )
+    .await
+    .map(|(outcome, _)| outcome)
+}
+
+pub(crate) async fn clear_web_chat(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    message_id: Uuid,
+    expected_thread: Option<Uuid>,
+    expected_cleared: Option<Option<OffsetDateTime>>,
+) -> Result<(SubmitOutcome, Vec<Uuid>), IntakeError> {
+    clear_message(
+        conn,
+        owner_id,
+        message_id,
+        "web",
+        true,
+        None,
+        (expected_thread, expected_cleared),
+    )
+    .await
+}
+
+async fn clear_message(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    message_id: Uuid,
+    channel: &str,
+    acknowledge: bool,
+    registry: Option<&TurnRegistry>,
+    (expected_thread, expected_cleared): (Option<Uuid>, Option<Option<OffsetDateTime>>),
+) -> Result<(SubmitOutcome, Vec<Uuid>), IntakeError> {
     validate_source(None, Some(channel))?;
     let thread_id = lock_active_thread_on_conn(conn, owner_id).await?;
+    if expected_thread.is_some_and(|id| id != thread_id) {
+        return Err(IntakeError::Conflict(
+            "This conversation has been reset. Reload it before continuing.".into(),
+        ));
+    }
     #[allow(clippy::type_complexity)]
     let previous: Option<(
         String,
@@ -3064,17 +3105,30 @@ pub async fn clear_chat_context_with_message_on_conn(
             ));
         }
         return match prev_turn {
-            Some(turn_id) => Ok(SubmitOutcome {
-                message_id,
-                turn_id,
-                thread_id,
-                inserted: false,
-                steered: false,
-            }),
+            Some(turn_id) => Ok((
+                SubmitOutcome {
+                    message_id,
+                    turn_id,
+                    thread_id,
+                    inserted: false,
+                    steered: false,
+                },
+                Vec::new(),
+            )),
             None => Err(IntakeError::Conflict(
                 "This message ID was already used for another request.".to_string(),
             )),
         };
+    }
+    if let Some(expected) = expected_cleared {
+        let current: bool = sqlx::query_scalar(
+            "SELECT chat_cleared_at IS NOT DISTINCT FROM $2::timestamptz FROM threads WHERE id=$1 AND owner_id=$3"
+        ).bind(thread_id).bind(expected).bind(owner_id).fetch_one(&mut *conn).await?;
+        if !current {
+            return Err(IntakeError::Conflict(
+                "This chat has already been cleared. Reload it before continuing.".into(),
+            ));
+        }
     }
     let scope = CancelScope {
         session_id: Some(thread_id),
@@ -3082,7 +3136,7 @@ pub async fn clear_chat_context_with_message_on_conn(
         bot_id: None,
         all: false,
     };
-    cancel_turns_core(conn, owner_id, thread_id, &scope, false, registry).await?;
+    let cancelled = cancel_turns_core(conn, owner_id, thread_id, &scope, false, registry).await?;
     let turn_id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,message_id,prompt,channel,status,finished_at) \
@@ -3127,13 +3181,16 @@ pub async fn clear_chat_context_with_message_on_conn(
         .execute(&mut *conn)
         .await?;
     }
-    Ok(SubmitOutcome {
-        message_id,
-        turn_id,
-        thread_id,
-        inserted: true,
-        steered: false,
-    })
+    Ok((
+        SubmitOutcome {
+            message_id,
+            turn_id,
+            thread_id,
+            inserted: true,
+            steered: false,
+        },
+        cancelled.ids,
+    ))
 }
 
 type PublicMessageRow = (
@@ -23498,10 +23555,10 @@ mod tests {
                 bot_id: Some(fx.bot_a),
                 all: true,
             },
-            None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .browsers;
         assert_eq!(browsers, vec![fx.bg_session]);
         for turn in [fx.main_turn, fx.bot_a_turn, fx.bot_b_turn, fx.bg_turn] {
             assert_eq!(cancel_scope_status(&pool, turn).await, "cancelled");

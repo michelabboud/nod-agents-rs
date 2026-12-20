@@ -74,7 +74,7 @@ fn valid_stored_version(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
 }
 
-async fn lock_objects(
+pub(crate) async fn lock_objects(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: &str,
 ) -> Result<(), sqlx::Error> {

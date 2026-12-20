@@ -433,24 +433,10 @@ struct StateResponse {
 
 async fn chat_state(State(state): State<AppState>) -> ApiResult<StateResponse> {
     let pool = state.require_pool()?;
-    let (thread_id, mut messages, has_more) =
-        thread::state_messages(pool, &state.owner_id)
-            .await
-            .map_err(|e| ApiError::internal("state_messages", e))?;
-    // Scope the main chat to `bot_id IS NULL` (slice 6E): bot
-    // messages share the thread row until slice 6F splits sessions,
-    // so drop them by id here; `bots` carries their cards.
-    let bot_message_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM messages WHERE owner_id=$1 AND thread_id=$2 AND bot_id IS NOT NULL",
-    )
-    .bind(&state.owner_id)
-    .bind(thread_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| ApiError::internal("state_bot_messages", e))?;
-    if !bot_message_ids.is_empty() {
-        messages.retain(|message| !bot_message_ids.contains(&message.id));
-    }
+    let (thread_id, messages, has_more) = thread::state_messages(pool, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("state_messages", e))?;
+    // state_messages excludes bot rows before applying the page limit.
     let bots = bots::list_bots(pool, &state.owner_id, None)
         .await
         .map_err(|e| ApiError::internal("state_bots", e))?;
@@ -1078,15 +1064,10 @@ async fn reset_conversation(
         // `cancelTurns(thread, { all: true })` in resetThread).
         all: true,
     };
-    let cancelled = thread::cancel_turns_for_reset(
-        tx.as_mut(),
-        &state.owner_id,
-        request.thread_id,
-        &scope,
-        state.turn_registry.as_deref(),
-    )
-    .await
-    .map_err(|e| ApiError::internal("reset_cancel", e))?;
+    let cancelled =
+        thread::cancel_turns_for_reset(tx.as_mut(), &state.owner_id, request.thread_id, &scope)
+            .await
+            .map_err(|e| ApiError::internal("reset_cancel", e))?;
     sqlx::query("UPDATE threads SET archived_at = now(), updated_at = now() WHERE id = $1")
         .bind(request.thread_id)
         .execute(tx.as_mut())
@@ -1098,6 +1079,11 @@ async fn reset_conversation(
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("reset_commit", e))?;
+    if let Some(registry) = &state.turn_registry {
+        for id in cancelled.ids {
+            registry.cancel(id);
+        }
+    }
     if let Some(memory) = forget {
         memory.invalidate_cache();
     }
@@ -1106,7 +1092,7 @@ async fn reset_conversation(
         "ok": true,
         "threadId": new_thread_id,
         "previousThreadId": request.thread_id,
-        "browsers": cancelled,
+        "browsers": cancelled.browsers,
     })))
 }
 
@@ -1728,6 +1714,50 @@ async fn submit_message(
             StatusCode::BAD_REQUEST,
             "Invalid card choice.",
         ));
+    }
+    if text.trim() == "/clear" {
+        if has_attachments
+            || body.reply_to_message_id.is_some()
+            || body.verification_request_id.is_some()
+            || body.question_answer.is_some()
+            || body.approval_answer.is_some()
+            || body.card_choice.is_some()
+        {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Send /clear on its own.",
+            ));
+        }
+        let mut tx = pool.begin().await?;
+        let (outcome, cancelled) = thread::clear_web_chat(
+            tx.as_mut(),
+            &state.owner_id,
+            body.client_message_id.unwrap_or_else(Uuid::new_v4),
+            body.thread_id,
+            body.chat_cleared_at,
+        )
+        .await
+        .map_err(|error| match error {
+            thread::IntakeError::Conflict(message) => ApiError::new(StatusCode::CONFLICT, &message),
+            thread::IntakeError::BadRequest(message) => {
+                ApiError::new(StatusCode::BAD_REQUEST, &message)
+            }
+            thread::IntakeError::Db(error) => ApiError::internal("clear_chat", error),
+        })?;
+        tx.commit().await?;
+        if let Some(registry) = &state.turn_registry {
+            for id in cancelled {
+                registry.cancel(id);
+            }
+        }
+        state.events.refresh();
+        return Ok(Json(SubmitResponse {
+            message_id: outcome.message_id,
+            turn_id: outcome.turn_id,
+            thread_id: outcome.thread_id,
+            message_text: None,
+            verification_status: None,
+        }));
     }
     // Upstream verification acceptance (`verification.accept`):
     // a presented verificationRequestId or code-like text is
@@ -2737,7 +2767,9 @@ mod tests {
         let pool = PgPool::connect(&url).await.unwrap();
         let owner = format!("forget-test-{}", Uuid::new_v4());
         db::initialize_database(&pool, &owner).await.unwrap();
-        let state = reset_state(Some(pool.clone()), pool.clone(), &owner);
+        let mut state = reset_state(Some(pool.clone()), pool.clone(), &owner);
+        let registry = Arc::new(nod_runtime::registry::TurnRegistry::new());
+        state.turn_registry = Some(registry.clone());
         let old = thread::active_thread(&pool, &owner).await.unwrap();
         let reset = |id: Uuid, forget: bool| {
             reset_conversation(
@@ -2783,6 +2815,10 @@ mod tests {
         assert_eq!(thread::active_thread(&pool, &owner).await.unwrap(), active);
         assert_eq!(snapshot().await.unwrap(), before);
 
+        let turn = Uuid::new_v4();
+        sqlx::query("INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status) VALUES($1,$2,$3,$3,'user','','running')")
+            .bind(turn).bind(&owner).bind(active).execute(&pool).await.unwrap();
+        let token = registry.register(turn, active, 1);
         // Let the handler read the active id and clear learned data, then
         // force its archive UPDATE to fail. The whole reset must roll back.
         let mut blocker = pool.begin().await.unwrap();
@@ -2821,12 +2857,109 @@ mod tests {
         assert_eq!(thread::active_thread(&pool, &owner).await.unwrap(), active);
         assert_eq!(snapshot().await.unwrap(), before);
 
+        assert!(!token.is_cancelled());
         let second = ok(reset(active, true).await, "current window reset");
+        assert!(token.is_cancelled());
         assert_eq!(second["previousThreadId"], json!(active));
         let after = snapshot().await.unwrap();
         assert_ne!(after.0, before.0);
         assert_eq!((after.2, after.3), (0, 0));
         assert!(memory.load_tree().await.unwrap().entries.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn forget_reset_reads_the_version_committed_by_a_concurrent_writer() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("forget-race-{}", Uuid::new_v4());
+        db::initialize_database(&pool, &owner).await.unwrap();
+        let state = reset_state(Some(pool.clone()), pool.clone(), &owner);
+        let thread = thread::active_thread(&pool, &owner).await.unwrap();
+        state
+            .memory
+            .as_ref()
+            .unwrap()
+            .add(&json!({"area":"preferences","text":"Tea"}))
+            .await
+            .unwrap();
+        let mut writer = pool.begin().await.unwrap();
+        objects::lock_objects(&mut writer, &owner).await.unwrap();
+        // Advance the object version without publishing it until reset waits.
+        let edited = sqlx::query(
+            "UPDATE private_objects SET version=$1 WHERE owner_id=$2 AND object_key=$3",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&owner)
+        .bind(memory::MEMORY_KEY)
+        .execute(writer.as_mut())
+        .await
+        .unwrap();
+        assert_eq!(edited.rows_affected(), 1);
+        let reset = reset_conversation(
+            State(state.clone()),
+            Json(json!({"threadId":thread,"forget":true})),
+        );
+        let release = async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+                    ).fetch_one(writer.as_mut()).await.unwrap();
+                    if waiting { break; }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.expect("reset must serialize with the writer");
+            writer.commit().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(reset, release);
+        let response = ok(result, "concurrent reset");
+        assert_eq!(response["previousThreadId"], json!(thread));
+        assert!(
+            state
+                .memory
+                .as_ref()
+                .unwrap()
+                .load_tree()
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn idle_web_clear_is_a_replayable_context_reset() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("clear-test-{}", Uuid::new_v4());
+        db::initialize_database(&pool, &owner).await.unwrap();
+        let state = reset_state(Some(pool.clone()), pool.clone(), &owner);
+        let thread = thread::active_thread(&pool, &owner).await.unwrap();
+        let id = Uuid::new_v4();
+        let submit = |id: Uuid| {
+            submit_message(State(state.clone()), Ok(Json(serde_json::from_value(
+            json!({"text":"/clear","threadId":thread,"clientMessageId":id,"chatClearedAt":null})
+        ).unwrap())))
+        };
+        let first = ok(submit(id).await, "web clear").0;
+        assert_eq!(
+            first.turn_id,
+            ok(submit(id).await, "web clear replay").0.turn_id
+        );
+        let status: String = sqlx::query_scalar("SELECT status FROM turns WHERE id=$1")
+            .bind(first.turn_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "succeeded");
+        assert_eq!(
+            submit(Uuid::new_v4()).await.unwrap_err().status,
+            StatusCode::CONFLICT
+        );
     }
 
     fn test_profile(name: &str) -> bots::BotProfile {

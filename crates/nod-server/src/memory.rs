@@ -631,6 +631,10 @@ impl MemoryService {
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> MemoryResult<()> {
+        // Serialize with writers before reading, including the absent-object case.
+        objects::lock_objects(tx, &self.owner_id)
+            .await
+            .map_err(ObjectStoreError::from)?;
         let current = objects::read_object(
             tx.as_mut(),
             &self.owner_id,
