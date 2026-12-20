@@ -2,6 +2,13 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.41 — 2026-12-20
+
+### Changed
+- README: the hero banner (`docs/assets/hero.webp`), a one-line tagline and three badges (CI, license, Rust toolchain) open the page; the version now lives only in `VERSION`.
+- Documentation sweep of all living documents by an Ari lane, checked against the code: crate graph (adds `nod-artifacts`), route, schema and environment inventories, self-host, desktop, evals, QA and release guides, security invariants. Broken local links: 1 → 0 across 354. Dated records were left as history apart from link fixes.
+- Four built-in agent skill edits from the sweep were held back for a behaviour check (see BACKLOG).
+
 ## 1.36.40 — 2026-12-20
 
 ### Fixed
