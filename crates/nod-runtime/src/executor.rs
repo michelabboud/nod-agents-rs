@@ -1669,14 +1669,71 @@ impl BrowserToolRegistry {
         let Some(computer) = &self.computer else {
             return browser_engine_unavailable("browser");
         };
-        let step: nod_ports::BrowserAction = match serde_json::from_value(call.arguments.clone()) {
-            Ok(step) => step,
-            Err(error) => {
-                return ToolDispatch::failed(format!(
-                    "Invalid browser action '{action}': {error}. The action did not run."
-                ));
+        let mut step: nod_ports::BrowserAction =
+            match serde_json::from_value(call.arguments.clone()) {
+                Ok(step) => step,
+                Err(error) => {
+                    return ToolDispatch::failed(format!(
+                        "Invalid browser action '{action}': {error}. The action did not run."
+                    ));
+                }
+            };
+        use nod_ports::BrowserActionKind::{Back, Forward, Open, Reload};
+        let target = match step.action {
+            Open => {
+                let Some(url) = step.url.as_ref().filter(|url| !url.trim().is_empty()) else {
+                    return ToolDispatch::failed(
+                        "Opening a browser site requires a URL. The action did not run.",
+                    );
+                };
+                Some(url.clone())
             }
+            Reload => {
+                let page = match computer
+                    .current_page(&thread_id, None, ctx.cancel.clone())
+                    .await
+                {
+                    Ok(page) if !page.url.is_empty() => page,
+                    Ok(_) => {
+                        return ToolDispatch::failed(
+                            "The current site's URL is unavailable. The page was not reloaded.",
+                        );
+                    }
+                    Err(error) => return browser_engine_failed("current page", &error),
+                };
+                // Bind the read verdict to the same page at execution.
+                if let Err(error) =
+                    step.expectations()
+                        .check(&page.origin, &page.url, page.target.as_deref())
+                {
+                    return browser_engine_failed(action, &error);
+                }
+                step.expect_url = Some(page.url.clone());
+                step.expect_origin = Some(page.origin);
+                step.expect_target = page.target;
+                Some(page.url)
+            }
+            Back | Forward => {
+                return ToolDispatch::failed(
+                    "The browser cannot verify the destination of this history step against the owner's read rules. Use open with the destination URL. The action did not run.",
+                );
+            }
+            _ => None,
         };
+        if let Some(url) = target {
+            // Use the same owner site policy as public fetch, without
+            // dispatching a fetch or accepting a verdict for the browser tool.
+            let read = nod_ports::ToolCall {
+                id: call.id.clone(),
+                name: "fetch_content".to_string(),
+                arguments: serde_json::json!({"url": url}),
+            };
+            if self.inner.classify_read_only(&read).await != Some(true) {
+                return ToolDispatch::failed(
+                    "The owner's read rules could not be verified or did not allow this navigation. The site was not contacted by this action.",
+                );
+            }
+        }
         match computer.act(&thread_id, &step, ctx.cancel.clone()).await {
             Ok(observation) => ToolDispatch::completed(observation_text(&observation)),
             Err(error) => browser_engine_failed(action, &error),
@@ -4229,6 +4286,7 @@ mod tests {
         acts: Arc<Mutex<Vec<(String, nod_ports::BrowserAction)>>>,
         screenshot_bytes: Option<Vec<u8>>,
         act_error: Option<nod_ports::BrowserError>,
+        current_page: nod_ports::BrowserPage,
     }
 
     impl FakeComputer {
@@ -4237,6 +4295,11 @@ mod tests {
                 acts: Arc::new(Mutex::new(Vec::new())),
                 screenshot_bytes: None,
                 act_error: None,
+                current_page: nod_ports::BrowserPage {
+                    origin: "https://example.com".to_string(),
+                    url: "https://example.com/".to_string(),
+                    ..Default::default()
+                },
             }
         }
     }
@@ -4349,7 +4412,7 @@ mod tests {
             _step: Option<&nod_ports::BrowserAction>,
             _signal: CancellationToken,
         ) -> nod_ports::BrowserResult<nod_ports::BrowserPage> {
-            Ok(nod_ports::BrowserPage::default())
+            Ok(self.current_page.clone())
         }
 
         async fn hold(
@@ -4422,18 +4485,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_site_rules_stop_navigation_before_the_worker() {
+        struct SiteRules;
+        #[async_trait::async_trait]
+        impl ToolRegistry for SiteRules {
+            async fn dispatch(&self, _: &ToolCall, _: &ToolDispatchContext) -> ToolDispatch {
+                panic!("navigation must not dispatch a second tool");
+            }
+
+            async fn classify_read_only(&self, call: &ToolCall) -> Option<bool> {
+                assert_eq!(call.name, "fetch_content");
+                match call.arguments["url"].as_str().unwrap() {
+                    "https://ask.example/" | "https://never.example/" => Some(false),
+                    "https://allowed.example/" => Some(true),
+                    _ => None,
+                }
+            }
+        }
+        let mut computer = FakeComputer::new();
+        computer.current_page.origin = "https://ask.example".to_string();
+        computer.current_page.url = "https://ask.example/".to_string();
+        let computer = Arc::new(computer);
+        let registry = BrowserToolRegistry::new(Arc::new(SiteRules), Some(computer.clone()));
+        let (ctx, _) = browser_dispatch_ctx();
+        let open = |url: &str| {
+            tool_call_args(
+                "c1",
+                "browser",
+                serde_json::json!({"action":"open","url":url}),
+            )
+        };
+        for url in [
+            "https://ask.example/",
+            "https://never.example/",
+            "https://unknown.example/",
+        ] {
+            let outcome = registry
+                .dispatch_classified(&open(url), &ctx, Some(true))
+                .await;
+            assert!(
+                computer.acts.lock().unwrap().is_empty(),
+                "worker called for {url}"
+            );
+            assert!(matches!(outcome, ToolDispatch::Failed(message) if message.contains("owner")));
+        }
+        let reload = tool_call_args("c1", "browser", serde_json::json!({"action": "reload"}));
+        assert!(
+            matches!(registry.dispatch(&reload, &ctx).await, ToolDispatch::Failed(message) if message.contains("owner"))
+        );
+        assert!(computer.acts.lock().unwrap().is_empty());
+        assert_eq!(
+            registry
+                .dispatch(&open("https://allowed.example/"), &ctx)
+                .await,
+            ToolDispatch::completed("page text")
+        );
+        assert_eq!(computer.acts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn browser_navigation_failure_is_outcome_unknown_not_failed() {
+        struct AllowSite;
+        #[async_trait::async_trait]
+        impl ToolRegistry for AllowSite {
+            async fn dispatch(&self, _: &ToolCall, _: &ToolDispatchContext) -> ToolDispatch {
+                panic!("navigation must not dispatch a second tool");
+            }
+
+            async fn classify_read_only(&self, _: &ToolCall) -> Option<bool> {
+                Some(true)
+            }
+        }
         let mut fake = FakeComputer::new();
         fake.act_error = Some(nod_ports::BrowserError::with_detail(
             nod_ports::BrowserErrorCode::NavigationFailed,
             "navigation timed out",
         ));
         let computer = Arc::new(fake);
-        let inner = Arc::new(FakeRegistry::new(HashMap::new()));
-        let registry = BrowserToolRegistry::new(inner, Some(computer));
+        let registry = BrowserToolRegistry::new(Arc::new(AllowSite), Some(computer.clone()));
         let (ctx, _) = browser_dispatch_ctx();
-        for action in ["open", "reload", "back", "forward"] {
-            let call = tool_call_args("c1", "browser", serde_json::json!({"action": action}));
+        for action in ["open", "reload"] {
+            let call = tool_call_args(
+                "c1",
+                "browser",
+                serde_json::json!({"action": action, "url": "https://example.com/"}),
+            );
             match registry.dispatch(&call, &ctx).await {
                 ToolDispatch::OutcomeUnknown(text) => {
                     assert!(
@@ -4444,6 +4580,20 @@ mod tests {
                 }
                 other => panic!("{action} must be outcome-unknown, got {other:?}"),
             }
+        }
+        for action in ["back", "forward"] {
+            let call = tool_call_args("c1", "browser", serde_json::json!({"action": action}));
+            assert!(
+                matches!(registry.dispatch(&call, &ctx).await, ToolDispatch::Failed(text) if text.contains("read rules"))
+            );
+        }
+        {
+            let acts = computer.acts.lock().unwrap();
+            assert_eq!(acts.len(), 2);
+            assert_eq!(
+                acts[1].1.expect_url.as_deref(),
+                Some("https://example.com/")
+            );
         }
         // Read-only preparation actions keep the plain failure.
         let call = tool_call_args("c1", "browser", serde_json::json!({"action": "snapshot"}));
