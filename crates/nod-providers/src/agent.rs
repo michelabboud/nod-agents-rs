@@ -18,32 +18,131 @@
 //! deferred, the `nod_tool_search` definition joins the direct set
 //! so the model can load them. Streaming remains out (spike gate).
 //!
-//! Steering: the executor drains the turn's `SteerQueue` between
-//! steps (upstream `nextMessages` → `session.steer`, gated by the
-//! stop check) and the texts ride the next step's request as
-//! `steered_messages`. Both wire paths here forward them as user
-//! messages after the tool exchange: the multi-message path as
-//! `ChatMessage::user` entries, the flattened text path as
-//! trailing `user: ...` lines. No production producer pushes yet
-//! (the session layer lands in slice 5); the forwarding contract
-//! is pinned by the tests below.
+//! A turn-scoped conversation retains delivered steers and provider
+//! metadata at their tool-exchange boundaries across model steps.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use nod_ports::agent::{
     ModelEffortConfig, PreparationPricing, PreparationReservation, PreparationReserve,
+    SteeredMessage,
 };
 use nod_ports::{
     Agent, AgentError, AgentOutcome, ModelFailure, ModelFailureKind, ToolCall, ToolDef,
     ToolExchange, TurnRequest, Usage,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::llm::{
     ChatClient, ChatCompletionRequest, ChatMessage, CompletionRequest, FinishReason, ProviderError,
     ToolCallReq, ToolChoice,
 };
+
+/// Metadata for one execution of a turn. Credential refresh and
+/// candidate fallback may rebuild a wire client between model steps, so
+/// this state lives with the execution and never enters the session log.
+#[derive(Clone, Default)]
+pub struct TurnConversation {
+    state: Arc<Mutex<ConversationState>>,
+}
+
+#[derive(Default)]
+struct ConversationState {
+    steers: BTreeMap<usize, Vec<SteeredMessage>>,
+    google_steps: BTreeMap<usize, GoogleStep>,
+    failure: Option<(ModelFailure, String)>,
+}
+
+struct GoogleStep {
+    calls: Vec<ToolCallReq>,
+    parts: Vec<Value>,
+}
+
+tokio::task_local! {
+    static STEP_CONVERSATION: TurnConversation;
+}
+
+impl TurnConversation {
+    fn lock(&self) -> MutexGuard<'_, ConversationState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Scope one step, including any fallback candidates, to the turn.
+    pub async fn run_step(
+        &self,
+        agent: &dyn Agent,
+        request: TurnRequest,
+    ) -> Result<AgentOutcome, AgentError> {
+        {
+            let mut state = self.lock();
+            if !request.steered_messages.is_empty() {
+                state.steers.insert(
+                    request.tool_exchange.len(),
+                    request.steered_messages.clone(),
+                );
+            }
+            state.failure = None;
+        }
+        let result = STEP_CONVERSATION
+            .scope(self.clone(), agent.run_turn(request))
+            .await;
+        if result.is_ok() {
+            self.lock().failure = None;
+        }
+        result
+    }
+
+    /// A candidate without HTTP failure details must not inherit
+    /// the description captured from a previously attempted model.
+    pub fn begin_candidate() {
+        let _ = STEP_CONVERSATION.try_with(|conversation| {
+            conversation.lock().failure = None;
+        });
+    }
+
+    /// The server's overflow recovery restarts the read-only tool
+    /// loop. Bring owner messages forward into the new initial step.
+    pub fn restart_after_compaction(&self) {
+        let mut state = self.lock();
+        let steers: Vec<_> = std::mem::take(&mut state.steers)
+            .into_values()
+            .flatten()
+            .collect();
+        if !steers.is_empty() {
+            state.steers.insert(0, steers);
+        }
+        state.google_steps.clear();
+        state.failure = None;
+    }
+
+    pub fn failure_detail(&self, failure: ModelFailure) -> Option<String> {
+        let state = self.lock();
+        state
+            .failure
+            .as_ref()
+            .filter(|(kind, _)| *kind == failure)
+            .map(|(_, detail)| detail.clone())
+    }
+
+    fn record_google_step(
+        exchange_index: usize,
+        response: &mut crate::llm::ChatCompletionResponse,
+    ) {
+        if let Some(parts) = response.google_parts.take() {
+            let _ = STEP_CONVERSATION.try_with(|conversation| {
+                conversation.lock().google_steps.insert(
+                    exchange_index,
+                    GoogleStep {
+                        calls: response.tool_calls.clone(),
+                        parts,
+                    },
+                );
+            });
+        }
+    }
+}
 
 /// Preparation budget gate for one agent (upstream
 /// `setRequestBudget`): present only inside an automatic
@@ -196,7 +295,13 @@ pub fn build_completion_request(request: &TurnRequest, model: &str) -> Completio
         prompt.push_str(&request.user_text);
         prompt
     };
-    for steered in &request.steered_messages {
+    let conversation = STEP_CONVERSATION.try_with(Clone::clone).ok();
+    let state = conversation.as_ref().map(TurnConversation::lock);
+    let steers = state
+        .as_ref()
+        .and_then(|state| state.steers.get(&0))
+        .unwrap_or(&request.steered_messages);
+    for steered in steers {
         if !prompt.is_empty() {
             prompt.push('\n');
         }
@@ -219,9 +324,8 @@ pub fn build_completion_request(request: &TurnRequest, model: &str) -> Completio
 }
 
 /// The `nod_tool_search` definition (upstream Pi tool-search
-/// extension, renamed): loads deferred tools by search query. The
-/// server-side executor answers it through the integrations
-/// `SEARCH_TOOLS` surface.
+/// extension, renamed): searches the runtime's turn-local catalog
+/// and makes its matches available on the next model step.
 pub fn tool_search_definition() -> ToolDef {
     ToolDef {
         name: "nod_tool_search".to_string(),
@@ -232,7 +336,7 @@ pub fn tool_search_definition() -> ToolDef {
             "type": "object",
             "properties": {
                 "query": { "type": "string" },
-                "limit": { "type": "number" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 20 },
             },
             "required": ["query"],
         }),
@@ -317,13 +421,12 @@ fn port_tools_to_wire(direct: &[ToolDef]) -> Vec<crate::llm::ToolDef> {
         .collect()
 }
 
-/// Build the multi-message tool-call request for one step: history
-/// as user/assistant messages, the latest user text (when non-empty;
-/// later loop steps pass it empty), then each accumulated tool
-/// exchange as assistant tool calls followed by tool results, and
-/// finally this step's steered messages as user messages (they
-/// arrived after the tool results, upstream `session.steer`).
+/// Build one step's ordered chat transcript. The drain on the current
+/// request tracks newly delivered steers. Earlier drains are replayed
+/// from their original boundaries in the tool exchange.
 pub fn build_chat_completion_request(request: &TurnRequest, model: &str) -> ChatCompletionRequest {
+    let conversation = STEP_CONVERSATION.try_with(Clone::clone).ok();
+    let state = conversation.as_ref().map(TurnConversation::lock);
     let mut messages: Vec<ChatMessage> = Vec::new();
     for message in &request.history {
         if message.role == "assistant" {
@@ -335,20 +438,34 @@ pub fn build_chat_completion_request(request: &TurnRequest, model: &str) -> Chat
     if !request.user_text.is_empty() {
         messages.push(ChatMessage::user(request.user_text.clone()));
     }
-    for exchange in &request.tool_exchange {
+    for (index, exchange) in request.tool_exchange.iter().enumerate() {
+        if let Some(steers) = state.as_ref().and_then(|state| state.steers.get(&index)) {
+            messages.extend(
+                steers
+                    .iter()
+                    .map(|steer| ChatMessage::user(steer.text.clone())),
+            );
+        }
         match exchange {
             ToolExchange::AssistantCalls(calls) => {
-                messages.push(ChatMessage::assistant(
-                    "",
-                    calls
-                        .iter()
-                        .map(|call| ToolCallReq {
-                            id: call.id.clone(),
-                            name: call.name.clone(),
-                            arguments: call.arguments.clone(),
-                        })
-                        .collect(),
-                ));
+                let tool_calls: Vec<_> = calls
+                    .iter()
+                    .map(|call| ToolCallReq {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    })
+                    .collect();
+                let google_parts = state
+                    .as_ref()
+                    .and_then(|state| state.google_steps.get(&index))
+                    .filter(|step| step.calls == tool_calls)
+                    .map(|step| step.parts.clone());
+                messages.push(ChatMessage::Assistant {
+                    text: String::new(),
+                    tool_calls,
+                    google_parts,
+                });
             }
             ToolExchange::Results(results) => {
                 for result in results {
@@ -362,9 +479,15 @@ pub fn build_chat_completion_request(request: &TurnRequest, model: &str) -> Chat
             }
         }
     }
-    for steered in &request.steered_messages {
-        messages.push(ChatMessage::user(steered.text.clone()));
-    }
+    let steers = state
+        .as_ref()
+        .and_then(|state| state.steers.get(&request.tool_exchange.len()))
+        .unwrap_or(&request.steered_messages);
+    messages.extend(
+        steers
+            .iter()
+            .map(|steer| ChatMessage::user(steer.text.clone())),
+    );
     let (direct, _deferred) = partition_tools(&request.tools);
     ChatCompletionRequest {
         system: request.system_prompt.clone(),
@@ -509,6 +632,19 @@ pub fn agent_error_for(error: ProviderError) -> AgentError {
     }
 }
 
+fn map_wire_failure(client: &ChatClient, error: ProviderError, tools: bool) -> AgentError {
+    let detail = client.redacted_failure_message(&error);
+    let mapped = if tools {
+        agent_error_for_tools(error)
+    } else {
+        agent_error_for(error)
+    };
+    let _ = STEP_CONVERSATION.try_with(|conversation| {
+        conversation.lock().failure = Some((mapped.failure(), detail));
+    });
+    mapped
+}
+
 enum Dispatch<T> {
     Cancelled,
     Done(T),
@@ -546,14 +682,18 @@ impl Agent for ChatClientAgent {
                     self.settle_preparation(&reservation, None).await;
                     Err(AgentError::Cancelled)
                 }
-                Dispatch::Done(Ok(response)) => {
+                Dispatch::Done(Ok(mut response)) => {
                     self.settle_preparation(&reservation, Some(&response.usage))
                         .await;
+                    TurnConversation::record_google_step(
+                        request.tool_exchange.len(),
+                        &mut response,
+                    );
                     Ok(outcome_from_chat_response(response))
                 }
                 Dispatch::Done(Err(error)) => {
                     self.settle_preparation(&reservation, None).await;
-                    Err(agent_error_for_tools(error))
+                    Err(map_wire_failure(&self.client, error, true))
                 }
             };
         }
@@ -593,7 +733,7 @@ impl Agent for ChatClientAgent {
             }
             Dispatch::Done(Err(error)) => {
                 self.settle_preparation(&reservation, None).await;
-                Err(agent_error_for(error))
+                Err(map_wire_failure(&self.client, error, false))
             }
         }
     }
@@ -766,6 +906,36 @@ mod tests {
         assert!(deferred2.is_empty());
         assert_eq!(tool_search_definition().name, "nod_tool_search");
         assert_eq!(codemode_definition().name, "codemode");
+    }
+
+    #[test]
+    fn loaded_deferred_definition_reaches_wire_with_its_schema() {
+        let mut req = request(Vec::new(), "Look up the calendar");
+        let mut selected = tool_def("mcp__office__list_events", true);
+        selected.parameters = json!({
+            "type": "object",
+            "properties": { "start": { "type": "string" } },
+            "required": ["start"],
+        });
+        let hidden = tool_def("mcp__office__archive_mail", true);
+        req.tools = vec![selected.clone(), hidden.clone()];
+        let client = ChatClient::new("openai-completions", "http://127.0.0.1", "", None);
+        let first = client
+            .prepared_tools_body(&build_chat_completion_request(&req, "m"))
+            .unwrap();
+        assert_eq!(first["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(first["tools"][0]["function"]["name"], "nod_tool_search");
+
+        selected.deferred_namespace = None;
+        req.tools = vec![selected.clone(), hidden];
+        let next = client
+            .prepared_tools_body(&build_chat_completion_request(&req, "m"))
+            .unwrap();
+        let tools = next["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["function"]["name"], selected.name);
+        assert_eq!(tools[0]["function"]["parameters"], selected.parameters);
+        assert_eq!(tools[1]["function"]["name"], "nod_tool_search");
     }
 
     #[test]
@@ -953,6 +1123,162 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn third_wire_request_keeps_delivered_steer_between_tool_rounds() {
+        let conversation = TurnConversation::default();
+        let mut req = request(Vec::new(), "Check the price");
+        req.tools = vec![tool_def("apps", false)];
+        for id in ["first", "second"] {
+            let payload = json!({
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": { "tool_calls": [{
+                        "id": id, "type": "function",
+                        "function": { "name": "apps", "arguments": "{}" },
+                    }] },
+                }],
+            });
+            let (base, _, handle) = serve_once("200 OK", payload.to_string()).await;
+            let agent = wire_fixture_agent("openai-completions", &base, "k", "m");
+            let calls = conversation
+                .run_step(&agent, req.clone())
+                .await
+                .unwrap()
+                .tool_calls;
+            handle.await.unwrap();
+            req.tool_exchange
+                .push(ToolExchange::AssistantCalls(calls.clone()));
+            req.tool_exchange
+                .push(ToolExchange::Results(vec![nod_ports::ToolResult::success(
+                    &calls[0],
+                    format!("{id} result"),
+                )]));
+            req.steered_messages = if id == "first" {
+                vec![nod_ports::agent::SteeredMessage::new("Use euros")]
+            } else {
+                Vec::new()
+            };
+        }
+        let payload = json!({"choices": [{"message": {"content": "Done"}}]});
+        let (base, captured, handle) = serve_once("200 OK", payload.to_string()).await;
+        let agent = wire_fixture_agent("openai-completions", &base, "k", "m");
+        conversation.run_step(&agent, req).await.unwrap();
+        handle.await.unwrap();
+
+        let sent = captured.lock().unwrap();
+        let sent: serde_json::Value =
+            serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let messages = sent["messages"].as_array().unwrap();
+        let roles: Vec<_> = messages
+            .iter()
+            .map(|msg| msg["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                "system",
+                "user",
+                "assistant",
+                "tool",
+                "user",
+                "assistant",
+                "tool"
+            ]
+        );
+        assert_eq!(messages[3]["content"], "first result");
+        assert_eq!(messages[4]["content"], "Use euros");
+        assert_eq!(messages[6]["content"], "second result");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|msg| msg["content"] == "Use euros")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_continuation_replays_ordered_signed_parts_and_parallel_results() {
+        let conversation = TurnConversation::default();
+        let mut req = request(Vec::new(), "Compare today's prices");
+        req.tools = vec![tool_def("apps", false)];
+        let model = "gemini-3-pro-preview";
+        let parts = json!([
+            { "text": "Checking prices", "thoughtSignature": "c2lnbmVkLXRleHQ=" },
+            {
+                "functionCall": {"id": "call-paris", "name": "apps", "args": {"place": "Paris"}},
+                "thoughtSignature": "c2lnbmVkLWNhbGw="
+            },
+            { "functionCall": {"id": "call-rome", "name": "apps", "args": {"place": "Rome"}} },
+        ]);
+        let response = json!({"candidates": [{"content": {"role": "model", "parts": parts}}]});
+        let (base, _, handle) = serve_once("200 OK", response.to_string()).await;
+        let agent = wire_fixture_agent("google-generative-ai", &base, "k", model);
+        let calls = conversation
+            .run_step(&agent, req.clone())
+            .await
+            .unwrap()
+            .tool_calls;
+        handle.await.unwrap();
+        assert_eq!(calls.len(), 2);
+        req.tool_exchange
+            .push(ToolExchange::AssistantCalls(calls.clone()));
+        req.tool_exchange.push(ToolExchange::Results(vec![
+            nod_ports::ToolResult::success(&calls[0], "Paris result"),
+            nod_ports::ToolResult::success(&calls[1], "Rome result"),
+        ]));
+        let payload = json!({"candidates": [{"content": {"parts": [{"text": "Done"}]}}]});
+        let (base, captured, handle) = serve_once("200 OK", payload.to_string()).await;
+        let agent = wire_fixture_agent("google-generative-ai", &base, "k", model);
+        conversation.run_step(&agent, req).await.unwrap();
+        handle.await.unwrap();
+
+        let sent = captured.lock().unwrap();
+        let sent: serde_json::Value =
+            serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let contents = sent["contents"].as_array().unwrap();
+        assert_eq!(contents[1], json!({"role": "model", "parts": parts}));
+        assert_eq!(
+            contents[2],
+            json!({"role": "user", "parts": [
+                {"functionResponse": {"id": "call-paris", "name": "apps", "response": {"result": "Paris result"}}},
+                {"functionResponse": {"id": "call-rome", "name": "apps", "response": {"result": "Rome result"}}},
+            ]})
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_failure_retains_specific_detail_after_credential_redaction() {
+        let conversation = TurnConversation::default();
+        let mut req = request(Vec::new(), "Hello");
+        req.tools = vec![tool_def("apps", false)];
+        let key = "fixture:key";
+        let body = json!({ "error": {
+            "message": "Select an existing model. Credential fixture:key and fixture%3Akey."
+        }});
+        let (base, _, handle) = serve_once("404 Not Found", body.to_string()).await;
+        let agent = wire_fixture_agent("openai-completions", &base, key, "m");
+        let error = conversation.run_step(&agent, req).await.unwrap_err();
+        handle.await.unwrap();
+        assert_eq!(error.failure().status, Some(404));
+        let detail = conversation.failure_detail(error.failure()).unwrap();
+        assert!(detail.contains("Select an existing model."));
+        assert!(detail.contains("HTTP 404"));
+        assert!(!detail.contains("fixture"));
+    }
+
+    fn wire_fixture_agent(api: &str, base: &str, key: &str, model: &str) -> ChatClientAgent {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        ChatClientAgent::with_client(
+            ChatClient::with_http_client(http, api, base, key, None),
+            model.to_string(),
+        )
     }
 
     /// One-shot fake LLM server on a real TCP listener: captures the

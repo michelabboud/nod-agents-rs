@@ -4232,6 +4232,7 @@ impl Agent for CandidateFallbackAgent {
                     continue;
                 }
             }
+            nod_providers::agent::TurnConversation::begin_candidate();
             match candidate.run_turn(request.clone()).await {
                 Ok(outcome) if outcome.status != AgentOutcomeStatus::Failed => {
                     return Ok(outcome);
@@ -4279,10 +4280,12 @@ impl Agent for CandidateFallbackAgent {
     }
 }
 
-/// Capture the steered inputs the model actually received.
+/// Scope provider replay to this execution and capture newly delivered
+/// owner messages for settlement.
 struct CapturingAgent {
     inner: Arc<dyn Agent>,
     steered: Arc<Mutex<Vec<String>>>,
+    conversation: nod_providers::agent::TurnConversation,
 }
 
 #[async_trait::async_trait]
@@ -4302,7 +4305,9 @@ impl Agent for CapturingAgent {
                 steered.push(message.text.clone());
             }
         }
-        self.inner.run_turn(request).await
+        self.conversation
+            .run_step(self.inner.as_ref(), request)
+            .await
     }
 }
 
@@ -15529,21 +15534,7 @@ impl ToolRegistry for ServerToolRegistry {
                 }
                 Err(message) => ToolDispatch::Failed(message),
             },
-            "nod_tool_search" => {
-                let query = call
-                    .arguments
-                    .get("query")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                self.dispatch_approval_with_verdict(
-                    "SEARCH_TOOLS",
-                    serde_json::json!({ "query": query }),
-                    ctx,
-                    Some(true),
-                )
-                .await
-            }
+            "nod_tool_search" => ToolDispatch::unavailable("nod_tool_search"),
             "fetch_content" => self.dispatch_fetch_content(call, read_only).await,
             "web_search" => ToolDispatch::Failed(
                 "web_search is unavailable: no search provider is wired in this build. \
@@ -16319,11 +16310,16 @@ pub async fn build_tool_registry_with_services(
         match agent {
             Some(agent) => Arc::new(DelegateToolRegistry::with_spawner(
                 composed.clone(),
-                Arc::new(ExecutorDelegateSpawner::new(
-                    agent,
-                    composed.clone(),
-                    child_defs,
-                )),
+                Arc::new(
+                    ExecutorDelegateSpawner::new(agent.clone(), composed.clone(), child_defs)
+                        .with_agent_for_child(move || {
+                            Arc::new(CapturingAgent {
+                                inner: agent.clone(),
+                                steered: Arc::default(),
+                                conversation: Default::default(),
+                            })
+                        }),
+                ),
             )),
             None => Arc::new(DelegateToolRegistry::new(composed)),
         }
@@ -17197,10 +17193,14 @@ async fn execute_claimed_registered(
     // Execute, with one reactive overflow retry: a provider
     // `ContextTooLarge` compacts keep-nothing and re-runs the turn
     // against the compacted history (upstream overflow behaviour).
-    // The capturing wrapper rides every attempt; tool events and
-    // captures reset per attempt so only the settled attempt's
-    // observations persist.
+    // Tool events reset per attempt. Owner messages already delivered
+    // during the earlier attempt also feed the compacted retry.
     let captured_steered = Arc::new(Mutex::new(Vec::new()));
+    let capturing = CapturingAgent {
+        inner: agent.clone(),
+        steered: captured_steered.clone(),
+        conversation: Default::default(),
+    };
     let journal = tools.as_ref().map(|built| JournaledToolRegistry {
         inner: built.registry.as_ref(),
         pool,
@@ -17212,13 +17212,6 @@ async fn execute_claimed_registered(
     loop {
         attempt += 1;
         tool_events = Arc::new(Mutex::new(Vec::new()));
-        if let Ok(mut steered) = captured_steered.lock() {
-            steered.clear();
-        }
-        let capturing = CapturingAgent {
-            inner: agent.clone(),
-            steered: captured_steered.clone(),
-        };
         plan = match (&tools, &journal) {
             (Some(built), Some(journal)) => {
                 let sink = Arc::clone(&tool_events);
@@ -17276,6 +17269,7 @@ async fn execute_claimed_registered(
         }
         ctx.history = history_from_entries(&session_load.entries);
         ctx.session_entries = session_load.entries.clone();
+        capturing.conversation.restart_after_compaction();
     }
     heartbeat_done.cancel();
     heartbeat.abort();
@@ -17285,10 +17279,15 @@ async fn execute_claimed_registered(
     let uncertain_write =
         plan.write_outcome_unknown || has_unknown_tool_write(&mut conn, claimed.id).await?;
     drop(conn);
+    let provider_detail = plan
+        .failure
+        .and_then(|failure| capturing.conversation.failure_detail(failure));
     let failure_message = if uncertain_write {
-        WRITE_OUTCOME_UNKNOWN_TEXT
+        WRITE_OUTCOME_UNKNOWN_TEXT.to_string()
+    } else if let Some(detail) = provider_detail {
+        safe_tool_error(&detail)
     } else {
-        MODEL_FAILURE_TEXT
+        MODEL_FAILURE_TEXT.to_string()
     };
 
     // Persist tool-loop progress fenced, before the settle moves
@@ -17445,7 +17444,7 @@ async fn execute_claimed_registered(
                     claimed,
                     "failed",
                     Some(error_text.as_str()),
-                    Some(failure_message),
+                    Some(failure_message.as_str()),
                     None,
                     None,
                     &[],
@@ -17479,7 +17478,7 @@ async fn execute_claimed_registered(
                     claimed,
                     "failed",
                     Some(ModelFailureKind::Unknown.as_str()),
-                    Some(failure_message),
+                    Some(failure_message.as_str()),
                     None,
                     None,
                     &[],
@@ -17531,7 +17530,7 @@ async fn execute_claimed_registered(
                         claimed,
                         "failed",
                         Some(error_text.as_str()),
-                        Some(failure_message),
+                        Some(failure_message.as_str()),
                         None,
                         None,
                         &[],
