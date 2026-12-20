@@ -1434,12 +1434,23 @@ impl Models {
                         choice
                     })
                     .collect();
+                let needs_https = connection_needs_secure_model_url(record);
+                let status = if needs_https
+                    && record
+                        .models
+                        .iter()
+                        .all(|model| needs_secure_model_url(record, model))
+                {
+                    "reconnect"
+                } else {
+                    record.status.as_str()
+                };
                 let mut entry = json!({
                     "id": record.id.to_string(),
                     "provider": record.provider,
                     "method": record.method,
                     "label": record.label,
-                    "status": record.status,
+                    "status": status,
                     "managed": record.managed,
                     "models": models,
                 });
@@ -1452,6 +1463,8 @@ impl Models {
                 };
                 if let Some(reason) = managed_issue {
                     entry["issue"] = json!({ "reason": reason });
+                } else if needs_https {
+                    entry["issue"] = json!({ "reason": model_https_reason(record) });
                 } else if let Some(issue) = &row.issue {
                     entry["issue"] = issue.clone();
                 }
@@ -2666,6 +2679,35 @@ pub(crate) fn configuration_without_model(
     }
 }
 
+fn needs_secure_model_url(record: &ModelRecord, model: &ModelDefinition) -> bool {
+    let Some(credential) = record.credential.as_ref() else {
+        return false;
+    };
+    credential.get("type").and_then(Value::as_str) != Some("claude_cli")
+        && model
+            .spec
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .is_some_and(|url| {
+                check_model_transport(url, !credential_key(credential).is_empty()).is_err()
+            })
+}
+
+fn connection_needs_secure_model_url(record: &ModelRecord) -> bool {
+    record.status == "connected"
+        && record
+            .models
+            .iter()
+            .any(|model| needs_secure_model_url(record, model))
+}
+
+fn model_https_reason(record: &ModelRecord) -> String {
+    format!(
+        "Use HTTPS to connect {} with its saved credentials.",
+        record.label
+    )
+}
+
 /// Whether the stored model and credential can construct a chat transport.
 pub(crate) fn chat_candidate<'a>(
     cache: &'a Cached,
@@ -2710,7 +2752,10 @@ pub(crate) fn chat_candidate<'a>(
         return None;
     }
     let base_url = url::Url::parse(model.spec.get("baseUrl")?.as_str()?).ok()?;
-    if !matches!(base_url.scheme(), "http" | "https") || base_url.host().is_none() {
+    if !matches!(base_url.scheme(), "http" | "https")
+        || base_url.host().is_none()
+        || needs_secure_model_url(row, model)
+    {
         return None;
     }
     Some((row, model))
@@ -2772,10 +2817,24 @@ impl Models {
             .find_map(|selection| chat_candidate(cache, selection))
     }
 
-    pub fn onboarding_usable(&self) -> Result<(), &'static str> {
+    pub fn onboarding_usable(&self) -> Result<(), String> {
         let cache = self.cache.read().unwrap();
         if self.first_chat_candidate(&cache).is_some() {
             return Ok(());
+        }
+        for selection in self.chat_candidate_selections(&cache) {
+            if let Some(record) =
+                cache.rows.iter().map(|row| &row.record).find(|record| {
+                    record.id == selection.connection_id && record.status == "connected"
+                })
+                && let Some(model) = record
+                    .models
+                    .iter()
+                    .find(|model| model.id() == selection.model_id)
+                && needs_secure_model_url(record, model)
+            {
+                return Err(model_https_reason(record));
+            }
         }
         if let Some(selection) = &cache.selection
             && let Some(row) = cache
@@ -2790,19 +2849,18 @@ impl Models {
                 .iter()
                 .any(|model| model.id() == selection.model_id)
         {
-            return Err("Choose an AI model before continuing.");
+            return Err("Choose an AI model before continuing.".to_string());
         }
-        Err("Connect an AI provider before continuing.")
+        Err("Connect an AI provider before continuing.".to_string())
     }
 
     /// Derive readiness and the presented model from the first usable chat candidate.
     pub fn configuration_for(&self, base: &nod_shared::Configuration) -> nod_shared::Configuration {
         let cache = self.cache.read().unwrap();
         let mut out = configuration_without_model(base);
-        out.model_reconnect = cache
-            .rows
-            .iter()
-            .any(|row| row.record.status == "reconnect");
+        out.model_reconnect = cache.rows.iter().any(|row| {
+            row.record.status == "reconnect" || connection_needs_secure_model_url(&row.record)
+        });
         out.model_checking = cache
             .rows
             .iter()
@@ -5993,6 +6051,45 @@ mod tests {
         let out = models.configuration_for(&base);
         assert!(out.integrations_ready);
         assert!(out.conversation_reset_enabled);
+    }
+
+    #[tokio::test]
+    async fn saved_keyed_remote_http_is_not_ready_and_identifies_the_connection() {
+        let models = test_models();
+        let address = "http://models.example/v1";
+        let mut row = speech_record(
+            "compatible",
+            "api_key",
+            "connected",
+            Some(json!({"type":"endpoint", "url":address, "key":"test-key"})),
+        );
+        row.record.label = "Office inference".into();
+        row.record.models.push(ModelDefinition::from_value(&json!({
+            "id":"m", "api":"openai-completions", "baseUrl":address
+        })));
+        {
+            let mut cache = models.cache.write().unwrap();
+            cache.selection = Some(Selection {
+                connection_id: row.record.id,
+                model_id: "m".into(),
+                effort: "medium".into(),
+            });
+            cache.rows = vec![row];
+        }
+        let configuration = models.configuration_for(&nod_shared::Configuration::default());
+        assert!(!configuration.llm_ready);
+        assert!(configuration.model_reconnect);
+        assert!(crate::thread::production_agent_factory(Some(models.clone()), None)().is_none());
+        let error = models.onboarding_usable().unwrap_err();
+        assert!(error.contains("Office inference") && error.contains("HTTPS"));
+        let view = models.view().await.unwrap();
+        assert_eq!(view["connections"][0]["status"], "reconnect");
+        assert!(
+            view["connections"][0]["issue"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("HTTPS")
+        );
     }
 
     #[tokio::test]
