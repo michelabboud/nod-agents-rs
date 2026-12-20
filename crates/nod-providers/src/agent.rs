@@ -644,6 +644,7 @@ fn relay_failure(error: ProviderError, tools: bool) -> AgentError {
         ProviderError::Http { status, .. } => {
             let action = match status {
                 401 | 403 => "Check your Claude sign-in and subscription.",
+                402 => "Check billing and available credits for the Claude account.",
                 404 => "Check the selected Claude model.",
                 429 => "Usage limit reached. Retry later.",
                 400..=499 => "Check the model and request settings.",
