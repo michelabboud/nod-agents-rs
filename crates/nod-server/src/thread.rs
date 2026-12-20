@@ -12334,6 +12334,13 @@ impl ServerToolRegistry {
             .await
     }
 
+    async fn approval_verdict(&self, action: &str, args: &Value, classified: Option<bool>) -> bool {
+        match classified {
+            Some(allowed) => allowed,
+            None => self.approval_read_only(action, args).await,
+        }
+    }
+
     async fn dispatch_approval_with_verdict(
         &self,
         action: &str,
@@ -12351,10 +12358,7 @@ impl ServerToolRegistry {
                 "{action} arguments must be a JSON object. The action did not run."
             ));
         }
-        let allowed = match read_only {
-            Some(allowed) => allowed,
-            None => self.approval_read_only(action, &args).await,
-        };
+        let allowed = self.approval_verdict(action, &args, read_only).await;
         // 6ef4527f: MCP calls get the same verified-details
         // resolution HTTP calls already had (and the same
         // fail-before-run error surface).
@@ -12396,7 +12400,11 @@ impl ServerToolRegistry {
         }
     }
 
-    async fn dispatch_fetch_content(&self, call: &ToolCall) -> ToolDispatch {
+    async fn dispatch_fetch_content(
+        &self,
+        call: &ToolCall,
+        read_only: Option<bool>,
+    ) -> ToolDispatch {
         let Some(raw_url) = call
             .arguments
             .get("url")
@@ -12405,6 +12413,22 @@ impl ServerToolRegistry {
         else {
             return ToolDispatch::Failed("fetch_content requires a url string.".to_string());
         };
+        // A negative verdict covers both ask-first and never rules. A
+        // public fetch has no confirmed replay, so only a positive owner
+        // read check permits even DNS resolution.
+        if self.trust.is_none()
+            || !self
+                .approval_verdict(
+                    "fetch_content",
+                    &serde_json::json!({"url": raw_url}),
+                    read_only,
+                )
+                .await
+        {
+            return ToolDispatch::failed(
+                "The owner's read rules could not be verified or did not allow this fetch. The site was not contacted.",
+            );
+        }
         let resolver = nod_providers::public_web::SystemResolver;
         let (url, address) = match nod_providers::public_web::public_url(raw_url, &resolver).await {
             Ok(resolved) => resolved,
@@ -15020,10 +15044,9 @@ impl ServerToolRegistry {
             ));
         }
         let upstream_action = format!("LOCAL_FILES_{}", action.to_uppercase());
-        let allowed = match read_only {
-            Some(allowed) => allowed,
-            None => self.approval_read_only(&upstream_action, &args).await,
-        };
+        let allowed = self
+            .approval_verdict(&upstream_action, &args, read_only)
+            .await;
         if ctx.is_delegate_child && !allowed {
             return ToolDispatch::Failed(
                 "This file action needs the owner's yes, and a subagent cannot ask. \
@@ -15368,6 +15391,13 @@ impl ToolRegistry for ServerToolRegistry {
                 Some(self.approval_read_only(&action, &args).await)
             }
             "nod_tool_search" => Some(true),
+            "fetch_content" => {
+                let url = call.arguments.get("url").and_then(Value::as_str)?;
+                Some(
+                    self.approval_read_only("fetch_content", &serde_json::json!({"url": url}))
+                        .await,
+                )
+            }
             name if parse_mcp_tool_name(name).is_some() => {
                 let target = self.mcp_targets.get(name)?;
                 let (action, args) = expand_mcp_call(target, &call.arguments);
@@ -15461,7 +15491,7 @@ impl ToolRegistry for ServerToolRegistry {
                 )
                 .await
             }
-            "fetch_content" => self.dispatch_fetch_content(call).await,
+            "fetch_content" => self.dispatch_fetch_content(call, read_only).await,
             "web_search" => ToolDispatch::Failed(
                 "web_search is unavailable: no search provider is wired in this build. \
                  The action did not run."
@@ -19830,6 +19860,106 @@ mod tests {
             cancel: CancellationToken::new(),
             is_delegate_child: false,
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_content_stops_before_resolution_without_an_owner_read_verdict() {
+        let registry = bare_registry();
+        let call = ToolCall {
+            id: "fetch".into(),
+            name: "fetch_content".into(),
+            arguments: serde_json::json!({"url": "http://127.0.0.1/private"}),
+        };
+        let ctx = dispatch_ctx();
+        assert_eq!(registry.classify_read_only(&call).await, Some(false));
+        for verdict in [None, Some(false), Some(true)] {
+            let outcome = registry.dispatch_classified(&call, &ctx, verdict).await;
+            assert!(
+                matches!(&outcome, ToolDispatch::Failed(message) if message.contains("owner")),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn fetch_content_stops_on_the_owners_site_rule_before_network_io() {
+        struct SiteReview;
+        #[async_trait::async_trait]
+        impl nod_ports::ReviewModel for SiteReview {
+            async fn review(
+                &self,
+                instructions: &str,
+                input: &Value,
+                _: Option<&nod_ports::DecisionQuestion>,
+                _: Option<&Value>,
+            ) -> Result<Value, String> {
+                assert_eq!(instructions, crate::trust::READ_INSTRUCTIONS);
+                assert_eq!(input["userRules"], "Never read news.example.");
+                assert_eq!(input["action"]["name"], "fetch_content");
+                let url = input["action"]["arguments"]["url"].as_str().unwrap();
+                match url {
+                    "https://news.example/daily" => Ok(serde_json::json!({"readOnly": false})),
+                    "http://127.0.0.1/private" => Ok(serde_json::json!({"readOnly": true})),
+                    _ => panic!("unexpected target {url}"),
+                }
+            }
+        }
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("fetch-rule-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        sqlx::query(
+            "INSERT INTO preferences(owner_id,rules) VALUES($1,$2) \
+                     ON CONFLICT(owner_id) DO UPDATE SET rules=excluded.rules",
+        )
+        .bind(&owner)
+        .bind("Never read news.example.")
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut registry = bare_registry();
+        registry.trust = Some(Arc::new(crate::trust::Trust {
+            pool,
+            owner_id: owner,
+            review: Arc::new(crate::trust::TrustReview {
+                review: Arc::new(SiteReview),
+                decisions: None,
+            }),
+        }));
+        let call = ToolCall {
+            id: "fetch".into(),
+            name: "fetch_content".into(),
+            arguments: serde_json::json!({"url": "https://news.example/daily"}),
+        };
+        let verdict = registry.classify_read_only(&call).await;
+        assert_eq!(verdict, Some(false));
+        let ctx = dispatch_ctx();
+        for outcome in [
+            registry.dispatch_classified(&call, &ctx, verdict).await,
+            registry.dispatch(&call, &ctx).await,
+        ] {
+            assert!(
+                matches!(&outcome, ToolDispatch::Failed(message) if message.contains("owner")),
+                "{outcome:?}"
+            );
+        }
+
+        // A positive verdict still has to pass the public-address check.
+        let private = ToolCall {
+            arguments: serde_json::json!({"url": "http://127.0.0.1/private"}),
+            ..call
+        };
+        let verdict = registry.classify_read_only(&private).await;
+        assert_eq!(verdict, Some(true));
+        let outcome = registry
+            .dispatch_classified(&private, &dispatch_ctx(), verdict)
+            .await;
+        assert!(
+            matches!(&outcome, ToolDispatch::Failed(message) if message.contains("Private network")),
+            "{outcome:?}"
+        );
     }
 
     #[tokio::test]
