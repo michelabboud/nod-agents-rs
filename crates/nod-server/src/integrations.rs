@@ -8957,7 +8957,7 @@ async fn webhook_handler(
         row.id, event.service, event.trigger
     );
     let event_id = webhook_event_id(&service.provider_id, &event.id);
-    let _ = sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO integration_events (id,owner_id,summary,slug,account_id,trigger_id,provider_id) \
          VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO NOTHING",
     )
@@ -8970,9 +8970,32 @@ async fn webhook_handler(
     .bind(&service.provider_id)
     .execute(&service.pool)
     .await;
-    // Kick one drain pass (upstream `void background(drain)`);
-    // single-flight inside `drain`, no-op until the wake port
-    // is wired. Reply stays 202 regardless (upstream).
+    webhook_insert_response(&service, inserted)
+}
+
+fn webhook_insert_response(
+    service: &Arc<Integrations>,
+    inserted: Result<sqlx::postgres::PgQueryResult, sqlx::Error>,
+) -> Response {
+    if let Err(error) = inserted {
+        // Database messages can include the rejected row. Report only
+        // the failure class and SQLSTATE, never the event or its values.
+        let kind = match &error {
+            sqlx::Error::Database(_) => "database",
+            sqlx::Error::PoolClosed => "pool_closed",
+            sqlx::Error::PoolTimedOut => "pool_timeout",
+            sqlx::Error::Io(_) => "io",
+            _ => "other",
+        };
+        let sqlstate = error.as_database_error().and_then(|db| db.code());
+        tracing::error!(kind, ?sqlstate, "Could not persist connected-app webhook");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "Could not save the event. Retry delivery." })),
+        )
+            .into_response();
+    }
+    // A previously stored event also counts as a successful delivery.
     service.kick_drain();
     (StatusCode::ACCEPTED, Json(json!({ "ok": true }))).into_response()
 }
@@ -9393,6 +9416,16 @@ mod execution_surface_tests {
             instruction_change: None,
             proactive: false,
         }
+    }
+
+    #[tokio::test]
+    async fn webhook_insert_failure_is_retryable_and_duplicates_are_accepted() {
+        let service = stub_integrations();
+        let failed = webhook_insert_response(&service, Err(sqlx::Error::PoolClosed));
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // ON CONFLICT DO NOTHING returns a successful zero-row result.
+        let duplicate = webhook_insert_response(&service, Ok(Default::default()));
+        assert_eq!(duplicate.status(), StatusCode::ACCEPTED);
     }
 
     #[tokio::test]
