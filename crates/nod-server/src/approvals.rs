@@ -563,10 +563,9 @@ impl ActionExecutor for WorkspaceApprovalExecutor {
                     Some(cwd) => confine(cwd)?,
                     None => base.clone(),
                 };
-                const GRACE_SECONDS: u64 = 30;
+                // The workspace transport budgets cleanup separately.
                 let timeout_ms = workspace_timeout_seconds(args)
-                    .checked_add(GRACE_SECONDS)
-                    .and_then(|seconds| seconds.checked_mul(1000))
+                    .checked_mul(1000)
                     .ok_or_else(|| not_run("workspace command timeout"))?;
                 let script = workspace_bash_script(&cwd, command);
                 let options = nod_ports::WorkspaceExecOptions {
@@ -4245,10 +4244,12 @@ mod tests {
         }
     }
 
+    type RecordedCommands = Arc<std::sync::Mutex<Vec<(String, Option<u64>)>>>;
+
     struct FakeApprovalSession {
         path: String,
         stdout: Vec<u8>,
-        execs: Arc<std::sync::Mutex<Vec<String>>>,
+        execs: RecordedCommands,
     }
 
     #[async_trait::async_trait]
@@ -4264,10 +4265,13 @@ mod tests {
         async fn exec(
             &self,
             command: &str,
-            _options: &nod_ports::WorkspaceExecOptions,
+            options: &nod_ports::WorkspaceExecOptions,
             _cancel: CancellationToken,
         ) -> nod_ports::WorkspaceResult<nod_ports::WorkspaceExecResult> {
-            self.execs.lock().unwrap().push(command.to_string());
+            self.execs
+                .lock()
+                .unwrap()
+                .push((command.to_string(), options.timeout_ms));
             Ok(nod_ports::WorkspaceExecResult {
                 exit_code: 0,
                 stdout: self.stdout.clone(),
@@ -4340,12 +4344,7 @@ mod tests {
         }
     }
 
-    fn fake_approval_workspace(
-        stdout: &[u8],
-    ) -> (
-        Arc<dyn nod_ports::Workspace>,
-        Arc<std::sync::Mutex<Vec<String>>>,
-    ) {
+    fn fake_approval_workspace(stdout: &[u8]) -> (Arc<dyn nod_ports::Workspace>, RecordedCommands) {
         let execs = Arc::new(std::sync::Mutex::new(Vec::new()));
         let session = Arc::new(FakeApprovalSession {
             path: "/workspace/thread-1".to_string(),
@@ -4362,27 +4361,27 @@ mod tests {
             workspace,
             workspace_root: std::path::PathBuf::from("/workspaces"),
         };
+        let args = json!({"tool": "bash", "command": "ls", "timeoutSeconds": 12});
+        let card = approval_content("NOD_workspace_command", &args);
+        assert_eq!(card["fields"][2]["value"], "12");
         let result = handler
-            .execute(
-                "NOD_workspace_command",
-                &json!({"tool": "bash", "command": "ls"}),
-                &test_context(false),
-            )
+            .execute("NOD_workspace_command", &args, &test_context(false))
             .await
             .expect("confined bash executes");
         assert_eq!(result["exitCode"], json!(0));
         assert_eq!(result["output"], json!("file.txt\n"));
         let recorded = execs.lock().unwrap().clone();
         assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].1, Some(12_000));
         assert!(
-            recorded[0].contains("cd -- '/workspace/thread-1'"),
+            recorded[0].0.contains("cd -- '/workspace/thread-1'"),
             "command runs inside the thread workspace: {}",
-            recorded[0]
+            recorded[0].0
         );
         assert!(
-            recorded[0].contains("\nnod_command='ls'\n"),
+            recorded[0].0.contains("\nnod_command='ls'\n"),
             "the command travels quoted, as an argument: {}",
-            recorded[0]
+            recorded[0].0
         );
     }
 
@@ -4393,7 +4392,7 @@ mod tests {
             workspace,
             workspace_root: std::path::PathBuf::from("/workspaces"),
         };
-        for seconds in [u64::MAX, u64::MAX / 1000] {
+        for seconds in [u64::MAX, u64::MAX / 1000 + 1] {
             let result = handler
                 .execute(
                     "NOD_workspace_command",
@@ -4444,7 +4443,9 @@ mod tests {
         // Only the edit's read ran; nothing wrote or escaped.
         let recorded = execs.lock().unwrap().clone();
         assert!(
-            recorded.iter().all(|script| script.starts_with("cat -- ")),
+            recorded
+                .iter()
+                .all(|(script, _)| script.starts_with("cat -- ")),
             "{recorded:?}"
         );
     }
