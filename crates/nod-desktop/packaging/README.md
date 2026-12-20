@@ -1,29 +1,26 @@
-# Desktop packaging (D9 pipeline; signing SEAM-EXTERNAL)
+# Desktop packaging
 
-Unsigned bundle staging for the GPUI desktop app. Signing,
-notarization, and store submission are **CLASSIFY-SEAM-EXTERNAL**
-on owner certificates/identity (plan D9) — these scripts never
-sign and never claim signed output. D8 auto-update, D13 helper
-shipping, and D15 protocol registration in packaged builds all
-hang off the signed-release step.
+These scripts stage unsigned bundles for the native GPUI app. The
+[release workflow](../../../.github/workflows/release.yml) builds unsigned
+binary archives. To make an installable desktop bundle, stage the extra
+inputs below. The owner handles signing, notarization, and publishing.
 
-## Staging (all scripts fail closed on missing inputs)
+## Staging
 
 | Script | Output |
 |---|---|
-| `stage-linux-bundle.sh <bin> <web> <pg> <out> [icons]` | Flat bundle root (binaries + `postgres/bin` + `dist/web` exe-siblings, per `launch.rs`) + `<out>.tar.gz` |
-| `build-macos-app.sh <bin> <web> <pg> <out.app>` | Unsigned `.app` (Info.plist registers `nod://`) |
-| `nod.nsi` (`makensis -DBUNDLE_DIR=<staged>`) | Windows installer (registers `nod://`) |
-| `flatpak/io.n8n.Nod.yml` | Flatpak manifest over a staged bundle |
+| [stage-linux-bundle.sh](stage-linux-bundle.sh) `<bin> <web> <pg> <out> [icons]` | Flat bundle root (binaries + `postgres/bin` + `dist/web` exe-siblings, per `launch.rs`) + `<out>.tar.gz` |
+| [build-macos-app.sh](build-macos-app.sh) `<bin> <web> <pg> <out.app>` | Unsigned `.app` (Info.plist registers `nod://`) |
+| [nod.nsi](nod.nsi) (`makensis -DBUNDLE_DIR=<staged> nod.nsi`) | Windows installer (registers `nod://`) |
+| [flatpak/io.n8n.Nod.yml](flatpak/io.n8n.Nod.yml) | Flatpak manifest over a staged bundle |
 
-Inputs: release-built `nod-desktop` + `nod-server`, pinned
-Postgres binaries, P2 `dist/web` contents, and app icons
-(release staging copies upstream `desktop/assets/` icons,
-Apache-2.0 — update `NOTICE` when vendored). The pinned
-`agent-desktop` helper (D13) joins the bundle only when that
-slice ships it; nothing stubs it in.
+Supply a directory containing the release-built `nod-desktop` and
+`nod-server` binaries, the built `dist/web` contents, and a pinned
+PostgreSQL binary directory. Linux staging accepts an optional icon
+directory. Record attribution in [NOTICE](../../../NOTICE) if you vendor
+upstream artwork. The `agent-desktop` helper is not bundled.
 
-## Owner steps after staging (SEAM-EXTERNAL gate)
+## Owner steps after staging
 
 1. **macOS**: `codesign --force --deep --options runtime -s
    "$CODESIGN_IDENTITY" <App>.app`, `ditto` + `xcrun
@@ -31,22 +28,16 @@ slice ships it; nothing stubs it in.
    Developer ID + notarization credentials, same posture as
    upstream's `release` environment).
 2. **Windows**: Authenticode-sign binaries + `nod-setup.exe`
-   with the owner code-signing certificate before publishing;
-   the staged NSIS install/rollback mechanics land with D8
-   after the first signed release.
+   with the owner's code-signing certificate before publishing. Automatic
+   updates depend on signed release infrastructure.
 3. **Linux**: sign the Flatpak repo / tarball checksums with
-   the owner release key; publish per the P9 registry decision
-   (`deployment/self-host/README.md`).
+   the owner release key before publishing.
 4. **Protocol registration** (`nod://`, D15) is effective only
    in packaged builds: Linux `.desktop` `MimeType=`, macOS
    `CFBundleURLSchemes`, Windows `HKCR\nod` (all staged above).
    Dev builds use argv/IPC only.
 
-## Rows
-
-- D9 pipeline IMPLEMENT (this directory); signing step
-  CLASSIFY-SEAM-EXTERNAL (owner certificates).
-- D8 auto-update stays SEAM-EXTERNAL on the first signed
-  release from this pipeline (`main.rs`).
-- D3b guest VM (Lima/WSL) stays SEAM-EXTERNAL, gated on this
-  packaging (audit line 707).
+Check the staged package on each target operating system using the
+[windowed release checklist](../../../docs/release-checklist.md#12-windowed-desktop-gpui-smoke-on-every-target-os).
+Automatic updates, the computer-use helper, and guest virtual machine
+images are outside the current packaging workflow.

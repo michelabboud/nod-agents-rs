@@ -1,14 +1,41 @@
-# 04 — Rust crate selection (latest stable, verified 2026-12-09)
+# 04 — Rust crate selection
 
-Versions below were verified against the crates.io API (`max_stable_version`)
-on 2026-12-09 with Rust 1.98.1 as the local toolchain. Policy: pin the
-latest **stable** release in the workspace lockfile; pre-releases and
-release candidates are never selected. Re-check before each phase bump;
-`cargo deny` (0.22.3) gates advisories/licences in CI.
+The workspace manifests and lockfile define the dependencies used today.
+The original evaluation below used the crates.io application programming
+interface (API) on 2026-12-09 and Rust 1.98.1. Its version research applies
+to that date.
 
-## Selected crates per subsystem
+## Dependencies in use
 
-| Subsystem (original dep) | Rust choice | Latest stable | Why / rejected alternative |
+The [workspace manifest](../Cargo.toml) sets shared requirements and
+[Cargo.lock](../Cargo.lock) records resolved versions. These are the main
+implementation choices that differ from the initial proposals below.
+
+| Area | In-tree implementation |
+| --- | --- |
+| Configuration | `dotenvy` plus explicit environment parsing in [composition.rs](../crates/nod-server/src/composition.rs) |
+| Workspace and browser | Direct `docker exec` via Tokio in [workspace transport](../crates/nod-providers/src/workspace/transport.rs) and the [browser client](../crates/nod-providers/src/browser/client.rs) |
+| Linked WhatsApp | `whatsapp-rust` with a SQLite session store, enabled by default in [nod-providers](../crates/nod-providers/Cargo.toml) |
+| Key storage | Environment and filesystem stores, plus macOS Keychain through the system `security` command. The [desktop launcher](../crates/nod-desktop/src/launch.rs) supplies its profile Vault key |
+| Evals | `nod-evals` is a [nod-server binary](../crates/nod-server/src/bin/nod-evals.rs) with its own argument parsing and a recorded fixture harness |
+| Desktop | Native `gpui` and `gpui_platform`, pinned to 0.3.0 in [nod-desktop](../crates/nod-desktop/Cargo.toml) |
+| Artifacts | The standalone [nod-artifacts](../crates/nod-artifacts/Cargo.toml) command is built into the workspace image. See the [artifact tool decision](adr/0003-rust-artifact-tool-in-workspace.md) |
+| Database tests | SQLx queries and disposable PostgreSQL. See the [current CI workflow](../.github/workflows/ci.yml) |
+
+The pinned toolchain is [Rust 1.100.0](../rust-toolchain.toml).
+The workspace declares Rust 1.94 as its inherited minimum. The artifact
+crate declares Rust 1.95, and the desktop crate declares Rust 1.100,
+which its GPUI dependency requires.
+The thin link-time optimization and single codegen unit are set on the
+workspace release profile.
+
+## Original selections (2026-12-09)
+
+The table records the initial proposals and version research at the time
+of the port. Check the manifests above for shipped dependencies and use
+the [desktop decision](desktop-decision.md) for the selected frontend.
+
+| Subsystem (original dependency) | Proposed Rust dependency | Stable version evaluated | Rationale at the time |
 | --- | --- | --- | --- |
 | Runtime (Node event loop) | `tokio` 1.54.1 (`rt-multi-thread`, `sync`, `time`, `process`, `net`, `signal`) | 1.54.1 | Default async runtime; signals/process/unix sockets cover desktop+workers. |
 | HTTP server (Fastify 5) | `axum` 0.8.9 + `tower-http` 0.7.1 (`fs`, `trace`, `cors`, `compression-gzip/brotli`) | axum 0.8.9, tower-http 0.7.1 | Tokio-team framework; extractors map cleanly to route handlers; Actix (4.20.0) rejected — actor model fights the turn/lease design, ecosystem momentum is with Axum. |
@@ -43,33 +70,15 @@ release candidates are never selected. Re-check before each phase bump;
 | Desktop (Electron 45) | Phase 5a: Electron shell unchanged. Phase 5b: `tauri` 2.13.0 | tauri 2.13.0 | Tauri is the Rust-native shell (smaller, system webviews, signed updaters); Electron-first avoids coupling desktop packaging risk to server parity. |
 | Tests | `testcontainers` 0.28.0 (Postgres), `wiremock` 0.6.5 (provider fakes), `tokio` test utils | 0.28.0 / 0.6.5 | Mirrors upstream rules: disposable schemas, synthetic data, never live models/accounts in tests. |
 
-## Optimisation notes (Rust-specific)
+## Design notes from the crate evaluation
 
-- **Compile-time boundary enforcement.** The original checks import
-  directions with a script (`check-architecture.mjs`); Cargo makes
-  `nod-providers` the only crate depending on vendor crates, so a stray
-  `reqwest` import in policy code fails the build, not just lint.
-- **Zero-copy hot paths.** Screenshot frames and artifact bytes move as
-  `Bytes`/pooled buffers between bridge, worker and SSE; JSONB payloads
-  stay `serde_json::Value` only at provider edges.
-- **One binary, `cargo-chef` Docker builds.** Server image builds deps
-  once per lockfile change; self-host bundle keeps the original
-  container topology (server + browser + workspace + Postgres).
-- **Release profile:** `lto = "thin"`, `codegen-units = 1` for the server
-  binary only; panic = unwind (leases/fences rely on clean cancellation,
-  not panic paths).
-- **SQLx offline cache** (`.sqlx/`) lets CI compile without a database
-  while macros still verify queries against the Phase 1 schema snapshot.
-- **MSRV discipline:** SQLx 0.9.1 requires Rust 1.94, which pins the
-  workspace toolchain floor (already declared). Several evaluated crates
-  (`genai`, `bollard`, `whisper-rs`, `apalis`, `wiremock`) declare no
-  MSRV in their published manifests; CI must test the declared MSRV
-  explicitly rather than assuming it. `rig-core`'s MSRV 1.97.1 is
-  another reason it is not selected.
-- **WhatsApp linked spike:** `whatsapp-rust` 0.8.0 exists but its
-  completeness against Baileys 7 (LID mapping, pairing, media, app-state
-  sync) is unbenchmarked; it earns a spike behind the messaging port,
-  not a selection.
+- The original checks import directions with
+  `check-architecture.mjs`. This port declares its workspace boundaries
+  in Cargo. See [the crate graph](../ARCHITECTURE.md#crates).
+- The server image uses `cargo-chef` for dependency build caching. It
+  ships the server binary and the upstream web assets. The
+  [self-host stack](self-host.md) provides PostgreSQL, browser, and
+  workspace containers.
 - **Desktop tray backend (2026-12-18, 1.36.15):** `tray-icon` 0.28.0 is
   built with `default-features = false, features = ["ksni"]`. The default
   Linux backend (`libappindicator`) makes `muda` build menus through

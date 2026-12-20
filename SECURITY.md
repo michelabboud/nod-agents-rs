@@ -2,7 +2,7 @@
 
 ## Reporting
 
-Use **Security → Report a vulnerability** on the GitHub repository when it is offered. Otherwise open an issue that only asks for a private contact, with no details in it. In the private report, include the version (`VERSION`), what an attacker needs, and the steps.
+Use **Security → Report a vulnerability** on the GitHub repository when it is offered. Otherwise, open an issue requesting a private contact and keep the details for the private report. Include the affected [version](VERSION) or commit, the affected component, and how you observed the issue.
 
 ## Supported versions
 

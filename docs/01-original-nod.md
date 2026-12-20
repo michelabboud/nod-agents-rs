@@ -128,6 +128,7 @@ Composio client/proxy, the `chat` SDK with Telegram/WhatsApp adapters
 (WhatsApp linked mode uses Baileys/`libsignal`), PostgreSQL + pg-boss,
 PostHog analytics, n8n feedback/trace webhooks, and — under
 GPL-3.0-or-later — Spellophone/eSpeak NG in the local phoneme processor
-(`src/providers/local-speech/phonemizer-worker.ts`). The Rust migration
-keeps the GPL component as a separate process and never links it into
-the Rust binary; everything else follows the upstream licence posture.
+(`src/providers/local-speech/phonemizer-worker.ts`). The Rust port
+keeps the local speech worker separate from the server. See the
+[sidecar status](../crates/nod-server/sidecars/local-speech/README.md)
+for the inference and phonemizer integration still needed.

@@ -1,29 +1,30 @@
 # 06 — Security invariants that must survive migration
 
-Condensed from upstream `AGENTS.md`, the trust docs and
-`docs/src/content/docs/trust/security-model.md`. Each invariant lists
-where the original enforces it and the Rust mechanism that must preserve
-it. A phase that cannot hold an invariant does not ship.
+These are the security requirements for the Rust port, drawn from the
+original Nod trust and security documentation. The implementation notes
+identify relevant controls. The
+[release checklist](release-checklist.md#2-pre-v-high-deep-review-gate-backlogmd-verification-gaps)
+requires re-checking the requirements against the release candidate.
 
 ## Authority
 
 | Invariant | Original enforcement | Rust mechanism |
 | --- | --- | --- |
-| Only owner words, schedule instructions, standing rules and approvals authorise; page/email/tool content never does | `trust.ts` evidence roles (`message:N`, `schedule:N`, `standing`, `rules`, `read`) | Typed `TrustEvidence` enum; untrusted blocks are a distinct type that cannot construct evidence |
-| Checker must quote covering words; server verifies the quote exists in shown evidence | `trust-basis.ts` quote check | Same verification before any allow; failed quote ⇒ approval ask (or refusal in background) |
-| "Ask first" rules force prompts; "never" rules block even reads; payments always ask | `trust.ts` rules instructions + precedence | Rule evaluation order ported verbatim, fixture-tested |
-| Confirmation binds exact action + arguments, runs once; interrupted ⇒ `uncertain`, never re-run | `approvals.ts` claim/release lifecycle | Single-claim transaction (`SELECT … FOR UPDATE` on approval row) + outcome states |
-| Background work: reads/drafts only unless standing instruction/rule covers; uncovered ⇒ refuse, don't ask | `trust.ts` origin handling (`event` source) | Turn-origin type drives the same branch; no UI path exists for background asks |
+| Only owner words, schedule instructions, standing rules and approvals authorise; page/email/tool content never does | `trust.ts` evidence roles (`message:N`, `schedule:N`, `standing`, `rules`, `read`) | [Trust checking](../crates/nod-server/src/trust.rs) resolves owner evidence into a typed `TrustBasis` |
+| Checker must quote covering words; server verifies the quote exists in shown evidence | `trust-basis.ts` quote check | The server validates the cited evidence source and takes the displayed excerpt from that source |
+| "Ask first" rules force prompts; "never" rules block even reads; payments always ask | `trust.ts` rules instructions + precedence | The trust check evaluates owner rules. Payment authorization also has its own confirmation flow |
+| Confirmation binds exact action + arguments, runs once; interrupted ⇒ `uncertain`, never re-run | `approvals.ts` claim/release lifecycle | [Approval service](../crates/nod-server/src/approvals.rs) claims pending approvals and tracks dispatch outcomes |
+| Background work: reads/drafts only unless standing instruction/rule covers; uncovered ⇒ refuse, don't ask | `trust.ts` origin handling (`event` source) | Turn origin controls whether the approval flow can ask the owner |
 
 ## Secrets
 
 | Invariant | Original enforcement | Rust mechanism |
 | --- | --- | --- |
-| No tool returns a password/code/card to the model; model never asks for secrets in chat | Vault ports return entry metadata only; prompt rule + CVV interception (`vault-chat-code`) | Secret values behind a `Secret` newtype with no `Serialize`/`Display`; chat intake applies the same CVV classifier before the model |
-| Known secret values redacted from tool output/screenshots | `redaction.ts`, browser masking | Redactor ported as a tracing/output layer; bounded-value-only errors (upstream redaction rule) |
+| No tool returns a password/code/card to the model; model never asks for secrets in chat | Vault ports return entry metadata only; prompt rule + CVV interception (`vault-chat-code`) | The [Vault](../crates/nod-server/src/vault.rs) manages credential storage. The [payment code flow](../crates/nod-server/src/payments.rs) intercepts card verification values before the model |
+| Known secret values redacted from tool output/screenshots | `redaction.ts`, browser masking | [Redaction helpers](../crates/nod-server/src/redaction.rs) scrub sensitive values before output and logging |
 | Private entry only on the exact origin, one unobservable step; model view locks afterwards; page scripts paused | `agent-browser` credentials flow (provider-side) | Preserved by keeping the provider contract; Rust bridge adds frame-origin assertions before entry |
-| Provider keys never enter workspace, browser or prompts | Container env hygiene; sandbox builders | Bollard exec env allow-list; keys live only in `nod-server` memory + key stores |
-| Vault ciphertext compatibility (AES-256-GCM, AAD-bound) | `vault-crypto.ts`: `nonce‖tag‖ct` base64, AAD = JSON binding array | `aes-gcm` crate, byte-identical; cross-decrypt fixtures both directions (Phase 2 exit gate). Open risk: JS `JSON.stringify` escaping vs Rust `serde_json` for bindings containing quotes/backslashes/unicode — golden vectors required |
+| Provider keys never enter workspace, browser or prompts | Container env hygiene; sandbox builders | The [workspace transport](../crates/nod-providers/src/workspace/transport.rs) clears the subprocess environment and passes workspace settings to `docker exec` explicitly |
+| Vault ciphertext compatibility (AES-256-GCM, AAD-bound) | `vault-crypto.ts`: `nonce‖tag‖ct` base64, AAD = JSON binding array | The [Vault implementation](../crates/nod-server/src/vault.rs) uses the upstream format. Cross-implementation decrypt fixtures, including bindings with escaped characters, are a compatibility check |
 
 ## Browser and network
 
@@ -53,15 +54,12 @@ it. A phase that cannot hold an invariant does not ship.
 
 ## Client access and data hygiene
 
-- Every query/route owner-scoped. Local `/api` needs the owner key
-  (`NOD_DATA_ROOT/access-key`) or the desktop per-launch token;
-  loopback is not identity. Auth-exempt set is exactly: verified
-  webhooks at the literal paths `/api/webhooks/composio`,
-  `/api/webhooks/telegram`, `/api/webhooks/whatsapp` (the exemption
-  matches those literal paths only — renaming a provider id silently
-  breaks its webhook, so the Rust port pins the table with a test per
-  provider id), single-state OAuth callbacks, `POST /api/access`,
-  `GET /api/privacy`, single-use sign-in capability pages.
+- Scope queries and routes to the owner. Protected API routes use an
+  access-key session, a configured bearer token (`NOD_AUTH_TOKEN`), or
+  the desktop per-launch token. The
+  [access middleware](../crates/nod-server/src/access.rs) and router
+  define exceptions for health, access exchange, privacy, verified
+  webhooks, OAuth callbacks, and scoped capability links.
 - NUL characters in API text refused with 400 before storage.
 - Errors state the specific cause/status with secrets removed; never
   replace a specific cause with a generic warning; never infer billing
@@ -77,12 +75,12 @@ it. A phase that cannot hold an invariant does not ship.
 - Memory hygiene: unsafe entries (Luhn-valid card numbers, secret
   tokens, credential URLs) are dropped when the memory blob loads;
   inferred facts need verbatim quotes from cited owner messages.
-- Conversation traces leave only while the owner's switch is on;
-  analytics carry bounded values only; feedback diagnostics are
-  redacted and owner-reviewed before sending.
-- Desktop windows: process sandboxing + context isolation, no Node
-  integration/webviews (Electron today; Tauri capability model after
-  Phase 5b, with network permissions limited to the selected server).
+- Upstream analytics, trace sharing, feedback delivery, and onboarding
+  email are disabled in the [server composition](../crates/nod-server/src/main.rs)
+  regardless of saved preferences. Usage telemetry can go to an
+  operator-configured OpenTelemetry collector.
+- The [desktop client](desktop-decision.md) renders the interface with
+  native GPUI and communicates with the selected server over HTTP.
 
 - Secret redaction and model connect (Phase 3b): the upstream
   span-based redactor ports 1:1 (secret fields, bearer/basic auth,
@@ -93,18 +91,10 @@ it. A phase that cannot hold an invariant does not ship.
   credentials seal into the app-grant vault at connect time;
   discovery errors never echo the key, endpoint URL, or credential.
 
-- Analytics and traces (Phase 3c): capture is consent-gated per
-  owner (usage_data setting + revision, snapshot-bound captures
-  die on revision change), events validate against the upstream
-  schemas for the events this codebase emits and bounded-property
-  rules for the rest of the catalog, and invalid events drop
-  silently. Traces leave only while the owner's traces switch is
-  on; payloads pass secret redaction, personal-data detectors
-  (cards, IBANs, national ids, wallets, emails, IPs, MACs, owner
-  names, personal JSON fields), home-path folding, and UUID
-  pseudonymization before n8n delivery. Known gap: phone-number
-  detection from `libphonenumber-js` has no selected Rust
-  equivalent and is omitted in the personal-data port.
+- Analytics and trace modules retain validation and redaction logic.
+  Upstream analytics and trace delivery are disconnected in the shipped
+  server. The trace redaction port does not implement upstream's
+  `libphonenumber-js` detector.
 
 - Link previews (Phase 3d): every fetch re-runs the public-URL
   guard (https only for previews, ports 80/443, all DNS answers
@@ -126,10 +116,8 @@ it. A phase that cannot hold an invariant does not ship.
   built from bounded, redacted collectors (24 h window, per-section
   row caps, 512 KiB report cap, aliased ids). Redaction composes the
   payload secret redactor with the personal-data detectors in place
-  of the upstream field-aware span redactor — a documented
-  divergence. The report's provider/model snapshot is captured at
-  startup (live getters land with the Phase 4 runtime), and the
-  in-memory diagnostic log has no file persistence yet.
+  of the upstream field-aware span redactor. The shipped server disables the feedback delivery adapter and the
+  agent's bug report workflow reports delivery as unavailable.
 
 - Channel settings (Phase 3e): provider credentials are sealed
   with the vault key under an owner+provider binding and are
@@ -139,17 +127,16 @@ it. A phase that cannot hold an invariant does not ship.
   15-second timeouts and redacts tokens (raw, JSON-escaped, and
   URI-encoded variants) from every error surface. Webhook URLs
   must be public HTTPS on the exact channel webhook path
-  (no IP-literal or internal-suffix hosts). Known gap: applying
-  settings to the live transport is a no-op until the Phase 4
-  runtime lands; settings persist and report correctly, and
-  webhook registration recovery runs at startup.
+  (no IP-literal or internal-suffix hosts). The
+  [channel transport](../crates/nod-server/src/channel_transports.rs)
+  supports applying settings to the live service. Webhook registration
+  recovery runs at startup.
 
-## Known limits (unchanged by migration)
+## Known limits
 
 The server and browser provider can read secret values (no hardware
 key service); the destination website receives what is submitted; the
 checker is a model and can be wrong — strong decision models scored
 240/240 on upstream safety fixtures while a small model leaked 8 unsafe
 actions, so decision-model guidance stays part of onboarding. The
-migration preserves these limits honestly rather than claiming the Rust
-rewrite fixes them.
+Rust implementation has the same architectural limits.

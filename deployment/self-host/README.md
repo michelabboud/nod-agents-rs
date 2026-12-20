@@ -1,87 +1,64 @@
-# Self-host deployment (P3–P9)
+# Self-host deployment
 
-Operator scripts and sidecar definitions for the
-`docker-compose.yml` stack at the repo root. Ports are adapted
-from upstream `n8n-io/nod` `deployment/self-host/` (Apache-2.0;
-see `NOTICE`) to this repo's layout: compose file at
-`../../docker-compose.yml`, app service named `app`, data root
-`/data` (volume `nod-data`), setup env at `./.env`.
+This directory contains the operator scripts and browser image definition
+for the [self-host Compose stack](../../docker-compose.yml). The scripts
+are adapted from Nod's upstream deployment tooling under the Apache
+License 2.0. See [NOTICE](../../NOTICE) for attribution and the
+[operator guide](../../docs/self-host.md) for prerequisites, ports,
+configuration, and backup and restore.
 
-## Quick start
+## Quickstart
 
 ```sh
 cd deployment/self-host
-sh setup.sh        # generates .env (0600) with fresh secrets
-# Set the pinned web and browser artifact inputs in .env (see below).
-sh install.sh      # setup + build + up --wait
-sh check.sh        # config/health/auth/assets smoke
+sh setup.sh
+# Set the pinned web and browser artifact inputs in .env.
+sh install.sh
+sh check.sh
 ```
 
-The installer reads the current checkout's `VERSION` for the image tags
-and the app's OCI version label. Use `sh compose.sh --env-file .env`
-for direct Compose commands with the same version resolution.
+Setup creates an owner-only `.env` with fresh secrets or reuses an existing
+one. The installer builds and starts the stack from the checkout.
+It reads [VERSION](../../VERSION) for the image tags and the Open
+Container Initiative (OCI) version label. Use
+`sh compose.sh --env-file .env` for direct Compose commands with the same
+version resolution.
 
-HTTPS: set `NOD_PUBLIC_URL=https://<domain>` in `.env`, then
-`sh install.sh --https` (Caddy profile, port 443).
+For HTTPS, set `NOD_PUBLIC_URL=https://<your-domain>` in `.env`, then run
+`sh install.sh --https`. The [Caddyfile](Caddyfile) proxies to
+`app:<PORT>` inside the Compose stack.
 
-Backup/restore: `sh backup.sh /abs/path`, `sh restore.sh
-/abs/path <new-project-name>` (bundled-DB only, upstream guards
-kept).
+## Pinned artifact inputs
 
-## Pinned artifact inputs (fail-closed, owner-supplied)
+Both images require a tarball URL and its SHA-256 checksum. The operator
+supplies the production tarballs.
 
-Two image builds refuse to proceed without pinned, checksummed
-inputs. There is deliberately no placeholder/stub fallback:
+- **Web assets** (`NOD_WEB_ARTIFACT_URL`, `NOD_WEB_ARTIFACT_SHA256`).
+  Build the upstream web client at the commit in `NOD_WEB_VERSION` from
+  [.env.example](.env.example). Archive the contents of `dist/web` with
+  `index.html` and the hashed assets at the archive root.
+- **Browser bundle** (`NOD_BROWSER_BUNDLE_URL`, `NOD_BROWSER_BUNDLE_SHA256`).
+  Archive the upstream worker's output with `worker.mjs`, `bridge.mjs`,
+  the `agent-browser` binary, `chromium.sh`, and `xvfb.sh` at the archive
+  root. See [Dockerfile.browser](Dockerfile.browser) for the layout.
 
-- **P2 web assets** (`NOD_WEB_ARTIFACT_URL` +
-  `NOD_WEB_ARTIFACT_SHA256`): tarball whose root holds
-  `index.html` + hashed assets (the contents of upstream's
-  `dist/web`). Produce it from the upstream frontend build and
-  pin URL + sha256 in `.env`. CI substitutes a local smoke
-  fixture (`.github/workflows/ci-docker.yml`).
-- **P6 browser bundle** (`NOD_BROWSER_BUNDLE_URL` +
-  `NOD_BROWSER_BUNDLE_SHA256`): tarball mirroring upstream's
-  esbuild `/out` tree (`worker.mjs`, `bridge.mjs`,
-  `agent-browser` binary, `chromium.sh`, `xvfb.sh` — layout in
-  `Dockerfile.browser`). Producing it is an owner-run release
-  step from upstream sources (W5 SEAM-DESIGN keeps the TS
-  frontend upstream).
+The [Docker CI workflow](../../.github/workflows/ci-docker.yml) substitutes
+synthetic fixtures. The
+[release checklist](../../docs/release-checklist.md#14-real-pinned-browser-worker-smoke)
+covers verification of the real Chromium bundle.
 
-Workspace image: compose builds `docker/Dockerfile.workspace`, the
-full pinned port of upstream's image (hash-locked artifact and
-yt-dlp Python venvs, `rtk`, `save-video`, the network guardian).
-The earlier trimmed copy here lacked the artifact tools and was
-removed in 1.36.20.
+## Stack services and publishing
 
-## Rows closed / classified here
+[Dockerfile.workspace](../../docker/Dockerfile.workspace) installs the
+`nod-artifacts` command, the Python artifact fallback, the video tools,
+and the workspace network guardian. The workspace files are mounted at
+`/data/workspaces` in the app and `/workspace` in the workspace container.
 
-- P2 real web assets — fail-closed artifact stage (Dockerfile).
-- P3 env parity — this `.env.example` (upstream names) +
-  `:?`-required secrets in compose. Per-knob server-vs-compose
-  ownership is annotated in the example file.
-- P4 volumes — `nod-data`, `workspace-data` (double-mounted at
-  `/data/workspaces` + `/workspace`), `workspace-tools`,
-  `browser-data`, `https-data/config`, `postgres-data`.
-- P5 Caddy HTTPS profile — `https` service + `Caddyfile`
-  (proxy target `app:4310`).
-- P6 sidecars — `runtime` (upstream `docker-proxy.mjs`
-  allowlist, unmodified behavior), `browser`, `workspace`,
-  `workspace-network`; `DOCKER_HOST` + container-name envs on
-  the app. Tier-2 verification against the proxy allowlist is
-  the integration gate for this slice.
-- P7 hardening — `read_only`, `cap_drop: [ALL]`,
-  `no-new-privileges`, `pids_limit`, `mem_limit` knobs,
-  `init`, segmented networks (backend/control internal) on
-  app/runtime/browser/workspace; postgres partial (see the
-  deviation note in `docker-compose.yml`).
-- P8 operator scripts — `setup.sh`, `backup.sh`, `restore.sh`,
-  `install.sh`, `check.sh` (healthcheck.mjs is subsumed by the
-  image `HEALTHCHECK` + `check.sh`).
-- P9 registry/multi-arch publishing — **CLASSIFY-SEAM-EXTERNAL**:
-  blocked on the owner registry decision (registry choice,
-  credentials, tag policy), not code. Pinned design for that
-  slice: buildx amd64+arm64 push on VERSION tag with the OCI
-  labels the Dockerfile already carries, plus a
-  bundle.mjs-equivalent private-bundle export as the offline
-  path. `ci-docker.yml` builds the app image and smoke-tests authenticated
-  chat persistence in an isolated Compose project.
+The [Compose file](../../docker-compose.yml) defines the private database
+and runtime control networks, volume mounts, and service restrictions.
+The runtime service applies the [Docker proxy allowlist](docker-proxy.mjs)
+for browser and workspace operations.
+
+The [release build](../../.github/workflows/release.yml) produces archives
+of unsigned binaries. It is separate from the self-host installer and
+does not publish multi-architecture images or an offline Compose bundle.

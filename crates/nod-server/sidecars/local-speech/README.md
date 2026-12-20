@@ -1,4 +1,4 @@
-# Local speech sidecar (GAP-2 B1)
+# Local speech sidecar
 
 External-runtime dependency: these scripts need `node` >= 18 on
 PATH. The Rust server does not link them; at runtime the operator
@@ -8,7 +8,7 @@ cwd = cache dir (`<data_root>/speech`) and an allowlisted
 environment. Absent `NOD_LOCAL_SPEECH_BIN`, on-device voices are
 unavailable and fail loud — exactly upstream's no-config branch.
 
-## What is here now
+## Included protocol scaffold
 
 `nod-local-speech.mjs` is a protocol-complete scaffold: JSON-lines
 framing, request-id demultiplexing contract, single-active-job
@@ -17,10 +17,13 @@ no inference: every job (`prepare`, `synthesize`, `transcribe`,
 `decode`) fails closed with a `failed` reply naming the missing
 bundle. It never writes `ready.json`/`input-ready.json` markers
 it did not earn, so the Rust side never reports Ready for models
-that cannot run. This is a Tier-1 stub for the protocol and
-packaging path, not a working on-device voice.
+that cannot run. The scaffold exercises protocol and packaging checks. A working voice
+requires an inference worker.
 
-## What lands the real worker (vendoring steps, GAP-2 B1 pin)
+## Proposed inference worker
+
+These were the original vendoring proposals. Check the package and model
+terms and versions before adopting them.
 
 1. Vendor upstream `src/providers/local-speech/` sources
    (`worker.ts`, `cache.ts`, `models.ts`, `audio.ts`,
