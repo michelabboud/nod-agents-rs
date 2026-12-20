@@ -4300,6 +4300,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_question_shows_the_saved_operation() {
+        use nod_server::approvals::{ApprovalDescription, ConfirmationPresenter};
+        let mut description = ApprovalDescription {
+            turn_id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            channel: None,
+            action: "NOD_workspace_command".into(),
+            args: json!({"tool":"bash", "command":"echo 'two  words'", "cwd":"docs", "timeoutSeconds": 12}),
+            details: None,
+            work: None,
+        };
+        let rendered = DeterministicPresenter.present(&description).await.unwrap();
+        assert!(
+            rendered.question.contains("Command: echo 'two  words'"),
+            "{}",
+            rendered.question
+        );
+        assert!(rendered.question.contains("Working directory: docs"));
+        assert!(rendered.question.contains("Timeout (seconds): 12"));
+        description.args = json!({"tool":"edit", "path":"a b.md"});
+        let rendered = DeterministicPresenter.present(&description).await.unwrap();
+        assert!(rendered.question.contains("Operation: edit\nPath: a b.md"));
+        description.args = json!({"command": "x".repeat(4001)});
+        let rendered = DeterministicPresenter.present(&description).await.unwrap();
+        assert!(
+            rendered
+                .question
+                .ends_with(&format!("{} [truncated]", "x".repeat(4000)))
+        );
+    }
+
+    #[tokio::test]
     async fn http_presenter_renders_the_verified_request_and_refuses_missing_method() {
         use nod_server::approvals::{ApprovalDescription, ConfirmationPresenter};
         let mut description = ApprovalDescription {

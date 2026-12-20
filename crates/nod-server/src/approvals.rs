@@ -563,14 +563,14 @@ impl ActionExecutor for WorkspaceApprovalExecutor {
                     Some(cwd) => confine(cwd)?,
                     None => base.clone(),
                 };
-                let seconds = args
-                    .get("timeoutSeconds")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(3540)
-                    .max(1);
+                const GRACE_SECONDS: u64 = 30;
+                let timeout_ms = workspace_timeout_seconds(args)
+                    .checked_add(GRACE_SECONDS)
+                    .and_then(|seconds| seconds.checked_mul(1000))
+                    .ok_or_else(|| not_run("workspace command timeout"))?;
                 let script = workspace_bash_script(&cwd, command);
                 let options = nod_ports::WorkspaceExecOptions {
-                    timeout_ms: Some((seconds + 30) * 1000),
+                    timeout_ms: Some(timeout_ms),
                     session_notice: true,
                     ..Default::default()
                 };
@@ -777,6 +777,7 @@ pub struct ApprovalTitle {
 
 const NOD_ACTIONS: &[(&str, &str)] = &[
     ("NOD_browser", "Continue in the browser"),
+    ("NOD_workspace_command", "Run a workspace command"),
     ("NOD_vault_allow", "Use a saved sign-in"),
     ("NOD_limits_update", "Change spending limits"),
     ("NOD_skill_add", "Add a skill"),
@@ -907,9 +908,59 @@ pub fn approval_title(action: &str) -> ApprovalTitle {
     }
 }
 
-/// Fields/body preview for the approval card (upstream
-/// `approvalContent`): only for non-NOD app actions with object args.
+fn workspace_timeout_seconds(args: &Value) -> u64 {
+    const DEFAULT_SECONDS: u64 = 3540;
+    args.get("timeoutSeconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_SECONDS)
+        .max(1)
+}
+
+const CARD_FIELD_CHARS: usize = 500;
+const CARD_BODY_CHARS: usize = 4000;
+
+fn set_card_body(card: &mut Value, text: &str) {
+    let mut chars = text.chars();
+    card["body"] = json!(chars.by_ref().take(CARD_BODY_CHARS).collect::<String>());
+    if chars.next().is_some() {
+        card["bodyCut"] = json!(true);
+    }
+}
+
+/// The executor uses the same action for shell commands, writes and edits.
+/// Keep whitespace in the snapshot intact, including trailing spaces in paths.
+fn workspace_content(args: &Value) -> Value {
+    let tool = args.get("tool").and_then(Value::as_str).unwrap_or("bash");
+    match tool {
+        "write" | "edit" => json!({"fields": [
+            {"label": "Operation", "value": tool},
+            {"label": "Path", "value": args["path"]},
+        ]}),
+        "bash" => {
+            let command = args["command"].as_str().unwrap_or_default();
+            let cwd = args["cwd"].as_str().unwrap_or("Workspace root");
+            let long = command.chars().nth(CARD_FIELD_CHARS).is_some();
+            let mut fields = Vec::new();
+            if !long {
+                fields.push(json!({"label": "Command", "value": command}));
+            }
+            fields.push(json!({"label": "Working directory", "value": cwd}));
+            fields.push(json!({"label": "Timeout (seconds)", "value": workspace_timeout_seconds(args).to_string()}));
+            let mut card = json!({"fields": fields});
+            if long {
+                set_card_body(&mut card, command);
+            }
+            card
+        }
+        _ => json!({}),
+    }
+}
+
+/// Fields and body shared by the approval card and deterministic question.
 pub fn approval_content(action: &str, args: &Value) -> Value {
+    if action == "NOD_workspace_command" {
+        return workspace_content(args);
+    }
     if action.starts_with("NOD_") || action.starts_with("CONNECTED_") || action.starts_with("mcp__")
     {
         return json!({});
@@ -981,14 +1032,7 @@ pub fn approval_content(action: &str, args: &Value) -> Value {
         .find(|text| !text.trim().is_empty());
     let mut out = json!({ "fields": fields });
     if let Some(raw) = raw {
-        let text = raw.trim();
-        let cut = text.chars().count() > 4000;
-        if !text.is_empty() {
-            out["body"] = json!(text.chars().take(4000).collect::<String>());
-        }
-        if cut {
-            out["bodyCut"] = json!(true);
-        }
+        set_card_body(&mut out, raw.trim());
     }
     out
 }
@@ -3387,6 +3431,50 @@ mod tests {
     }
 
     #[test]
+    fn workspace_card_shows_exact_command_directory_and_timeout() {
+        let args = json!({
+            "tool": "bash", "command": "  printf '%s' \"a  b\" \n", "cwd": "notes/May 1",
+            "timeoutSeconds": 42
+        });
+        assert_eq!(
+            approval_content("NOD_workspace_command", &args)["fields"],
+            json!([
+                {"label": "Command", "value": args["command"]},
+                {"label": "Working directory", "value": args["cwd"]},
+                {"label": "Timeout (seconds)", "value": "42"}
+            ])
+        );
+    }
+
+    #[test]
+    fn workspace_card_shows_long_command_in_body_with_cut_marker_and_defaults() {
+        let command = format!("  {}", "é".repeat(4000));
+        let card = approval_content("NOD_workspace_command", &json!({"command": command}));
+        assert_eq!(card["body"], command.chars().take(4000).collect::<String>());
+        assert_eq!(card["bodyCut"], true);
+        assert_eq!(card["fields"][0]["value"], "Workspace root");
+        assert_eq!(card["fields"][1]["value"], "3540");
+        let command = "x".repeat(501);
+        let card = approval_content("NOD_workspace_command", &json!({"command": command}));
+        assert_eq!(card["body"], command);
+        assert!(card.get("bodyCut").is_none());
+    }
+
+    #[test]
+    fn workspace_card_shows_file_operation_and_exact_path() {
+        for tool in ["write", "edit"] {
+            let args = json!({"tool": tool, "path": "notes/May 1.txt ", "command": "ignored"});
+            assert_eq!(
+                approval_content("NOD_workspace_command", &args)["fields"],
+                json!([
+                    {"label": "Operation", "value": tool},
+                    {"label": "Path", "value": args["path"]}
+                ])
+            );
+        }
+    }
+
+    #[test]
     fn approval_content_lists_recipients_and_body() {
         let args = json!({
             "to": ["a@example.com", "b@example.com"],
@@ -4075,6 +4163,28 @@ mod tests {
             "the command travels quoted, as an argument: {}",
             recorded[0]
         );
+    }
+
+    #[tokio::test]
+    async fn workspace_handler_refuses_unrepresentable_timeout_before_exec() {
+        let (workspace, execs) = fake_approval_workspace(b"");
+        let handler = WorkspaceApprovalExecutor {
+            workspace,
+            workspace_root: std::path::PathBuf::from("/workspaces"),
+        };
+        for seconds in [u64::MAX, u64::MAX / 1000] {
+            let result = handler
+                .execute(
+                    "NOD_workspace_command",
+                    &json!({"command": "ls", "timeoutSeconds": seconds}),
+                    &test_context(false),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(ExecFailure::NotRun(message)) if message.contains("timeout"))
+            );
+        }
+        assert!(execs.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
