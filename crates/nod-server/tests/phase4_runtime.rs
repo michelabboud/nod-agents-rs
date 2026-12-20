@@ -10574,7 +10574,7 @@ async fn confirmed_local_replace_failure_after_trash_is_uncertain() {
         owner,
         Arc::new(StubIntegrationProvider),
         "http://localhost".to_string(),
-        false,
+        true, // Local file replacement is available only in desktop mode.
         EventBus::new(),
         None,
         None,

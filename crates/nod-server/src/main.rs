@@ -307,10 +307,9 @@ impl nod_providers::mail_check::MailCheckFn for ExhaustedGatedMailCheck {
 
 /// Local-files service construction (Gap-4 rows 16/17):
 /// upstream gates the service on trash presence in desktop
-/// mode (`composition.ts:1118`); Rust wires the XDG trash where
-/// a home directory resolves (recorded divergence in
-/// `nod-ports/trash.rs`) and only then builds the service, so
-/// hosted/no-home deployments keep the executor's 503 shape.
+/// mode (`composition.ts:1118`); Rust wires the XDG trash in
+/// desktop mode when a home directory resolves. Hosted and
+/// no-home deployments keep the executor's 503 shape.
 /// CLASSIFY rows sharing this composition slot:
 /// - computer control: SEAM-EXTERNAL (accessibility helper +
 ///   overlay do not exist; building them is the desktop D13
@@ -323,7 +322,11 @@ async fn build_local_files(
     pool: sqlx::PgPool,
     owner_id: String,
     workspace: Option<std::sync::Arc<dyn nod_ports::Workspace>>,
+    desktop: bool,
 ) -> Option<std::sync::Arc<nod_server::local_files::LocalFilesService>> {
+    if !desktop {
+        return None;
+    }
     let trash = std::sync::Arc::new(nod_providers::XdgTrash::new());
     let ready = <nod_providers::XdgTrash as nod_ports::Trash>::ready(trash.as_ref()).await;
     if !ready {
@@ -950,6 +953,7 @@ async fn run() -> anyhow::Result<()> {
             pool.clone(),
             config.owner_id.clone(),
             workspace_engine.clone(),
+            config.desktop,
         )
         .await;
         let local_files_available = local_files_service.is_some();
@@ -1007,6 +1011,7 @@ async fn run() -> anyhow::Result<()> {
         personal_executor = Some(std::sync::Arc::new(PersonalApprovalExecutor::new(
             pool.clone(),
             config.owner_id.clone(),
+            config.desktop,
             state.models.clone(),
             state.feedback.clone(),
             workspace_engine.clone().map(|engine| {
@@ -3071,6 +3076,7 @@ fn heartbeat_minute_for(owner_id: &str) -> u8 {
 struct PersonalApprovalExecutor {
     pool: sqlx::PgPool,
     owner_id: String,
+    desktop: bool,
     models: Option<std::sync::Arc<nod_server::models::Models>>,
     feedback: Option<std::sync::Arc<nod_server::feedback::FeedbackService>>,
     workspace: Option<nod_server::approvals::WorkspaceApprovalExecutor>,
@@ -3107,6 +3113,7 @@ impl PersonalApprovalExecutor {
     fn new(
         pool: sqlx::PgPool,
         owner_id: String,
+        desktop: bool,
         models: Option<std::sync::Arc<nod_server::models::Models>>,
         feedback: Option<std::sync::Arc<nod_server::feedback::FeedbackService>>,
         workspace: Option<nod_server::approvals::WorkspaceApprovalExecutor>,
@@ -3114,6 +3121,7 @@ impl PersonalApprovalExecutor {
         Self {
             pool,
             owner_id,
+            desktop,
             models,
             feedback,
             workspace,
@@ -3790,10 +3798,14 @@ impl nod_server::approvals::ActionExecutor for PersonalApprovalExecutor {
                     .map_err(|error| failed(error.message))
             }
             "NOD_notification_preferences_update" => {
-                let next =
-                    nod_server::account::update_preferences(&self.pool, &self.owner_id, args)
-                        .await
-                        .map_err(|error| failed(error.message().to_owned()))?;
+                let next = nod_server::account::update_preferences(
+                    &self.pool,
+                    &self.owner_id,
+                    args,
+                    self.desktop,
+                )
+                .await
+                .map_err(|error| failed(error.message().to_owned()))?;
                 serde_json::to_value(next).map_err(|error| failed(error.to_string()))
             }
             "NOD_bug_report_send" => {
@@ -4372,7 +4384,8 @@ mod tests {
             PathBuf::from("dist/web"),
         );
         app.owner_id.clone_from(&owner);
-        let executor = PersonalApprovalExecutor::new(pool.clone(), owner.clone(), None, None, None);
+        let executor =
+            PersonalApprovalExecutor::new(pool.clone(), owner.clone(), false, None, None, None);
         let files = nod_server::local_files::LocalFilesService::new(
             pool.clone(),
             owner.clone(),
@@ -4682,7 +4695,7 @@ mod tests {
         let pool =
             sqlx::PgPool::connect_lazy("postgres://nod:nod@127.0.0.1:1/nod").expect("lazy pool");
         let executor =
-            PersonalApprovalExecutor::new(pool, "test-owner".to_string(), None, None, None);
+            PersonalApprovalExecutor::new(pool, "test-owner".to_string(), false, None, None, None);
         let context = ExecContext {
             thread_id: Uuid::nil(),
             turn_id: Uuid::nil(),

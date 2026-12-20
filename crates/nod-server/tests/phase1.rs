@@ -1874,16 +1874,36 @@ async fn trust_check_flow() {
         }),
     };
 
-    // Model cites the owner's message: allow with quote-verified basis.
-    let trust = mk_trust(serde_json::json!({ "run": true, "source": "message:0", "rule": false }));
+    let args = serde_json::json!({ "to": "ana@example.com" });
+    for answer in [
+        serde_json::json!({ "run": true, "source": "message:0", "rule": false }),
+        serde_json::json!({ "run": true, "source": "message:0", "quote": "Send the draft to Ben", "rule": false }),
+    ] {
+        let verdict = mk_trust(answer)
+            .check(turn_id, thread_id, "GMAIL_SEND_EMAIL", &args, None)
+            .await
+            .expect("reject unverified quote");
+        assert!(matches!(verdict, TrustVerdict::Confirm { .. }));
+    }
+    let outside: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("SELECT outside_action_at FROM turns WHERE id=$1")
+            .bind(turn_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        outside.is_none(),
+        "an unverified quote cannot authorize an external action"
+    );
+
+    let trust = mk_trust(serde_json::json!({
+        "run": true,
+        "source": "message:0",
+        "quote": "Send the draft to Ana",
+        "rule": false,
+    }));
     let verdict = trust
-        .check(
-            turn_id,
-            thread_id,
-            "GMAIL_SEND_EMAIL",
-            &serde_json::json!({ "to": "ana@example.com" }),
-            None,
-        )
+        .check(turn_id, thread_id, "GMAIL_SEND_EMAIL", &args, None)
         .await
         .expect("trust check");
     match verdict {
