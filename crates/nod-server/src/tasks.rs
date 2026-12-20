@@ -3134,9 +3134,13 @@ impl Tasks {
                             },
                         )
                         .await?;
-                    sqlx::query("UPDATE turns SET message_id=$1,task_revision=1 WHERE id=$2")
+                    // This is a new independent task session. It keeps its event
+                    // origin for trust checks, but is not the read-only observer.
+                    sqlx::query("UPDATE turns SET message_id=$1,task_revision=1,proactive=false WHERE id=$2 AND owner_id=$3 AND session_id=$4")
                         .bind(source_message_id)
                         .bind(child)
+                        .bind(&self.owner_id)
+                        .bind(id)
                         .execute(&mut *conn)
                         .await?;
                     self.link(conn, child, id).await?;

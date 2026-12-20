@@ -34,3 +34,15 @@ unavailable policy check must stop the read.
 Exercise pending appends, task and bot history, stale submissions, expired
 authority, explicit denials and one-time approval in the relevant regression
 suites. Track the candidate and outstanding owner checks in the release record.
+
+## Worker integration
+
+Only a new, independent task created by the observer starts in its own
+ordinary background session. The parent retains the observer tool set.
+The child keeps the event origin and must still satisfy the saved evidence
+check for writes. Other child turns retain the normal inheritance rule.
+
+An approval resume carries the originating task revision. Move the current
+task pointer only if it still points to the turn being resumed. When a
+linked turn is claimed, apply only the revision that turn received. A
+newer owner edit must remain pending until its own turn runs.

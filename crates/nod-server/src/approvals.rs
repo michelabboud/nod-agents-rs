@@ -3132,7 +3132,7 @@ fn chat_confirmation_sql(match_sql: &str, delivered: bool) -> String {
         String::new()
     };
     format!(
-        "SELECT a.*,u.source AS turn_source,u.status AS turn_status,u.background AS turn_background,u.session_id AS turn_session_id,u.prompt AS turn_prompt,u.task_id AS turn_task_id \
+        "SELECT a.*,u.source AS turn_source,u.status AS turn_status,u.background AS turn_background,u.session_id AS turn_session_id,u.prompt AS turn_prompt,u.task_id AS turn_task_id,u.task_revision AS turn_task_revision \
          FROM approvals a JOIN turns u ON u.id=a.turn_id \
          WHERE {match_sql} \
            AND a.owner_id=$2 AND u.owner_id=$2 AND a.thread_id=$3 AND u.thread_id=$3 \
@@ -3337,8 +3337,8 @@ impl Approvals {
         let new_turn_id = Uuid::new_v4();
         let message_id = input.client_message_id.unwrap_or_else(Uuid::new_v4);
         sqlx::query(
-            "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,message_id,prompt,channel,background,parent_turn_id,bot_id,task_id) \
-             VALUES($1,$2,$3,$4,'resume',$5,$6,$7,$8,$9,$10,$11,$12) \
+            "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,message_id,prompt,channel,background,parent_turn_id,bot_id,task_id,task_revision) \
+             VALUES($1,$2,$3,$4,'resume',$5,$6,$7,$8,$9,$10,$11,$12,$13) \
              ON CONFLICT (owner_id, source_id) WHERE source_id IS NOT NULL DO NOTHING RETURNING id",
         )
         .bind(new_turn_id)
@@ -3353,9 +3353,20 @@ impl Approvals {
         .bind(row.get::<Uuid, _>("turn_id"))
         .bind(input.bot_id)
         .bind(row.get::<Option<Uuid>, _>("turn_task_id"))
+        .bind(row.get::<i32, _>("turn_task_revision"))
         .fetch_optional(tx.as_mut())
         .await
         .map_err(ApprovalError::db)?;
+        if let Some(task) = row.get::<Option<Uuid>, _>("turn_task_id") {
+            sqlx::query("UPDATE tasks SET turn_id=$1 WHERE owner_id=$2 AND id=$3 AND turn_id=$4 AND state='open'")
+                .bind(new_turn_id)
+                .bind(&self.owner_id)
+                .bind(task)
+                .bind(row.get::<Uuid, _>("turn_id"))
+                .execute(tx.as_mut())
+                .await
+                .map_err(ApprovalError::db)?;
+        }
         sqlx::query(
             "INSERT INTO messages(id,owner_id,role,text,display_text,thread_id,turn_id,reply_to_message_id,approval_answer,bot_id) \
              VALUES($1,$2,'user',$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(id) DO NOTHING",
@@ -5588,6 +5599,14 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(resumed_task, Some(task_id));
+        let active: Uuid =
+            sqlx::query_scalar("SELECT turn_id FROM tasks WHERE owner_id=$1 AND id=$2")
+                .bind(&owner)
+                .bind(task_id)
+                .fetch_one(tx.as_mut())
+                .await
+                .unwrap();
+        assert_eq!(active, resumed);
         tx.commit().await.unwrap();
 
         struct RefuseOnReplay;

@@ -1817,11 +1817,11 @@ async fn recent_owner_words(
          JOIN messages m ON m.id=ids.id CROSS JOIN cleared \
          LEFT JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id \
          LEFT JOIN LATERAL (SELECT a.id,a.text FROM messages a \
-             WHERE a.id=m.reply_to_message_id AND a.owner_id=$1 AND a.thread_id=$2 AND a.role='assistant' \
+             WHERE a.id=m.reply_to_message_id AND a.owner_id=$1 AND a.thread_id=$2 AND a.bot_id IS NOT DISTINCT FROM m.bot_id AND a.role='assistant' \
                AND a.hidden_at IS NULL AND (a.text<>'' OR a.presentation IS NOT NULL)) explicit ON TRUE \
          LEFT JOIN LATERAL (SELECT * FROM (SELECT a.id,a.turn_id,a.text FROM messages a \
              LEFT JOIN turns t ON t.id=a.turn_id AND t.owner_id=a.owner_id \
-             WHERE m.reply_to_message_id IS NULL AND a.owner_id=$1 AND a.thread_id=$2 AND a.role='assistant' \
+             WHERE m.reply_to_message_id IS NULL AND a.owner_id=$1 AND a.thread_id=$2 AND a.bot_id IS NOT DISTINCT FROM m.bot_id AND a.role='assistant' \
                AND a.hidden_at IS NULL AND (a.text<>'' OR a.presentation IS NOT NULL) \
                AND (a.created_at,a.id)<(m.created_at,m.id) AND a.created_at>m.created_at-interval '24 hours' \
                AND a.created_at>=CASE WHEN m.created_at>=cleared.at THEN cleared.at ELSE '-infinity'::timestamptz END \

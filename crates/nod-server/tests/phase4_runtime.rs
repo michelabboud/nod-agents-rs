@@ -1828,6 +1828,55 @@ async fn replacing_a_waiting_schedule_run_records_the_stop_in_its_model_history(
 
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn observer_task_uses_ordinary_background_session() {
+    let (pool, owner) = setup("observer-task").await;
+    let (registry, events, wake, shutdown) = harness();
+    slice6_set_preferences(&pool, &owner, false).await;
+    let runtime = Arc::new(ThreadTaskRuntime::new(
+        owner.clone(),
+        registry.clone(),
+        wake,
+        shutdown,
+    ));
+    let tasks = Tasks::new(pool.clone(), owner.clone(), runtime, events);
+    let thread_id = thread::active_thread(&pool, &owner).await.unwrap();
+    let parent = enqueue_committed(
+        &pool,
+        &owner,
+        "Review inbox",
+        &EnqueueOptions {
+            source: "event".into(),
+            proactive: true,
+            background: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let observer: Uuid = sqlx::query_scalar("SELECT observer_session_id FROM threads WHERE id=$1")
+        .bind(thread_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let claimed = claim_and_register(&pool, &owner, thread_id, &registry, observer).await;
+    assert!(claimed.proactive);
+    assert_eq!(claimed.id, parent);
+    let started = tasks.execute(&TurnRef{thread_id,turn_id:parent,task_message_id:None},
+        &json!({"action":"start","key":"report:revision-1","title":"Report","doneWhen":"Prepared","message":"Checking","brief":"Review the requested report"}),
+        None,None,false,None).await.unwrap();
+    let task = Uuid::parse_str(started["id"].as_str().unwrap()).unwrap();
+    let child = claim_and_register(&pool, &owner, thread_id, &registry, task).await;
+    assert_eq!(child.task_id, Some(task));
+    assert!(child.background && !child.proactive);
+    let origin = nod_server::trust::turn_origin(&pool, &owner, child.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(origin.source, "event");
+    assert!(turn_row(&pool, parent).await.4);
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
 async fn schedules_tasks_execute_on_real_runtime() {
     let (pool, owner) = setup("phase4-real-runtime").await;
     let (registry, events, wake, shutdown) = harness();
@@ -1983,7 +2032,14 @@ async fn schedules_tasks_execute_on_real_runtime() {
         turn_id: child_a_id,
         task_message_id: None,
     };
-    tasks.inherit(&child_a).await.expect("inherit task child");
+    // Production uses claim_turns, with no manual inheritance call.
+    let applied: bool =
+        sqlx::query_scalar("SELECT applied_revision=revision FROM tasks WHERE id=$1")
+            .bind(task_a)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(applied);
     tasks
         .settle(&child_a, "Booked aisle seat", None)
         .await

@@ -3734,6 +3734,21 @@ pub async fn claim_turns(
         .bind(owner_id)
         .fetch_one(tx.as_mut())
         .await?;
+        if let Some(task) = task_id {
+            // A claim consumes only the revision attached to this turn. A
+            // concurrent owner edit may already have advanced the task.
+            sqlx::query(
+                "UPDATE tasks t SET applied_revision = GREATEST(t.applied_revision, u.task_revision)
+                 FROM turns u WHERE u.id=$1 AND u.owner_id=$2 AND t.owner_id=u.owner_id
+                 AND u.task_id=t.id AND t.id=$3 AND t.turn_id=u.id AND t.state='open'
+                 AND u.task_revision <= t.revision",
+            )
+            .bind(turn_id)
+            .bind(owner_id)
+            .bind(task)
+            .execute(tx.as_mut())
+            .await?;
+        }
         claimed.push(ClaimedTurn {
             id: turn_id,
             thread_id,
