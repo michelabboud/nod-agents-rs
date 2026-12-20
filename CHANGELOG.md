@@ -16,8 +16,9 @@ Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.3
 - Main chat `/clear` preserves bot and task history. Startup adds a nullable
   column to the threads table. See [ADR 0005](docs/adr/0005-main-chat-clear-and-approval-scope.md)
   before downgrading.
-- Scheduled writes require evidence from the saved run. Uncovered background
-  writes stop quietly. Owner-delegated tasks can request confirmation.
+- Scheduled writes require verified authority. Background events can use
+  current owner rules and standing instructions. Uncovered background writes
+  stop quietly. Delegated tasks retain their identity after confirmation.
 - The stop endpoint accepts JSON media types ending in `+json`. Vault
   deletion applies the same 16 KiB request limit as other individual entries.
 
