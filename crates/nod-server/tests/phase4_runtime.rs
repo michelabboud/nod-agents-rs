@@ -2025,7 +2025,7 @@ async fn schedules_tasks_execute_on_real_runtime() {
         .expect("start task on real runtime");
     let task_a = Uuid::parse_str(started["id"].as_str().expect("task id")).expect("task id parses");
     let child_a_id = latest_turn_in_session(&pool, &owner, task_a).await;
-    let child_a_claimed = claim_and_register(&pool, &owner, thread_id, &registry, task_a).await;
+    let mut child_a_claimed = claim_and_register(&pool, &owner, thread_id, &registry, task_a).await;
     assert_eq!(child_a_claimed.id, child_a_id);
     // Production uses claim_turns, with no manual inheritance call.
     let applied: bool =
@@ -2035,6 +2035,9 @@ async fn schedules_tasks_execute_on_real_runtime() {
             .await
             .unwrap();
     assert!(applied);
+    // Model the stale claim snapshot of a scheduled turn that started
+    // its own task after claim. The persisted link must govern settlement.
+    child_a_claimed.task_id = None;
     let built = thread::BuiltToolRegistry {
         registry: Arc::new(server_registry_with(&pool, &owner)),
         defs: bound_defs(),
@@ -2133,6 +2136,21 @@ async fn schedules_tasks_execute_on_real_runtime() {
                 .expect("count task turns");
         count
     };
+    // A later answer shares the session but does not own the timer.
+    sqlx::query("INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,channel,status,started_at)
+                 SELECT $2,owner_id,thread_id,session_id,source,'answer',channel,'succeeded',now()
+                 FROM turns WHERE id=$1")
+        .bind(child_b_id).bind(Uuid::new_v4()).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE turns SET task_revision=3 WHERE id=$1")
+        .bind(child_b_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET revision=3, applied_revision=3 WHERE id=$1")
+        .bind(task_b)
+        .execute(&pool)
+        .await
+        .unwrap();
     let before_due = count_turns_b(pool.clone(), owner.clone()).await;
     tasks.wake_due().await.expect("wake due tasks");
     assert_eq!(

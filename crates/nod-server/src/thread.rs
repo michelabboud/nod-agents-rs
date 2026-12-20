@@ -16794,11 +16794,8 @@ async fn settle_turn_with_append(
                 .bind(&stream_id)
                 .execute(tx.as_mut())
                 .await?;
-                if status == "succeeded"
-                    && append.final_delivery
-                    && !missing_attachments
-                    && claimed.task_id.is_some()
-                {
+                if status == "succeeded" && append.final_delivery && !missing_attachments {
+                    // A scheduled turn can create a task after claim.
                     // Match task settlement eligibility, and require the
                     // delivering turn to still own the active task revision.
                     sqlx::query(
