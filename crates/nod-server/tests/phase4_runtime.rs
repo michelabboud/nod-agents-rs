@@ -1416,7 +1416,7 @@ async fn clear_chat_context_full_replay_and_markers() {
     tx.commit().await.expect("commit clear");
     assert!(cleared.inserted);
     let (restarted, cleared_at): (Option<time::OffsetDateTime>, Option<time::OffsetDateTime>) =
-        sqlx::query_as("SELECT chat_restarted_at, chat_cleared_at FROM threads WHERE id = $1")
+        sqlx::query_as("SELECT main_chat_restarted_at, chat_cleared_at FROM threads WHERE id = $1")
             .bind(cleared.thread_id)
             .fetch_one(&pool)
             .await

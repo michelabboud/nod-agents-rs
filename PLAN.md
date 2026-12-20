@@ -14,6 +14,7 @@ committed state. Treat saved settings and provider responses as untrusted.
 1. Recover the eight unfinished fixes and match the workspace execution deadline to the approval.
 2. Resolve all remaining majors across server, providers, runtime, desktop and artifacts. Track each against the re-review.
 3. Run formatting, lint, crate and isolated PostgreSQL tests. Record the candidate and obtain independent reviews and owner checks per the [release checklist](docs/release-checklist.md) before tagging.
+4. Address the [Astra](docs/reviews/2026-12-20-release-gate-c437b8f-astra.md) and [Sol](docs/reviews/2026-12-20-release-gate-c437b8f-sol.md) holds on 1.36.43. Apply [ADR 0005](docs/adr/0005-main-chat-clear-and-approval-scope.md) and verify the combined changes.
 
 | Plan | What it does | Status | Written | Approved | Updated |
 |---|---|---|---|---|---|

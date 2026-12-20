@@ -191,6 +191,8 @@ const CORE_STATEMENTS: &[&str] = &[
     "ALTER TABLE threads ADD COLUMN IF NOT EXISTS observer_session_id uuid NOT NULL DEFAULT gen_random_uuid()",
     "ALTER TABLE threads ADD COLUMN IF NOT EXISTS chat_restarted_at timestamptz",
     "ALTER TABLE threads ADD COLUMN IF NOT EXISTS chat_cleared_at timestamptz",
+    // Keep older logs and pending appends on their original restart marker.
+    "ALTER TABLE threads ADD COLUMN IF NOT EXISTS main_chat_restarted_at timestamptz",
     "CREATE TABLE IF NOT EXISTS turns (
         id uuid PRIMARY KEY, owner_id text NOT NULL, thread_id uuid NOT NULL REFERENCES threads(id),
         session_id uuid NOT NULL, source text NOT NULL, source_id text, message_id uuid, prompt text NOT NULL,

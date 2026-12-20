@@ -1128,7 +1128,7 @@ async fn restart_context(
                ORDER BY created_at DESC, id DESC LIMIT 1) u \
              JOIN threads th ON th.id = $2 AND th.owner_id = $1 AND th.archived_at IS NULL \
              WHERE u.status = 'failed' AND u.context_exhausted \
-               AND u.created_at > COALESCE(th.chat_restarted_at, '-infinity') \
+               AND u.created_at > COALESCE(GREATEST(th.chat_restarted_at, th.main_chat_restarted_at), '-infinity') \
                AND NOT EXISTS (SELECT 1 FROM turns active \
                  WHERE active.owner_id = $1 AND active.thread_id = $2 \
                    AND active.session_id = $2 AND active.status IN ('queued','running'))",
@@ -1149,7 +1149,7 @@ async fn restart_context(
         ));
     }
     sqlx::query(
-        "UPDATE threads SET chat_restarted_at = now(), updated_at = now() \
+        "UPDATE threads SET chat_restarted_at = clock_timestamp(), updated_at = now() \
          WHERE id = $1 AND owner_id = $2",
     )
     .bind(body.thread_id)
@@ -2955,18 +2955,29 @@ mod tests {
             .unwrap();
         let owner = format!("clear-test-{}", Uuid::new_v4());
         db::initialize_database(&pool, &owner).await.unwrap();
-        let state = reset_state(Some(pool.clone()), pool.clone(), &owner);
+        let mut state = reset_state(Some(pool.clone()), pool.clone(), &owner);
+        state.burst_coalesce_ms = 0;
         let thread = thread::active_thread(&pool, &owner).await.unwrap();
         let id = Uuid::new_v4();
-        let submit = |id: Uuid| {
-            submit_message(State(state.clone()), Ok(Json(serde_json::from_value(
-            json!({"text":"/clear","threadId":thread,"clientMessageId":id,"chatClearedAt":null})
-        ).unwrap())))
+        let submit = |text: &str, id: Uuid, cleared_at: Option<OffsetDateTime>| {
+            let body = serde_json::from_value(json!({
+                "text": text,
+                "threadId": thread,
+                "clientMessageId": id,
+                "chatClearedAt": cleared_at.map(|at| {
+                    at.format(&time::format_description::well_known::Rfc3339)
+                        .unwrap()
+                }),
+            }))
+            .unwrap();
+            submit_message(State(state.clone()), Ok(Json(body)))
         };
-        let first = ok(submit(id).await, "web clear").0;
+        let first = ok(submit("/clear", id, None).await, "web clear").0;
         assert_eq!(
             first.turn_id,
-            ok(submit(id).await, "web clear replay").0.turn_id
+            ok(submit("/clear", id, None).await, "web clear replay")
+                .0
+                .turn_id
         );
         let status: String = sqlx::query_scalar("SELECT status FROM turns WHERE id=$1")
             .bind(first.turn_id)
@@ -2975,8 +2986,41 @@ mod tests {
             .unwrap();
         assert_eq!(status, "succeeded");
         assert_eq!(
-            submit(Uuid::new_v4()).await.unwrap_err().status,
+            submit("/clear", Uuid::new_v4(), None)
+                .await
+                .unwrap_err()
+                .status,
             StatusCode::CONFLICT
+        );
+        let next_id = Uuid::new_v4();
+        assert_eq!(
+            submit("next question", next_id, None)
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::CONFLICT
+        );
+        let cleared_at: OffsetDateTime =
+            sqlx::query_scalar("SELECT chat_cleared_at FROM threads WHERE id=$1")
+                .bind(thread)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let fresh = ok(
+            submit("next question", next_id, Some(cleared_at)).await,
+            "submit with refreshed marker",
+        )
+        .0;
+        let claimed = thread::claim_turns(&pool, &owner, thread).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, fresh.turn_id);
+        let context = thread::load_turn_context(&pool, &owner, &claimed[0])
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            context.history.is_empty(),
+            "the clear command and acknowledgement must stay out of model history"
         );
     }
 
