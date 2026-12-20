@@ -97,10 +97,39 @@ impl ServiceError {
         }
     }
     pub fn db(error: sqlx::Error) -> Self {
+        let (status, message) = match error {
+            sqlx::Error::PoolTimedOut => (503, "The database is busy. Retry shortly."),
+            sqlx::Error::PoolClosed | sqlx::Error::Io(_) | sqlx::Error::Tls(_) => (
+                503,
+                "The database connection is unavailable. Check the server connection.",
+            ),
+            sqlx::Error::Database(ref db)
+                if db
+                    .code()
+                    .is_some_and(|code| matches!(code.as_ref(), "40001" | "40P01")) =>
+            {
+                (
+                    409,
+                    "A concurrent update interrupted this operation. Refresh and retry.",
+                )
+            }
+            sqlx::Error::ColumnDecode { .. }
+            | sqlx::Error::Decode(_)
+            | sqlx::Error::ColumnNotFound(_) => (
+                500,
+                "The stored task or schedule could not be read. Check the database schema.",
+            ),
+            _ => (
+                500,
+                "The task or schedule database operation failed. Check the server logs.",
+            ),
+        };
+        let sqlstate = error.as_database_error().and_then(|db| db.code());
+        tracing::error!(event = "schedules_database_error", ?sqlstate, "{}", message);
         Self {
-            status: 500,
-            message: format!("database operation failed: {error}"),
-            code: None,
+            status,
+            message: message.into(),
+            code: Some("schedule_database".into()),
             not_run: false,
             extra: None,
         }
@@ -144,7 +173,7 @@ impl From<jobs::JobError> for ServiceError {
 
 impl From<ServiceError> for crate::ApiError {
     fn from(error: ServiceError) -> Self {
-        if error.status >= 500 {
+        if error.status >= 500 && error.code.as_deref() != Some("schedule_database") {
             crate::ApiError::internal("schedules_tasks", &error.message)
         } else if let Some(code) = &error.code {
             let mut api =
@@ -787,6 +816,17 @@ pub(crate) fn invalid(message: &str) -> ServiceError {
     ServiceError::bad_request(message)
 }
 
+fn contains_nul(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(items) => items.iter().any(contains_nul),
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, value)| key.contains('\0') || contains_nul(value)),
+        _ => false,
+    }
+}
+
 fn as_object(value: &Value) -> Result<&Map<String, Value>, ServiceError> {
     value
         .as_object()
@@ -956,6 +996,9 @@ fn parse_timing_fields(map: &Map<String, Value>) -> Result<TimingFields, Service
 }
 
 pub fn parse_create_input(raw: &Value) -> Result<CreateInput, ServiceError> {
+    if contains_nul(raw) {
+        return Err(invalid("Schedule text must not contain a null character."));
+    }
     let map = as_object(raw)?;
     strict_keys(
         map,
@@ -1056,6 +1099,9 @@ impl UpdateInput {
 }
 
 pub fn parse_update_input(raw: &Value) -> Result<UpdateInput, ServiceError> {
+    if contains_nul(raw) {
+        return Err(invalid("Schedule text must not contain a null character."));
+    }
     let map = as_object(raw)?;
     strict_keys(
         map,
@@ -1073,6 +1119,11 @@ pub fn parse_update_input(raw: &Value) -> Result<UpdateInput, ServiceError> {
     )?;
     let mut input: UpdateInput =
         serde_json::from_value(raw.clone()).map_err(|_| invalid("Invalid schedule update."))?;
+    // Serde treats a null Option as absent. Preserve explicit removal
+    // through validation and the serialized approval snapshot.
+    if map.get("watch").is_some_and(Value::is_null) {
+        input.watch = Some(None);
+    }
     // zod trims strings and enforces minimum lengths.
     for field in [&mut input.title, &mut input.prompt, &mut input.time_zone] {
         if let Some(text) = field {
@@ -4755,6 +4806,31 @@ mod tests {
             assert_eq!(error.status, 400);
             assert_eq!(error.message, "Invalid botId.");
         }
+    }
+
+    #[test]
+    fn watch_patch_distinguishes_clear_replace_and_omission() {
+        let id = Uuid::new_v4();
+        assert_eq!(
+            parse_update_input(&json!({"title":"x"})).unwrap().watch,
+            None
+        );
+        let clear = parse_update_input(&json!({"watch":null})).unwrap();
+        assert!(!clear.is_empty());
+        assert_eq!(clear.watch, Some(None));
+        assert_eq!(update_input_json(&clear), json!({"watch":null}));
+        assert_eq!(
+            parse_update_input(&json!({"watch":[id]})).unwrap().watch,
+            Some(Some(vec![id]))
+        );
+        assert!(parse_update_input(&json!({"title":"a\0b"})).is_err());
+    }
+
+    #[test]
+    fn database_error_reports_safe_actionable_category() {
+        let error = crate::ApiError::from(ServiceError::db(sqlx::Error::PoolTimedOut));
+        assert_eq!(error.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(error.message().contains("busy"));
     }
 
     #[test]
