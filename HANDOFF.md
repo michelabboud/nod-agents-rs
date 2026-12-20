@@ -1,7 +1,7 @@
 # Handoff
 
-Latest handoff tape: [2026-12-18, live event stream fix](docs/handoffs/2026-12-18-1.36.14-done.md).
+Latest handoff tape: [2026-12-20, release gate in progress](docs/handoffs/2026-12-20-1.36.42-release-gate-in-progress.md).
 
-- Later checkpoints added the Rust artifact tool, repaired desktop launch, and configured cross-platform release builds. See [PROGRESS.md](PROGRESS.md) and [CHANGELOG.md](CHANGELOG.md).
-- The [release gate review of `bc04c6a`](docs/reviews/2026-12-20-release-gate-review-bc04c6a.md) recorded a blocking verdict. The fixes and focused re-review are pending on this checkout.
-- [BACKLOG.md](BACKLOG.md) tracks open work, including the missing ChatGPT-subscription transport and remaining manual release checks.
+- `v1.37.0` is blocked by the release gate review. The re-review of `9bd83fc` found 6 blockers and 2 regressions from the first fix round.
+- Fix lane C (hexe #6982, Astra) is fixing those 8. Then: test on the disposable PostgreSQL, release 1.36.43, and run another blind re-review.
+- Open for Michel: whether to fix or accept the ~22 other majors, the single-reviewer security coverage, and his hands-on release checks.
