@@ -2151,6 +2151,12 @@ async fn schedules_tasks_execute_on_real_runtime() {
         .execute(&pool)
         .await
         .unwrap();
+    let due_at: time::OffsetDateTime =
+        sqlx::query_scalar("SELECT next_check FROM tasks WHERE id=$1")
+            .bind(task_b)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     let before_due = count_turns_b(pool.clone(), owner.clone()).await;
     tasks.wake_due().await.expect("wake due tasks");
     assert_eq!(
@@ -2207,6 +2213,35 @@ async fn schedules_tasks_execute_on_real_runtime() {
         vec!["real runtime reply".to_string()]
     );
     stop_fake_worker(handle, &shutdown, &wake).await;
+
+    // Rearm the completed timer alongside a distinct task due at the
+    // same instant. Only the other task should get a fresh turn.
+    sqlx::query("UPDATE tasks SET state='open',closed_at=NULL,next_check=$3 WHERE id IN ($1,$2)")
+        .bind(task_a)
+        .bind(task_b)
+        .bind(due_at)
+        .execute(&pool)
+        .await
+        .unwrap();
+    tasks
+        .wake_due()
+        .await
+        .expect("replayed timer must not block another task");
+    assert_eq!(
+        count_turns_b(pool.clone(), owner.clone()).await,
+        before_due + 1
+    );
+    let consumed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tasks WHERE id IN ($1,$2) AND next_check IS NULL")
+            .bind(task_a)
+            .bind(task_b)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(consumed, 2);
+    let other: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM turns WHERE task_id=$1 AND status='queued' AND source='resume')")
+        .bind(task_a).fetch_one(&pool).await.unwrap();
+    assert!(other);
 }
 
 // ---------------------------------------------------------------------------

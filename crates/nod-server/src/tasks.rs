@@ -378,8 +378,8 @@ impl TaskRuntime for ThreadTaskRuntime {
         let proactive: Option<bool> = options.proactive.then_some(true);
         let id = Uuid::new_v4();
         let inserted: Option<(Uuid,)> = sqlx::query_as(
-            "INSERT INTO turns(id,owner_id,thread_id,source,source_id,prompt,channel,background,channel_source_id,session_id,parent_turn_id,proactive,start_after) \
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,COALESCE($12,(SELECT proactive FROM turns WHERE id=$11 AND owner_id=$2),false),$13) \
+            "INSERT INTO turns(id,owner_id,thread_id,source,source_id,prompt,channel,background,channel_source_id,session_id,parent_turn_id,proactive,start_after,bot_id) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,COALESCE($12,(SELECT proactive FROM turns WHERE id=$11 AND owner_id=$2),false),$13,$14) \
              ON CONFLICT (owner_id,source_id) WHERE source_id IS NOT NULL DO NOTHING RETURNING id",
         )
         .bind(id)
@@ -395,6 +395,7 @@ impl TaskRuntime for ThreadTaskRuntime {
         .bind(options.parent_turn_id)
         .bind(proactive)
         .bind(options.start_after)
+        .bind(options.bot_id)
         .fetch_optional(&mut *conn)
         .await?;
         match inserted {
@@ -3564,7 +3565,7 @@ impl Tasks {
     }
 
     pub async fn resume_due(&self, thread_id: Uuid) -> ServiceResult<()> {
-        let (immediate, prechecks) = {
+        let (ordinary, prechecks) = {
             let mut tx = self.pool.begin().await?;
             let locked = self.lock_thread(tx.as_mut()).await?;
             if locked != thread_id {
@@ -3601,41 +3602,30 @@ impl Tasks {
                     plain.push(row);
                 }
             }
-            if !plain.is_empty() {
-                let ids: Vec<Uuid> = plain.iter().map(|(id, _, _, _)| *id).collect();
-                sqlx::query(
-                    "UPDATE tasks SET next_check=NULL WHERE id=ANY($1::uuid[]) AND owner_id=$2",
-                )
-                .bind(&ids)
-                .bind(&self.owner_id)
-                .execute(tx.as_mut())
-                .await?;
-                for (task_id, turn_id, next_check, _) in &plain {
-                    if let Some(turn_id) = turn_id {
-                        self.runtime
-                            .resume_turn(
-                                tx.as_mut(),
-                                *turn_id,
-                                &format!(
-                                    "task-check:{}:{}",
-                                    task_id,
-                                    next_check.unix_timestamp_nanos() / 1_000_000
-                                ),
-                                "This task's planned check is due. Check what changed, then update or finish the task.",
-                                false,
-                            )
-                            .await?;
-                    }
+            tx.commit().await?;
+            (plain, with_check)
+        };
+        // Each timer owns one transaction. Report the first error only
+        // after unrelated timers (including evaluated ones) have run.
+        let mut failure = None;
+        let mut resumed = false;
+        for (task_id, turn_id, next_check, _) in ordinary {
+            match self
+                .claim_wake(thread_id, task_id, turn_id, next_check, "")
+                .await
+            {
+                Ok(woke) => resumed |= woke,
+                Err(err) => {
+                    failure.get_or_insert(err);
                 }
             }
-            let immediate = !plain.is_empty();
-            tx.commit().await?;
-            (immediate, with_check)
-        };
-        let mut resumed = immediate;
+        }
         let port = self.ports.evaluate_wake_check.clone();
         let Some(port) = port else {
-            return Ok(());
+            if resumed {
+                self.refresh();
+            }
+            return failure.map_or(Ok(()), Err);
         };
         for (task_id, turn_id, next_check, raw_check) in prechecks {
             let Some(parsed_check) = raw_check.as_ref().and_then(WakeCheck::parse) else {
@@ -3693,17 +3683,20 @@ impl Tasks {
                 .as_ref()
                 .map(|summary| format!(" Pre-check detected: {summary}"))
                 .unwrap_or_default();
-            let woke = self
+            match self
                 .claim_wake(thread_id, task_id, turn_id, next_check, &summary)
-                .await?;
-            if woke {
-                resumed = true;
+                .await
+            {
+                Ok(woke) => resumed |= woke,
+                Err(err) => {
+                    failure.get_or_insert(err);
+                }
             }
         }
         if resumed {
             self.refresh();
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     async fn reschedule_wake(
@@ -3761,28 +3754,47 @@ impl Tasks {
         let waiting_u = waiting_turn_sql("u", None);
         let claimed = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE tasks SET next_check=NULL,wake_check=NULL,updated_at=now() \
-             WHERE id=$1 AND owner_id=$2 AND state='open' AND next_check=$3 \
+             WHERE id=$1 AND owner_id=$2 AND state='open' AND next_check=$3 AND turn_id=$4 \
                AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=tasks.owner_id AND u.session_id=tasks.session_id \
                  AND (u.status IN ('queued','running') OR ({waiting_u})))"
         )))
         .bind(task_id)
         .bind(&self.owner_id)
         .bind(expected_next_check)
+        .bind(turn_id)
         .execute(tx.as_mut())
         .await?;
         if claimed.rows_affected() == 0 {
             tx.rollback().await.ok();
             return Ok(false);
         }
+        let source_id = format!(
+            "task-check:{}:{}",
+            task_id,
+            expected_next_check.unix_timestamp_nanos() / 1_000_000
+        );
+        // Re-arming an already consumed instant is idempotent. Preserve
+        // the current task pointer and never requeue the old delivery.
+        let consumed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE owner_id=$1 AND source_id=$2
+             AND task_id=$3 AND thread_id=$4 AND source='resume'
+             AND status IN ('succeeded','failed','cancelled'))",
+        )
+        .bind(&self.owner_id)
+        .bind(&source_id)
+        .bind(task_id)
+        .bind(thread_id)
+        .fetch_one(tx.as_mut())
+        .await?;
+        if consumed {
+            tx.commit().await?;
+            return Ok(false);
+        }
         self.runtime
             .resume_turn(
                 tx.as_mut(),
                 turn_id,
-                &format!(
-                    "task-check:{}:{}",
-                    task_id,
-                    expected_next_check.unix_timestamp_nanos() / 1_000_000
-                ),
+                &source_id,
                 &format!(
                     "This task's planned check is due.{summary} Check what changed, then update or finish the task."
                 ),
