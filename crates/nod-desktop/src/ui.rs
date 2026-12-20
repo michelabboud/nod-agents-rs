@@ -3800,44 +3800,32 @@ fn load_desktop_settings(path: &Path) -> Result<DesktopSettings, ConfigError> {
     }
 }
 
-/// Writes the version-2 settings envelope with the same
-/// on-disk hygiene as the D4 config: parent directory `0700`,
-/// file `0600` on Unix (the envelope still carries the remote
-/// token; keychain sealing is the named D11 follow-up).
+/// Atomically replaces the version-2 settings envelope. Its parent directory
+/// uses `0700` and the file uses `0600` on Unix because it can contain a token.
 fn save_desktop_settings(path: &Path, settings: &DesktopSettings) -> Result<(), ConfigError> {
-    let json = desktop_settings_to_json(settings)?;
+    let mut json = desktop_settings_to_json(settings)?;
+    json.push('\n');
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)
+        let mut dir = std::fs::DirBuilder::new();
+        dir.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir.mode(0o700);
+        }
+        dir.create(parent)
             .map_err(|e| ConfigError::Io(format!("{}: {e}", parent.display())))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| ConfigError::Io(format!("{}: {e}", parent.display())))?;
         }
     }
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
-        file.write_all(json.as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, format!("{json}\n"))
-            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
-    }
-    Ok(())
+    crate::launch::replace_bytes_atomic_0600(path, json.as_bytes())
+        .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))
 }
 
 /// Directory holding the instance lockfile + IPC request file
@@ -4562,11 +4550,23 @@ mod tests {
         );
         save_desktop_settings(&path, &settings).unwrap();
         assert_eq!(load_desktop_settings(&path).unwrap(), settings);
+        let replacement = DesktopSettings::from_saved(SavedConfig::Local);
+        save_desktop_settings(&path, &replacement).unwrap();
+        assert_eq!(load_desktop_settings(&path).unwrap(), replacement);
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let file_mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(file_mode & 0o777, 0o600, "settings file must be 0600");
+            let dir_mode = std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(dir_mode & 0o777, 0o700, "settings directory must be 0700");
         }
         // Legacy bare file still loads through the envelope path.
         std::fs::write(&path, "{\"mode\":\"local\"}\n").unwrap();
@@ -4574,6 +4574,54 @@ mod tests {
         assert_eq!(legacy.connection, SavedConfig::Local);
         assert_eq!(legacy.prefs, DesktopPrefs::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_settings_failed_write_keeps_previous_file() {
+        const CHILD_PATH: &str = "NOD_TEST_SETTINGS_WRITE_LIMIT_PATH";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let large_settings = DesktopSettings::from_saved(SavedConfig::Remote {
+                url: "https://nod.example.com".to_string(),
+                token: "A".repeat(16 * 1024),
+            });
+            let result = save_desktop_settings(Path::new(&path), &large_settings);
+            assert!(matches!(result, Err(ConfigError::Io(_))), "{result:?}");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("nod-settings-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("config.json");
+        let previous = DesktopSettings::from_saved(SavedConfig::Local);
+        save_desktop_settings(&path, &previous).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        // Let the child hit a real short write and EFBIG in either file.
+        // Ignoring SIGXFSZ lets it handle the error and clean up normally.
+        let child = std::process::Command::new("/bin/bash")
+            .args(["-ec", "ulimit -f 1; trap '' XFSZ; exec \"$@\"", "bash"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ui::tests::desktop_settings_failed_write_keeps_previous_file",
+                "--nocapture",
+            ])
+            .env(CHILD_PATH, &path)
+            .output()
+            .unwrap();
+        let after = std::fs::read(&path).unwrap();
+        let loaded = load_desktop_settings(&path);
+        let entries = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        assert!(
+            before == after,
+            "previous settings changed after a failed write"
+        );
+        assert_eq!(loaded.unwrap(), previous);
+        assert_eq!(entries, 1, "failed write left a temporary file");
     }
 
     #[gpui::test]
