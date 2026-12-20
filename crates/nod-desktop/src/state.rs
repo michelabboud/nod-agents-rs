@@ -1760,13 +1760,55 @@ pub fn safe_download_name(name: &str) -> String {
 /// `artifact-files.mjs` streams abort past 90 MiB).
 pub const ARTIFACT_MAX_BYTES: u64 = 90 * 1024 * 1024;
 
-/// FIFO staging cache for downloaded artifacts (desktop D12):
-/// at most 8 entries, oldest evicted first (upstream holds an
-/// entry while a save/open is in flight; the GPUI port evicts
-/// strictly FIFO and returns the evicted path for removal).
+/// Only paths created here are eligible for eviction and cleanup.
+#[derive(Debug)]
+pub struct StagedFile(PathBuf);
+
+impl StagedFile {
+    pub fn create(name: &str, bytes: &[u8]) -> std::io::Result<Self> {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("nod-file-{}", Uuid::new_v4()));
+        let mut builder = std::fs::DirBuilder::new();
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            builder.mode(0o700);
+            options.mode(0o600);
+        }
+        builder.create(&dir)?;
+        let path = dir.join(safe_download_name(name));
+        let mut file = options
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .inspect_err(|_| {
+                let _ = std::fs::remove_dir(&dir);
+            })?;
+        let staged = Self(path);
+        file.write_all(bytes)?;
+        Ok(staged)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if std::fs::remove_file(&self.0).is_ok()
+            && let Some(dir) = self.0.parent()
+        {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+/// FIFO staging cache. Replacing or evicting an entry drops its file.
 #[derive(Debug, Default)]
 pub struct StagingCache {
-    entries: std::collections::VecDeque<(Uuid, PathBuf)>,
+    entries: std::collections::VecDeque<(Uuid, StagedFile)>,
 }
 
 impl StagingCache {
@@ -1776,42 +1818,12 @@ impl StagingCache {
         Self::default()
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn get(&self, id: Uuid) -> Option<&PathBuf> {
-        self.entries
-            .iter()
-            .find(|(entry_id, _)| *entry_id == id)
-            .map(|(_, path)| path)
-    }
-
-    /// Records `path` for `id` (replacing any prior staging for
-    /// the same id). Returns the evicted oldest path when the
-    /// cache was full, for the caller to delete from disk.
-    pub fn insert(&mut self, id: Uuid, path: PathBuf) -> Option<PathBuf> {
-        if let Some(existing) = self
-            .entries
-            .iter_mut()
-            .find(|(entry_id, _)| *entry_id == id)
-        {
-            existing.1 = path;
-            return None;
+    pub fn insert(&mut self, id: Uuid, file: StagedFile) {
+        self.entries.retain(|(key, _)| *key != id);
+        if self.entries.len() >= Self::CAPACITY {
+            self.entries.pop_front();
         }
-        let evicted = if self.entries.len() >= Self::CAPACITY {
-            self.entries
-                .pop_front()
-                .map(|(_, evicted_path)| evicted_path)
-        } else {
-            None
-        };
-        self.entries.push_back((id, path));
-        evicted
+        self.entries.push_back((id, file));
     }
 }
 
@@ -3037,15 +3049,26 @@ mod tests {
     #[test]
     fn staging_cache_evicts_oldest_and_names_are_sanitized() {
         let mut cache = StagingCache::new();
-        for i in 0..StagingCache::CAPACITY {
-            let id = Uuid::new_v4();
-            assert_eq!(cache.insert(id, PathBuf::from(format!("/tmp/{i}"))), None);
+        let first = StagedFile::create("../report.pdf", b"private").unwrap();
+        let path = first.path().to_owned();
+        assert_eq!(path.file_name().unwrap(), "report.pdf");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for item in [path.as_path(), path.parent().unwrap()] {
+                assert_eq!(item.metadata().unwrap().permissions().mode() & 0o077, 0);
+            }
         }
-        assert_eq!(cache.len(), StagingCache::CAPACITY);
-        let first = cache.entries.front().unwrap().1.clone();
-        let evicted = cache.insert(Uuid::new_v4(), PathBuf::from("/tmp/new"));
-        assert_eq!(evicted, Some(first));
-        assert_eq!(cache.len(), StagingCache::CAPACITY);
+        cache.insert(Uuid::new_v4(), first);
+        for _ in 0..StagingCache::CAPACITY {
+            cache.insert(
+                Uuid::new_v4(),
+                StagedFile::create("report.pdf", b"x").unwrap(),
+            );
+        }
+        assert_eq!(cache.entries.len(), StagingCache::CAPACITY);
+        assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
         assert!(validate_artifact_id(&Uuid::new_v4().to_string()).is_ok());
         assert!(validate_artifact_id("../etc/passwd").is_err());
         assert_eq!(safe_download_name("/a/b/report.pdf"), "report.pdf");

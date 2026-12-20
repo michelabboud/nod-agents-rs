@@ -1144,16 +1144,22 @@ fn profile_root_from_override(override_env: Option<&str>) -> Result<Option<PathB
     Ok(Some(path))
 }
 
-/// Resolves the profile root for local mode: the
-/// [`PROFILE_ROOT_ENV`] override when set, otherwise the
-/// platform default from [`default_profile_root`].
-pub fn resolve_profile_root() -> Result<PathBuf, LaunchError> {
-    if let Some(profile_root) =
-        profile_root_from_override(std::env::var(PROFILE_ROOT_ENV).ok().as_deref())?
-    {
-        return Ok(profile_root);
+/// Explicit environment overrides take precedence over saved local setup.
+fn selected_profile_root(
+    environment: Option<&str>,
+    saved: Option<PathBuf>,
+) -> Result<PathBuf, LaunchError> {
+    if let Some(root) = profile_root_from_override(environment)? {
+        return Ok(root);
     }
-    default_profile_root()
+    match saved {
+        Some(path) if !path.is_absolute() => Err(LaunchError::RelativeRootPath {
+            key: "computerDirectory",
+            path,
+        }),
+        Some(path) => Ok(path),
+        None => default_profile_root(),
+    }
 }
 
 /// Web root staged beside the server binary:
@@ -1786,9 +1792,10 @@ pub struct LaunchedServer {
 /// fast with [`LaunchError::PgBinNotFound`] naming the tried
 /// path and both remedies, instead of the old behaviour (no
 /// `DATABASE_URL`, health `ok: false` until `ReadyTimeout`).
-pub async fn launch_local() -> Result<LaunchedServer, LaunchError> {
+pub async fn launch_local(saved: Option<PathBuf>) -> Result<LaunchedServer, LaunchError> {
     let binary = resolve_server_binary_from_env()?;
-    let profile_root = resolve_profile_root()?;
+    let profile_root =
+        selected_profile_root(std::env::var(PROFILE_ROOT_ENV).ok().as_deref(), saved)?;
     let owner_id = load_or_create_owner_id(&profile_root)?;
     let web_root = web_root_for_binary(&binary);
 
@@ -2814,6 +2821,17 @@ HTTPServer(("127.0.0.1", port), Handler).serve_forever()
 
     #[test]
     fn profile_root_override_parsing() {
+        let saved = std::env::temp_dir().join("saved-profile");
+        assert_eq!(
+            selected_profile_root(None, Some(saved.clone())).unwrap(),
+            saved
+        );
+        let forced = std::env::temp_dir().join("forced-profile");
+        assert_eq!(
+            selected_profile_root(forced.to_str(), Some(saved)).unwrap(),
+            forced
+        );
+        assert!(selected_profile_root(None, Some("relative".into())).is_err());
         assert_eq!(profile_root_from_override(None).unwrap(), None);
         assert_eq!(profile_root_from_override(Some("")).unwrap(), None);
         assert_eq!(profile_root_from_override(Some("   ")).unwrap(), None);

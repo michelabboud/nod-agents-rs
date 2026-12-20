@@ -349,6 +349,8 @@ impl NodClient {
                 .map_err(|e| ClientError::InvalidConfig(format!("bad auth token: {e}")))
         })?;
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .map_err(|e| ClientError::InvalidConfig(format!("HTTP client build failed: {e}")))?;
         Ok(Self {
@@ -711,6 +713,20 @@ mod tests {
 
     fn desktop_client(base: &str) -> NodClient {
         NodClient::new(base, Auth::DesktopToken("test-desktop-token".to_string())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn desktop_requests_do_not_follow_redirects() {
+        let (target, received, listener) = serve_once("200 OK", r#"{"ok":true}"#.into()).await;
+        let (base, _, first) = serve_once(
+            &format!("307 Temporary Redirect\r\nLocation: {target}/other"),
+            String::new(),
+        )
+        .await;
+        assert!(desktop_client(&base).fetch_health().await.is_err());
+        first.await.unwrap();
+        assert!(received.lock().unwrap().is_empty());
+        listener.abort();
     }
 
     #[tokio::test]

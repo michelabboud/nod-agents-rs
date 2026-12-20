@@ -1162,6 +1162,7 @@ impl ChatView {
         if self.launching {
             return;
         }
+        let profile = self.prefs.computer_directory.clone();
         self.launching = true;
         self.state.begin_start();
         let handle = self.handle();
@@ -1169,7 +1170,7 @@ impl ChatView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { handle.block_on(crate::launch::launch_local()) })
+                .spawn(async move { handle.block_on(crate::launch::launch_local(profile)) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.launching = false;
@@ -1708,10 +1709,8 @@ impl ChatView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if let Some(dir) = picked {
-                    view.setup.storage_dir = Some(dir.clone());
-                    view.mutate_prefs(cx, |prefs| {
-                        prefs.computer_directory = Some(dir);
-                    });
+                    view.setup.storage_dir = Some(dir);
+                    cx.notify();
                 }
             });
         })
@@ -1731,17 +1730,19 @@ impl ChatView {
             cx.notify();
             return;
         }
+        let mut prefs = self.prefs.clone();
+        if let Some(dir) = &self.setup.storage_dir {
+            prefs.computer_directory = Some(dir.clone());
+        }
+        let settings = DesktopSettings::new(SavedConfig::Local, prefs.clone());
+        if let Err(error) = save_desktop_settings(&self.config_path, &settings) {
+            self.state.record_error(error.to_string());
+            cx.notify();
+            return;
+        }
+        self.prefs = prefs;
         self.setup
             .confirm_storage(self.prefs.computer_directory.clone());
-        if let Some(dir) = &self.setup.storage_dir {
-            // launch.rs resolves the profile root from this env
-            // on every launch; setting it here makes the setup
-            // storage choice real for the local branch.
-            // SAFETY: this runs on the GPUI main thread before any
-            // concurrent env read that could race; the var is only
-            // read by launch resolution on the same thread.
-            unsafe { std::env::set_var(crate::launch::PROFILE_ROOT_ENV, dir) };
-        }
         self.launch_local(cx);
     }
 
@@ -1816,27 +1817,22 @@ impl ChatView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let dir = std::env::temp_dir().join("nod-files").join(id.to_string());
                     let bytes = handle
                         .block_on(client.download_artifact(id))
                         .map_err(|e| e.to_string())?;
                     if (bytes.len() as u64) > ARTIFACT_MAX_BYTES {
-                        return Err::<std::path::PathBuf, String>(
+                        return Err::<crate::state::StagedFile, String>(
                             "This file is too large.".to_string(),
                         );
                     }
-                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                    let path = dir.join(&name);
-                    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-                    Ok(path)
+                    crate::state::StagedFile::create(&name, &bytes).map_err(|e| e.to_string())
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 match result {
-                    Ok(path) => {
-                        if let Some(evicted) = view.staging.insert(id, path.clone()) {
-                            let _ = std::fs::remove_file(evicted);
-                        }
+                    Ok(file) => {
+                        let path = file.path().to_owned();
+                        view.staging.insert(id, file);
                         if copy_path {
                             cx.write_to_clipboard(ClipboardItem::new_string(
                                 path.display().to_string(),
@@ -4674,6 +4670,8 @@ mod tests {
 
     #[gpui::test]
     fn first_run_build_activates_setup_and_holds_launch(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("nod-setup-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("config.json");
         let view = cx.new(|cx| {
             ChatView::build(
                 None,
@@ -4685,7 +4683,7 @@ mod tests {
                 DesktopPrefs::default(),
                 true,
                 None,
-                PathBuf::from("config.json"),
+                path.clone(),
                 cx,
             )
         });
@@ -4703,6 +4701,13 @@ mod tests {
             ));
             assert!(view.launching);
         });
+        assert!(path.is_file());
+        assert_eq!(
+            load_desktop_settings(&path).unwrap().connection,
+            SavedConfig::Local
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[gpui::test]
