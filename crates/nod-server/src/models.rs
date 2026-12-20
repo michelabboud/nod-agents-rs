@@ -2723,6 +2723,23 @@ impl Models {
         self.cache.read().unwrap().clone()
     }
 
+    pub(crate) fn append_credential_secrets(&self, secrets: &mut Vec<String>) {
+        let cache = self.cache.read().unwrap();
+        for credential in cache
+            .rows
+            .iter()
+            .filter_map(|row| row.record.credential.as_ref())
+        {
+            secrets.extend(
+                ["key", "access", "refresh", "idToken"]
+                    .into_iter()
+                    .filter_map(|field| credential.get(field).and_then(Value::as_str))
+                    .filter(|secret| !secret.is_empty())
+                    .map(str::to_string),
+            );
+        }
+    }
+
     pub fn light_selection_now(&self) -> Option<Selection> {
         let cache = self.snapshot();
         self.light_model(&cache)

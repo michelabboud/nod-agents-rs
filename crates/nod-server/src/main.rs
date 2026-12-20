@@ -410,7 +410,8 @@ fn build_approvals(
     std::sync::Arc<SkillAddPreflight>,
 ) {
     let trust = build_trust(state, pool.clone(), owner_id.clone());
-    let mut service = nod_server::approvals::Approvals::new(pool, owner_id);
+    let mut service = nod_server::approvals::Approvals::new(pool, owner_id)
+        .with_model_store(state.models.clone());
     service.executor = Some(std::sync::Arc::new(
         nod_server::approvals::RoutingExecutor {
             apps: Some(std::sync::Arc::new(

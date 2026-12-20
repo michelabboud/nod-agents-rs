@@ -1057,6 +1057,7 @@ impl TurnExecutor {
                     && let Err(message) =
                         crate::tools::validate_tool_arguments(def, &call.arguments)
                 {
+                    let message = tools.redact_tool_result(&message);
                     if let Some(on_event) = on_event {
                         on_event(ToolLoopEvent::ToolFailed {
                             call_id: call.id.clone(),
@@ -1095,6 +1096,7 @@ impl TurnExecutor {
                          parent-only tool. The action did not run.",
                         call.name
                     );
+                    let message = tools.redact_tool_result(&message);
                     if let Some(on_event) = on_event {
                         on_event(ToolLoopEvent::ToolFailed {
                             call_id: call.id.clone(),
@@ -1241,7 +1243,8 @@ impl TurnExecutor {
                         }
                         _ => crate::session::UNKNOWN_OUTCOME_TEXT,
                     };
-                    results.push(ToolResult::error(call, bound_output(detail)));
+                    let detail = tools.redact_tool_result(detail);
+                    results.push(ToolResult::error(call, bound_output(&detail)));
                     if let Some(on_event) = on_event {
                         let error = match &dispatched {
                             Ok(ToolDispatch::OutcomeUnknown(text)) => text,
@@ -1250,7 +1253,7 @@ impl TurnExecutor {
                         on_event(ToolLoopEvent::ToolFailed {
                             call_id: call.id.clone(),
                             name: event_label(call),
-                            error: command_output(error),
+                            error: command_output(&tools.redact_tool_result(error)),
                         });
                     }
                 }
@@ -1294,6 +1297,7 @@ impl TurnExecutor {
 
                 match dispatched {
                     ToolDispatch::Completed(text) => {
+                        let text = tools.redact_tool_result(&text);
                         let note: Option<String> = if is_time_annotated_tool(&call.name) {
                             time_annotator.map(|format| format(&text))
                         } else {
@@ -1315,6 +1319,7 @@ impl TurnExecutor {
                         outcomes.push((call.name.clone(), Some(error.clone())));
                     }
                     ToolDispatch::Failed(error) | ToolDispatch::FailedAfterWrite(error) => {
+                        let error = tools.redact_tool_result(&error);
                         if let Some(on_event) = on_event {
                             on_event(ToolLoopEvent::ToolFailed {
                                 call_id: call.id.clone(),
@@ -1751,6 +1756,10 @@ impl ToolRegistry for BrowserToolRegistry {
         self.dispatch_classified(call, ctx, None).await
     }
 
+    fn redact_tool_result(&self, text: &str) -> String {
+        self.inner.redact_tool_result(text)
+    }
+
     async fn classify_read_only(&self, call: &nod_ports::ToolCall) -> Option<bool> {
         if call.name == "browser" {
             let action = call
@@ -2073,6 +2082,10 @@ impl ToolRegistry for WorkspaceToolRegistry {
         self.dispatch_classified(call, ctx, None).await
     }
 
+    fn redact_tool_result(&self, text: &str) -> String {
+        self.inner.redact_tool_result(text)
+    }
+
     async fn classify_read_only(&self, call: &nod_ports::ToolCall) -> Option<bool> {
         self.inner.classify_read_only(call).await
     }
@@ -2365,6 +2378,10 @@ impl ToolRegistry for DelegateToolRegistry {
         ctx: &ToolDispatchContext,
     ) -> ToolDispatch {
         self.dispatch_classified(call, ctx, None).await
+    }
+
+    fn redact_tool_result(&self, text: &str) -> String {
+        self.inner.redact_tool_result(text)
     }
 
     async fn classify_read_only(&self, call: &nod_ports::ToolCall) -> Option<bool> {

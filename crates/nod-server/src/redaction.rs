@@ -469,7 +469,14 @@ fn secret_variants(secrets: &[String], minimum_length: usize) -> Vec<String> {
     let mut variants: Vec<String> = Vec::new();
     let mut variant_seen: HashSet<String> = HashSet::new();
     for value in &values {
-        for variant in [value.clone(), encode_uri_component(value)] {
+        // Tool results can contain JSON text, including escaped values.
+        let quoted = Value::String(value.clone()).to_string();
+        let json_literal = &quoted[1..quoted.len() - 1];
+        for variant in [
+            value.clone(),
+            encode_uri_component(value),
+            json_literal.to_string(),
+        ] {
             if variant_seen.insert(variant.clone()) {
                 variants.push(variant);
             }
@@ -1229,7 +1236,30 @@ pub fn redact_value_with_limits(
     string_limit: Option<usize>,
     payload_limit: Option<usize>,
 ) -> Value {
-    let limits = Limits::new(string_limit, payload_limit, None);
+    redact_with_limits(
+        value,
+        secrets,
+        Limits::new(string_limit, payload_limit, None),
+    )
+}
+
+// The generic diagnostic filter skips short values. Model-facing results
+// include short local credentials, subject to the shared single-character rule.
+const TOOL_SECRET_MINIMUM: usize = 2;
+
+pub(crate) fn redact_tool_value(value: &Value, secrets: &[String]) -> Value {
+    redact_with_limits(
+        value,
+        secrets,
+        Limits::new(None, None, Some(TOOL_SECRET_MINIMUM)),
+    )
+}
+
+pub(crate) fn redact_tool_text(text: &str, secrets: &[String]) -> String {
+    TextRedactor::with_minimum(secrets, TOOL_SECRET_MINIMUM).redact(text)
+}
+
+fn redact_with_limits(value: &Value, secrets: &[String], limits: Limits) -> Value {
     let mut redactor = PayloadRedactor {
         text: TextRedactor::with_minimum(secrets, limits.minimum_secret_length),
         limits,
@@ -1365,6 +1395,15 @@ pub fn environment_secrets(environment: &[(String, String)]) -> Vec<String> {
     secrets
 }
 
+/// Secret values the server already holds for model-facing tool output.
+pub(crate) fn known_tool_secrets(models: Option<&crate::models::Models>) -> Vec<String> {
+    let mut secrets = environment_secrets_from_process();
+    if let Some(models) = models {
+        models.append_credential_secrets(&mut secrets);
+    }
+    secrets
+}
+
 /// Environment secrets from the process environment.
 pub fn environment_secrets_from_process() -> Vec<String> {
     environment_secrets(&std::env::vars().collect::<Vec<_>>())
@@ -1374,6 +1413,16 @@ pub fn environment_secrets_from_process() -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn short_tool_credentials_are_masked_in_text_and_structured_results() {
+        let secrets = vec!["a7b3".into()];
+        assert_eq!(redact_tool_text("value a7b3", &secrets), "value [redacted]");
+        assert_eq!(
+            redact_tool_value(&json!({"result": "a7b3"}), &secrets),
+            json!({"result":"[redacted]"})
+        );
+    }
 
     #[test]
     fn http_preview_keeps_body_values_and_embedded_json_spelling() {

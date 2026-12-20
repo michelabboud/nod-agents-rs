@@ -1240,6 +1240,7 @@ pub struct Approvals {
     pub repeat_classifier: Option<Arc<dyn RepeatClassifier>>,
     pub preflight: Arc<dyn ApprovalPreflight>,
     pub redactor: Option<TextRedactor>,
+    model_store: Option<Arc<crate::models::Models>>,
 }
 
 impl Approvals {
@@ -1257,7 +1258,13 @@ impl Approvals {
             repeat_classifier: None,
             preflight: Arc::new(NoopPreflight),
             redactor: None,
+            model_store: None,
         }
+    }
+
+    pub fn with_model_store(mut self, models: Option<Arc<crate::models::Models>>) -> Self {
+        self.model_store = models;
+        self
     }
 
     /// Startup sweep (upstream createApprovals): approvals left in
@@ -3083,7 +3090,12 @@ impl Approvals {
                         proactive,
                     };
                     match executor.execute(&action, &args, &context).await {
-                        Ok(result) => ("completed".to_string(), Some(result), None),
+                        Ok(result) => {
+                            let secrets =
+                                crate::redaction::known_tool_secrets(self.model_store.as_deref());
+                            let result = crate::redaction::redact_tool_value(&result, &secrets);
+                            ("completed".to_string(), Some(result), None)
+                        }
                         Err(ExecFailure::NotRun(message)) => (
                             "expired".to_string(),
                             None,
@@ -3143,12 +3155,18 @@ impl Approvals {
         .fetch_all(&self.pool)
         .await
         .map_err(ApprovalError::db)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let secrets = crate::redaction::known_tool_secrets(self.model_store.as_deref());
         Ok(rows
             .iter()
             .map(|row| {
                 let action: String = row.get("action");
                 let status: String = row.get("status");
                 let result: Option<Value> = row.try_get("result").unwrap_or(None);
+                let result =
+                    result.map(|value| crate::redaction::redact_tool_value(&value, &secrets));
                 let error = result
                     .as_ref()
                     .and_then(|r| r.get("error"))

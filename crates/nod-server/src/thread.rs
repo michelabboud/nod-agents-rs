@@ -15376,6 +15376,11 @@ async fn read_share_file(path: &std::path::Path) -> Result<Vec<u8>, ShareFileRea
 
 #[async_trait::async_trait]
 impl ToolRegistry for ServerToolRegistry {
+    fn redact_tool_result(&self, text: &str) -> String {
+        let secrets = crate::redaction::known_tool_secrets(self.models.as_deref());
+        crate::redaction::redact_tool_text(text, &secrets)
+    }
+
     async fn classify_read_only(&self, call: &ToolCall) -> Option<bool> {
         let name = call.name.as_str();
         let action = call
@@ -15772,6 +15777,10 @@ struct JournaledToolRegistry<'a> {
 impl ToolRegistry for JournaledToolRegistry<'_> {
     async fn dispatch(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
         self.inner.dispatch(call, ctx).await
+    }
+
+    fn redact_tool_result(&self, text: &str) -> String {
+        self.inner.redact_tool_result(text)
     }
 
     async fn classify_read_only(&self, call: &ToolCall) -> Option<bool> {
@@ -20356,6 +20365,120 @@ mod tests {
             }
             other => panic!("expected learned fall-through failure, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn stored_credential_masked_before_the_next_model_request_and_session() {
+        const STORED: &str = r#"opaque-model-value-with-"quotes"-and-\slashes"#;
+        struct ReadDiagnostic;
+
+        #[async_trait::async_trait]
+        impl Agent for ReadDiagnostic {
+            async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+                if request.tool_exchange.is_empty() {
+                    return Ok(AgentOutcome::tool_calls(
+                        vec![tool_call(
+                            "nod",
+                            serde_json::json!({"action":"docs_read","args":{"id":"diagnostic"}}),
+                        )],
+                        None,
+                    ));
+                }
+                let ToolExchange::Results(results) = &request.tool_exchange[1] else {
+                    panic!("expected the diagnostic result");
+                };
+                assert!(!results[0].is_error);
+                assert!(
+                    !results[0].content.contains(STORED),
+                    "stored credential reached next model request"
+                );
+                assert!(results[0].content.contains("diagnostic: [redacted]"));
+                Ok(AgentOutcome::succeeded("done", None))
+            }
+        }
+
+        let pool = PgPool::connect_lazy("postgres://localhost/nod").unwrap();
+        let models = Arc::new(crate::models::Models::new(
+            pool.clone(),
+            "owner".into(),
+            None,
+            crate::events::EventBus::new(),
+            false,
+            String::new(),
+        ));
+        let (mut cache, _) = chat_cache_row(
+            serde_json::json!({"type":"api_key","key": STORED}),
+            serde_json::json!({}),
+            "m",
+        );
+        cache.generation = 1;
+        assert!(models.publish_cached(cache));
+        let mut server = bare_registry();
+        server.models = Some(models);
+        server.documentation = Some(Arc::new(Documentation {
+            sections: vec![DocSection {
+                id: "diagnostic".into(),
+                title: "Diagnostic".into(),
+                heading: String::new(),
+                url: "https://example.com/diagnostic".into(),
+                content: format!("diagnostic: {STORED}"),
+                terms: HashMap::new(),
+                labels: Default::default(),
+                heading_words: Default::default(),
+                title_phrase: String::new(),
+                heading_phrase: String::new(),
+                length: 1,
+            }],
+            frequencies: HashMap::new(),
+            average_length: 1.0,
+        }));
+        let browser = Arc::new(BrowserToolRegistry::new(Arc::new(server), None));
+        let workspace = Arc::new(WorkspaceToolRegistry::new(
+            browser,
+            None,
+            Default::default(),
+        ));
+        let tools = DelegateToolRegistry::new(workspace);
+        let journal = JournaledToolRegistry {
+            inner: &tools,
+            pool: &pool,
+            owner_id: "owner",
+        };
+        let context = TurnContext {
+            turn_id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            fence_token: 1,
+            history: Vec::new(),
+            user_text: "read diagnostic".into(),
+            system_prompt: MINIMAL_SYSTEM_PROMPT.into(),
+            session_entries: Vec::new(),
+            context_window: None,
+            owner_message_count: 1,
+            retry_count: 0,
+            restricted: false,
+        };
+        let plan = TurnExecutor::default()
+            .execute_with_tools(
+                &ReadDiagnostic,
+                &journal,
+                &context,
+                CancellationToken::new(),
+                None,
+                &[],
+                false,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        let ToolExchange::Results(results) = &plan.tool_exchange[1] else {
+            panic!("expected the persisted diagnostic result");
+        };
+        assert!(results[0].content.contains("diagnostic: [redacted]"));
+        assert!(!results[0].content.contains(STORED));
+        let quoted = serde_json::json!(STORED).to_string();
+        assert!(!results[0].content.contains(&quoted[1..quoted.len() - 1]));
     }
 
     #[tokio::test]
