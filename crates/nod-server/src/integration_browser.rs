@@ -149,6 +149,16 @@ impl HostedIntegrationBrowser {
         attempts.retain(|_, attempt| attempt.id != id);
     }
 
+    // A broker response can arrive after expiry or cancellation. Scope
+    // completion to the original capability even if the id was reused.
+    fn complete_start(&self, capability: &str, remote: &str) -> Option<i64> {
+        let mut attempts = self.attempts.lock().expect("browser attempts lock");
+        Self::purge_expired(&mut attempts, now_ms());
+        let attempt = attempts.get_mut(capability)?;
+        attempt.remote = Some(remote.to_owned());
+        Some(attempt.expires_at_ms)
+    }
+
     /// Test/diagnostic surface: attempts currently registered.
     pub fn attempt_count(&self) -> usize {
         let mut attempts = self.attempts.lock().expect("browser attempts lock");
@@ -544,7 +554,11 @@ async fn connect_post(
         )
     };
     let generic = || {
-        browser.finish(&id);
+        browser
+            .attempts
+            .lock()
+            .expect("browser attempts lock")
+            .remove(&capability);
         (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -563,22 +577,14 @@ async fn connect_post(
     if browser.closed.load(Ordering::Relaxed) || !valid_pair_url(&remote, &broker_origin) {
         return generic();
     }
-    {
-        let mut attempts = browser.attempts.lock().expect("browser attempts lock");
-        let Some(attempt) = attempts.get_mut(&capability) else {
-            return generic();
-        };
-        if attempt.expires_at_ms <= now_ms() {
-            return generic();
-        }
-        attempt.remote = Some(remote.clone());
-        let expires_at = attempt.expires_at_ms;
-        (
-            StatusCode::OK,
-            Json(json!({ "id": id, "url": remote, "expiresAt": expires_at })),
-        )
-            .into_response()
-    }
+    let Some(expires_at) = browser.complete_start(&capability, &remote) else {
+        return generic();
+    };
+    (
+        StatusCode::OK,
+        Json(json!({ "id": id, "url": remote, "expiresAt": expires_at })),
+    )
+        .into_response()
 }
 
 /// Routes for the hosted browser, merged outside the session
@@ -644,6 +650,31 @@ mod tests {
         );
         browser.finish(&id);
         assert!(!browser.owns(&url));
+    }
+
+    #[tokio::test]
+    async fn late_start_cannot_complete_an_expired_or_replaced_attempt() {
+        let browser = HostedIntegrationBrowser::new("http://127.0.0.1:8080");
+        let id = random_token();
+        let open = || browser.open(&id, "https://example.com", fake_start("x"), None);
+        let first = open().await.unwrap();
+        let capability = first.rsplit('/').next().unwrap();
+        browser
+            .attempts
+            .lock()
+            .unwrap()
+            .get_mut(capability)
+            .unwrap()
+            .expires_at_ms = 0;
+        assert_eq!(browser.complete_start(capability, "expired"), None);
+        let second = open().await.unwrap();
+        assert_eq!(browser.complete_start(capability, "late"), None);
+        assert!(browser.owns(&second));
+        assert!(
+            browser
+                .complete_start(second.rsplit('/').next().unwrap(), "ok")
+                .is_some()
+        );
     }
 
     #[test]
