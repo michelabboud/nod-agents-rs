@@ -48,6 +48,8 @@ Work that was found or postponed and is not done. One line per item: date, sourc
 
 - 2026-12-20 · docs sweep · open — **The docs sweep also edited four built-in agent skills** (`artifacts`, `connected-apps`, `nod`, `video-links` under `crates/nod-server/assets/builtin_skills/`): contact and location files sent as documents, no code mode, docs search only when configured, bug-report delivery disabled, 50 MiB video limit. These change what the agent does, so they were held back from the docs commit. The patch is [docs/reports/2026-12-20-docs-sweep-held-skill-edits.patch](docs/reports/2026-12-20-docs-sweep-held-skill-edits.patch); each claim needs checking against the channel and tool code (and upstream parity) before it lands.
 
+- 2026-12-20 · release gate fixes · open — **`phase4_runtime::wake_check_changed_resumes_task_with_precheck_summary` is flaky under parallel PostgreSQL runs**: failed once in 129 with `--test-threads=4`, passed alone 3/3. Wake/resume code, not touched by the fixes. Find the shared state it races on.
+
 ## Ideas
 
 - 2026-12-15 · plans 01-06 close-out · open — Bot starter-theme picker in the GPUI desktop app (Plan 06 slice 6H marked it optional; server screening and pass cards shipped). No-go staged design: `docs/plans/2026-12-17-gpui-bot-themes-picker-no-go.md` — server never serializes `suggestions` and the desktop has no bot surface; picker is Stage C after serialization (A) and a minimal bot surface (B).

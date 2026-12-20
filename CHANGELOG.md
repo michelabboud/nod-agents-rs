@@ -2,6 +2,17 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.42 — 2026-12-20
+
+### Fixed
+Release gate review fixes, lane A (Ari, Astra), each with a regression test that failed first:
+- Approval cards and questions for workspace actions show the exact command, folder and timeout, or the file operation and path; the timeout conversion no longer overflows.
+- A model address without a scheme defaults to `https://` (loopback keeps `http://`); a key is never sent over plain HTTP to a non-loopback host, at connect, discovery or inference.
+- The workspace `read` tool clamps its line range, so huge `offset`/`limit` values cannot panic the turn.
+- `fetch_content` asks the owner-rule read check before any DNS lookup or network request, like the other read tools, and fails closed without it.
+- A Composio event that cannot be stored answers 503 so the provider retries; stored events and duplicates still answer 202.
+- A stale `forget` reset answers 409 and touches nothing; learned data is cleared in the same transaction as the reset, and caches are invalidated after commit.
+
 ## 1.36.41 — 2026-12-20
 
 ### Changed

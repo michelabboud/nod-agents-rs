@@ -22,6 +22,7 @@
 | Astra M1 = Sol M1 — self-host image has no Docker CLI for browser/workspace bridges | **CONFIRMED** (`Dockerfile` runtime stage installs only `ca-certificates curl`). Found independently by both. | Major |
 | Astra M9 = Sol M8 — manual dispatch on a tag can publish a release | **CONFIRMED** (`release.yml:135` checks only the ref). Found independently by both. | Major |
 | Fixed in 1.36.40 | Sol B4 (artifact input overwrite), Astra B2 (atomic desktop settings), Astra M9 = Sol M8 (release trigger), Astra M1 = Sol M1 (Docker CLI). Coordinator re-ran: artifacts 218 passed, desktop 109 passed (including the 20 loopback tests the lane could not run), clippy and fmt clean; Docker digest checked against Docker Hub. | Fixed, re-review pending |
+| Fixed in 1.36.42 | Sol B1 (approval card), Sol B2 (HTTPS default), Sol B5 (read overflow), Sol B6 (fetch_content rules), Sol B3 (Composio 503), Astra B1 (stale forget reset, 409). Coordinator re-ran on a disposable PostgreSQL: runtime 140, providers 352, server lib 433 + 72 ignored, integration suites all passed (phase1 31 with one thread; phase4_runtime 128 of 129, the one failure passes alone 3/3, a parallel flake in untouched wake code). | Fixed, re-review pending |
 | All other findings | Not yet validated line by line; each is validated by the fix lane against source before it is fixed or closed, and recorded here. | Open |
 
 ## Report — Astra (`gpt-6.3-astra`)
