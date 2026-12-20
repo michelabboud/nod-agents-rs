@@ -99,13 +99,13 @@ fn check_owner(owner_id: &str) -> Result<(), ObjectStoreError> {
 
 /// Read an object, `None` when absent. Oversize rows and malformed
 /// stored versions fail closed as `Failure` (upstream `safe()`).
-pub async fn read_object(
-    pool: &PgPool,
+pub async fn read_object<'e>(
+    db: impl PgExecutor<'e>,
     owner_id: &str,
     key: &str,
     max_bytes: usize,
 ) -> Result<Option<(Vec<u8>, String)>, ObjectStoreError> {
-    match read_object_bounded(pool, owner_id, key, max_bytes, 0).await? {
+    match read_object_bounded(db, owner_id, key, max_bytes, 0).await? {
         Some(BoundedObject::Loaded { bytes, version }) => Ok(Some((bytes, version))),
         None => Ok(None),
         Some(BoundedObject::Oversized { .. }) => Err(ObjectStoreError::Failure),

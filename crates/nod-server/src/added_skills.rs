@@ -2069,14 +2069,27 @@ impl AddedSkills {
 
     /// Memory-clear wipe (upstream `clear`): skills and drafts.
     pub async fn clear(&self) -> MemoryResult<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| plain(&error.to_string()))?;
+        self.clear_in_tx(&mut tx).await?;
+        tx.commit().await.map_err(|error| plain(&error.to_string()))
+    }
+
+    pub(crate) async fn clear_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> MemoryResult<()> {
         sqlx::query("DELETE FROM added_skills WHERE owner_id=$1")
             .bind(&self.owner_id)
-            .execute(&self.pool)
+            .execute(tx.as_mut())
             .await
             .map_err(|error| plain(&error.to_string()))?;
         sqlx::query("DELETE FROM added_skill_drafts WHERE owner_id=$1")
             .bind(&self.owner_id)
-            .execute(&self.pool)
+            .execute(tx.as_mut())
             .await
             .map_err(|error| plain(&error.to_string()))?;
         Ok(())
