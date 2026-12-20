@@ -655,21 +655,38 @@ impl TaskRuntime for ThreadTaskRuntime {
             }
             None => ("web".to_string(), false, None, prompt.to_string()),
         };
-        self.enqueue_turn(
-            conn,
-            &final_prompt,
-            &EnqueueOptions {
-                source: "resume".to_string(),
-                source_id: Some(source_id.to_string()),
-                channel: Some(channel),
-                background,
-                session_id,
-                parent_turn_id: Some(turn_id),
-                proactive,
-                ..EnqueueOptions::default()
-            },
-        )
-        .await?;
+        let resumed = self
+            .enqueue_turn(
+                conn,
+                &final_prompt,
+                &EnqueueOptions {
+                    source: "resume".to_string(),
+                    source_id: Some(source_id.to_string()),
+                    channel: Some(channel),
+                    background,
+                    session_id,
+                    parent_turn_id: Some(turn_id),
+                    proactive,
+                    ..EnqueueOptions::default()
+                },
+            )
+            .await?;
+        // A due check belongs to the task that scheduled it. Do not
+        // displace a later owner edit or rebind an unrelated replay.
+        if source_id.starts_with("task-check:") {
+            sqlx::query(
+                "WITH linked AS (
+                    UPDATE turns child SET task_id=parent.task_id, task_revision=parent.task_revision,
+                        bot_id=parent.bot_id
+                    FROM turns parent JOIN tasks t ON t.owner_id=parent.owner_id AND t.id=parent.task_id
+                    WHERE parent.id=$1 AND parent.owner_id=$2 AND child.id=$3 AND child.owner_id=$2
+                      AND child.parent_turn_id=parent.id AND child.session_id=parent.session_id
+                      AND child.status='queued' AND t.turn_id=parent.id AND t.state='open'
+                    RETURNING child.task_id
+                 ) UPDATE tasks SET turn_id=$3 WHERE id IN (SELECT task_id FROM linked)
+                   AND owner_id=$2 AND turn_id=$1",
+            ).bind(turn_id).bind(&self.owner_id).bind(resumed).execute(conn).await?;
+        }
         Ok(())
     }
 

@@ -2027,11 +2027,6 @@ async fn schedules_tasks_execute_on_real_runtime() {
     let child_a_id = latest_turn_in_session(&pool, &owner, task_a).await;
     let child_a_claimed = claim_and_register(&pool, &owner, thread_id, &registry, task_a).await;
     assert_eq!(child_a_claimed.id, child_a_id);
-    let child_a = TurnRef {
-        thread_id,
-        turn_id: child_a_id,
-        task_message_id: None,
-    };
     // Production uses claim_turns, with no manual inheritance call.
     let applied: bool =
         sqlx::query_scalar("SELECT applied_revision=revision FROM tasks WHERE id=$1")
@@ -2040,16 +2035,41 @@ async fn schedules_tasks_execute_on_real_runtime() {
             .await
             .unwrap();
     assert!(applied);
-    tasks
-        .settle(&child_a, "Booked aisle seat", None)
-        .await
-        .expect("settle task on real runtime");
-    let (task_a_state,): (String,) = sqlx::query_as("SELECT state FROM tasks WHERE id = $1")
-        .bind(task_a)
-        .fetch_one(&pool)
-        .await
-        .expect("read settled task");
-    assert_eq!(task_a_state, "done");
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(server_registry_with(&pool, &owner)),
+        defs: bound_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    let (agent, _) = scripted_agent(vec![AgentOutcome::tool_calls(
+        vec![tool_call(
+            "finish",
+            "send_message",
+            json!({"text":"Booked aisle seat","intent":"final"}),
+        )],
+        None,
+    )]);
+    let outcome =
+        execute_tools_turn_with_registry(&pool, &owner, &child_a_claimed, agent, &registry, built)
+            .await;
+    assert!(outcome.settled);
+    let done: (String, String, String) = sqlx::query_as(
+        "SELECT t.state,t.result,m.text FROM tasks t JOIN messages m ON m.id=t.finish_message_id
+         WHERE t.id=$1 AND m.turn_id=$2 AND m.owner_id=t.owner_id",
+    )
+    .bind(task_a)
+    .bind(child_a_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        done,
+        (
+            "done".into(),
+            "Booked aisle seat".into(),
+            "Booked aisle seat".into()
+        )
+    );
     sqlx::query(
         "UPDATE turns SET status='succeeded',finished_at=now() \
          WHERE id = ANY($1::uuid[])",
@@ -2121,6 +2141,20 @@ async fn schedules_tasks_execute_on_real_runtime() {
         "wake_due resumed the due task exactly once"
     );
     let resumed_id = latest_turn_in_session(&pool, &owner, task_b).await;
+    let linked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM turns u JOIN tasks t ON u.task_id=t.id
+         WHERE u.id=$1 AND t.id=$2 AND t.turn_id=u.id AND t.revision=u.task_revision)",
+    )
+    .bind(resumed_id)
+    .bind(task_b)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        linked,
+        "the timed check must still own the task and its revision"
+    );
+
     let (resumed_source,): (Option<String>,) =
         sqlx::query_as("SELECT source_id FROM turns WHERE id = $1")
             .bind(resumed_id)

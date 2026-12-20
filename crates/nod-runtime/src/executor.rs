@@ -153,6 +153,8 @@ pub struct SettlePlan {
     /// Terminal-final attachments (`share_file` staged values),
     /// carried so `settle_turn` persists them atomically.
     pub assistant_attachments: Vec<serde_json::Value>,
+    /// Only an explicit final delivery may finish a linked task.
+    pub final_delivery: bool,
     pub failure: Option<ModelFailure>,
     pub usage: Option<Usage>,
     pub retryable: bool,
@@ -188,6 +190,7 @@ impl SettlePlan {
             assistant_presentation: None,
             assistant_reply_to: None,
             assistant_attachments: Vec::new(),
+            final_delivery: false,
             failure: None,
             usage,
             retryable: false,
@@ -207,6 +210,7 @@ impl SettlePlan {
             assistant_presentation: None,
             assistant_reply_to: None,
             assistant_attachments: Vec::new(),
+            final_delivery: false,
             failure: Some(failure),
             usage,
             retryable: false,
@@ -226,6 +230,7 @@ impl SettlePlan {
             assistant_presentation: None,
             assistant_reply_to: None,
             assistant_attachments: Vec::new(),
+            final_delivery: false,
             failure: None,
             usage: None,
             retryable: false,
@@ -245,6 +250,7 @@ impl SettlePlan {
             assistant_presentation: None,
             assistant_reply_to: None,
             assistant_attachments: Vec::new(),
+            final_delivery: false,
             failure: Some(ModelFailure::simple(ModelFailureKind::Unknown)),
             usage: None,
             retryable: false,
@@ -264,6 +270,7 @@ impl SettlePlan {
             assistant_presentation: None,
             assistant_reply_to: None,
             assistant_attachments: Vec::new(),
+            final_delivery: false,
             failure: Some(failure),
             usage,
             retryable: true,
@@ -283,6 +290,7 @@ impl SettlePlan {
             assistant_presentation: None,
             assistant_reply_to: None,
             assistant_attachments: Vec::new(),
+            final_delivery: false,
             failure: None,
             usage,
             retryable: false,
@@ -1456,6 +1464,7 @@ impl TurnExecutor {
                         plan.assistant_presentation = presentation;
                         plan.assistant_reply_to = reply_to;
                         plan.assistant_attachments = attachments;
+                        plan.final_delivery = true;
                         return plan;
                     }
                 }

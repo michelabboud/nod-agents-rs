@@ -6,6 +6,8 @@ Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.3
 
 ### Follow-up to the 1.36.43 reviews
 
+- A final task answer closes the current task in the message transaction.
+  Timed checks and approvals retain task identity and revision.
 - Public fetch and browser navigation ask for confirmation when the owner's
   rules require it. A confirmed read is tied to the URL and the saved rules.
 - Approval failures mask cached credentials before saving or shortening the

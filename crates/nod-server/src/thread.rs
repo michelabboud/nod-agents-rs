@@ -4945,6 +4945,7 @@ async fn load_session_in_tx(
 
 #[derive(Default)]
 struct SessionAppend<'a> {
+    final_delivery: bool,
     exchange: &'a [ToolExchange],
     extra_entries: &'a [SessionEntry],
     preserve_failure: bool,
@@ -16776,12 +16777,13 @@ async fn settle_turn_with_append(
             .fetch_one(tx.as_mut())
             .await?;
             if !exists.0 {
+                let delivered = Uuid::new_v4();
                 sqlx::query(
                     "INSERT INTO messages(id, owner_id, role, text, thread_id, turn_id, \
                      reply_to_message_id, presentation, attachments, stream_id) \
                      VALUES($1, $2, 'assistant', $3, $4, $5, $6, $7, $8, $9)",
                 )
-                .bind(Uuid::new_v4())
+                .bind(delivered)
                 .bind(owner_id)
                 .bind(text)
                 .bind(claimed.thread_id)
@@ -16792,6 +16794,29 @@ async fn settle_turn_with_append(
                 .bind(&stream_id)
                 .execute(tx.as_mut())
                 .await?;
+                if status == "succeeded"
+                    && append.final_delivery
+                    && !missing_attachments
+                    && claimed.task_id.is_some()
+                {
+                    // Match task settlement eligibility, and require the
+                    // delivering turn to still own the active task revision.
+                    sqlx::query(
+                        "UPDATE tasks t SET state='done', result=$3, finish_message_id=$4,
+                            closed_at=now(), updated_at=now()
+                         FROM turns u WHERE u.id=$1 AND u.owner_id=$2 AND u.task_id=t.id
+                         AND t.owner_id=u.owner_id AND t.turn_id=u.id AND t.state='open'
+                         AND t.applied_revision=t.revision AND u.task_revision=t.revision
+                         AND (t.waiting_for='[]'::jsonb OR t.session_id IS DISTINCT FROM t.id)
+                         AND (t.next_check IS NULL OR t.next_check<=now())",
+                    )
+                    .bind(claimed.id)
+                    .bind(owner_id)
+                    .bind(text)
+                    .bind(delivered)
+                    .execute(tx.as_mut())
+                    .await?;
+                }
             }
         }
     }
@@ -17629,6 +17654,7 @@ async fn execute_claimed_registered(
     }
 
     let append = SessionAppend {
+        final_delivery: plan.final_delivery && !uncertain_write && plan.undrained_steers.is_empty(),
         exchange: &plan.tool_exchange,
         extra_entries: &plan.session_entries_appended,
         preserve_failure: plan.ran_non_read_tool
