@@ -73,6 +73,9 @@ COPY . .
 COPY --from=web-assets /out ./dist/web
 RUN cargo build --release --locked -p nod-server
 
+# The official Docker Hub multi-platform index for docker:29.10.2-cli.
+FROM docker:29.10.2-cli@sha256:ecf051c00bf817e3c992848bfbf239024020e83198fad7a304f2f5cb329c361e AS docker-cli
+
 # --- runtime: debian-slim, non-root -----------------------------------------
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 RUN apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
@@ -84,6 +87,8 @@ RUN apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire
 WORKDIR /app
 COPY --from=build --chown=nod:nod /app/target/release/nod-server /app/nod-server
 COPY --from=build --chown=nod:nod /app/dist/web /app/dist/web
+# The workspace and browser bridges call docker exec through DOCKER_HOST.
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 ENV NOD_HOST=0.0.0.0 \
     PORT=4310 \
     NOD_DATA_ROOT=/data \

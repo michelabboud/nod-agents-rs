@@ -116,6 +116,7 @@ jobs:
           test "$(docker image inspect --format '{{.Config.User}}' "$image")" = nod
           test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "$image")" = '["/app/nod-server"]'
           test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image")" = "$version"
+          docker run --rm --entrypoint docker "$image" --version
           docker run --rm --entrypoint /bin/sh "$image" -ec '
             test -x /app/nod-server
             test -f /app/dist/web/assets/index-0123abcd.js
