@@ -2,6 +2,51 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.43 — 2026-12-20
+
+### Release candidate repairs
+
+- Workspace approvals show the full command and use the displayed timeout.
+  Telegram and WhatsApp refuse actions that cannot fit one confirmation.
+  Request those actions from the desktop. Older incomplete confirmations
+  must be requested again.
+- Browser approvals show the saved page, controls, action and submission
+  details. Open and reload require an allowed read. Use an explicit URL
+  instead of Back or Forward when the destination cannot be checked.
+- Telegram status requires login. Public provider ingress is unchanged.
+  Webhook setup checks resolved addresses. Public fetches and previews
+  connect directly to the checked address.
+- Loopback model traffic bypasses proxies. Saved remote keyed HTTP models
+  require HTTPS before they can be selected. Public fetch reviews use
+  the selected Claude CLI connection.
+- Model-facing tool and approval results mask known credentials. Non-read
+  permission decisions require a quote from the cited owner text. Structured
+  decisions may make a second model call for the quote. Uncovered background
+  writes fail without a confirmation prompt.
+- Task approvals use native database identifiers and revision types. Hosted
+  servers refuse local file access. Late sign-in responses cannot block a
+  subsequent sign-in.
+- Desktop launch remembers the selected folder, including default setup.
+  Authenticated desktop requests use a direct connection with no redirects.
+  Downloaded attachments have a private staging directory.
+- The server bounds Vault, feedback and link-event bodies during extraction.
+  Bot deletion and message forwarding reject extra fields. A nonempty
+  stop request requires a JSON content type.
+- Conversation reset waits for concurrent memory edits and signals workers
+  after commit. Main chat accepts `/clear` without sending it to the model.
+  State refresh no longer loads every bot message ID.
+- Schedule edits distinguish an omitted watch list from `watch: null`.
+  Schedule text rejects embedded null characters. Database and model errors
+  give more specific reasons.
+- Multi-step turns keep owner corrections, Gemini tool metadata and matching
+  deferred tool definitions.
+- Artifact schemas work with JavaScript regular expressions. Subtitle cues
+  must survive millisecond rounding. Windows artifact processes require
+  memory and CPU limits.
+
+See [operating constraints](docs/adr/0004-release-boundaries.md). The
+[release checklist](docs/release-checklist.md) still applies to 1.37.0.
+
 ## 1.36.42 — 2026-12-20
 
 ### Fixed

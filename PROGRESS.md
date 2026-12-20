@@ -30,4 +30,6 @@
 | Rust artifact tool, task 11 review fixes and plan close-out | Done 2026-12-18 in 1.36.32, see [the plan](docs/plans/2026-12-18-rust-artifact-tool.md) |
 | README hero artwork added | Done 2026-12-20 in 1.36.39, see [the artwork record](docs/assets/README.md) |
 
-**Next** — Resolve the [release gate findings](docs/reviews/2026-12-20-release-gate-review-bc04c6a.md) and record a focused re-review. The [backlog](BACKLOG.md) lists the model effort-map follow-up and other open work.
+**1.36.43** — Integrated the repairs from the [release re-review](docs/reviews/2026-12-20-release-gate-rereview-9bd83fc.md). See the [change list](CHANGELOG.md) and [operating constraints](docs/adr/0004-release-boundaries.md). Version 1.37.0 remains blocked pending candidate verification, independent review and owner checks.
+
+**Next** — Verify the fixes against the complete candidate and record both independent reviews before release. The [backlog](BACKLOG.md) lists the model effort-map follow-up and other open work.

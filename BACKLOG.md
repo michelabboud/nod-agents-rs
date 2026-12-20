@@ -4,6 +4,8 @@ Work that was found or postponed and is not done. One line per item: date, sourc
 
 ## Defects and limits
 
+- 2026-12-20 · [release re-review](docs/reviews/2026-12-20-release-gate-rereview-9bd83fc.md) · 1.36.43 candidate under verification. All blockers and majors require disposition against the integrated candidate. No owner waivers recorded. Browser history navigation requires explicit destinations until the worker can report the target before moving.
+
 - 2026-12-19 · CI repair · open — **Schema set-up reads `information_schema` without naming a schema.** `initialize_database` looks columns up by table name only, so a database holding the same table in two schemas fails with "more than one row returned by a subquery". Harmless with one schema (today's deployments); qualify the lookups with `table_schema = current_schema()` before anything shares a database between schemas.
 - 2026-12-18 · owner direction after the Rust crate discovery (1.36.21) · done in 1.36.32 — **Build a Rust-first artifact tool with Python as a fallback and add new artifact kinds.** See the [completed plan](docs/plans/2026-12-18-rust-artifact-tool.md) and the [crate discovery report](docs/reports/2026-12-18-rust-artifact-crates-discovery.md). Per-command approvals remain tracked below.
 

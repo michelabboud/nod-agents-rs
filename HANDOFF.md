@@ -1,6 +1,10 @@
 # Handoff
 
-Latest handoff tape: [2026-12-20, release gate in progress](docs/handoffs/2026-12-20-1.36.42-release-gate-in-progress.md).
+Current candidate — [1.36.43 release repairs and verification](docs/handoffs/2026-12-20-1.36.43-candidate.md). Release 1.37.0 remains blocked pending the checklist.
+
+## Historical status before recovery
+
+Previous handoff tape: [2026-12-20, release gate in progress](docs/handoffs/2026-12-20-1.36.42-release-gate-in-progress.md).
 
 - `v1.37.0` is blocked by the release gate review. The re-review of `9bd83fc` found 6 blockers and 2 regressions from the first fix round.
 - Fix lane C (hexe #6982, Astra) is fixing those 8. Then: test on the disposable PostgreSQL, release 1.36.43, and run another blind re-review.

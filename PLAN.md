@@ -4,7 +4,16 @@ Implementation plans and their status are indexed below. The [plan guide](docs/p
 
 Development stage is minimum viable product (`mvp`). The owner decides when to promote to `production` using the [release checklist](docs/release-checklist.md).
 
-The [release gate review of `bc04c6a`](docs/reviews/2026-12-20-release-gate-review-bc04c6a.md) is blocking. Its fixes and focused re-review are the release prerequisite.
+The [release re-review](docs/reviews/2026-12-20-release-gate-rereview-9bd83fc.md) blocks 1.37.0. Repairs started 2026-12-20.
+
+In MVP mode, protect local files, credentials and conversation state from
+untrusted pages, tool output and remote requests. Bind approvals to the exact
+action, enforce access rules before I/O and keep cancellation consistent with
+committed state. Treat saved settings and provider responses as untrusted.
+
+1. Recover the eight unfinished fixes and match the workspace execution deadline to the approval.
+2. Resolve all remaining majors across server, providers, runtime, desktop and artifacts. Track each against the re-review.
+3. Run formatting, lint, crate and isolated PostgreSQL tests. Record the candidate and obtain independent reviews and owner checks per the [release checklist](docs/release-checklist.md) before tagging.
 
 | Plan | What it does | Status | Written | Approved | Updated |
 |---|---|---|---|---|---|
