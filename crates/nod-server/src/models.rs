@@ -1854,9 +1854,10 @@ impl Models {
 
 use nod_providers::llm::{
     ChatClient, DiscoveredModel, ProviderError, bedrock_catalog, bedrock_runtime_base_url,
-    bundled_long_tail_models, enrich_endpoint_models, fetch_models_dev, get_json, long_tail_wire,
-    models_dev_context_window, models_dev_cost, models_dev_entry, models_dev_input_modalities,
-    models_dev_max_tokens, models_dev_name, models_dev_reasoning, radius_catalog, vertex_catalog,
+    bundled_long_tail_models, check_model_transport, enrich_endpoint_models, fetch_models_dev,
+    get_json, long_tail_wire, models_dev_context_window, models_dev_cost, models_dev_entry,
+    models_dev_input_modalities, models_dev_max_tokens, models_dev_name, models_dev_reasoning,
+    radius_catalog, vertex_catalog,
 };
 
 pub const API_KEY_CONNECTION_PROVIDERS: &[&str] = &[
@@ -2305,14 +2306,23 @@ fn bare_host_port(value: &str) -> bool {
     digits > 0 && (digits == rest.len() || rest.as_bytes()[digits] == b'/')
 }
 
-/// Port of `endpointAddress`.
+/// Use HTTPS for bare remote addresses. Parse again for loopback to
+/// preserve an explicit port even when it is the other scheme's default.
 fn endpoint_address(address: &str) -> Option<String> {
-    let candidate = if scheme_colon(address).is_some() && !bare_host_port(address) {
-        address.to_string()
+    let url = if scheme_colon(address).is_some() && !bare_host_port(address) {
+        url::Url::parse(address).ok()?
     } else {
-        format!("http://{address}")
+        let address = if address == "::1" { "[::1]" } else { address };
+        let secure = url::Url::parse(&format!("https://{address}")).ok()?;
+        if secure
+            .host_str()
+            .is_some_and(nod_providers::discovered::fetch::loopback_host)
+        {
+            url::Url::parse(&format!("http://{address}")).ok()?
+        } else {
+            secure
+        }
     };
-    let url = url::Url::parse(&candidate).ok()?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
@@ -2335,7 +2345,9 @@ fn azure_address(address: &str) -> Option<String> {
     };
     let url_text = endpoint_address(&with_scheme)?;
     let url = url::Url::parse(&url_text).ok()?;
-    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+    let local = url
+        .host_str()
+        .is_some_and(nod_providers::discovered::fetch::loopback_host);
     if url.scheme() != "https" && !local {
         return None;
     }
@@ -2582,6 +2594,7 @@ fn snapshot_only_models(
 
 fn provider_error_detail(error: &ProviderError) -> String {
     match error {
+        ProviderError::InsecureEndpoint => error.to_string(),
         ProviderError::Http { detail, .. } => detail.clone(),
         ProviderError::Network { message } => message.clone(),
         ProviderError::Decode { message } => message.clone(),
@@ -3425,6 +3438,7 @@ impl Models {
             ));
         }
         let key = credential_key(credential).to_string();
+        check_model_transport(&url, !key.is_empty()).map_err(catalog_error)?;
         let candidates: Vec<String> = if url.ends_with("/v1") {
             vec![url.clone()]
         } else {
@@ -3664,6 +3678,7 @@ impl Models {
         if clear_key && submitted_key.is_some() {
             return Err(supplied());
         }
+        check_model_transport(&url, submitted_key.is_some()).map_err(catalog_error)?;
         // Capture the vault version before discovery so even a change back to
         // the original key invalidates an older result.
         let mut tx = self.begin_model_transaction().await?;
@@ -6724,6 +6739,50 @@ mod tests {
             .expect_err("moved gateway is rejected");
         assert!(error.message.contains("moved gateway"), "{}", error.message);
         handle.await.unwrap();
+    }
+
+    #[test]
+    fn model_endpoint_defaults_to_https_except_loopback() {
+        for (input, expected) in [
+            ("models.example:8080/v1", "https://models.example:8080/v1"),
+            ("models.example:80", "https://models.example:80"),
+            ("127.0.0.1.example", "https://127.0.0.1.example"),
+            ("localhost:11434", "http://localhost:11434"),
+            ("127.42.0.2:8000", "http://127.42.0.2:8000"),
+            ("[::1]:1234/v1", "http://[::1]:1234/v1"),
+            ("::1", "http://[::1]"),
+            ("localhost:443", "http://localhost:443"),
+            ("https://localhost:8080", "https://localhost:8080"),
+            ("http://models.example:8080", "http://models.example:8080"),
+        ] {
+            assert_eq!(
+                endpoint_address(input).as_deref(),
+                Some(expected),
+                "{input}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn model_endpoint_refuses_remote_http_key_before_discovery() {
+        let models = test_models();
+        models.pool.close().await;
+        let endpoint = json!({"url": "http://models.invalid/v1", "key": "test-key"});
+        let connect_error = models.add_endpoint(&endpoint).await.unwrap_err();
+        assert_eq!(connect_error.status, 400);
+        assert!(connect_error.message.contains("HTTPS"));
+        let credential =
+            json!({"type": "endpoint", "url": "http://models.invalid/v1", "key": "test-key"});
+        // A local configuration error must be ready without awaiting DNS or I/O.
+        let mut discovery = std::pin::pin!(models.endpoint_catalog("compatible", &credential));
+        let error = std::future::poll_fn(|cx| match discovery.as_mut().poll(cx) {
+            std::task::Poll::Ready(result) => std::task::Poll::Ready(result.unwrap_err()),
+            std::task::Poll::Pending => panic!("credentialed discovery reached I/O"),
+        })
+        .await;
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains("HTTPS"), "{}", error.message);
+        assert!(!error.message.contains("test-key"));
     }
 
     // G4: Ollama-shaped stub through `endpoint_catalog` — list,
