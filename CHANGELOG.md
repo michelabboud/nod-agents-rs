@@ -2,6 +2,25 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.44 — 2026-12-20
+
+### Follow-up to the 1.36.43 reviews
+
+- Public fetch and browser navigation ask for confirmation when the owner's
+  rules require it. A confirmed read is tied to the URL and the saved rules.
+- Approval failures mask cached credentials before saving or shortening the
+  error. Claude Code and schedule errors give more specific guidance without
+  copying private command output or database messages.
+- Model selection rejects remote HTTP connections that would send a key.
+  Reviews can use a configured chat backup when the primary is unusable.
+- Main chat `/clear` preserves bot and task history. Startup adds a nullable
+  column to the threads table. See [ADR 0005](docs/adr/0005-main-chat-clear-and-approval-scope.md)
+  before downgrading.
+- Scheduled writes require evidence from the saved run. Uncovered background
+  writes stop quietly. Owner-delegated tasks can request confirmation.
+- The stop endpoint accepts JSON media types ending in `+json`. Vault
+  deletion applies the same 16 KiB request limit as other individual entries.
+
 ## 1.36.43 — 2026-12-20
 
 ### Release candidate repairs

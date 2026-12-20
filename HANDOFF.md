@@ -1,6 +1,6 @@
 # Handoff
 
-Current candidate — [1.36.43 release repairs and verification](docs/handoffs/2026-12-20-1.36.43-candidate.md). Release 1.37.0 remains blocked pending the checklist.
+Current candidate — [1.36.44 follow-up repairs and verification](docs/handoffs/2026-12-20-1.36.44-candidate.md). Release 1.37.0 remains blocked pending the checklist.
 
 ## Historical status before recovery
 
