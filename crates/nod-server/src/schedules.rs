@@ -113,6 +113,31 @@ impl ServiceError {
                     "A concurrent update interrupted this operation. Refresh and retry.",
                 )
             }
+            sqlx::Error::RowNotFound => (
+                404,
+                "The task or schedule no longer exists. Refresh the list.",
+            ),
+            sqlx::Error::Database(ref db)
+                if db.is_unique_violation() || db.is_foreign_key_violation() =>
+            {
+                (
+                    409,
+                    "The task or schedule conflicts with another record. Refresh and retry.",
+                )
+            }
+            sqlx::Error::Database(ref db)
+                if db.is_check_violation()
+                    || matches!(db.kind(), sqlx::error::ErrorKind::NotNullViolation) =>
+            {
+                (
+                    400,
+                    "The database rejected a task or schedule field. Check the supplied values.",
+                )
+            }
+            sqlx::Error::Protocol(_) | sqlx::Error::Configuration(_) => (
+                503,
+                "The database connection could not be established. Check server configuration.",
+            ),
             sqlx::Error::ColumnDecode { .. }
             | sqlx::Error::Decode(_)
             | sqlx::Error::ColumnNotFound(_) => (
@@ -4831,6 +4856,11 @@ mod tests {
         let error = crate::ApiError::from(ServiceError::db(sqlx::Error::PoolTimedOut));
         assert_eq!(error.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
         assert!(error.message().contains("busy"));
+        let missing = ServiceError::db(sqlx::Error::RowNotFound);
+        assert_eq!(missing.status, 404);
+        let protocol = ServiceError::db(sqlx::Error::Protocol("private detail".into()));
+        assert_eq!(protocol.status, 503);
+        assert!(!protocol.message.contains("private"));
     }
 
     #[test]

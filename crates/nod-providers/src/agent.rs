@@ -634,6 +634,31 @@ pub fn agent_error_for(error: ProviderError) -> AgentError {
 
 fn map_wire_failure(client: &ChatClient, error: ProviderError, tools: bool) -> AgentError {
     let detail = client.redacted_failure_message(&error);
+    record_failure(error, tools, detail)
+}
+
+fn relay_failure(error: ProviderError, tools: bool) -> AgentError {
+    // A relay failure may include CLI stderr, local paths or provider input.
+    // Only report the status and an actionable category.
+    let detail = match &error {
+        ProviderError::Http { status, .. } => {
+            let action = match status {
+                401 | 403 => "Check your Claude sign-in and subscription.",
+                404 => "Check the selected Claude model.",
+                429 => "Usage limit reached. Retry later.",
+                400..=499 => "Check the model and request settings.",
+                _ => "Check Claude Code and retry shortly.",
+            };
+            format!("Claude Code returned HTTP {status}. {action}")
+        }
+        ProviderError::Network { .. } => "Claude Code could not complete the request. Check the local relay and network connection.".into(),
+        ProviderError::Decode { .. } => "Claude Code could not start or returned an invalid response. Check the installation and sign-in.".into(),
+        ProviderError::InsecureEndpoint => error.to_string(),
+    };
+    record_failure(error, tools, detail)
+}
+
+fn record_failure(error: ProviderError, tools: bool, detail: String) -> AgentError {
     let mapped = if tools {
         agent_error_for_tools(error)
     } else {
@@ -850,10 +875,8 @@ impl Agent for ClaudeRelayAgent {
                 self.settle_preparation(&reservation, None).await;
                 if request.cancel.is_cancelled() {
                     Err(AgentError::Cancelled)
-                } else if tools_step {
-                    Err(agent_error_for_tools(error))
                 } else {
-                    Err(agent_error_for(error))
+                    Err(relay_failure(error, tools_step))
                 }
             }
         }
@@ -1247,6 +1270,27 @@ mod tests {
                 {"functionResponse": {"id": "call-rome", "name": "apps", "response": {"result": "Rome result"}}},
             ]})
         );
+    }
+
+    #[tokio::test]
+    async fn relay_failure_reports_status_without_stderr() {
+        for tools in [false, true] {
+            let conversation = TurnConversation::default();
+            let error = STEP_CONVERSATION
+                .scope(conversation.clone(), async {
+                    relay_failure(
+                        ProviderError::Http {
+                            status: 401,
+                            detail: "private stderr".into(),
+                        },
+                        tools,
+                    )
+                })
+                .await;
+            let detail = conversation.failure_detail(error.failure()).unwrap();
+            assert!(detail.contains("401") && detail.contains("sign-in"));
+            assert!(!detail.contains("private"));
+        }
     }
 
     #[tokio::test]
