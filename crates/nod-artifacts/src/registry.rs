@@ -135,6 +135,10 @@ mod tests {
     fn every_kind_has_a_schema_with_the_envelope() {
         for info in list() {
             let schema = schema(info.kind).unwrap();
+            let pattern = schema["properties"]["output"]["pattern"].as_str().unwrap();
+            assert!(!pattern.contains("(?i)"));
+            assert!(pattern.starts_with(r"\.("));
+            assert!(pattern.ends_with(")$"));
             let required = schema["required"].as_array().unwrap();
             assert!(required.iter().any(|v| v == "kind"), "{}", info.kind);
             assert!(required.iter().any(|v| v == "output"), "{}", info.kind);

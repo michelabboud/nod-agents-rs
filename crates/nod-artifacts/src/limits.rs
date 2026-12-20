@@ -53,9 +53,81 @@ pub fn apply() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn job_limits(
+    memory_mb: u64,
+    seconds: u64,
+) -> Result<windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION> {
+    use windows_sys::Win32::System::JobObjects::*;
+    const TICKS_PER_SECOND: i64 = 10_000_000;
+    let bytes = memory_mb.min(CEILING_MEMORY_MB) * 1024 * 1024;
+    Ok(JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+            LimitFlags: JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_PROCESS_TIME,
+            PerProcessUserTimeLimit: seconds.min(CEILING_CPU_SECONDS) as i64 * TICKS_PER_SECOND,
+            ..Default::default()
+        },
+        ProcessMemoryLimit: usize::try_from(bytes)
+            .map_err(|_| ArtifactError::failed("Memory limit exceeds platform capacity"))?,
+        ..Default::default()
+    })
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_caps_use_bytes_and_user_time_ticks() {
+    let limits = job_limits(128, 2).unwrap();
+    assert_eq!(limits.ProcessMemoryLimit, 128 * 1024 * 1024);
+    assert_eq!(
+        limits.BasicLimitInformation.PerProcessUserTimeLimit,
+        20_000_000
+    );
+}
+
+#[cfg(windows)]
 pub fn apply() -> Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::{JobObjects::*, Threading::GetCurrentProcess};
+    let limits = job_limits(
+        env_number("NOD_ARTIFACTS_MAX_MEMORY_MB", DEFAULT_MAX_MEMORY_MB),
+        env_number("NOD_ARTIFACTS_MAX_CPU_SECONDS", DEFAULT_MAX_CPU_SECONDS),
+    )?;
+    let failed = || {
+        ArtifactError::failed(format!(
+            "Cannot apply artifact job limits: {}",
+            std::io::Error::last_os_error()
+        ))
+    };
+    // SAFETY: null name and attributes create a private, unnamed job.
+    let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if raw.is_null() {
+        return Err(failed());
+    }
+    // SAFETY: the fresh job handle has exactly one owner. Closing the handle
+    // after assignment leaves the job in force until the process exits.
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    // SAFETY: the initialized struct matches the requested information class
+    // and lives through the call. Only this process joins the job.
+    unsafe {
+        if SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        ) == 0
+            || AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) == 0
+        {
+            return Err(failed());
+        }
+    }
     Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn apply() -> Result<()> {
+    Err(ArtifactError::failed(
+        "Process limits are unavailable on this platform",
+    ))
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

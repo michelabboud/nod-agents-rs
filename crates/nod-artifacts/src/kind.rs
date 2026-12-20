@@ -91,7 +91,23 @@ pub fn schema_for<K: Kind>() -> Value {
                 "kind".into(),
                 serde_json::json!({ "const": K::NAME, "description": "The artifact kind." }),
             );
-            let pattern = format!(r"(?i)\.({})$", K::EXTENSIONS.join("|"));
+            // JSON Schema uses ECMAScript patterns without inline mode flags.
+            let extensions = K::EXTENSIONS
+                .iter()
+                .map(|extension| {
+                    extension
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphabetic() {
+                                format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
+                            } else {
+                                c.to_string()
+                            }
+                        })
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            let pattern = format!(r"\.({})$", extensions.join("|"));
             properties.insert(
                 "output".into(),
                 serde_json::json!({

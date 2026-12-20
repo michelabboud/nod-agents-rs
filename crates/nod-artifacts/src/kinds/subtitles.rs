@@ -57,6 +57,12 @@ fn render(mut spec: Spec, vtt: bool) -> Result<String> {
                 "start must be 0 or more and end must be after start",
             ));
         }
+        if milliseconds(cue.end) <= milliseconds(cue.start) {
+            return Err(ArtifactError::spec(
+                format!("cues[{index}].end"),
+                "end must follow start after rounding to milliseconds",
+            ));
+        }
         if cue.text.trim().is_empty() {
             return Err(ArtifactError::spec(
                 format!("cues[{index}].text"),
@@ -104,8 +110,12 @@ fn escape_vtt(line: &str) -> String {
         .replace('>', "&gt;")
 }
 
+fn milliseconds(seconds: f64) -> u64 {
+    (seconds * 1000.0).round() as u64
+}
+
 fn timestamp(seconds: f64, vtt: bool) -> String {
-    let millis = (seconds * 1000.0).round() as u64;
+    let millis = milliseconds(seconds);
     let (h, m, s, ms) = (
         millis / 3_600_000,
         millis / 60_000 % 60,
@@ -168,6 +178,33 @@ mod tests {
         );
         assert!(empty.unwrap_err().to_string().contains("cues[0].text"));
         assert!(render(spec(serde_json::json!([])), false).is_err());
+    }
+
+    #[test]
+    fn rejects_cues_collapsing_at_output_precision() {
+        for vtt in [false, true] {
+            let error = render(
+                spec(serde_json::json!([
+                    { "start": 3, "end": 4, "text": "valid" },
+                    { "start": 1.0001, "end": 1.0004, "text": "too short" },
+                ])),
+                vtt,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_json()["field"], "cues[1].end");
+
+            let valid = render(
+                spec(serde_json::json!([
+                    { "start": 1.0004, "end": 1.0006, "text": "one output millisecond" },
+                ])),
+                vtt,
+            )
+            .unwrap();
+            let separator = if vtt { '.' } else { ',' };
+            assert!(valid.contains(&format!(
+                "00:00:01{separator}000 --> 00:00:01{separator}001"
+            )));
+        }
     }
 
     #[test]
