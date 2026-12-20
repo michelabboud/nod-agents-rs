@@ -70,6 +70,9 @@ use crate::tasks::{CancelScope, CancelledTask, CancelledTurns, EnqueueOptions, T
 
 pub use nod_runtime::TurnFence;
 
+mod model_review;
+pub use model_review::ModelsReviewModel;
+
 pub const MODEL_UNCONFIGURED_TEXT: &str =
     "No model is configured for this build, so no actions were taken. Your message was saved.";
 
@@ -3737,30 +3740,6 @@ impl Summarizer for ModelSessionSummarizer {
             .selection
             .ok_or_else(|| ModelFailure::simple(ModelFailureKind::Unavailable))?;
         let access = current_candidate_access(&self.models, &selection).await?;
-        if let ChatKind::ClaudeRelay(config_dir) = &access.kind {
-            // Relay summarizer (plan G6): same anthropic body the
-            // relay agent builds for a text-only turn.
-            let prompt = summarize_prompt(&request);
-            let mut body = serde_json::json!({
-                "model": access.model_id.clone(),
-                "max_tokens": 16384,
-                "system": request.instructions,
-                "messages": [{ "role": "user", "content": prompt }],
-            });
-            apply_relay_summarizer_effort(&mut body, access.effort.as_ref());
-            let options = relay_options(config_dir.as_deref(), access.context_window);
-            return match nod_providers::claude_relay_complete(&body, &cancel, &options).await {
-                Ok(message) => Ok(relay_message_text(&message)),
-                Err(error) => Err(nod_providers::model_failure_for(&error)),
-            };
-        }
-        let client = nod_providers::ChatClient::new(
-            &access.api,
-            &access.base_url,
-            &access.api_key,
-            access.workspace_id.clone(),
-        )
-        .with_provider(access.provider.clone());
         let completion = nod_providers::llm::CompletionRequest {
             system: request.instructions.clone(),
             prompt: summarize_prompt(&request),
@@ -3770,10 +3749,14 @@ impl Summarizer for ModelSessionSummarizer {
             effort: access.effort.clone(),
             max_tokens: None,
         };
-        match client.complete(&completion).await {
-            Ok(response) => Ok(response.text),
-            Err(error) => Err(nod_providers::model_failure_for(&error)),
-        }
+        let result = if let Some((body, options)) = access.relay_text_request(&completion) {
+            nod_providers::claude_relay_complete(&body, &cancel, &options)
+                .await
+                .map(|message| relay_message_text(&message))
+        } else {
+            access.complete_wire_text(&completion).await
+        };
+        result.map_err(|error| nod_providers::model_failure_for(&error))
     }
 }
 
@@ -3808,6 +3791,51 @@ struct ChatAccess {
     /// and stamps a `None` cost when unbounded rather than
     /// inventing one.
     pricing: PreparationPricing,
+}
+
+impl ChatAccess {
+    fn relay_text_request(
+        &self,
+        request: &nod_providers::llm::CompletionRequest,
+    ) -> Option<(Value, nod_providers::ClaudeRelayOptions)> {
+        let ChatKind::ClaudeRelay(config_dir) = &self.kind else {
+            return None;
+        };
+        let system = match &request.schema {
+            Some(schema) => format!(
+                "{}\nReply only with JSON that conforms to this response schema:\n{schema}",
+                request.system
+            ),
+            None => request.system.clone(),
+        };
+        let mut body = serde_json::json!({
+            "model": request.model,
+            "max_tokens": request.max_tokens.unwrap_or(16_384),
+            "system": system,
+            "messages": [{ "role": "user", "content": request.prompt }],
+        });
+        apply_relay_summarizer_effort(&mut body, request.effort.as_ref());
+        Some((
+            body,
+            relay_options(config_dir.as_deref(), self.context_window),
+        ))
+    }
+
+    async fn complete_wire_text(
+        &self,
+        request: &nod_providers::llm::CompletionRequest,
+    ) -> Result<String, nod_providers::llm::ProviderError> {
+        nod_providers::ChatClient::new(
+            &self.api,
+            &self.base_url,
+            &self.api_key,
+            self.workspace_id.clone(),
+        )
+        .with_provider(self.provider.clone())
+        .complete(request)
+        .await
+        .map(|response| response.text)
+    }
 }
 
 /// Relay options for a `claude_cli` selection (plan G6): `None`
@@ -12405,6 +12433,36 @@ impl ServerToolRegistry {
         call: &ToolCall,
         read_only: Option<bool>,
     ) -> ToolDispatch {
+        self.dispatch_fetch_content_with(
+            call,
+            read_only,
+            &nod_providers::public_web::SystemResolver,
+            |url, address| async move {
+                nod_providers::public_web::fetch_pinned(
+                    &url,
+                    &address,
+                    FETCH_CONTENT_MAX_BYTES,
+                    false,
+                    nod_providers::public_web::Purpose::Preview,
+                    FETCH_CONTENT_TIMEOUT,
+                )
+                .await
+            },
+        )
+        .await
+    }
+
+    async fn dispatch_fetch_content_with<Fut>(
+        &self,
+        call: &ToolCall,
+        read_only: Option<bool>,
+        resolver: &dyn nod_providers::public_web::AddressResolver,
+        fetch: impl FnOnce(url::Url, String) -> Fut,
+    ) -> ToolDispatch
+    where
+        Fut:
+            std::future::Future<Output = Result<nod_providers::public_web::PublicResponse, String>>,
+    {
         let Some(raw_url) = call
             .arguments
             .get("url")
@@ -12429,21 +12487,11 @@ impl ServerToolRegistry {
                 "The owner's read rules could not be verified or did not allow this fetch. The site was not contacted.",
             );
         }
-        let resolver = nod_providers::public_web::SystemResolver;
-        let (url, address) = match nod_providers::public_web::public_url(raw_url, &resolver).await {
+        let (url, address) = match nod_providers::public_web::public_url(raw_url, resolver).await {
             Ok(resolved) => resolved,
             Err(message) => return ToolDispatch::Failed(safe_tool_error(&message)),
         };
-        let fetched = nod_providers::public_web::fetch_pinned(
-            &url,
-            &address,
-            FETCH_CONTENT_MAX_BYTES,
-            false,
-            nod_providers::public_web::Purpose::Preview,
-            FETCH_CONTENT_TIMEOUT,
-        )
-        .await;
-        match fetched {
+        match fetch(url, address).await {
             Ok(response) => {
                 let content_type = response
                     .headers
@@ -19887,6 +19935,132 @@ mod tests {
                 matches!(&outcome, ToolDispatch::Failed(message) if message.contains("owner")),
                 "{outcome:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn public_fetch_uses_selected_claude_relay_and_honours_site_rules() {
+        use nod_providers::public_web::{AddressResolver, PublicResponse};
+
+        fn relay_reply(
+            request: &Value,
+            options: &nod_providers::ClaudeRelayOptions,
+        ) -> Result<Value, nod_providers::llm::ProviderError> {
+            assert_eq!(options.config_dir.as_deref(), Some("/test/claude-profile"));
+            assert_eq!(options.context_window, Some(200_000));
+            assert_eq!(request["model"], "claude-sonnet-test");
+            assert_eq!(request["system"], crate::trust::READ_INSTRUCTIONS);
+            let prompt = request["messages"][0]["content"].as_str().unwrap();
+            let input: Value =
+                serde_json::from_str(prompt.strip_prefix("Input:\n").unwrap()).unwrap();
+            assert_eq!(input["action"]["name"], "fetch_content");
+            assert_eq!(
+                input["action"]["arguments"]["url"],
+                "https://research.example/article"
+            );
+            let allow = match input["userRules"].as_str() {
+                None => true,
+                Some(
+                    "Ask me before reading research.example." | "Never read research.example.",
+                ) => false,
+                other => panic!("unexpected owner rules: {other:?}"),
+            };
+            Ok(
+                serde_json::json!({"content": [{"type": "text", "text": format!("{{\"readOnly\": {allow}}}")}]}),
+            )
+        }
+
+        struct PublicAddress(AtomicU64);
+        #[async_trait::async_trait]
+        impl AddressResolver for PublicAddress {
+            async fn resolve(&self, host: &str) -> Result<Vec<(String, u16)>, String> {
+                assert_eq!(host, "research.example");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![("93.184.216.34".to_string(), 4)])
+            }
+        }
+
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("fetch-claude-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let models = Arc::new(crate::models::Models::new(
+            pool.clone(),
+            owner.clone(),
+            None,
+            EventBus::new(),
+            false,
+            String::new(),
+        ));
+        let (mut cache, selection) = chat_cache_row(
+            serde_json::json!({
+                "type": "claude_cli", "accountId": "test-account", "configDir": "/test/claude-profile",
+                "checkedAt": OffsetDateTime::now_utc().unix_timestamp() * 1000,
+            }),
+            serde_json::json!({"contextWindow": 200_000}),
+            "claude-sonnet-test",
+        );
+        cache.selection = Some(selection);
+        cache.generation = 1;
+        assert!(models.publish_cached(cache));
+        let mut registry = bare_registry();
+        registry.trust = Some(Arc::new(crate::trust::Trust {
+            pool: pool.clone(),
+            owner_id: owner.clone(),
+            review: Arc::new(crate::trust::TrustReview {
+                review: Arc::new(
+                    ModelsReviewModel::new(models, None).with_relay_reply(relay_reply),
+                ),
+                decisions: None,
+            }),
+        }));
+        let resolver = PublicAddress(AtomicU64::new(0));
+        let fetched = AtomicU64::new(0);
+        let call = ToolCall {
+            id: "fetch".into(),
+            name: "fetch_content".into(),
+            arguments: serde_json::json!({"url": "https://research.example/article"}),
+        };
+        for rules in [
+            "",
+            "Ask me before reading research.example.",
+            "Never read research.example.",
+        ] {
+            sqlx::query(
+                "INSERT INTO preferences(owner_id,rules) VALUES($1,$2) \
+                 ON CONFLICT(owner_id) DO UPDATE SET rules=excluded.rules",
+            )
+            .bind(&owner)
+            .bind(rules)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let outcome = registry
+                .dispatch_fetch_content_with(&call, None, &resolver, |url, address| {
+                    let fetched = &fetched;
+                    async move {
+                        assert_eq!(url.as_str(), "https://research.example/article");
+                        assert_eq!(address, "93.184.216.34");
+                        fetched.fetch_add(1, Ordering::SeqCst);
+                        Ok(PublicResponse {
+                            status: 200,
+                            headers: HashMap::from([("content-type".into(), "text/plain".into())]),
+                            body: b"public article".to_vec(),
+                        })
+                    }
+                })
+                .await;
+            if rules.is_empty() {
+                assert_eq!(outcome, ToolDispatch::completed("public article"));
+            } else {
+                assert!(
+                    matches!(outcome, ToolDispatch::Failed(message) if message.contains("owner"))
+                );
+            }
+            assert_eq!(resolver.0.load(Ordering::SeqCst), 1);
+            assert_eq!(fetched.load(Ordering::SeqCst), 1);
         }
     }
 
