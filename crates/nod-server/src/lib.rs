@@ -2222,20 +2222,14 @@ async fn stop_chat(
         }
     } else {
         let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "Invalid request body.");
-        if !headers
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
-                v.split(';')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .eq_ignore_ascii_case("application/json")
-            })
-        {
-            return Err(invalid());
-        }
-        serde_json::from_slice::<StopRequest>(&body).map_err(|_| invalid())?
+        use axum::extract::FromRequest;
+        // Keep Axum's JSON media type rules, including application/*+json.
+        let mut request = axum::extract::Request::new(axum::body::Body::from(body));
+        *request.headers_mut() = headers;
+        Json::<StopRequest>::from_request(request, &())
+            .await
+            .map_err(|_| invalid())?
+            .0
     };
     if scope.all == Some(false) {
         return Err(ApiError::new(
@@ -2704,11 +2698,16 @@ mod tests {
         for (method, uri, body, expected) in [
             (
                 "POST",
-                "/api/messages/invalid/pass",
+                "/api/messages/11111111-1111-4111-a111-111111111111/pass",
                 r#"{"extra":true}"#,
                 400,
             ),
-            ("DELETE", "/api/bots/invalid", r#"{"extra":true}"#, 400),
+            (
+                "DELETE",
+                "/api/bots/11111111-1111-4111-a111-111111111111",
+                r#"{"extra":true}"#,
+                400,
+            ),
             ("POST", "/api/thread/stop", r#"{"botId":"invalid"}"#, 400),
             ("POST", "/api/thread/stop", "", 503),
         ] {
@@ -2728,6 +2727,25 @@ mod tests {
                 "{uri}"
             );
         }
+        let request = axum::http::Request::post("/api/thread/stop")
+            .header("content-type", "application/vnd.nod+json; charset=utf-8")
+            .body(axum::body::Body::from(r#"{"all":true}"#))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let request =
+            axum::http::Request::delete("/api/vault/11111111-1111-4111-a111-111111111111")
+                .body(axum::body::Body::from(vec![
+                    b' ';
+                    vault::VAULT_BODY_LIMIT + 1
+                ]))
+                .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
         for (uri, limit) in [
             ("/api/vault", vault::VAULT_BODY_LIMIT),
             ("/api/vault/import", vault::IMPORT_BODY_LIMIT),
