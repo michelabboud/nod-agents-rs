@@ -12373,20 +12373,25 @@ impl ServerToolRegistry {
     /// verified details resolve, the stripped args stand (fail
     /// closed: dispatch re-checks details before running).
     async fn verified_connected_trust_args(&self, action: &str, args: &Value) -> Value {
+        let details = match (&self.integrations, action) {
+            (Some(integrations), "CONNECTED_HTTP") => {
+                integrations.http_confirmation_details(args).await.ok()
+            }
+            (Some(integrations), "CONNECTED_MCP_CALL") => {
+                integrations.mcp_confirmation_details(args).await.ok()
+            }
+            _ => None,
+        };
+        Self::connected_trust_args(action, args, details.as_ref())
+    }
+
+    fn connected_trust_args(action: &str, args: &Value, details: Option<&Value>) -> Value {
         let mut clean = args.clone();
         if let Some(object) = clean.as_object_mut() {
             object.remove("account");
             object.remove("request");
             object.remove("mcpTool");
         }
-        let Some(integrations) = &self.integrations else {
-            return clean;
-        };
-        let details = match action {
-            "CONNECTED_HTTP" => integrations.http_confirmation_details(args).await.ok(),
-            "CONNECTED_MCP_CALL" => integrations.mcp_confirmation_details(args).await.ok(),
-            _ => None,
-        };
         let Some(details) = details else {
             return clean;
         };
@@ -12448,6 +12453,62 @@ impl ServerToolRegistry {
         }
     }
 
+    async fn saved_action_authority(
+        &self,
+        action: &str,
+        args: &Value,
+        details: Option<&Value>,
+        ctx: &ToolDispatchContext,
+    ) -> Result<Option<crate::approvals::CheckedActionAuthority>, String> {
+        use crate::trust::{TrustBasis, TrustVerdict};
+
+        // Bot deletion always asks. Saving schedule instructions has its own
+        // change check and cannot be authorized by the old instruction.
+        if matches!(
+            action,
+            "NOD_bot_delete" | "NOD_schedule_create" | "NOD_schedule_update"
+        ) {
+            return Ok(None);
+        }
+        let Some(trust) = &self.trust else {
+            return Ok(None);
+        };
+        let origin = trust.turn_origin_for(ctx.turn_id).await?;
+        let scheduled = origin.source == "schedule";
+        let owner_task = origin.source == "user" && origin.task_id.is_some();
+        if !scheduled && !owner_task {
+            return Ok(None);
+        }
+
+        let verified_args;
+        let trust_args = if matches!(action, "CONNECTED_HTTP" | "CONNECTED_MCP_CALL") {
+            verified_args = Self::connected_trust_args(action, args, details);
+            &verified_args
+        } else {
+            args
+        };
+        match trust
+            .check(ctx.turn_id, ctx.thread_id, action, trust_args, None)
+            .await?
+        {
+            TrustVerdict::Allow {
+                basis,
+                instruction_revision,
+                ..
+            } if (scheduled && matches!(basis, TrustBasis::Schedule { .. }))
+                || (owner_task && matches!(basis, TrustBasis::Message { .. })) =>
+            {
+                Ok(Some(crate::approvals::CheckedActionAuthority {
+                    basis,
+                    instruction_revision,
+                    schedule_instruction: origin.schedule_instruction,
+                }))
+            }
+            // A read basis cannot upgrade a negative read-only verdict.
+            _ => Ok(None),
+        }
+    }
+
     async fn dispatch_approval_with_verdict(
         &self,
         action: &str,
@@ -12485,6 +12546,17 @@ impl ServerToolRegistry {
         } else {
             None
         };
+        let authority = if allowed {
+            None
+        } else {
+            match self
+                .saved_action_authority(action, &args, details.as_ref(), ctx)
+                .await
+            {
+                Ok(authority) => authority,
+                Err(error) => return ToolDispatch::Failed(safe_tool_error(&error)),
+            }
+        };
         let request = crate::approvals::ApprovalRequest {
             turn_id: ctx.turn_id,
             thread_id: ctx.thread_id,
@@ -12498,7 +12570,10 @@ impl ServerToolRegistry {
             source_message_id: None,
             presentation: None,
         };
-        match approvals.request(&request).await {
+        match approvals
+            .request_with_authority(&request, authority.as_ref())
+            .await
+        {
             Ok(outcome) => tool_dispatch_from_request_outcome(outcome),
             Err(error) if allowed || error.not_run => {
                 ToolDispatch::Failed(safe_tool_error(&error.message))
@@ -18852,6 +18927,187 @@ mod tests {
             issued_reads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             failed_reads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
+    }
+
+    struct SavedAuthorityReview {
+        answer: Value,
+        inputs: std::sync::Mutex<Vec<Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl nod_ports::ReviewModel for SavedAuthorityReview {
+        async fn review(
+            &self,
+            _instructions: &str,
+            input: &Value,
+            _question: Option<&nod_ports::DecisionQuestion>,
+            _schema: Option<&Value>,
+        ) -> Result<Value, String> {
+            self.inputs.lock().unwrap().push(input.clone());
+            Ok(self.answer.clone())
+        }
+    }
+
+    #[derive(Default)]
+    struct SavedAuthorityExecutor(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl crate::approvals::ActionExecutor for SavedAuthorityExecutor {
+        async fn execute(
+            &self,
+            _action: &str,
+            args: &Value,
+            context: &crate::approvals::ExecContext,
+        ) -> Result<Value, crate::approvals::ExecFailure> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(serde_json::json!({ "args": args, "basis": context.basis }))
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn scheduled_write_requires_a_trusted_quote_from_the_saved_run() {
+        use serde_json::json;
+
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("scheduled-write-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let thread_id = active_thread(&pool, &owner).await.unwrap();
+        let turn_id = Uuid::new_v4();
+        let schedule_id = Uuid::new_v4();
+        let instruction = "Send the report to release@example.com.";
+        let other_recipient = "Send the report to everyone@example.com.";
+        let mut saved = crate::schedules::owner_edit(&json!({"prompt": instruction}));
+        saved["messages"].as_array_mut().unwrap().push(json!({
+            "text": other_recipient,
+            "canAuthorize": false,
+        }));
+        sqlx::query(
+            "INSERT INTO turns(id,owner_id,thread_id,source,prompt,status,background) \
+             VALUES($1,$2,$3,'schedule',$4,'running',true)",
+        )
+        .bind(turn_id)
+        .bind(&owner)
+        .bind(thread_id)
+        .bind(other_recipient)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO schedules(id,owner_id,title,prompt,time_zone,authority) \
+             VALUES($1,$2,'Report',$3,'UTC',$4)",
+        )
+        .bind(schedule_id)
+        .bind(&owner)
+        .bind(other_recipient)
+        .bind(crate::schedules::owner_edit(
+            &json!({"prompt": other_recipient}),
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO schedule_runs(id,owner_id,schedule_id,schedule_revision,job_id,title,turn_id,scheduled_for,time_zone,authority) \
+             VALUES($1,$2,$3,0,$4,'Report',$5,now(),'UTC',$6)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(&owner)
+        .bind(schedule_id)
+        .bind(Uuid::new_v4())
+        .bind(turn_id)
+        .bind(saved)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let executor = Arc::new(SavedAuthorityExecutor::default());
+        let mut approvals = crate::approvals::Approvals::new(pool.clone(), owner.clone());
+        approvals.executor = Some(executor.clone());
+        let mut registry = bare_registry();
+        registry.approvals = Some(Arc::new(approvals));
+        let ctx = ToolDispatchContext {
+            turn_id,
+            thread_id,
+            session_id: turn_id,
+            fence_token: 0,
+            cancel: CancellationToken::new(),
+            is_delegate_child: false,
+        };
+        for (to, answer, should_run) in [
+            (
+                "release@example.com",
+                json!({"run": true, "source": "schedule:0", "quote": instruction}),
+                true,
+            ),
+            ("everyone@example.com", json!({"run": false}), false),
+            (
+                "everyone@example.com",
+                json!({"run": true, "source": "read"}),
+                false,
+            ),
+            (
+                "everyone@example.com",
+                json!({"run": true, "source": "schedule:0", "quote": other_recipient}),
+                false,
+            ),
+            (
+                "everyone@example.com",
+                json!({"run": true, "source": "schedule:1", "quote": other_recipient}),
+                false,
+            ),
+        ] {
+            let review = Arc::new(SavedAuthorityReview {
+                answer,
+                inputs: Default::default(),
+            });
+            registry.trust = Some(Arc::new(crate::trust::Trust {
+                pool: pool.clone(),
+                owner_id: owner.clone(),
+                review: Arc::new(crate::trust::TrustReview {
+                    review: review.clone(),
+                    decisions: None,
+                }),
+            }));
+            let args = json!({"to": to});
+            let call = ToolCall {
+                id: "send".to_string(),
+                name: "apps".to_string(),
+                arguments: json!({"action": "GMAIL_SEND_EMAIL", "args": args}),
+            };
+            let result = registry.dispatch_classified(&call, &ctx, Some(false)).await;
+            if should_run {
+                let ToolDispatch::Completed(output) = result else {
+                    panic!("a covered scheduled write should execute");
+                };
+                assert_eq!(
+                    serde_json::from_str::<Value>(&output).unwrap(),
+                    json!({
+                        "args": args, "basis": {"kind": "schedule", "quote": instruction},
+                    })
+                );
+            } else {
+                assert!(
+                    matches!(result, ToolDispatch::Failed(_)),
+                    "uncovered writes must fail before asking or executing"
+                );
+            }
+            let inputs = review.inputs.lock().unwrap();
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(inputs[0]["scheduledInstructions"][0]["text"], instruction);
+            assert_eq!(inputs[0]["action"]["arguments"], args);
+        }
+        assert_eq!(executor.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM approvals WHERE turn_id=$1), \
+                    (SELECT count(*) FROM messages WHERE turn_id=$1)",
+        )
+        .bind(turn_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (0, 0));
     }
 
     #[tokio::test]

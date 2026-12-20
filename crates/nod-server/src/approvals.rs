@@ -1226,6 +1226,12 @@ pub struct ApprovalRequest {
     pub presentation: Option<Presentation>,
 }
 
+pub(crate) struct CheckedActionAuthority {
+    pub(crate) basis: crate::trust::TrustBasis,
+    pub(crate) instruction_revision: Value,
+    pub(crate) schedule_instruction: Option<Value>,
+}
+
 /// Text redactor slot (upstream `redact`): scrubs secrets from
 /// failure text before it is stored on the row or shown to the model.
 pub type TextRedactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -1418,7 +1424,7 @@ pub(crate) async fn schedule_authority(
     turn_id: Uuid,
 ) -> Result<Option<ScheduleAuthority>, ApprovalError> {
     let row = sqlx::query(
-        "SELECT to_jsonb(r)->'authority' AS authority,r.scheduled_for,r.time_zone,r.title,s.kind \
+        "SELECT r.authority,r.scheduled_for,r.time_zone,r.title,s.kind \
          FROM schedule_runs r LEFT JOIN schedules s ON s.id=r.schedule_id AND s.owner_id=r.owner_id \
          WHERE r.turn_id=$1 AND r.owner_id=$2",
     )
@@ -1787,6 +1793,7 @@ impl Approvals {
         &self,
         tx: &mut Tx<'_>,
         req: &ApprovalRequest,
+        authority: Option<&CheckedActionAuthority>,
         checked_repeat: &Option<RepeatCandidate>,
         renewal: &Option<RepeatCandidate>,
         ignored: &[&str],
@@ -1836,11 +1843,14 @@ impl Approvals {
                 .as_deref()
                 .unwrap_or("")
                 .starts_with("task-check:");
+        // An owner-delegated task has its own session but still follows the
+        // owner request. A timed check without a new owner message stays quiet.
+        let owner_task = origin.source == "user" && current.task_id.is_some();
         let background = steering_id.is_none()
-            && (current.background
+            && ((current.background && !owner_task)
                 || matches!(origin.source.as_str(), "event" | "schedule")
                 || scheduled_resume);
-        if background && !req.allowed {
+        if background && !req.allowed && authority.is_none() {
             return Err(ApprovalError::conflict_not_run(
                 "This background session has no permission for this action. Nothing was sent or changed.",
             ));
@@ -1852,6 +1862,58 @@ impl Approvals {
         };
         if let Some(authority) = schedule.as_ref().and_then(|s| s.authority.as_ref()) {
             validate_saved_instructions_shape(authority)?;
+        }
+        if let Some(authority) = authority
+            && !describing
+        {
+            let changed = || {
+                ApprovalError::conflict_not_run(
+                    "The owner instruction changed while this action was being checked. The action did not run.",
+                )
+            };
+            match &authority.basis {
+                crate::trust::TrustBasis::Schedule { .. } => {
+                    let evidence = schedule
+                        .as_ref()
+                        .and_then(|run| run.authority.as_ref())
+                        .filter(|evidence| {
+                            Some(*evidence) == authority.schedule_instruction.as_ref()
+                        })
+                        .ok_or_else(changed)?;
+                    crate::schedules::validate_owner_instructions(
+                        tx.as_mut(),
+                        &self.owner_id,
+                        evidence,
+                    )
+                    .await
+                    .map_err(|error| ApprovalError::conflict_not_run(&error.message))?;
+                }
+                crate::trust::TrustBasis::Message { message_id, quote } if owner_task => {
+                    let checked_task_id = authority.instruction_revision["task"]["id"]
+                        .as_str()
+                        .and_then(|id| Uuid::parse_str(id).ok());
+                    if current.task_id != checked_task_id {
+                        return Err(changed());
+                    }
+                    let withdrawn = withdrawn_sql("m");
+                    let sql = format!(
+                        "SELECT 1 FROM messages m WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 \
+                         AND m.role='user' AND m.hidden_at IS NULL AND NOT {withdrawn} AND strpos(m.text,$4)>0"
+                    );
+                    let present = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                        .bind(message_id)
+                        .bind(&self.owner_id)
+                        .bind(req.thread_id)
+                        .bind(quote)
+                        .fetch_optional(tx.as_mut())
+                        .await
+                        .map_err(ApprovalError::db)?;
+                    if present.is_none() {
+                        return Err(changed());
+                    }
+                }
+                _ => return Err(changed()),
+            }
         }
         let mut author_message_id: Option<Uuid> = if let Some(steering) = steering_id {
             Some(steering)
@@ -2208,11 +2270,22 @@ impl Approvals {
     /// Allowed actions execute immediately through the executor;
     /// others persist a pending approval + confirmation message.
     pub async fn request(&self, req: &ApprovalRequest) -> Result<RequestOutcome, ApprovalError> {
-        let prepared = self.prepare_request(req).await.map_err(|mut error| {
-            error.not_run = true;
-            error.message = self.failure_reason(&error.message);
-            error
-        })?;
+        self.request_with_authority(req, None).await
+    }
+
+    pub(crate) async fn request_with_authority(
+        &self,
+        req: &ApprovalRequest,
+        authority: Option<&CheckedActionAuthority>,
+    ) -> Result<RequestOutcome, ApprovalError> {
+        let prepared = self
+            .prepare_request(req, authority)
+            .await
+            .map_err(|mut error| {
+                error.not_run = true;
+                error.message = self.failure_reason(&error.message);
+                error
+            })?;
         let (executor, context) = match prepared {
             PreparedRequest::Immediate(outcome) => return Ok(outcome),
             PreparedRequest::Execute { executor, context } => (executor, context),
@@ -2234,6 +2307,7 @@ impl Approvals {
     async fn prepare_request(
         &self,
         req: &ApprovalRequest,
+        authority: Option<&CheckedActionAuthority>,
     ) -> Result<PreparedRequest<'_>, ApprovalError> {
         if !req.args.is_object() {
             return Err(ApprovalError::plain("The action has no arguments to save."));
@@ -2259,7 +2333,7 @@ impl Approvals {
                     .and_then(|c| c.get("prompt"))
                     .and_then(|v| v.as_str())
                     .is_some());
-        let mut needs_confirmation = !req.allowed;
+        let mut needs_confirmation = !req.allowed && authority.is_none();
         let mut checked_repeat: Option<RepeatCandidate> = None;
         let mut renewal: Option<RepeatCandidate> = None;
         let mut repeat_uncertain = false;
@@ -2272,6 +2346,7 @@ impl Approvals {
                 .inspect(
                     &mut tx,
                     req,
+                    authority,
                     &checked_repeat,
                     &renewal,
                     ignored,
@@ -2340,6 +2415,7 @@ impl Approvals {
                 .inspect(
                     &mut tx,
                     req,
+                    authority,
                     &checked_repeat,
                     &renewal,
                     ignored,
@@ -2464,10 +2540,15 @@ impl Approvals {
         if let Some(change) = &req.instruction_change {
             validate_instruction_change(&mut tx, &self.owner_id, change).await?;
         }
+        if let Some(authority) = authority {
+            validate_instruction_change(&mut tx, &self.owner_id, &authority.instruction_revision)
+                .await?;
+        }
         let inspected = self
             .inspect(
                 &mut tx,
                 req,
+                authority,
                 &checked_repeat,
                 &renewal,
                 ignored,
@@ -2605,7 +2686,11 @@ impl Approvals {
                     source_message_id: author_message_id,
                     details: req.details.clone(),
                     expected_revision: req.expected_revision,
-                    basis: if req.allowed { req.basis.clone() } else { None },
+                    basis: match authority {
+                        Some(authority) => Some(authority.basis.to_value()),
+                        None if req.allowed => req.basis.clone(),
+                        None => None,
+                    },
                     instruction_change: req.instruction_change.clone(),
                     proactive,
                 };
@@ -4541,6 +4626,8 @@ mod tests {
         (pool, owner)
     }
 
+    const TASK_SEND_REQUEST: &str = "Send the release draft to release@example.com.";
+
     struct TaskApprovalReview;
 
     #[async_trait::async_trait]
@@ -4548,11 +4635,15 @@ mod tests {
         async fn review(
             &self,
             _instructions: &str,
-            _input: &Value,
+            input: &Value,
             _question: Option<&nod_ports::DecisionQuestion>,
             _schema: Option<&Value>,
         ) -> Result<Value, String> {
-            Ok(json!({ "run": false }))
+            if input["action"]["arguments"]["to"] == "release@example.com" {
+                Ok(json!({ "run": true, "source": "message:0", "quote": TASK_SEND_REQUEST }))
+            } else {
+                Ok(json!({ "run": false }))
+            }
         }
     }
 
@@ -4561,17 +4652,20 @@ mod tests {
     async fn task_bound_trust_and_confirmation_load_native_task_columns() {
         let (pool, owner) = bot_scope_pool("task-trust").await;
         let thread_id = bot_scope_thread(&pool, &owner).await;
+        let chat_turn_id = Uuid::new_v4();
         let turn_id = Uuid::new_v4();
         let source_id = Uuid::new_v4();
         let task_id = Uuid::new_v4();
-        let owner_request = "Prepare a draft about the release";
+        let owner_request = TASK_SEND_REQUEST;
         sqlx::query(
-            "INSERT INTO turns(id,owner_id,thread_id,source,prompt,status) VALUES($1,$2,$3,'user',$4,'running')",
+            "INSERT INTO turns(id,owner_id,thread_id,source,prompt,status,message_id) \
+             VALUES($1,$2,$3,'user',$4,'succeeded',$5)",
         )
-        .bind(turn_id)
+        .bind(chat_turn_id)
         .bind(&owner)
         .bind(thread_id)
         .bind(owner_request)
+        .bind(source_id)
         .execute(&pool)
         .await
         .unwrap();
@@ -4581,23 +4675,37 @@ mod tests {
         .bind(source_id)
         .bind(&owner)
         .bind(thread_id)
-        .bind(turn_id)
+        .bind(chat_turn_id)
         .bind(owner_request)
         .execute(&pool)
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO tasks(id,owner_id,turn_id,source_message_id,title,done_when,now_text,revision) \
-             VALUES($1,$2,$3,$4,'Release draft','','',7)",
+            "INSERT INTO tasks(id,owner_id,turn_id,session_id,source_message_id,title,done_when,now_text,revision) \
+             VALUES($1,$2,$3,$1,$4,'Release draft','','',7)",
         )
         .bind(task_id)
         .bind(&owner)
-        .bind(turn_id)
+        .bind(chat_turn_id)
         .bind(source_id)
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query("UPDATE turns SET task_id=$2 WHERE id=$1")
+        sqlx::query(
+            "INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,status,background,parent_turn_id,task_id,message_id) \
+             VALUES($1,$2,$3,$4,'task',$5,'running',true,$6,$4,$7)",
+        )
+        .bind(turn_id)
+        .bind(&owner)
+        .bind(thread_id)
+        .bind(task_id)
+        .bind(owner_request)
+        .bind(chat_turn_id)
+        .bind(source_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE tasks SET turn_id=$1 WHERE id=$2")
             .bind(turn_id)
             .bind(task_id)
             .execute(&pool)
@@ -4664,6 +4772,78 @@ mod tests {
                 .await
                 .unwrap_err()
                 .not_run
+        );
+        tx.commit().await.unwrap();
+
+        let mut approvals = Approvals::new(pool.clone(), owner.clone());
+        approvals.executor = Some(Arc::new(BackgroundApprovalExecutor));
+        let mut request = ApprovalRequest {
+            turn_id,
+            thread_id,
+            action: "GMAIL_SEND_EMAIL".to_string(),
+            args: json!({ "to": "release@example.com" }),
+            allowed: false,
+            details: None,
+            expected_revision: None,
+            basis: None,
+            instruction_change: None,
+            source_message_id: None,
+            presentation: None,
+        };
+        let crate::trust::TrustVerdict::Allow {
+            basis,
+            instruction_revision,
+            ..
+        } = trust
+            .check(turn_id, thread_id, &request.action, &request.args, None)
+            .await
+            .unwrap()
+        else {
+            panic!("the task request explicitly covers this recipient");
+        };
+        let authority = CheckedActionAuthority {
+            basis,
+            instruction_revision,
+            schedule_instruction: None,
+        };
+        assert!(matches!(
+            approvals.request_with_authority(&request, Some(&authority)).await.unwrap(),
+            RequestOutcome::Completed(Some(result)) if result == json!({"processed": true})
+        ));
+
+        request.args["to"] = json!("everyone@example.com");
+        let RequestOutcome::Pending { approval_id, .. } =
+            approvals.request(&request).await.unwrap()
+        else {
+            panic!("the owner task should request approval for the uncovered send");
+        };
+        let author: Option<Uuid> =
+            sqlx::query_scalar("SELECT source_message_id FROM approvals WHERE id=$1")
+                .bind(approval_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(author, Some(source_id));
+
+        let check_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,prompt,status,background,parent_turn_id,task_id) \
+             VALUES($1,$2,$3,$4,'resume',$5,'Planned check due','running',true,$6,$4)",
+        )
+        .bind(check_id)
+        .bind(&owner)
+        .bind(thread_id)
+        .bind(task_id)
+        .bind(format!("task-check:{task_id}:0"))
+        .bind(turn_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        request.turn_id = check_id;
+        let error = approvals.request(&request).await.unwrap_err();
+        assert!(
+            error.not_run && error.message.contains("background"),
+            "{error:?}"
         );
     }
 
