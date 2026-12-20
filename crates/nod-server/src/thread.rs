@@ -12479,7 +12479,8 @@ impl ServerToolRegistry {
         let origin = trust.turn_origin_for(ctx.turn_id).await?;
         let scheduled = origin.source == "schedule";
         let owner_task = origin.source == "user" && origin.task_id.is_some();
-        if !scheduled && !owner_task {
+        let event = origin.source == "event";
+        if !scheduled && !owner_task && !event && !origin.scheduled_resume {
             return Ok(None);
         }
 
@@ -12498,7 +12499,9 @@ impl ServerToolRegistry {
                 basis,
                 instruction_revision,
                 ..
-            } if (scheduled && matches!(basis, TrustBasis::Schedule { .. }))
+            } if matches!(basis, TrustBasis::Rule { .. })
+                || (event && matches!(basis, TrustBasis::Standing { .. }))
+                || (scheduled && matches!(basis, TrustBasis::Schedule { .. }))
                 || (owner_task && matches!(basis, TrustBasis::Message { .. })) =>
             {
                 Ok(Some(crate::approvals::CheckedActionAuthority {
@@ -19097,6 +19100,72 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn event_write_requires_current_standing_or_rule_evidence() {
+        use serde_json::json;
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        for source in ["standing", "rules"] {
+            let owner = format!("event-write-{}", Uuid::new_v4());
+            crate::db::initialize_database(&pool, &owner).await.unwrap();
+            let thread_id = active_thread(&pool, &owner).await.unwrap();
+            let turn_id = Uuid::new_v4();
+            let instruction = "Send the report to release@example.com.";
+            sqlx::query("INSERT INTO turns(id,owner_id,thread_id,source,prompt,status,background) VALUES($1,$2,$3,'event','New report','running',true)")
+                .bind(turn_id).bind(&owner).bind(thread_id).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO preferences(owner_id,notification_rule,rules) VALUES($1,$2,$3) ON CONFLICT(owner_id) DO UPDATE SET notification_rule=excluded.notification_rule,rules=excluded.rules")
+                .bind(&owner).bind(if source=="standing" {instruction} else {""})
+                .bind(if source=="rules" {instruction} else {""}).execute(&pool).await.unwrap();
+            let executor = Arc::new(SavedAuthorityExecutor::default());
+            let mut approvals = crate::approvals::Approvals::new(pool.clone(), owner.clone());
+            approvals.executor = Some(executor.clone());
+            let mut registry = bare_registry();
+            registry.approvals = Some(Arc::new(approvals));
+            registry.trust = Some(Arc::new(crate::trust::Trust {
+                pool: pool.clone(),
+                owner_id: owner.clone(),
+                review: Arc::new(crate::trust::TrustReview {
+                    review: Arc::new(SavedAuthorityReview {
+                        answer: json!({"run":true,"source":source,"quote":instruction}),
+                        inputs: Default::default(),
+                    }),
+                    decisions: None,
+                }),
+            }));
+            let ctx = ToolDispatchContext {
+                turn_id,
+                thread_id,
+                session_id: turn_id,
+                fence_token: 0,
+                cancel: CancellationToken::new(),
+                is_delegate_child: false,
+            };
+            let call = ToolCall {
+                id: "send".into(),
+                name: "apps".into(),
+                arguments: json!({"action":"GMAIL_SEND_EMAIL","args":{"to":"release@example.com"}}),
+            };
+            let allowed = registry.dispatch_classified(&call, &ctx, Some(false)).await;
+            assert!(
+                matches!(allowed, ToolDispatch::Completed(_)),
+                "{source}: {allowed:?}"
+            );
+            sqlx::query("UPDATE preferences SET notification_rule='',rules='' WHERE owner_id=$1")
+                .bind(&owner)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let denied = registry.dispatch_classified(&call, &ctx, Some(false)).await;
+            assert!(
+                matches!(denied, ToolDispatch::Failed(_)),
+                "{source}: {denied:?}"
+            );
+            assert_eq!(executor.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn scheduled_write_requires_a_trusted_quote_from_the_saved_run() {
         use serde_json::json;
 
@@ -20457,7 +20526,18 @@ mod tests {
             assert_eq!(options.config_dir.as_deref(), Some("/test/claude-profile"));
             assert_eq!(options.context_window, Some(200_000));
             assert_eq!(request["model"], "claude-sonnet-test");
-            assert_eq!(request["system"], crate::trust::SITE_READ_INSTRUCTIONS);
+            let (instructions, schema) = request["system"]
+                .as_str()
+                .unwrap()
+                .split_once("\nReply only with JSON that conforms to this response schema:\n")
+                .unwrap();
+            assert_eq!(instructions, crate::trust::SITE_READ_INSTRUCTIONS);
+            let schema: Value = serde_json::from_str(schema).unwrap();
+            assert_eq!(schema["required"], serde_json::json!(["siteRead"]));
+            assert_eq!(
+                schema["properties"]["siteRead"]["enum"],
+                serde_json::json!(["allow", "ask", "deny", "unknown"])
+            );
             let prompt = request["messages"][0]["content"].as_str().unwrap();
             let input: Value =
                 serde_json::from_str(prompt.strip_prefix("Input:\n").unwrap()).unwrap();

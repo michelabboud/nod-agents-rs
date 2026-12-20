@@ -6212,7 +6212,8 @@ impl crate::approvals::ActionExecutor for IntegrationsActionExecutor {
 /// the agent could create no file and therefore no artifact.
 /// Upstream also passes desktop computer-use actions; this runtime
 /// binds no computer-use tool, so none can reach here.
-pub const PREFLIGHT_PASS_THROUGH: [&str; 4] = [
+pub const PREFLIGHT_PASS_THROUGH: [&str; 5] = [
+    crate::approvals::FETCH_CONTENT_ACTION,
     "NOD_browser",
     "NOD_vault_allow",
     "NOD_bug_report_send",
@@ -10176,6 +10177,16 @@ mod integrations_backoff_tests {
             .connect_lazy("postgres://nod:invalid@127.0.0.1:1/nod")
             .expect("lazy pool");
         let args = serde_json::json!({"command": "printf ok > note.md"});
+        preflight
+            .preflight(
+                &pool,
+                "owner-1",
+                "fetch_content",
+                &serde_json::json!({"url": "https://example.com/article"}),
+                None,
+            )
+            .await
+            .expect("site reads use the dedicated replay executor");
         for action in PREFLIGHT_PASS_THROUGH {
             assert_eq!(
                 preflight

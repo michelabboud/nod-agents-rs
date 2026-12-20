@@ -2192,6 +2192,22 @@ impl Approvals {
                 )
             };
             match &authority.basis {
+                crate::trust::TrustBasis::Standing { quote } if origin.source == "event" => {
+                    let text = authority.instruction_revision["standingInstruction"]
+                        .as_str()
+                        .ok_or_else(changed)?;
+                    if quote.trim().is_empty() || !text.contains(quote) {
+                        return Err(changed());
+                    }
+                }
+                crate::trust::TrustBasis::Rule { quote } => {
+                    let text = authority.instruction_revision["rules"]
+                        .as_str()
+                        .ok_or_else(changed)?;
+                    if quote.trim().is_empty() || !text.contains(quote) {
+                        return Err(changed());
+                    }
+                }
                 crate::trust::TrustBasis::Schedule { .. } => {
                     let evidence = schedule
                         .as_ref()
@@ -3116,7 +3132,7 @@ fn chat_confirmation_sql(match_sql: &str, delivered: bool) -> String {
         String::new()
     };
     format!(
-        "SELECT a.*,u.source AS turn_source,u.status AS turn_status,u.background AS turn_background,u.session_id AS turn_session_id,u.prompt AS turn_prompt,to_jsonb(u)->>'task_id' AS turn_task_id \
+        "SELECT a.*,u.source AS turn_source,u.status AS turn_status,u.background AS turn_background,u.session_id AS turn_session_id,u.prompt AS turn_prompt,u.task_id AS turn_task_id \
          FROM approvals a JOIN turns u ON u.id=a.turn_id \
          WHERE {match_sql} \
            AND a.owner_id=$2 AND u.owner_id=$2 AND a.thread_id=$3 AND u.thread_id=$3 \
@@ -3321,8 +3337,8 @@ impl Approvals {
         let new_turn_id = Uuid::new_v4();
         let message_id = input.client_message_id.unwrap_or_else(Uuid::new_v4);
         sqlx::query(
-            "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,message_id,prompt,channel,background,parent_turn_id,bot_id) \
-             VALUES($1,$2,$3,$4,'resume',$5,$6,$7,$8,$9,$10,$11) \
+            "INSERT INTO turns(id,owner_id,thread_id,session_id,source,source_id,message_id,prompt,channel,background,parent_turn_id,bot_id,task_id) \
+             VALUES($1,$2,$3,$4,'resume',$5,$6,$7,$8,$9,$10,$11,$12) \
              ON CONFLICT (owner_id, source_id) WHERE source_id IS NOT NULL DO NOTHING RETURNING id",
         )
         .bind(new_turn_id)
@@ -3336,6 +3352,7 @@ impl Approvals {
         .bind(turn_background)
         .bind(row.get::<Uuid, _>("turn_id"))
         .bind(input.bot_id)
+        .bind(row.get::<Option<Uuid>, _>("turn_task_id"))
         .fetch_optional(tx.as_mut())
         .await
         .map_err(ApprovalError::db)?;
@@ -3451,7 +3468,7 @@ impl Approvals {
             if refused.is_none() && executor.is_none() {
                 refused = Some("The action executor is unavailable.".to_string());
             }
-            refused
+            refused.map(|reason| self.failure_reason(&reason))
         };
         sqlx::query("UPDATE approvals SET status=$2,result=$3 WHERE id=$1")
             .bind(approval_id)
@@ -5110,7 +5127,6 @@ mod tests {
         use nod_runtime::tools::{ToolDispatch, ToolDispatchContext};
         use std::sync::atomic::Ordering::SeqCst;
 
-        let (pool, owner) = bot_scope_pool("approved-site-read").await;
         for (kind, case) in [
             ("fetch", SiteReadCase::Confirm),
             ("fetch", SiteReadCase::Decline),
@@ -5126,6 +5142,7 @@ mod tests {
             ("reload", SiteReadCase::Confirm),
             ("reload", SiteReadCase::ChangedTab),
         ] {
+            let (pool, owner) = bot_scope_pool("approved-site-read").await;
             let review = Arc::new(SiteReadReview(std::sync::atomic::AtomicBool::new(
                 case == SiteReadCase::UnavailableBefore,
             )));
@@ -5550,6 +5567,54 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(author, Some(source_id));
+        let card: Uuid =
+            sqlx::query_scalar("SELECT confirmation_message_id FROM approvals WHERE id=$1")
+                .bind(approval_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let input = bot_scope_input(thread_id, None, Some(card), approval_id);
+        let mut tx = pool.begin().await.unwrap();
+        let Some(AcceptOutcome::Confirmed {
+            turn_id: resumed, ..
+        }) = approvals.accept_chat(&mut tx, &input).await.unwrap()
+        else {
+            panic!("expected confirmed task action");
+        };
+        let resumed_task: Option<Uuid> =
+            sqlx::query_scalar("SELECT task_id FROM turns WHERE id=$1")
+                .bind(resumed)
+                .fetch_one(tx.as_mut())
+                .await
+                .unwrap();
+        assert_eq!(resumed_task, Some(task_id));
+        tx.commit().await.unwrap();
+
+        struct RefuseOnReplay;
+        #[async_trait::async_trait]
+        impl ApprovalPreflight for RefuseOnReplay {
+            async fn preflight(
+                &self,
+                _: &PgPool,
+                _: &str,
+                _: &str,
+                _: &Value,
+                _: Option<i32>,
+            ) -> Result<(), String> {
+                Err("refused fixture-value".into())
+            }
+        }
+        approvals.preflight = Arc::new(RefuseOnReplay);
+        approvals.redactor = Some(Arc::new(|text| text.replace("fixture-value", "[redacted]")));
+        let prompt = approvals.execute_confirmed(resumed).await.unwrap().unwrap();
+        assert!(prompt.contains("refused [redacted]") && !prompt.contains("fixture-value"));
+        let stored: Value = sqlx::query_scalar("SELECT result FROM approvals WHERE id=$1")
+            .bind(approval_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, json!({"error": "refused [redacted]"}));
+        approvals.preflight = Arc::new(NoopPreflight);
 
         let check_id = Uuid::new_v4();
         sqlx::query(
