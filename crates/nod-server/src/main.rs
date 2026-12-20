@@ -4261,6 +4261,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_form_card_and_question_show_the_replay_snapshot() {
+        use nod_server::approvals::{ApprovalDescription, ConfirmationPresenter, approval_content};
+        let description = ApprovalDescription {
+            turn_id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            channel: None,
+            action: "NOD_browser".into(),
+            args: json!({
+                "website": "stale.example", "control": "Cancel",
+                "page": {
+                    "origin": "https://store.example", "url": "https://store.example/order",
+                    "controls": [{"role":"button", "name":"Place order"}],
+                    "submits": {"method":"POST", "to":"https://pay.example/checkout"}
+                },
+                "step": {"action":"press", "selector":"#submit", "key":"Enter"}
+            }),
+            details: None,
+            work: None,
+        };
+        let question = DeterministicPresenter
+            .present(&description)
+            .await
+            .unwrap()
+            .question;
+        let card = approval_content(&description.action, &description.args).to_string();
+        for view in [&card, &question] {
+            for detail in [
+                "https://store.example",
+                "Place order",
+                "POST",
+                "https://pay.example/checkout",
+                "press",
+                "#submit",
+                "Enter",
+            ] {
+                assert!(view.contains(detail), "missing {detail} in {view}");
+            }
+            assert!(!view.contains("stale.example") && !view.contains("Cancel"));
+        }
+    }
+
+    #[tokio::test]
     async fn workspace_question_shows_the_saved_operation() {
         use nod_server::approvals::{ApprovalDescription, ConfirmationPresenter};
         let mut description = ApprovalDescription {

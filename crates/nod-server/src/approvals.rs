@@ -960,10 +960,76 @@ fn workspace_content(args: &Value) -> Value {
     }
 }
 
+/// Render the same page and step that BrowserApprovalExecutor checks on replay.
+fn browser_content(args: &Value) -> Value {
+    let (page, step) = (&args["page"], &args["step"]);
+    let (Some(origin), Some(action)) = (page["origin"].as_str(), step["action"].as_str()) else {
+        return json!({});
+    };
+    if origin.is_empty() || action.is_empty() {
+        return json!({});
+    }
+    let mut fields = vec![
+        json!({"label": "Site", "value": origin}),
+        json!({"label": "Action", "value": action}),
+    ];
+    if let Some(url) = page["url"].as_str().filter(|url| *url != origin) {
+        fields.push(json!({"label": "Page", "value": url}));
+    }
+    for (key, label) in [("controls", "Controls"), ("dropTarget", "Drop target")] {
+        if let Some(controls) = page[key].as_array() {
+            let names: Vec<_> = controls
+                .iter()
+                .filter_map(|control| {
+                    Some(format!(
+                        "{} {}",
+                        control["role"].as_str()?,
+                        control["name"].as_str()?
+                    ))
+                })
+                .collect();
+            if !names.is_empty() {
+                fields.push(json!({"label": label, "value": names.join(", ")}));
+            }
+        }
+    }
+    let submits = &page["submits"];
+    if let (Some(method), Some(to)) = (submits["method"].as_str(), submits["to"].as_str()) {
+        fields.push(json!({"label": "Form submission", "value": format!("{method} {to}")}));
+    } else if submits.is_string() {
+        fields.push(json!({"label": "Form submission", "value": "Destination unknown"}));
+    }
+    if let Some(dialog) = page["dialog"].as_str() {
+        fields.push(json!({"label": "Dialog", "value": dialog}));
+    }
+    for (key, label) in [
+        ("selector", "Selector"),
+        ("targetSelector", "Target selector"),
+        ("text", "Value"),
+        ("key", "Key"),
+        ("script", "Script"),
+        ("x", "X coordinate"),
+        ("y", "Y coordinate"),
+        ("points", "Gesture points"),
+        ("durationMs", "Duration (milliseconds)"),
+    ] {
+        if let Some(value) = step.get(key).filter(|value| !value.is_null()) {
+            let text = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_string);
+            fields.push(json!({"label": label, "value": text}));
+        }
+    }
+    json!({"fields": fields})
+}
+
 /// Fields and body shared by the approval card and deterministic question.
 pub fn approval_content(action: &str, args: &Value) -> Value {
     if action == "NOD_workspace_command" {
         return workspace_content(args);
+    }
+    if action == "NOD_browser" {
+        return browser_content(args);
     }
     if action.starts_with("NOD_") || action.starts_with("CONNECTED_") || action.starts_with("mcp__")
     {
