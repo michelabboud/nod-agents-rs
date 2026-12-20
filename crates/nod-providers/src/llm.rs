@@ -2223,7 +2223,7 @@ fn parse_mistral_tools_response(parsed: &Value) -> Result<ChatCompletionResponse
 /// credential. Dispatches on the Pi `api` identifier stored in the
 /// model definition spec.
 pub struct ChatClient {
-    http: reqwest::Client,
+    http: Result<reqwest::Client, reqwest::Error>,
     api: String,
     base_url: String,
     api_key: String,
@@ -2406,11 +2406,7 @@ fn google_completion_body(request: &CompletionRequest) -> Value {
 pub fn check_model_transport(address: &str, has_credentials: bool) -> Result<(), ProviderError> {
     if !has_credentials
         || url::Url::parse(address).is_ok_and(|url| {
-            url.scheme() == "https"
-                || (url.scheme() == "http"
-                    && url
-                        .host_str()
-                        .is_some_and(crate::discovered::fetch::loopback_host))
+            url.scheme() == "https" || (url.scheme() == "http" && model_url_is_loopback(&url))
         })
     {
         Ok(())
@@ -2419,13 +2415,30 @@ pub fn check_model_transport(address: &str, has_credentials: bool) -> Result<(),
     }
 }
 
+fn model_url_is_loopback(url: &url::Url) -> bool {
+    url.host_str()
+        .is_some_and(crate::discovered::fetch::loopback_host)
+}
+
+fn model_http_client(address: &str, timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if url::Url::parse(address).is_ok_and(|url| model_url_is_loopback(&url)) {
+        builder = builder.no_proxy();
+    }
+    builder.build()
+}
+
+fn model_client_error(error: &reqwest::Error) -> ProviderError {
+    ProviderError::Network {
+        message: format!("Could not create the model HTTP client: {error}"),
+    }
+}
+
 impl ChatClient {
     pub fn new(api: &str, base_url: &str, api_key: &str, workspace_id: Option<String>) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(300))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default();
+        let http = model_http_client(base_url, Duration::from_secs(300));
         Self {
             http,
             api: api.to_string(),
@@ -2443,14 +2456,23 @@ impl ChatClient {
         api_key: &str,
         workspace_id: Option<String>,
     ) -> Self {
+        // An injected client cannot override the direct loopback transport.
+        if url::Url::parse(base_url).is_ok_and(|url| model_url_is_loopback(&url)) {
+            return Self::new(api, base_url, api_key, workspace_id);
+        }
         Self {
-            http,
+            http: Ok(http),
             api: api.to_string(),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
             workspace_id,
             provider: None,
         }
+    }
+
+    fn http(&self) -> Result<&reqwest::Client, ProviderError> {
+        check_model_transport(&self.base_url, !self.api_key.is_empty())?;
+        self.http.as_ref().map_err(model_client_error)
     }
 
     /// Record the catalog provider id for gate checks
@@ -2648,8 +2670,17 @@ impl ChatClient {
         )
     }
 
+    pub(crate) fn redacted_failure_message(&self, error: &ProviderError) -> String {
+        crate::model_error::model_error_text(
+            &error.to_string(),
+            &[
+                &self.api_key,
+                self.workspace_id.as_deref().unwrap_or_default(),
+            ],
+        )
+    }
+
     async fn send_json(&self, request: reqwest::RequestBuilder) -> Result<Value, ProviderError> {
-        check_model_transport(&self.base_url, !self.api_key.is_empty())?;
         let response = request
             .send()
             .await
@@ -2714,7 +2745,7 @@ impl ChatClient {
     ) -> Result<ChatCompletionResponse, ProviderError> {
         let body = anthropic_tools_body(request);
         let mut builder = self
-            .http
+            .http()?
             .post(format!("{}/v1/messages", self.base_url))
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", "2023-06-01")
@@ -2735,7 +2766,7 @@ impl ChatClient {
         let parsed = self
             .send_json(
                 self.with_auth(
-                    self.http
+                    self.http()?
                         .post(format!("{}/chat/completions", self.base_url)),
                 )
                 .json(&body),
@@ -2779,7 +2810,7 @@ impl ChatClient {
         header: Option<(&str, String)>,
     ) -> Result<ChatCompletionResponse, ProviderError> {
         let body = responses_tools_body(request, self.provider_id());
-        let mut builder = self.http.post(url);
+        let mut builder = self.http()?.post(url);
         if let Some((name, value)) = header {
             builder = builder.header(name, value);
         }
@@ -2794,7 +2825,7 @@ impl ChatClient {
         let body = bedrock_tools_body(request);
         let parsed = self
             .send_json(
-                self.with_auth(self.http.post(self.bedrock_converse_url(&request.model)))
+                self.with_auth(self.http()?.post(self.bedrock_converse_url(&request.model)))
                     .json(&body),
             )
             .await?;
@@ -2808,7 +2839,7 @@ impl ChatClient {
         let body = mistral_tools_body(request);
         let parsed = self
             .send_json(
-                self.with_auth(self.http.post(self.mistral_chat_url()))
+                self.with_auth(self.http()?.post(self.mistral_chat_url()))
                     .json(&body),
             )
             .await?;
@@ -2823,7 +2854,7 @@ impl ChatClient {
         let url = self.google_generate_url(&request.model);
         let parsed = self
             .send_json(
-                self.http
+                self.http()?
                     .post(url)
                     .header("x-goog-api-key", &self.api_key)
                     .json(&body),
@@ -2838,7 +2869,7 @@ impl ChatClient {
     ) -> Result<CompletionResponse, ProviderError> {
         let body = anthropic_completion_body(request);
         let mut builder = self
-            .http
+            .http()?
             .post(format!("{}/v1/messages", self.base_url))
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", "2023-06-01")
@@ -2887,7 +2918,7 @@ impl ChatClient {
         let body = bedrock_completion_body(request)?;
         let parsed = self
             .send_json(
-                self.with_auth(self.http.post(self.bedrock_converse_url(&request.model)))
+                self.with_auth(self.http()?.post(self.bedrock_converse_url(&request.model)))
                     .json(&body),
             )
             .await?;
@@ -2926,7 +2957,7 @@ impl ChatClient {
     ) -> Result<CompletionResponse, ProviderError> {
         let body = chat_completion_body(request, self.provider_id(), &self.base_url, mistral);
         let parsed = self
-            .send_json(self.with_auth(self.http.post(url)).json(&body))
+            .send_json(self.with_auth(self.http()?.post(url)).json(&body))
             .await?;
         let message = parsed
             .get("choices")
@@ -2983,7 +3014,7 @@ impl ChatClient {
         header: Option<(&str, String)>,
     ) -> Result<CompletionResponse, ProviderError> {
         let body = responses_completion_body(request, self.provider_id());
-        let mut builder = self.http.post(url);
+        let mut builder = self.http()?.post(url);
         if let Some((name, value)) = header {
             builder = builder.header(name, value);
         }
@@ -3030,7 +3061,7 @@ impl ChatClient {
         let url = self.google_generate_url(&request.model);
         let parsed = self
             .send_json(
-                self.http
+                self.http()?
                     .post(url)
                     .header("x-goog-api-key", &self.api_key)
                     .json(&body),
@@ -3061,7 +3092,7 @@ impl ChatClient {
 
     async fn list_anthropic(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
         let mut builder = self
-            .http
+            .http()?
             .get(format!("{}/v1/models?limit=1000", self.base_url))
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", "2023-06-01");
@@ -3091,7 +3122,7 @@ impl ChatClient {
     async fn list_google(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
         let parsed = self
             .send_json(
-                self.http
+                self.http()?
                     .get(format!("{}/v1beta/models?pageSize=1000", self.base_url))
                     .header("x-goog-api-key", &self.api_key),
             )
@@ -3144,7 +3175,7 @@ impl ChatClient {
 
     async fn list_openai(&self, per_million: f64) -> Result<Vec<DiscoveredModel>, ProviderError> {
         let parsed = self
-            .send_json(self.with_auth(self.http.get(format!("{}/models", self.base_url))))
+            .send_json(self.with_auth(self.http()?.get(format!("{}/models", self.base_url))))
             .await?;
         Self::parse_openai_models(&parsed, per_million)
     }
@@ -3261,7 +3292,7 @@ impl ChatClient {
     async fn list_azure(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
         let parsed = self
             .send_json(
-                self.http
+                self.http()?
                     .get(format!("{}/models", self.base_url))
                     .header("api-key", &self.api_key),
             )
@@ -3290,7 +3321,7 @@ impl ChatClient {
     /// input modalities (`capabilities.vision`).
     async fn list_mistral(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
         let parsed = self
-            .send_json(self.with_auth(self.http.get(self.mistral_models_url())))
+            .send_json(self.with_auth(self.http()?.get(self.mistral_models_url())))
             .await?;
         Self::parse_mistral_models(&parsed)
     }
@@ -3387,11 +3418,8 @@ pub async fn get_json(
     secrets: &[String],
 ) -> Result<Value, ProviderError> {
     check_model_transport(url, !headers.is_empty())?;
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_default();
+    let http = model_http_client(url, Duration::from_secs(30))
+        .map_err(|error| model_client_error(&error))?;
     let mut builder = http.get(url);
     for (name, value) in headers {
         builder = builder.header(*name, value);
@@ -3683,12 +3711,8 @@ pub fn bedrock_runtime_base_url(region: &str) -> String {
     format!("https://bedrock-runtime.{region}.amazonaws.com")
 }
 
-fn catalog_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_default()
+fn catalog_http_client(address: &str) -> Result<reqwest::Client, ProviderError> {
+    model_http_client(address, Duration::from_secs(15)).map_err(|error| model_client_error(&error))
 }
 
 async fn catalog_get_json(
@@ -3737,7 +3761,7 @@ pub async fn bedrock_catalog(
     let root = root_override
         .map(|root| root.trim_end_matches('/').to_string())
         .unwrap_or_else(|| format!("https://bedrock.{region}.amazonaws.com"));
-    let http = catalog_http_client();
+    let http = catalog_http_client(&root)?;
     let mut available: Vec<String> = Vec::new();
     let foundations = catalog_get_json(
         &http,
@@ -3819,7 +3843,7 @@ pub async fn vertex_catalog(
         .map(|root| root.trim_end_matches('/').to_string())
         .unwrap_or_else(|| "https://aiplatform.googleapis.com/v1".to_string());
     check_model_transport(&root, true)?;
-    let http = catalog_http_client();
+    let http = catalog_http_client(&root)?;
     let body = serde_json::json!({
         "contents": [{ "role": "user", "parts": [{ "text": "nod" }] }]
     });
@@ -4047,7 +4071,13 @@ pub async fn list_endpoint_models(
             (format!("{url}/v1"), "/v1/models"),
         ]
     };
-    let http = catalog_http_client();
+    let http = catalog_http_client(url).map_err(|error| EndpointCatalogError {
+        failures: vec![EndpointListFailure {
+            path: "/models".to_string(),
+            status: 0,
+            detail: error.to_string(),
+        }],
+    })?;
     let mut failures: Vec<EndpointListFailure> = Vec::new();
     for (candidate, path_label) in &candidates {
         let mut builder = http.get(format!("{candidate}/models"));
@@ -4545,7 +4575,11 @@ pub async fn enrich_endpoint_models(
     }
     let base = found_base_url.trim_end_matches('/');
     let root = base.strip_suffix("/v1").unwrap_or(base).to_string();
-    let http = catalog_http_client();
+    // Keep the discovered catalog if direct transport is unavailable.
+    // A fallback client could route the optional probes through a proxy.
+    let Ok(http) = catalog_http_client(&root) else {
+        return listed;
+    };
     let (ollama, loaded_ps, studio_models) = if bifrost {
         (false, Vec::new(), Vec::new())
     } else {
@@ -4810,6 +4844,30 @@ mod tests {
             body
         )
         .into_bytes()
+    }
+
+    #[test]
+    fn loopback_model_clients_disable_proxy_routing() {
+        // Reqwest reports a proxies field only when the built client has
+        // proxy matchers, including its automatic system matcher. Check the
+        // positive control too, without logging any proxy configuration.
+        let has_proxy = |http: &reqwest::Client| format!("{http:?}").contains("proxies:");
+        assert!(has_proxy(&reqwest::Client::new()));
+        for url in [
+            "http://localhost:8080",
+            "http://127.0.0.2/v1",
+            "http://[::1]/v1",
+        ] {
+            let client = ChatClient::new("openai-completions", url, "test-key", None);
+            assert!(
+                !has_proxy(client.http().unwrap()),
+                "proxy enabled for {url}"
+            );
+            assert!(
+                !has_proxy(&catalog_http_client(url).unwrap()),
+                "catalog proxy enabled for {url}"
+            );
+        }
     }
 
     #[test]
