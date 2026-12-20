@@ -21,6 +21,7 @@
 | Astra B2 — desktop settings saved by truncate-and-rewrite | **CONFIRMED** (`ui.rs:3807-3839`). Loses connection settings, not user content. | Major |
 | Astra M1 = Sol M1 — self-host image has no Docker CLI for browser/workspace bridges | **CONFIRMED** (`Dockerfile` runtime stage installs only `ca-certificates curl`). Found independently by both. | Major |
 | Astra M9 = Sol M8 — manual dispatch on a tag can publish a release | **CONFIRMED** (`release.yml:135` checks only the ref). Found independently by both. | Major |
+| Fixed in 1.36.40 | Sol B4 (artifact input overwrite), Astra B2 (atomic desktop settings), Astra M9 = Sol M8 (release trigger), Astra M1 = Sol M1 (Docker CLI). Coordinator re-ran: artifacts 218 passed, desktop 109 passed (including the 20 loopback tests the lane could not run), clippy and fmt clean; Docker digest checked against Docker Hub. | Fixed, re-review pending |
 | All other findings | Not yet validated line by line; each is validated by the fix lane against source before it is fixed or closed, and recorded here. | Open |
 
 ## Report — Astra (`gpt-6.3-astra`)

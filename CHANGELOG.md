@@ -2,6 +2,15 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.36.40 — 2026-12-20
+
+### Fixed
+Release gate review fixes, lane B (Ari, Sol), each with a regression test that failed first:
+- The artifact tool refuses an output that is the same file as one of its inputs, hard links included, so an image edit can no longer overwrite its source.
+- The desktop app saves its settings through a private temporary file that is synced and then renamed over the old one, so a crash or failed write keeps the previous settings.
+- The release workflow publishes only for a pushed version tag; a manual run on a tag builds but never publishes.
+- The self-host image carries a pinned Docker CLI (`docker:29.10.2-cli` by digest), which the workspace and browser bridges need for `docker exec`; Docker CI checks it runs.
+
 ## 1.36.39 — 2026-12-20
 
 ### Added
