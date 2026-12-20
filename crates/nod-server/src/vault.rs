@@ -2329,18 +2329,18 @@ fn parse_body(bytes: &[u8]) -> Result<serde_json::Value, ApiError> {
     serde_json::from_slice(bytes).map_err(|_| vault_api_error(field_error()))
 }
 
-fn check_limit(bytes: &[u8], limit: usize) -> Result<(), ApiError> {
-    if bytes.len() > limit {
-        return Err(ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "This is too large. Import fewer logins at a time.",
-        ));
-    }
-    Ok(())
+fn body_rejection(error: axum::extract::rejection::BytesRejection) -> ApiError {
+    let status = error.status();
+    let message = if status == StatusCode::PAYLOAD_TOO_LARGE {
+        "This is too large. Import fewer logins at a time."
+    } else {
+        "Could not read the Vault request."
+    };
+    ApiError::new(status, message)
 }
 
-const VAULT_BODY_LIMIT: usize = 16_384;
-const IMPORT_BODY_LIMIT: usize = 5_000_000;
+pub(crate) const VAULT_BODY_LIMIT: usize = 16_384;
+pub(crate) const IMPORT_BODY_LIMIT: usize = 5_000_000;
 
 pub async fn list_handler(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
     let pool = state.require_pool()?.clone();
@@ -2379,9 +2379,9 @@ pub async fn list_handler(State(state): State<AppState>) -> ApiResult<serde_json
 
 pub async fn import_handler(
     State(state): State<AppState>,
-    body: axum::body::Bytes,
+    body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
 ) -> ApiResult<serde_json::Value> {
-    check_limit(&body, IMPORT_BODY_LIMIT)?;
+    let body = body.map_err(body_rejection)?;
     let pool = state.require_pool()?.clone();
     let keys = require_keys(&state)?;
     let parsed = parse_body(&body)?;
@@ -2393,9 +2393,9 @@ pub async fn import_handler(
 
 pub async fn create_handler(
     State(state): State<AppState>,
-    body: axum::body::Bytes,
+    body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
 ) -> ApiResult<serde_json::Value> {
-    check_limit(&body, VAULT_BODY_LIMIT)?;
+    let body = body.map_err(body_rejection)?;
     let pool = state.require_pool()?.clone();
     let keys = require_keys(&state)?;
     let parsed = parse_body(&body)?;
@@ -2420,9 +2420,9 @@ pub async fn create_handler(
 pub async fn update_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    body: axum::body::Bytes,
+    body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
 ) -> ApiResult<serde_json::Value> {
-    check_limit(&body, VAULT_BODY_LIMIT)?;
+    let body = body.map_err(body_rejection)?;
     let pool = state.require_pool()?.clone();
     let keys = require_keys(&state)?;
     let parsed = parse_body(&body)?;

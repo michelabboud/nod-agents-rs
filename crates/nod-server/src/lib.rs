@@ -782,6 +782,32 @@ async fn react_to_message(
     Ok(Json(json!({ "ok": true, "reaction": stored })))
 }
 
+/// Bodyless mutations also accept the empty JSON object used by web clients.
+async fn require_empty_body(
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Result<Response, ApiError> {
+    let (parts, body) = request.into_parts();
+    const EMPTY_OBJECT_LIMIT: usize = 1024;
+    let bytes = axum::body::to_bytes(body, EMPTY_OBJECT_LIMIT)
+        .await
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid request body."))?;
+    if !bytes.is_empty()
+        && !matches!(serde_json::from_slice::<Value>(&bytes), Ok(Value::Object(map)) if map.is_empty())
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Expected an empty request body.",
+        ));
+    }
+    Ok(next
+        .run(axum::http::Request::from_parts(
+            parts,
+            axum::body::Body::empty(),
+        ))
+        .await)
+}
+
 /// `POST /api/messages/{id}/pass` (upstream app.ts, `eb8d0dd5` +
 /// hardening `197b9a86`): send a pass card's body to the target
 /// bot's chat as the owner's message. Idempotent by
@@ -2156,15 +2182,31 @@ struct StopRequest {
 
 async fn stop_chat(
     State(state): State<AppState>,
-    body: Result<Option<Json<StopRequest>>, axum::extract::rejection::JsonRejection>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 ) -> ApiResult<Value> {
-    let scope = body
-        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid request body."))?
-        .map(|Json(request)| request)
-        .unwrap_or(StopRequest {
+    let scope = if body.is_empty() {
+        StopRequest {
             bot_id: None,
             all: None,
-        });
+        }
+    } else {
+        let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "Invalid request body.");
+        if !headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            })
+        {
+            return Err(invalid());
+        }
+        serde_json::from_slice::<StopRequest>(&body).map_err(|_| invalid())?
+    };
     if scope.all == Some(false) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -2380,7 +2422,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/bots", axum::routing::post(bots::create_bot_handler))
         .route(
             "/api/bots/{id}",
-            axum::routing::patch(bots::update_bot_handler).delete(bots::remove_bot_handler),
+            axum::routing::delete(bots::remove_bot_handler)
+                .layer(middleware::from_fn(require_empty_body))
+                .patch(bots::update_bot_handler),
         )
         .route("/api/bots/{id}/messages", get(bots::bot_messages))
         .route("/api/messages", get(list_messages))
@@ -2391,7 +2435,10 @@ pub fn router(state: AppState) -> Router {
             "/api/messages/{id}/reaction",
             axum::routing::post(react_to_message),
         )
-        .route("/api/messages/{id}/pass", axum::routing::post(pass_message))
+        .route(
+            "/api/messages/{id}/pass",
+            axum::routing::post(pass_message).layer(middleware::from_fn(require_empty_body)),
+        )
         .route(
             "/api/conversation/reset",
             axum::routing::post(reset_conversation),
@@ -2473,7 +2520,9 @@ pub fn router(state: AppState) -> Router {
                 )
                 .route(
                     "/api/vault/import",
-                    axum::routing::post(vault::import_handler),
+                    axum::routing::post(vault::import_handler).layer(
+                        axum::extract::DefaultBodyLimit::max(vault::IMPORT_BODY_LIMIT),
+                    ),
                 )
                 .route(
                     "/api/vault/{id}",
@@ -2495,9 +2544,13 @@ pub fn router(state: AppState) -> Router {
                 .route("/api/vault/{id}/icon", get(vault::icon_handler))
                 .route(
                     "/api/link-preview/opened",
-                    axum::routing::post(link_previews::opened_handler),
+                    axum::routing::post(link_previews::opened_handler).layer(
+                        axum::extract::DefaultBodyLimit::max(link_previews::OPENED_BODY_LIMIT),
+                    ),
                 )
-                .route_layer(axum::extract::DefaultBodyLimit::disable()),
+                .route_layer(axum::extract::DefaultBodyLimit::max(
+                    vault::VAULT_BODY_LIMIT,
+                )),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -2608,6 +2661,59 @@ mod tests {
         state.memory = Some(memory);
         state.added_skills = Some(added);
         state
+    }
+
+    #[tokio::test]
+    async fn mutation_bodies_are_checked_before_side_effects() {
+        use tower::ServiceExt;
+        let app = router(AppState::new(
+            None,
+            Configuration::default(),
+            PathBuf::new(),
+        ));
+        for (method, uri, body, expected) in [
+            (
+                "POST",
+                "/api/messages/invalid/pass",
+                r#"{"extra":true}"#,
+                400,
+            ),
+            ("DELETE", "/api/bots/invalid", r#"{"extra":true}"#, 400),
+            ("POST", "/api/thread/stop", r#"{"botId":"invalid"}"#, 400),
+            ("POST", "/api/thread/stop", "", 503),
+        ] {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            assert_eq!(
+                app.clone()
+                    .oneshot(request)
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                expected,
+                "{uri}"
+            );
+        }
+        for (uri, limit) in [
+            ("/api/vault", vault::VAULT_BODY_LIMIT),
+            ("/api/vault/import", vault::IMPORT_BODY_LIMIT),
+            ("/api/link-preview/opened", link_previews::OPENED_BODY_LIMIT),
+            ("/api/feedback", feedback::REQUEST_BYTES_LIMIT),
+            ("/api/feedback/report", feedback::REPORT_BODY_LIMIT),
+        ] {
+            let request = axum::http::Request::post(uri)
+                .body(axum::body::Body::from(vec![b' '; limit + 1]))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{uri}"
+            );
+        }
     }
 
     #[tokio::test]

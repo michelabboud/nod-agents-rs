@@ -31,8 +31,8 @@ const ATTACHMENT_LIMIT: usize = 3;
 const ATTACHMENT_BYTES_LIMIT: usize = 2 * 1024 * 1024;
 const TOTAL_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
 const REPORT_BYTES_LIMIT: usize = 512 * 1024;
-const REQUEST_BYTES_LIMIT: usize = 7 * 1024 * 1024;
-const REPORT_BODY_LIMIT: usize = 262_144;
+pub(crate) const REQUEST_BYTES_LIMIT: usize = 7 * 1024 * 1024;
+pub(crate) const REPORT_BODY_LIMIT: usize = 262_144;
 const ATTACHMENT_MIME_TYPES: &[&str] = &[
     "image/png",
     "image/jpeg",
@@ -3494,10 +3494,21 @@ async fn context_handler(
     Ok(no_store(Json(service.context_value()).into_response()))
 }
 
+fn body_rejection(error: axum::extract::rejection::BytesRejection) -> crate::ApiError {
+    let status = error.status();
+    let message = if status == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+        "Request body too large"
+    } else {
+        "Could not read the feedback request."
+    };
+    crate::ApiError::new(status, message)
+}
+
 async fn report_handler(
     State(state): State<crate::AppState>,
-    body: Bytes,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Response, crate::ApiError> {
+    let body = body.map_err(body_rejection)?;
     let service = svc(&state)?;
     let value = json_body(&body, REPORT_BODY_LIMIT)?;
     let input = parse_report_input(&value)?;
@@ -3514,8 +3525,9 @@ async fn report_handler(
 
 async fn submit_handler(
     State(state): State<crate::AppState>,
-    body: Bytes,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Response, crate::ApiError> {
+    let body = body.map_err(body_rejection)?;
     let started = Instant::now();
     let service = svc(&state)?;
     let value = json_body(&body, REQUEST_BYTES_LIMIT)?;
@@ -3548,8 +3560,9 @@ async fn draft_handler(
 async fn send_draft_handler(
     State(state): State<crate::AppState>,
     AxumPath(id): AxumPath<String>,
-    body: Bytes,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Response, crate::ApiError> {
+    let body = body.map_err(body_rejection)?;
     let started = Instant::now();
     let service = svc(&state)?;
     let id = path_id(&id)?;
@@ -3581,8 +3594,9 @@ async fn status_handler(
 async fn retry_handler(
     State(state): State<crate::AppState>,
     AxumPath(id): AxumPath<String>,
-    body: Bytes,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Response, crate::ApiError> {
+    let body = body.map_err(body_rejection)?;
     let service = svc(&state)?;
     let id = path_id(&id)?;
     let value = json_body(&body, DEFAULT_BODY_LIMIT)?;
@@ -3597,13 +3611,19 @@ async fn retry_handler(
 pub fn routes() -> Router<crate::AppState> {
     Router::new()
         .route("/api/feedback/context", get(context_handler))
-        .route("/api/feedback/report", post(report_handler))
-        .route("/api/feedback", post(submit_handler))
+        .route(
+            "/api/feedback/report",
+            post(report_handler).layer(axum::extract::DefaultBodyLimit::max(REPORT_BODY_LIMIT)),
+        )
+        .route(
+            "/api/feedback",
+            post(submit_handler).layer(axum::extract::DefaultBodyLimit::max(REQUEST_BYTES_LIMIT)),
+        )
         .route("/api/feedback/drafts/{id}", get(draft_handler))
         .route("/api/feedback/drafts/{id}/send", post(send_draft_handler))
         .route("/api/feedback/{id}", get(status_handler))
         .route("/api/feedback/{id}/retry", post(retry_handler))
-        .route_layer(axum::extract::DefaultBodyLimit::disable())
+        .route_layer(axum::extract::DefaultBodyLimit::max(DEFAULT_BODY_LIMIT))
 }
 
 #[cfg(test)]

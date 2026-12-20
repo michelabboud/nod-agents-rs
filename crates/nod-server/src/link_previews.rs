@@ -14,6 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub(crate) const OPENED_BODY_LIMIT: usize = 16 * 1024;
 const ICON_CACHE_LIMIT: usize = 128;
 const ICON_MAX_BYTES: usize = 128 * 1024;
 
