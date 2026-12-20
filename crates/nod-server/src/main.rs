@@ -3091,7 +3091,7 @@ impl nod_server::approvals::ConfirmationPresenter for DeterministicPresenter {
         &self,
         description: &nod_server::approvals::ApprovalDescription,
     ) -> Result<nod_server::approvals::Presentation, String> {
-        use nod_server::approvals::{approval_content, approval_title};
+        use nod_server::approvals::{approval_title, render_approval_question};
         if description.action == "CONNECTED_HTTP" {
             use nod_ports::ChannelProvider;
             use nod_providers::format::{telegram_text, whatsapp_text};
@@ -3192,47 +3192,8 @@ impl nod_server::approvals::ConfirmationPresenter for DeterministicPresenter {
             return gmail_delete_presentation(description);
         }
         let title = approval_title(&description.action).title;
-        let where_clause = if description.action == "NOD_browser" {
-            let control = match description.args.get("control") {
-                Some(serde_json::Value::String(text)) => text.clone(),
-                Some(serde_json::Value::Array(items)) => items
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                _ => String::new(),
-            };
-            match description
-                .args
-                .get("website")
-                .and_then(serde_json::Value::as_str)
-            {
-                Some(website) if !control.is_empty() => {
-                    format!(" ({control} on {website})")
-                }
-                Some(website) => format!(" ({website})"),
-                None => String::new(),
-            }
-        } else {
-            String::new()
-        };
-        let mut question = format!("Can Nod go ahead: {title}{where_clause}?");
-        let content = approval_content(&description.action, &description.args);
-        if let Some(fields) = content.get("fields").and_then(serde_json::Value::as_array) {
-            for field in fields {
-                let label = field.get("label").and_then(serde_json::Value::as_str);
-                let value = field.get("value").and_then(serde_json::Value::as_str);
-                if let (Some(label), Some(value)) = (label, value) {
-                    question.push_str(&format!("\n{label}: {value}"));
-                }
-            }
-        }
-        if let Some(body) = content.get("body").and_then(serde_json::Value::as_str) {
-            question.push_str(&format!("\n\n{body}"));
-            if content.get("bodyCut") == Some(&serde_json::Value::Bool(true)) {
-                question.push_str(" [truncated]");
-            }
-        }
+        let question =
+            render_approval_question(format!("Can Nod go ahead: {title}?"), description)?;
         Ok(nod_server::approvals::Presentation {
             question,
             card_question: None,
@@ -4322,13 +4283,19 @@ mod tests {
         description.args = json!({"tool":"edit", "path":"a b.md"});
         let rendered = DeterministicPresenter.present(&description).await.unwrap();
         assert!(rendered.question.contains("Operation: edit\nPath: a b.md"));
-        description.args = json!({"command": "x".repeat(4001)});
+        let command = format!("{}\necho end ", "x".repeat(9990));
+        description.args = json!({"command": command});
         let rendered = DeterministicPresenter.present(&description).await.unwrap();
-        assert!(
-            rendered
-                .question
-                .ends_with(&format!("{} [truncated]", "x".repeat(4000)))
-        );
+        assert!(rendered.question.ends_with(&command));
+
+        for channel in ["telegram:123", "whatsapp:456"] {
+            description.channel = Some(channel.into());
+            let error = DeterministicPresenter
+                .present(&description)
+                .await
+                .unwrap_err();
+            assert!(error.contains("whole action") && error.contains("did not run"));
+        }
     }
 
     #[tokio::test]

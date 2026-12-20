@@ -115,6 +115,12 @@ fn role_label(role: MessageRole) -> &'static str {
     }
 }
 
+// Older servers sent the workspace body as a preview and did not expose
+// the rest of the command. Declining such a card is still safe.
+fn workspace_approval_incomplete(approval: &ApprovalView) -> bool {
+    approval.body_cut == Some(true) && approval.title == "Run a workspace command"
+}
+
 fn approval_state_label(state: ApprovalState) -> &'static str {
     match state {
         ApprovalState::Pending => "pending",
@@ -1459,6 +1465,9 @@ impl ChatView {
         approval: ApprovalView,
         approved: bool,
     ) {
+        if approved && workspace_approval_incomplete(&approval) {
+            return;
+        }
         if !self.state.begin_approval_answer(approval.id) {
             return;
         }
@@ -3100,6 +3109,28 @@ impl Render for ChatView {
                                 approval_state_label(approval.state),
                                 approval.title
                             ));
+                        if let Some(body) = &approval.body {
+                            card = card.child(div().w_full().min_w_0().whitespace_normal().child(body.clone()));
+                        }
+                        if let Some(fields) = &approval.fields {
+                            card = card.child(div().flex().flex_col().gap_1().children(
+                                fields.iter().map(|f| {
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .child(format!("{}: {}", f.label, f.value))
+                                }),
+                            ));
+                        }
+                        let incomplete = workspace_approval_incomplete(approval);
+                        if approval.body_cut == Some(true) {
+                            let message = if incomplete {
+                                "The server supplied only part of this command. Request it again after updating the server."
+                            } else {
+                                "Body preview was shortened."
+                            };
+                            card = card.child(div().text_sm().text_color(rgb(TEXT_MUTED)).child(message));
+                        }
                         if approval.state.is_pending() {
                             if self.state.is_approval_in_flight(approval.id) {
                                 card = card.child(
@@ -3124,8 +3155,7 @@ impl Render for ChatView {
                                 let message_id = msg.id;
                                 let approval_for_decline = approval.clone();
                                 let approval_for_approve = approval.clone();
-                                card = card.child(
-                                    div()
+                                let mut buttons = div()
                                         .mt_1()
                                         .flex()
                                         .flex_row()
@@ -3150,8 +3180,9 @@ impl Render for ChatView {
                                                     )
                                                 }))
                                                 .child(decline_label),
-                                        )
-                                        .child(
+                                        );
+                                if !incomplete {
+                                    buttons = buttons.child(
                                             div()
                                                 .id(format!("approval-approve-{}", approval.id))
                                                 .px_3()
@@ -3184,22 +3215,10 @@ impl Render for ChatView {
                                                     )
                                                 }))
                                                 .child(approve_label),
-                                        ),
-                                );
+                                    );
+                                }
+                                card = card.child(buttons);
                             }
-                        }
-                        if let Some(body) = &approval.body {
-                            card = card.child(body.clone());
-                        }
-                        if let Some(fields) = &approval.fields {
-                            card = card.child(div().flex().flex_col().gap_1().children(
-                                fields.iter().map(|f| {
-                                    div()
-                                        .text_sm()
-                                        .text_color(rgb(TEXT_MUTED))
-                                        .child(format!("{}: {}", f.label, f.value))
-                                }),
-                            ));
                         }
                         card
                     }
@@ -4397,6 +4416,35 @@ mod tests {
             banner.contains("Local server failed to start: exited (code 3): boom"),
             "banner must carry the launch reason incl. stderr tail: {banner}"
         );
+    }
+
+    #[gpui::test]
+    fn incomplete_approval_cannot_be_accepted(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let approval = ApprovalView {
+            id: uuid::Uuid::new_v4(),
+            state: ApprovalState::Pending,
+            title: "Run a workspace command".into(),
+            app: None,
+            slug: None,
+            decline: None,
+            fields: None,
+            body: Some("partial".into()),
+            body_cut: Some(true),
+            card_question: None,
+            failure: None,
+        };
+        let mut message = msg("confirm?", MessageRole::Assistant);
+        let message_id = message.id;
+        message.approval = Some(approval.clone());
+        let view = cx
+            .new(|cx| ChatView::with_initial_state(test_client(), ready_state(vec![message]), cx));
+        view.update(cx, |view, cx| {
+            view.answer_approval(cx, message_id, approval.clone(), true);
+            assert!(!view.state.is_approval_in_flight(approval.id));
+            view.answer_approval(cx, message_id, approval.clone(), false);
+            assert!(view.state.is_approval_in_flight(approval.id));
+        });
     }
 
     #[gpui::test]
