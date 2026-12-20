@@ -5338,6 +5338,12 @@ async fn wake_check_changed_resumes_task_with_precheck_summary() {
     )
     .await;
     slice6_arm_due_check(&pool, &owner, task_id).await;
+    let (due, check): (time::OffsetDateTime, serde_json::Value) =
+        sqlx::query_as("SELECT next_check,wake_check FROM tasks WHERE id=$1")
+            .bind(task_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     let before = slice6_session_turn_count(&pool, &owner, task_id).await;
 
     tasks.wake_due().await.expect("wake due tasks");
@@ -5371,6 +5377,34 @@ async fn wake_check_changed_resumes_task_with_precheck_summary() {
             .await
             .expect("read claimed task");
     assert!(cleared && check_cleared, "claim clears the check");
+
+    // The evaluator has no more scripted results. Replaying this check
+    // should consume it without evaluating or rescheduling it.
+    sqlx::query("UPDATE turns SET status='succeeded',finished_at=now() WHERE id=$1")
+        .bind(resumed_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET next_check=$2,wake_check=$3 WHERE id=$1")
+        .bind(task_id)
+        .bind(due)
+        .bind(check)
+        .execute(&pool)
+        .await
+        .unwrap();
+    tasks.wake_due().await.unwrap();
+    let consumed: bool = sqlx::query_scalar(
+        "SELECT next_check IS NULL AND wake_check IS NULL FROM tasks WHERE id=$1",
+    )
+    .bind(task_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(consumed);
+    assert_eq!(
+        slice6_session_turn_count(&pool, &owner, task_id).await,
+        before + 1
+    );
 }
 
 #[tokio::test]

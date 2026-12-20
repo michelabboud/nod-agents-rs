@@ -5086,16 +5086,14 @@ mod tests {
             .await
             .unwrap()
         }
-        // Bot schedule: forced web channel regardless of the owner
-        // channel port. (`start_run` also passes `bot_id` in
-        // `EnqueueOptions`; persisting it on the turn is the task
-        // runtime's job, outside this schedules-area pin.)
+        // A bot schedule uses web delivery and retains the selected bot.
         let bot_schedule = schedules
             .create(&bot_scope_create_json(Some(bot)), None)
             .await
             .unwrap();
-        let (channel, _turn_bot) = run_now_turn(&schedules, &pool, &bot_schedule).await;
+        let (channel, turn_bot) = run_now_turn(&schedules, &pool, &bot_schedule).await;
         assert_eq!(channel, "web");
+        assert_eq!(turn_bot, Some(bot));
         // Control: a bot-less schedule uses the owner channel port.
         let plain_schedule = schedules
             .create(&bot_scope_create_json(None), None)

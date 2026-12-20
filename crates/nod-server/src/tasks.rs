@@ -3596,7 +3596,15 @@ impl Tasks {
                 Vec::new();
             for row in rows {
                 let parsed = row.3.as_ref().and_then(WakeCheck::parse);
-                if parsed.is_some() && self.ports.evaluate_wake_check.is_some() {
+                // A completed replay must skip the evaluator, which could
+                // otherwise reschedule the already consumed instant.
+                if parsed.is_some()
+                    && self.ports.evaluate_wake_check.is_some()
+                    && !self
+                        .timer_identity(tx.as_mut(), thread_id, row.0, row.2)
+                        .await?
+                        .1
+                {
                     with_check.push(row);
                 } else {
                     plain.push(row);
@@ -3734,6 +3742,34 @@ impl Tasks {
         Ok(())
     }
 
+    async fn timer_identity(
+        &self,
+        conn: &mut PgConnection,
+        thread_id: Uuid,
+        task_id: Uuid,
+        expected_next_check: OffsetDateTime,
+    ) -> ServiceResult<(String, bool)> {
+        let source_id = format!(
+            "task-check:{}:{}",
+            task_id,
+            expected_next_check.unix_timestamp_nanos() / 1_000_000
+        );
+        // Re-arming an already consumed instant is idempotent. Preserve
+        // the current task pointer and never requeue the old delivery.
+        let consumed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE owner_id=$1 AND source_id=$2
+             AND task_id=$3 AND thread_id=$4 AND source='resume'
+             AND status IN ('succeeded','failed','cancelled'))",
+        )
+        .bind(&self.owner_id)
+        .bind(&source_id)
+        .bind(task_id)
+        .bind(thread_id)
+        .fetch_one(conn)
+        .await?;
+        Ok((source_id, consumed))
+    }
+
     async fn claim_wake(
         &self,
         thread_id: Uuid,
@@ -3755,6 +3791,7 @@ impl Tasks {
         let claimed = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE tasks SET next_check=NULL,wake_check=NULL,updated_at=now() \
              WHERE id=$1 AND owner_id=$2 AND state='open' AND next_check=$3 AND turn_id=$4 \
+               AND (activity_key IS NULL OR NOT EXISTS (SELECT 1 FROM preferences p WHERE p.owner_id=tasks.owner_id AND p.proactive_paused)) \
                AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=tasks.owner_id AND u.session_id=tasks.session_id \
                  AND (u.status IN ('queued','running') OR ({waiting_u})))"
         )))
@@ -3768,27 +3805,13 @@ impl Tasks {
             tx.rollback().await.ok();
             return Ok(false);
         }
-        let source_id = format!(
-            "task-check:{}:{}",
-            task_id,
-            expected_next_check.unix_timestamp_nanos() / 1_000_000
-        );
-        // Re-arming an already consumed instant is idempotent. Preserve
-        // the current task pointer and never requeue the old delivery.
-        let consumed: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM turns WHERE owner_id=$1 AND source_id=$2
-             AND task_id=$3 AND thread_id=$4 AND source='resume'
-             AND status IN ('succeeded','failed','cancelled'))",
-        )
-        .bind(&self.owner_id)
-        .bind(&source_id)
-        .bind(task_id)
-        .bind(thread_id)
-        .fetch_one(tx.as_mut())
-        .await?;
+        let (source_id, consumed) = self
+            .timer_identity(tx.as_mut(), thread_id, task_id, expected_next_check)
+            .await?;
         if consumed {
             tx.commit().await?;
-            return Ok(false);
+            // Clearing next_check also changes the task list.
+            return Ok(true);
         }
         self.runtime
             .resume_turn(
