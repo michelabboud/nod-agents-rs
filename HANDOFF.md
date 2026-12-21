@@ -1,5 +1,9 @@
 # Handoff
 
+The 1.37.0 alpha candidate builds on checkpoint 1.36.44 (`ccb92f0`). Use the [release checklist](docs/release-checklist.md) and verify the exact candidate's GitHub runs before publishing. Earlier review records cover the changes named in each report.
+
+## Previous checkpoint
+
 Current candidate — [1.36.44 follow-up repairs and verification](docs/handoffs/2026-12-20-1.36.44-candidate.md). Release 1.37.0 remains blocked pending the checklist.
 
 ## Historical status before recovery

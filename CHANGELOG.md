@@ -2,6 +2,28 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.37.0 — 2026-12-21
+
+**Alpha prerelease for early testing.** Use an isolated test account and
+back up your database before upgrading. Startup adds a nullable column
+to the threads table. Read the [downgrade notes](https://github.com/michelabboud/nod-agents-rs/blob/v1.37.0/docs/adr/0005-main-chat-clear-and-approval-scope.md)
+before reverting.
+
+- Workspace approvals show the complete command. Browser confirmations
+  identify the destination and submitted fields. Site reads honor saved rules.
+- Telegram webhook status requires sign-in. Tool output masks known secrets
+  before it reaches the model.
+- Public fetch works with Claude CLI. Model readiness checks reject remote
+  HTTP endpoints that would receive a key.
+- Clearing the main conversation preserves bot and task history. Timed
+  checks retain the task revision and avoid repeating completed deliveries.
+
+The archives contain unsigned binaries. Packaged desktop behavior on
+Linux, macOS and Windows, live models, real WhatsApp pairing and the pinned
+browser worker still need hands-on verification. Browser history actions
+require a verifiable destination. Existing queued tasks receive no automatic
+backfill.
+
 ## 1.36.44 — 2026-12-20
 
 ### Follow-up to the 1.36.43 reviews
