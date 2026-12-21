@@ -1407,6 +1407,23 @@ fn valid_browser_key(value: &Value) -> bool {
             .is_none_or(|ops| ops == &json!(["verify"]))
 }
 
+/// Upstream `managedAddressError` (`shared/managed-callback.ts`):
+/// the broker loopback address form only covers loopback HTTP
+/// and public HTTPS server addresses.
+const MANAGED_ADDRESS_ERROR: &str = "Managed app sign-in cannot use this server address. Set NOD_PUBLIC_URL to an HTTPS address with a domain name, such as https://nod.example.com, or use HTTP on localhost with an SSH tunnel. Restart Nod and open that address.";
+
+/// Upstream `managedAddress` loopback host labels: the broker
+/// expects `localhost` / `ipv4` / `ipv6`, never the raw address
+/// (`127.0.0.1` as a host label is refused with HTTP 400).
+fn loopback_host_label(host: &str) -> Option<&'static str> {
+    match host {
+        "localhost" => Some("localhost"),
+        "127.0.0.1" => Some("ipv4"),
+        "::1" => Some("ipv6"),
+        _ => None,
+    }
+}
+
 fn ipv4_literal(hostname: &str) -> bool {
     let parts: Vec<&str> = hostname.split('.').collect();
     parts.len() == 4
@@ -1504,8 +1521,9 @@ impl ComposioProxy {
                 let parsed_callback = Url::parse(&callback_href)
                     .map_err(|_| "The integration callback address is invalid.".to_string())?;
                 let port = parsed_callback.port().unwrap_or(80);
-                let host = parsed_callback.host_str().unwrap_or("").to_string();
                 if parsed_callback.scheme() == "http" {
+                    let host = loopback_host_label(parsed_callback.host_str().unwrap_or(""))
+                        .ok_or_else(|| MANAGED_ADDRESS_ERROR.to_string())?;
                     body.insert(
                         "callback".to_string(),
                         json!({ "type": "loopback", "host": host, "port": port }),
@@ -1531,11 +1549,13 @@ impl ComposioProxy {
                         json!({ "type": "https", "url": browser_origin }),
                     );
                 } else {
+                    let host = loopback_host_label(browser_url.host_str().unwrap_or_default())
+                        .ok_or_else(|| MANAGED_ADDRESS_ERROR.to_string())?;
                     body.insert(
                         "uiOrigin".to_string(),
                         json!({
                             "type": "loopback",
-                            "host": browser_url.host_str().unwrap_or_default(),
+                            "host": host,
                             "port": browser_url.port().unwrap_or(80),
                         }),
                     );
@@ -2696,6 +2716,17 @@ mod tests {
             INTEGRATION_PROXY_USER_AGENT,
             format!("nod/{}", env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[test]
+    fn loopback_host_labels_match_broker_address_form() {
+        // The broker's loopback address form takes these labels,
+        // never the raw address: `127.0.0.1` is refused (HTTP 400).
+        assert_eq!(loopback_host_label("localhost"), Some("localhost"));
+        assert_eq!(loopback_host_label("127.0.0.1"), Some("ipv4"));
+        assert_eq!(loopback_host_label("::1"), Some("ipv6"));
+        assert_eq!(loopback_host_label("example.com"), None);
+        assert_eq!(loopback_host_label(""), None);
     }
 
     struct HeaderKeyStore;

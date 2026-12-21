@@ -462,9 +462,21 @@ fn valid_browser_key(body: &Value) -> Option<Value> {
         return None;
     }
     let key = object.get("browserKey")?.as_object()?;
-    if key.len() != 4
+    // A real browser's `exportKey('jwk', publicKey)` adds
+    // `ext: true` and `key_ops: ["verify"]` to the four core
+    // fields; upstream's schemas accept exactly those two
+    // optional fields (and the provider re-validates the same
+    // shape before the broker call), so mirror that here
+    // instead of demanding four fields only.
+    if key
+        .keys()
+        .any(|name| !matches!(name.as_str(), "kty" | "crv" | "x" | "y" | "ext" | "key_ops"))
         || key.get("kty").and_then(Value::as_str) != Some("EC")
         || key.get("crv").and_then(Value::as_str) != Some("P-256")
+        || key.get("ext").is_some_and(|ext| *ext != Value::Bool(true))
+        || key
+            .get("key_ops")
+            .is_some_and(|ops| ops != &json!(["verify"]))
     {
         return None;
     }
@@ -710,8 +722,24 @@ mod tests {
     fn browser_key_shape_is_strict() {
         let good = json!({ "browserKey": { "kty": "EC", "crv": "P-256", "x": random_token(), "y": random_token() } });
         assert!(valid_browser_key(&good).is_some());
+        // What a real browser sends: `exportKey('jwk', publicKey)`
+        // adds `ext: true` and `key_ops: ["verify"]`.
+        let browser = json!({ "browserKey": { "kty": "EC", "crv": "P-256", "x": random_token(), "y": random_token(), "ext": true, "key_ops": ["verify"] } });
+        assert!(valid_browser_key(&browser).is_some());
         let bad = json!({ "browserKey": { "kty": "RSA", "crv": "P-256", "x": random_token(), "y": random_token() } });
         assert!(valid_browser_key(&bad).is_none());
+        let bad_crv = json!({ "browserKey": { "kty": "EC", "crv": "P-384", "x": random_token(), "y": random_token() } });
+        assert!(valid_browser_key(&bad_crv).is_none());
+        let bad_x = json!({ "browserKey": { "kty": "EC", "crv": "P-256", "x": "short", "y": random_token() } });
+        assert!(valid_browser_key(&bad_x).is_none());
+        let bad_y = json!({ "browserKey": { "kty": "EC", "crv": "P-256", "x": random_token(), "y": "short" } });
+        assert!(valid_browser_key(&bad_y).is_none());
+        let bad_ext = json!({ "browserKey": { "kty": "EC", "crv": "P-256", "x": random_token(), "y": random_token(), "ext": false } });
+        assert!(valid_browser_key(&bad_ext).is_none());
+        let bad_ops = json!({ "browserKey": { "kty": "EC", "crv": "P-256", "x": random_token(), "y": random_token(), "key_ops": ["sign"] } });
+        assert!(valid_browser_key(&bad_ops).is_none());
+        let extra = json!({ "browserKey": { "kty": "EC", "crv": "P-256", "x": random_token(), "y": random_token(), "kid": "x" } });
+        assert!(valid_browser_key(&extra).is_none());
         assert!(valid_browser_key(&json!({})).is_none());
     }
 }

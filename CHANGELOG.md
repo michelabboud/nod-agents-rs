@@ -2,6 +2,14 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.37.1 — 2026-12-21
+
+- Connected-app sign-in works again for managed apps (Gmail, Google
+  Calendar, and the other Composio toolkits): the hosted sign-in page
+  accepts the browser key shape real browsers send, and the broker
+  loopback addresses use the `ipv4`/`localhost`/`ipv6` host labels it
+  expects instead of the raw address.
+
 ## 1.37.0 — 2026-12-21
 
 **Alpha prerelease for early testing.** Use an isolated test account and
