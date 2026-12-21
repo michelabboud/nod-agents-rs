@@ -21,8 +21,8 @@ before reverting.
 The archives contain unsigned binaries. Packaged desktop behavior on
 Linux, macOS and Windows, live models, real WhatsApp pairing and the pinned
 browser worker still need hands-on verification. Browser history actions
-require a verifiable destination. Existing queued tasks receive no automatic
-backfill.
+require a verifiable destination. Task resumes queued before the upgrade do
+not automatically gain the new task links.
 
 ## 1.36.44 — 2026-12-20
 
