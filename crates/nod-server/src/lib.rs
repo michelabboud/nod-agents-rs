@@ -1013,19 +1013,17 @@ async fn reset_conversation(
     }
     let request: ResetRequest = serde_json::from_value(body)
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid reset request."))?;
-    if request.forget {
-        let forget_learned = !state.auth.desktop && state.memory.is_some();
-        if !forget_learned {
-            return Err(ApiError::new(StatusCode::NOT_FOUND, "Not found."));
-        }
-        state
-            .memory
-            .as_ref()
-            .expect("checked above")
-            .control(&json!({ "clear": true }))
-            .await
-            .map_err(|e| ApiError::internal("reset_forget", e))?;
-    }
+    let forget = if request.forget {
+        Some(
+            state
+                .memory
+                .as_ref()
+                .filter(|_| !state.auth.desktop)
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Not found."))?,
+        )
+    } else {
+        None
+    };
     let pool = state.require_pool()?.clone();
     let mut tx = pool
         .begin()
@@ -1036,9 +1034,15 @@ async fn reset_conversation(
         .map_err(|e| ApiError::internal("reset_lock", e))?;
     if active != request.thread_id {
         return Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::CONFLICT,
             "This conversation has changed. Reload it before clearing messages.",
         ));
+    }
+    if let Some(memory) = forget {
+        memory
+            .clear_for_reset(&mut tx)
+            .await
+            .map_err(|e| ApiError::internal("reset_forget", e))?;
     }
     let scope = tasks::CancelScope {
         session_id: None,
@@ -1068,6 +1072,9 @@ async fn reset_conversation(
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("reset_commit", e))?;
+    if let Some(memory) = forget {
+        memory.invalidate_cache();
+    }
     state.events.refresh();
     Ok(Json(json!({
         "ok": true,
@@ -2525,6 +2532,148 @@ pub fn router(state: AppState) -> Router {
 mod tests {
     use super::*;
     use axum::extract::{Path, Query, State};
+
+    fn reset_state(pool: Option<PgPool>, memory_pool: PgPool, owner: &str) -> AppState {
+        let configuration = Configuration {
+            conversation_reset_enabled: true,
+            ..Default::default()
+        };
+        let mut state = AppState::new(pool, configuration, PathBuf::new());
+        state.owner_id = owner.into();
+        let memory = Arc::new(memory::MemoryService::new(
+            memory_pool.clone(),
+            owner.into(),
+            Arc::new(memory::NoopMemorySink),
+        ));
+        let added = Arc::new(added_skills::AddedSkills::new(
+            memory_pool,
+            owner.into(),
+            vec![],
+            Arc::new(added_skills::FnLearnedNames {
+                provide: || Box::pin(async { Vec::new() }),
+            }),
+            None,
+            None,
+            None,
+        ));
+        memory.set_added_skills(added.clone());
+        state.memory = Some(memory);
+        state.added_skills = Some(added);
+        state
+    }
+
+    #[tokio::test]
+    async fn forget_reset_requires_thread_store_before_touching_memory() {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        pool.close().await;
+        let state = reset_state(None, pool, "owner");
+        let body = json!({"threadId": Uuid::new_v4(), "forget": true});
+        let error = reset_conversation(State(state), Json(body))
+            .await
+            .unwrap_err();
+        // The missing thread store returns 503. Touching the closed memory
+        // pool before checking the thread would return a memory failure (500).
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn stale_forget_reset_preserves_memory_skills_and_drafts() {
+        let url = std::env::var("TEST_DATABASE_URL").unwrap();
+        let pool = PgPool::connect(&url).await.unwrap();
+        let owner = format!("forget-test-{}", Uuid::new_v4());
+        db::initialize_database(&pool, &owner).await.unwrap();
+        let state = reset_state(Some(pool.clone()), pool.clone(), &owner);
+        let old = thread::active_thread(&pool, &owner).await.unwrap();
+        let reset = |id: Uuid, forget: bool| {
+            reset_conversation(
+                State(state.clone()),
+                Json(json!({"threadId": id, "forget": forget})),
+            )
+        };
+        let first = ok(reset(old, false).await, "first window reset");
+        let active = thread::active_thread(&pool, &owner).await.unwrap();
+        assert_ne!(old, active);
+        assert_eq!(first["threadId"], json!(active));
+        let memory = state.memory.as_ref().unwrap();
+        memory
+            .add(&json!({"area": "preferences", "text": "I prefer mint tea."}))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO added_skills(owner_id,name,description,body,source,hash) VALUES($1,'tea','Tea','Brew tea','local','hash')")
+            .bind(&owner).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO added_skill_drafts(owner_id,id,preview) VALUES($1,$2,'{}')")
+            .bind(&owner)
+            .bind(Uuid::new_v4())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let snapshot = || {
+            sqlx::query_as::<_, (String, Vec<u8>, i64, i64)>(
+                "SELECT version, bytes, (SELECT count(*) FROM added_skills WHERE owner_id=$1), \
+             (SELECT count(*) FROM added_skill_drafts WHERE owner_id=$1) \
+             FROM private_objects WHERE owner_id=$1 AND object_key=$2",
+            )
+            .bind(&owner)
+            .bind(memory::MEMORY_KEY)
+            .fetch_one(&pool)
+        };
+        let before = snapshot().await.unwrap();
+        assert_eq!(memory.load_tree().await.unwrap().entries.len(), 1);
+        let error = reset(old, true).await.unwrap_err();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(
+            error.message(),
+            "This conversation has changed. Reload it before clearing messages."
+        );
+        assert_eq!(thread::active_thread(&pool, &owner).await.unwrap(), active);
+        assert_eq!(snapshot().await.unwrap(), before);
+
+        // Let the handler read the active id and clear learned data, then
+        // force its archive UPDATE to fail. The whole reset must roll back.
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(db::SCHEMA_INITIALIZATION_LOCK)
+            .execute(blocker.as_mut())
+            .await
+            .unwrap();
+        sqlx::query("SELECT id FROM threads WHERE id=$1 FOR UPDATE")
+            .bind(active)
+            .fetch_one(blocker.as_mut())
+            .await
+            .unwrap();
+        let worker = sqlx::postgres::PgPoolOptions::new()
+            .after_connect(|connection, _| {
+                Box::pin(async move {
+                    sqlx::query("SET lock_timeout = '250ms'")
+                        .execute(connection)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+        let mut blocked = state.clone();
+        blocked.pool = Some(worker);
+        let error = reset_conversation(
+            State(blocked),
+            Json(json!({"threadId": active, "forget": true})),
+        )
+        .await
+        .unwrap_err();
+        blocker.rollback().await.unwrap();
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(thread::active_thread(&pool, &owner).await.unwrap(), active);
+        assert_eq!(snapshot().await.unwrap(), before);
+
+        let second = ok(reset(active, true).await, "current window reset");
+        assert_eq!(second["previousThreadId"], json!(active));
+        let after = snapshot().await.unwrap();
+        assert_ne!(after.0, before.0);
+        assert_eq!((after.2, after.3), (0, 0));
+        assert!(memory.load_tree().await.unwrap().entries.is_empty());
+    }
 
     fn test_profile(name: &str) -> bots::BotProfile {
         bots::BotProfile {

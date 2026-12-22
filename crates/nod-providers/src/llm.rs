@@ -446,6 +446,10 @@ pub struct DiscoveredModel {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
+    #[error(
+        "Use HTTPS for a remote model server with an API key. HTTP is allowed only on loopback."
+    )]
+    InsecureEndpoint,
     #[error("provider answered HTTP {status}: {detail}")]
     Http { status: u16, detail: String },
     #[error("provider request failed: {message}")]
@@ -461,7 +465,7 @@ impl ProviderError {
             ProviderError::Http { status, .. } => {
                 matches!(status, 408 | 409 | 425 | 429) || *status >= 500
             }
-            ProviderError::Decode { .. } => false,
+            ProviderError::InsecureEndpoint | ProviderError::Decode { .. } => false,
         }
     }
 
@@ -2397,6 +2401,24 @@ fn google_completion_body(request: &CompletionRequest) -> Value {
     body
 }
 
+/// Check the parsed URL, never a host prefix or DNS result. Saved endpoints
+/// can predate the HTTPS default, so the sender enforces this too.
+pub fn check_model_transport(address: &str, has_credentials: bool) -> Result<(), ProviderError> {
+    if !has_credentials
+        || url::Url::parse(address).is_ok_and(|url| {
+            url.scheme() == "https"
+                || (url.scheme() == "http"
+                    && url
+                        .host_str()
+                        .is_some_and(crate::discovered::fetch::loopback_host))
+        })
+    {
+        Ok(())
+    } else {
+        Err(ProviderError::InsecureEndpoint)
+    }
+}
+
 impl ChatClient {
     pub fn new(api: &str, base_url: &str, api_key: &str, workspace_id: Option<String>) -> Self {
         let http = reqwest::Client::builder()
@@ -2627,6 +2649,7 @@ impl ChatClient {
     }
 
     async fn send_json(&self, request: reqwest::RequestBuilder) -> Result<Value, ProviderError> {
+        check_model_transport(&self.base_url, !self.api_key.is_empty())?;
         let response = request
             .send()
             .await
@@ -3363,6 +3386,7 @@ pub async fn get_json(
     headers: &[(&str, String)],
     secrets: &[String],
 ) -> Result<Value, ProviderError> {
+    check_model_transport(url, !headers.is_empty())?;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
@@ -3672,6 +3696,7 @@ async fn catalog_get_json(
     url: &str,
     api_key: &str,
 ) -> Result<Value, ProviderError> {
+    check_model_transport(url, !api_key.is_empty())?;
     let response = http
         .get(url)
         .header("Authorization", format!("Bearer {api_key}"))
@@ -3793,6 +3818,7 @@ pub async fn vertex_catalog(
     let root = root_override
         .map(|root| root.trim_end_matches('/').to_string())
         .unwrap_or_else(|| "https://aiplatform.googleapis.com/v1".to_string());
+    check_model_transport(&root, true)?;
     let http = catalog_http_client();
     let body = serde_json::json!({
         "contents": [{ "role": "user", "parts": [{ "text": "nod" }] }]
@@ -4006,6 +4032,13 @@ pub async fn list_endpoint_models(
     api_key: &str,
 ) -> Result<(String, Vec<DiscoveredModel>), EndpointCatalogError> {
     let url = credential_url.trim_end_matches('/');
+    check_model_transport(url, !api_key.is_empty()).map_err(|error| EndpointCatalogError {
+        failures: vec![EndpointListFailure {
+            path: "/models".to_string(),
+            status: 0,
+            detail: error.to_string(),
+        }],
+    })?;
     let candidates: Vec<(String, &'static str)> = if url.ends_with("/v1") {
         vec![(url.to_string(), "/models")]
     } else {
@@ -4505,6 +4538,11 @@ pub async fn enrich_endpoint_models(
     bifrost: bool,
     datasheet_url: Option<&str>,
 ) -> Vec<DiscoveredModel> {
+    // Enrichment is optional. Never send a probe when called directly
+    // with an endpoint that discovery would have refused.
+    if check_model_transport(found_base_url, !api_key.is_empty()).is_err() {
+        return listed;
+    }
     let base = found_base_url.trim_end_matches('/');
     let root = base.strip_suffix("/v1").unwrap_or(base).to_string();
     let http = catalog_http_client();
@@ -4772,6 +4810,72 @@ mod tests {
             body
         )
         .into_bytes()
+    }
+
+    #[test]
+    fn model_transport_allows_keyless_http_and_limits_keyed_http_to_loopback() {
+        for host in ["localhost", "127.0.0.1", "127.42.0.2", "[::1]"] {
+            assert!(check_model_transport(&format!("http://{host}:8080/v1"), true).is_ok());
+        }
+        for host in [
+            "models.example",
+            "localhost.example",
+            "192.168.1.1",
+            "[2001:db8::1]",
+        ] {
+            let address = format!("http://{host}:8080/v1");
+            assert!(check_model_transport(&address, false).is_ok());
+            assert!(matches!(
+                check_model_transport(&address, true),
+                Err(ProviderError::InsecureEndpoint)
+            ));
+            assert!(check_model_transport(&format!("https://{host}:8080/v1"), true).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_http_key_is_refused_before_discovery_and_inference() {
+        // The transport itself rejects HTTP without opening a socket. If
+        // reached, it would give a retryable network error instead.
+        let http = reqwest::Client::builder().https_only(true).build().unwrap();
+        let client = ChatClient::with_http_client(
+            http,
+            "openai-completions",
+            "http://models.invalid/v1",
+            "test-key",
+            None,
+        );
+        let catalog_error = client.list_models(1.0).await.unwrap_err();
+        let chat_error = client
+            .complete_with_tools(&sample_tools_request())
+            .await
+            .unwrap_err();
+        let completion_error = client
+            .complete(&CompletionRequest {
+                system: "sys".into(),
+                prompt: "hi".into(),
+                model: "m1".into(),
+                schema: None,
+                images: vec![],
+                effort: None,
+                max_tokens: None,
+            })
+            .await
+            .unwrap_err();
+        for error in [catalog_error, chat_error, completion_error] {
+            assert!(matches!(error, ProviderError::InsecureEndpoint));
+            assert!(error.to_string().contains("HTTPS"), "{error}");
+            assert!(!error.retryable());
+            assert!(!error.to_string().contains("test-key"));
+        }
+        let failure = list_endpoint_models("http://models.invalid", "test-key")
+            .await
+            .unwrap_err();
+        assert_eq!(failure.failures.len(), 1);
+        assert_eq!(
+            failure.failures[0].detail,
+            ProviderError::InsecureEndpoint.to_string()
+        );
     }
 
     #[tokio::test]

@@ -1989,23 +1989,20 @@ impl WorkspaceToolRegistry {
             .get("offset")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(1)
-            .saturating_sub(1) as usize;
+            .saturating_sub(1);
+        let lines: Vec<&str> = text.lines().collect();
+        let remaining = usize::try_from(offset)
+            .ok()
+            .and_then(|start| lines.get(start..))
+            .unwrap_or_default();
         let limit = call
             .arguments
             .get("limit")
             .and_then(serde_json::Value::as_u64)
-            .map(|limit| limit as usize);
-        let lines: Vec<&str> = text.lines().collect();
-        let end = match limit {
-            Some(limit) => (offset + limit).min(lines.len()),
-            None => lines.len(),
-        };
-        let sliced = if offset >= lines.len() {
-            String::new()
-        } else {
-            lines[offset..end].join("\n")
-        };
-        ToolDispatch::completed(sliced)
+            .and_then(|limit| usize::try_from(limit).ok())
+            .unwrap_or(remaining.len())
+            .min(remaining.len());
+        ToolDispatch::completed(remaining[..limit].join("\n"))
     }
 }
 
@@ -4779,6 +4776,35 @@ mod tests {
             vec!["cat -- '/workspace/thread-1/notes/a.txt'".to_string()]
         );
         assert!(inner.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn workspace_read_clamps_unbounded_line_ranges() {
+        let (workspace, _) = fake_workspace(b"one\ntwo\nthree\n", 0);
+        let registry = WorkspaceToolRegistry::new(
+            Arc::new(FakeRegistry::new(HashMap::new())),
+            Some(workspace),
+            std::path::PathBuf::from("/workspaces"),
+        );
+        let (ctx, _) = browser_dispatch_ctx();
+        for (offset, limit, expected) in [
+            (2, u64::MAX, "two\nthree"),
+            (u64::MAX, u64::MAX, ""),
+            (u64::MAX, 2, ""),
+            (2, 1, "two"),
+            (1, 0, ""),
+        ] {
+            let call = tool_call_args(
+                "c1",
+                "read",
+                serde_json::json!({"path": "a.txt", "offset": offset, "limit": limit}),
+            );
+            assert_eq!(
+                registry.dispatch(&call, &ctx).await,
+                ToolDispatch::completed(expected),
+                "offset={offset}, limit={limit}"
+            );
+        }
     }
 
     #[tokio::test]

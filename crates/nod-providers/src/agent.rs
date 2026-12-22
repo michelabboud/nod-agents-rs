@@ -493,6 +493,7 @@ pub fn model_failure_for(error: &ProviderError) -> ModelFailure {
         ProviderError::Http { status, detail } => {
             ModelFailure::new(kind_for_http(*status, detail), Some(*status))
         }
+        ProviderError::InsecureEndpoint => ModelFailure::simple(ModelFailureKind::InvalidRequest),
         ProviderError::Network { .. } => ModelFailure::simple(ModelFailureKind::Unavailable),
         ProviderError::Decode { .. } => ModelFailure::simple(ModelFailureKind::Unknown),
     }

@@ -327,7 +327,7 @@ impl MemoryService {
         .await?;
         let Some((bytes, version)) = object else {
             if !mutable {
-                *self.cache.lock().unwrap() = None;
+                self.invalidate_cache();
             }
             return Ok(Loaded {
                 tree: Tree::empty(),
@@ -439,7 +439,7 @@ impl MemoryService {
                 .await
             {
                 Ok(_) => {
-                    *self.cache.lock().unwrap() = None;
+                    self.invalidate_cache();
                     return Ok(result);
                 }
                 Err(ObjectStoreError::Conflict) if attempt < 2 => continue,
@@ -501,11 +501,11 @@ impl MemoryService {
         Ok(lines.join("\n"))
     }
 
-    async fn watermark(&self) -> MemoryResult<String> {
+    async fn watermark<'e>(db: impl sqlx::PgExecutor<'e>) -> MemoryResult<String> {
         let row = sqlx::query(
             "SELECT to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS now",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(db)
         .await
         .map_err(|e| MemoryError::plain(&e.to_string()))?;
         let now: String = row.get("now");
@@ -608,6 +608,58 @@ impl MemoryService {
         self.control_scoped(raw, Some(chat)).await
     }
 
+    fn apply_control(tree: &mut Tree, enabled: Option<bool>, clear: bool, mark: &str) {
+        if clear || enabled.is_some_and(|e| e != tree.enabled) {
+            tree.generation += 1;
+        }
+        if let Some(enabled) = enabled {
+            tree.enabled = enabled;
+        }
+        if clear {
+            tree.entries.clear();
+            tree.archive.clear();
+            tree.skills.clear();
+            tree.skill_archive.clear();
+        }
+        tree.reflected = Some(mark.to_string());
+        tree.retries = 0;
+    }
+
+    /// The caller holds the active thread lock and invalidates the cache
+    /// only after the new thread and every clear have committed together.
+    pub(crate) async fn clear_for_reset(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> MemoryResult<()> {
+        let current = objects::read_object(
+            tx.as_mut(),
+            &self.owner_id,
+            MEMORY_KEY,
+            memory_tree::MAX_BYTES,
+        )
+        .await?;
+        let (mut tree, expected) = match current {
+            Some((bytes, version)) => (
+                memory_tree::parse(Some(&bytes)),
+                ExpectedVersion::Version(version),
+            ),
+            None => (Tree::empty(), ExpectedVersion::Absent),
+        };
+        let mark = Self::watermark(tx.as_mut()).await?;
+        Self::apply_control(&mut tree, None, true, &mark);
+        let bytes = memory_tree::render(&tree).map_err(|m| MemoryError::new(400, &m))?;
+        objects::write_object_in_tx(tx, &self.owner_id, MEMORY_KEY, &bytes, &expected, None)
+            .await?;
+        if let Some(added) = self.added_skills() {
+            added.clear_in_tx(tx).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn invalidate_cache(&self) {
+        *self.cache.lock().unwrap() = None;
+    }
+
     async fn control_scoped(
         &self,
         raw: &Value,
@@ -633,25 +685,11 @@ impl MemoryService {
                 "Choose whether to turn memory on, turn it off or clear it.",
             ));
         }
-        let mark = self.watermark().await?;
+        let mark = Self::watermark(&self.pool).await?;
         let result = self
             .edit_scoped(true, chat.map(|c| (c, HashSet::new())), |tree| {
                 let before = tree.enabled;
-                let invalidate = clear || enabled.is_some_and(|e| e != tree.enabled);
-                if let Some(e) = enabled {
-                    tree.enabled = e;
-                }
-                if invalidate {
-                    tree.generation += 1;
-                }
-                if clear {
-                    tree.entries.clear();
-                    tree.archive.clear();
-                    tree.skills.clear();
-                    tree.skill_archive.clear();
-                }
-                tree.reflected = Some(mark.clone());
-                tree.retries = 0;
+                Self::apply_control(tree, enabled, clear, &mark);
                 Ok((before, tree.enabled, clear))
             })
             .await?;
@@ -684,7 +722,7 @@ impl MemoryService {
             None => None,
             Some(v) => Some(v.as_bool().ok_or_else(invalid)?),
         };
-        let mark = self.watermark().await?;
+        let mark = Self::watermark(&self.pool).await?;
         let (before, after) = self
             .owned(|tree, _now| {
                 let before = (tree.enabled, tree.sensitive);
