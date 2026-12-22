@@ -16,6 +16,7 @@
 use async_trait::async_trait;
 use nod_ports::{ToolCall, ToolDef, WaitingReason};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -29,6 +30,85 @@ pub const WRITE_OUTCOME_BLOCKED_TEXT: &str = "An action may have completed. You 
 /// Fixed tool-result text for an `appConfirmation` sentinel
 /// (upstream `confirmationNotice`).
 pub const CONFIRMATION_NOTICE: &str = "The confirmation question is in chat. Wait for the reply.";
+
+pub(crate) const TOOL_SEARCH_NAME: &str = "nod_tool_search";
+const DEFAULT_TOOL_SEARCH_LIMIT: usize = 5;
+const MAX_TOOL_SEARCH_LIMIT: usize = 20;
+const MAX_TOOL_SEARCH_QUERY_CHARS: usize = 1000;
+
+/// Search only the deferred definitions already bound for this turn.
+pub(crate) fn load_deferred_tools(
+    arguments: &Value,
+    definitions: &[ToolDef],
+    loaded: &mut HashSet<String>,
+) -> ToolDispatch {
+    let Some(query) = arguments
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|query| !query.is_empty() && query.chars().count() <= MAX_TOOL_SEARCH_QUERY_CHARS)
+    else {
+        return ToolDispatch::Failed(format!(
+            "Provide a deferred tool search query of 1 to {MAX_TOOL_SEARCH_QUERY_CHARS} characters."
+        ));
+    };
+    let limit = match arguments.get("limit") {
+        None => DEFAULT_TOOL_SEARCH_LIMIT,
+        Some(value) => {
+            let Some(limit) = value
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|limit| (1..=MAX_TOOL_SEARCH_LIMIT).contains(limit))
+            else {
+                return ToolDispatch::Failed(format!(
+                    "The deferred tool search limit must be an integer from 1 to {MAX_TOOL_SEARCH_LIMIT}."
+                ));
+            };
+            limit
+        }
+    };
+
+    let query = query.to_lowercase();
+    let mut matches: Vec<_> = definitions
+        .iter()
+        .filter_map(|def| {
+            let namespace = def.deferred_namespace.as_deref()?;
+            let name = def.name.to_lowercase();
+            let description = def.description.to_lowercase();
+            let rank = if name == query {
+                0
+            } else if name.contains(&query) {
+                1
+            } else if query.split_whitespace().all(|word| {
+                name.contains(word) || namespace.contains(word) || description.contains(word)
+            }) {
+                2
+            } else {
+                return None;
+            };
+            Some((rank, namespace, def))
+        })
+        .collect();
+    matches.sort_by_key(|(rank, _, _)| *rank);
+
+    let mut guides = BTreeMap::new();
+    let tools: Vec<_> = matches
+        .into_iter()
+        .take(limit)
+        .map(|(_, namespace, def)| {
+            loaded.insert(def.name.clone());
+            if let Some(guide) = &def.deferred_guide {
+                guides.entry(namespace).or_insert(guide);
+            }
+            json!({
+                "name": def.name,
+                "description": def.description,
+                "parameters": def.parameters,
+            })
+        })
+        .collect();
+    ToolDispatch::Completed(json!({ "tools": tools, "guides": guides }).to_string())
+}
 
 /// Context handed to the registry for one dispatch.
 #[derive(Debug, Clone)]

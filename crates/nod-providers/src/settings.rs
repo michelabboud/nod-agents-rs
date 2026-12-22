@@ -17,6 +17,7 @@ use sha2::Sha256;
 use url::Url;
 
 use crate::model_error::service_error;
+use crate::public_web::{AddressResolver, SystemResolver, public_address};
 use crate::telegram::{TELEGRAM_UPDATE_TYPES, utf16_len};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -128,22 +129,25 @@ fn public_webhook(
     value: &str,
     provider: ChannelProvider,
     expected: Option<&str>,
-) -> Result<String, ChannelSetupFailure> {
+) -> Result<Url, ChannelSetupFailure> {
     if utf16_len(value) > 2048 {
         return Err(invalid_input());
     }
     let url = Url::parse(value).map_err(|_| invalid_input())?;
     let hostname = url.host_str().unwrap_or("");
+    let hostname_without_dot = hostname.trim_end_matches('.');
     let bad_suffix = ["localhost", "local", "internal", "test", "invalid"]
         .iter()
-        .any(|suffix| hostname == *suffix || hostname.ends_with(&format!(".{suffix}")));
+        .any(|suffix| {
+            hostname_without_dot == *suffix || hostname_without_dot.ends_with(&format!(".{suffix}"))
+        });
     if url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
         || is_ip_literal(hostname)
-        || !hostname.contains('.')
+        || !hostname_without_dot.contains('.')
         || bad_suffix
     {
         return Err(invalid_input());
@@ -157,7 +161,7 @@ fn public_webhook(
     if !path_ok {
         return Err(invalid_input());
     }
-    Ok(url.to_string())
+    Ok(url)
 }
 
 fn valid_webhook_token_path(path: &str, provider: ChannelProvider) -> bool {
@@ -173,6 +177,7 @@ fn valid_webhook_token_path(path: &str, provider: ChannelProvider) -> bool {
 pub struct ChatSdkSetupVerifier {
     http: reqwest::Client,
     expected_webhook: Option<Arc<dyn Fn(ChannelProvider) -> Option<String> + Send + Sync>>,
+    webhook_resolver: Arc<dyn AddressResolver>,
 }
 
 impl Default for ChatSdkSetupVerifier {
@@ -189,6 +194,7 @@ impl ChatSdkSetupVerifier {
                 .build()
                 .unwrap_or_default(),
             expected_webhook: None,
+            webhook_resolver: Arc::new(SystemResolver),
         }
     }
 
@@ -196,15 +202,12 @@ impl ChatSdkSetupVerifier {
         expected: impl Fn(ChannelProvider) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap_or_default(),
             expected_webhook: Some(Arc::new(expected)),
+            ..Self::new()
         }
     }
 
-    fn endpoint(
+    async fn endpoint(
         &self,
         value: Option<&str>,
         provider: ChannelProvider,
@@ -221,12 +224,25 @@ impl ChatSdkSetupVerifier {
                 return Err(invalid_input());
             }
         }
-        match &expected {
-            Some(expected) => public_webhook(expected, provider, Some(expected)).map(Some),
-            None => value
-                .map(|value| public_webhook(value, provider, None))
-                .transpose(),
+        let Some(endpoint) = expected.as_deref().or(value) else {
+            return Ok(None);
+        };
+        let url = public_webhook(endpoint, provider, expected.as_deref())?;
+        let host = url.host_str().ok_or_else(invalid_input)?;
+        // The channel provider performs delivery independently. Validate
+        // every address we see now, and repeat the check before registration.
+        let resolution = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            public_address(host, self.webhook_resolver.as_ref()),
+        )
+        .await;
+        if !matches!(resolution, Ok(Ok(_))) {
+            return Err(ChannelSetupFailure::with_details(
+                SetupFailureReason::InvalidInput,
+                "The webhook hostname must resolve only to public IP addresses.".to_string(),
+            ));
         }
+        Ok(Some(url.to_string()))
     }
 
     fn unreachable_reason(error: &reqwest::Error) -> Option<String> {
@@ -376,7 +392,9 @@ impl ChatSdkSetupVerifier {
         strict_input(input, &["botToken", "webhookUrl"], &["botToken"])?;
         let token = parse_bot_token(input.get("botToken").ok_or_else(invalid_input)?)?;
         let webhook_url = optional_url(input)?;
-        let webhook_endpoint = self.endpoint(webhook_url.as_deref(), ChannelProvider::Telegram)?;
+        let webhook_endpoint = self
+            .endpoint(webhook_url.as_deref(), ChannelProvider::Telegram)
+            .await?;
         let base = format!("https://api.telegram.org/bot{token}");
         let secrets = [token.clone(), webhook_url.unwrap_or_default()];
         let me = self
@@ -534,7 +552,9 @@ impl ChatSdkSetupVerifier {
             return Err(invalid_input());
         }
         let webhook_url = optional_url(input)?;
-        let webhook_endpoint = self.endpoint(webhook_url.as_deref(), ChannelProvider::Whatsapp)?;
+        let webhook_endpoint = self
+            .endpoint(webhook_url.as_deref(), ChannelProvider::Whatsapp)
+            .await?;
         let mut mac =
             HmacSha256::new_from_slice(app_secret.as_bytes()).expect("HMAC accepts any key length");
         mac.update(access_token.as_bytes());
@@ -613,7 +633,7 @@ impl ChatSdkSetupVerifier {
             .ok_or_else(invalid_input)?;
         let token = parse_bot_token(&Value::String(token_raw.clone()))?;
         let webhook_value = configuration.summary.webhook_url.clone();
-        let endpoint = self.endpoint(webhook_value.as_deref(), provider)?;
+        let endpoint = self.endpoint(webhook_value.as_deref(), provider).await?;
         let secret = configuration
             .environment
             .get("TELEGRAM_WEBHOOK_SECRET_TOKEN")
@@ -741,6 +761,7 @@ mod tests {
         for bad in [
             "http://example.com/api/webhooks/telegram",
             "https://localhost/api/webhooks/telegram",
+            "https://tools.internal./api/webhooks/telegram",
             "https://127.0.0.1/api/webhooks/telegram",
             "https://example/api/webhooks/telegram",
             "https://example.com/api/webhooks/telegram?x=1",
@@ -757,6 +778,66 @@ mod tests {
             "https://hooks.example.com/api/webhooks/telegram/0123456789abcdef0123456789abcdef";
         assert!(public_webhook(expected, provider, Some(expected)).is_ok());
         assert!(public_webhook(expected, provider, None).is_err());
+    }
+
+    struct WebhookResolver(Result<Vec<(String, u16)>, String>);
+
+    #[async_trait::async_trait]
+    impl crate::public_web::AddressResolver for WebhookResolver {
+        async fn resolve(&self, host: &str) -> Result<Vec<(String, u16)>, String> {
+            assert_eq!(host, "hooks.example.com");
+            self.0.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_setup_requires_all_public_dns_answers() {
+        let expected = |provider: ChannelProvider| {
+            format!(
+                "https://hooks.example.com/api/webhooks/{}/0123456789abcdef0123456789abcdef",
+                provider.as_str()
+            )
+        };
+        for answer in [
+            Ok(vec![("10.0.0.1".to_string(), 4)]),
+            Ok(vec![("8.8.8.8".to_string(), 4), ("::1".to_string(), 6)]),
+            Ok(Vec::new()),
+            Err("test DNS failure".to_string()),
+        ] {
+            let mut verifier =
+                ChatSdkSetupVerifier::with_expected_webhook_url(move |p| Some(expected(p)));
+            verifier.webhook_resolver = Arc::new(WebhookResolver(answer));
+            for provider in [ChannelProvider::Telegram, ChannelProvider::Whatsapp] {
+                let failure = verifier.endpoint(None, provider).await.unwrap_err();
+                assert_eq!(failure.reason, SetupFailureReason::InvalidInput);
+                assert_eq!(
+                    failure.details.as_deref(),
+                    Some("The webhook hostname must resolve only to public IP addresses.")
+                );
+            }
+        }
+
+        let mut verifier = ChatSdkSetupVerifier::new();
+        verifier.webhook_resolver = Arc::new(WebhookResolver(Ok(vec![
+            ("8.8.8.8".to_string(), 4),
+            ("2606:4700:4700::1111".to_string(), 6),
+        ])));
+        let public = "https://hooks.example.com/api/webhooks/telegram";
+        assert_eq!(
+            verifier
+                .endpoint(Some(public), ChannelProvider::Telegram)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(public)
+        );
+        assert_eq!(
+            verifier
+                .endpoint(None, ChannelProvider::Telegram)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

@@ -221,6 +221,8 @@ pub async fn fetch_pinned(
     let port = url.port_or_known_default().unwrap_or(443);
     let socket = SocketAddr::new(ip, port);
     let mut builder = reqwest::Client::builder()
+        // A proxy can resolve and connect to the host independently of the pin.
+        .no_proxy()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
     if let Some(host) = url.host_str()
@@ -1496,6 +1498,56 @@ mod tests {
         )
         .await;
         assert!(capped.is_err());
+    }
+
+    #[tokio::test]
+    async fn pinned_download_bypasses_system_proxy() {
+        const CHILD: &str = "NOD_TEST_PINNED_DOWNLOAD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Keep proxy configuration local to this test process.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "public_web::tests::pinned_download_bypasses_system_proxy",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("HTTP_PROXY", "http://127.0.0.1:0")
+                .env("http_proxy", "http://127.0.0.1:0")
+                .env("NO_PROXY", "")
+                .env("no_proxy", "")
+                .env_remove("REQUEST_METHOD")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let (port, server) = canned_server(vec![canned_response(
+            "200 OK",
+            "Content-Length: 2\r\n",
+            b"ok",
+        )])
+        .await;
+        let url = Url::parse(&format!("http://pinned-download.invalid:{port}/")).unwrap();
+        let response = fetch_pinned(
+            &url,
+            "127.0.0.1",
+            1024,
+            false,
+            Purpose::Download,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.body.as_slice(), b"ok");
+        server.abort();
     }
 
     /// Serves each canned response to a successive connection on a

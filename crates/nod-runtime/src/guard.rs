@@ -211,6 +211,7 @@ pub const DELIMITED_TOOLS: &[&str] = &[
     "read_source",
     "proactive_issue",
     "apps",
+    crate::tools::TOOL_SEARCH_NAME,
     "files",
     "computer",
     "delegate",

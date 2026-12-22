@@ -233,6 +233,7 @@ pub enum ChatMessage {
     Assistant {
         text: String,
         tool_calls: Vec<ToolCallReq>,
+        google_parts: Option<Vec<Value>>,
     },
     Tool {
         tool_call_id: String,
@@ -263,6 +264,7 @@ impl ChatMessage {
         Self::Assistant {
             text: text.into(),
             tool_calls,
+            google_parts: None,
         }
     }
 
@@ -323,6 +325,8 @@ pub struct ChatCompletionResponse {
     pub tool_calls: Vec<ToolCallReq>,
     pub finish_reason: FinishReason,
     pub usage: CompletionUsage,
+    /// Original, ordered model parts for a Google tool-call response.
+    pub google_parts: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -524,10 +528,11 @@ fn error_detail(body: &str, api_key: &str) -> String {
             }
         }
     }
-    detail = detail.chars().take(500).collect();
-    if !api_key.is_empty() {
-        detail = detail.replace(api_key, "[redacted]");
-    }
+    // Redact first so a credential cut by the output limit cannot leak a prefix.
+    detail = crate::model_error::model_error_text(&detail, &[api_key])
+        .chars()
+        .take(500)
+        .collect();
     if detail.is_empty() {
         detail = "the provider returned no detail".to_string();
     }
@@ -1396,7 +1401,9 @@ pub(crate) fn anthropic_tools_body(request: &ChatCompletionRequest) -> Value {
                     "content": [{ "type": "text", "text": degraded_audio_text(text, fallback) }],
                 }));
             }
-            ChatMessage::Assistant { text, tool_calls } => {
+            ChatMessage::Assistant {
+                text, tool_calls, ..
+            } => {
                 flush_results(&mut messages, &mut pending_results);
                 let mut content: Vec<Value> = Vec::new();
                 if !text.is_empty() {
@@ -1488,6 +1495,7 @@ pub(crate) fn parse_anthropic_tools_response(parsed: &Value) -> ChatCompletionRe
         text,
         tool_calls,
         finish_reason,
+        google_parts: None,
         usage: CompletionUsage {
             input_tokens: u64_field(&usage, "input_tokens").unwrap_or(0),
             output_tokens: u64_field(&usage, "output_tokens").unwrap_or(0),
@@ -1540,7 +1548,9 @@ fn chat_tools_body_base(request: &ChatCompletionRequest) -> Value {
                     messages.push(serde_json::json!({ "role": "user", "content": parts }));
                 }
             }
-            ChatMessage::Assistant { text, tool_calls } => {
+            ChatMessage::Assistant {
+                text, tool_calls, ..
+            } => {
                 let mut entry = serde_json::json!({ "role": "assistant", "content": text });
                 if !tool_calls.is_empty() {
                     entry["tool_calls"] = serde_json::json!(
@@ -1665,6 +1675,7 @@ fn parse_chat_tools_response(parsed: &Value) -> Result<ChatCompletionResponse, P
         text,
         tool_calls,
         finish_reason,
+        google_parts: None,
         usage: CompletionUsage {
             input_tokens: u64_field(&usage, "prompt_tokens").unwrap_or(0),
             output_tokens: u64_field(&usage, "completion_tokens").unwrap_or(0),
@@ -1687,7 +1698,9 @@ fn responses_tools_body(request: &ChatCompletionRequest, provider: &str) -> Valu
                     "content": degraded_audio_text(text, fallback),
                 }));
             }
-            ChatMessage::Assistant { text, tool_calls } => {
+            ChatMessage::Assistant {
+                text, tool_calls, ..
+            } => {
                 if !text.is_empty() {
                     input.push(serde_json::json!({ "role": "assistant", "content": text }));
                 }
@@ -1799,6 +1812,7 @@ fn parse_responses_tools_response(parsed: &Value) -> Result<ChatCompletionRespon
         text,
         tool_calls,
         finish_reason,
+        google_parts: None,
         usage: CompletionUsage {
             input_tokens: u64_field(&usage, "input_tokens").unwrap_or(0),
             output_tokens: u64_field(&usage, "output_tokens").unwrap_or(0),
@@ -1810,7 +1824,15 @@ fn parse_responses_tools_response(parsed: &Value) -> Result<ChatCompletionRespon
 
 fn google_tools_body(request: &ChatCompletionRequest) -> Value {
     let mut contents: Vec<Value> = Vec::new();
+    let mut pending_results = Vec::new();
+    let mut provider_ids = std::collections::HashMap::new();
     for message in &request.messages {
+        if !matches!(message, ChatMessage::Tool { .. }) && !pending_results.is_empty() {
+            contents.push(serde_json::json!({
+                "role": "user",
+                "parts": std::mem::take(&mut pending_results),
+            }));
+        }
         match message {
             ChatMessage::User(text) => {
                 contents.push(serde_json::json!({
@@ -1824,7 +1846,25 @@ fn google_tools_body(request: &ChatCompletionRequest) -> Value {
                     "parts": [{ "text": degraded_audio_text(text, fallback) }],
                 }));
             }
-            ChatMessage::Assistant { text, tool_calls } => {
+            ChatMessage::Assistant {
+                text,
+                tool_calls,
+                google_parts,
+            } => {
+                provider_ids.clear();
+                if let Some(parts) = google_parts {
+                    // Gemini signatures are bound to their original parts and their order.
+                    for (call, part) in tool_calls
+                        .iter()
+                        .zip(parts.iter().filter_map(|part| part.get("functionCall")))
+                    {
+                        if let Some(id) = part.get("id").and_then(Value::as_str) {
+                            provider_ids.insert(call.id.as_str(), id);
+                        }
+                    }
+                    contents.push(serde_json::json!({ "role": "model", "parts": parts }));
+                    continue;
+                }
                 let mut parts: Vec<Value> = Vec::new();
                 if !text.is_empty() {
                     parts.push(serde_json::json!({ "text": text }));
@@ -1837,10 +1877,10 @@ fn google_tools_body(request: &ChatCompletionRequest) -> Value {
                 contents.push(serde_json::json!({ "role": "model", "parts": parts }));
             }
             ChatMessage::Tool {
+                tool_call_id,
                 name,
                 content,
                 is_error,
-                ..
             } => {
                 let response_value: Value = serde_json::from_str(content)
                     .unwrap_or_else(|_| Value::String(content.clone()));
@@ -1849,12 +1889,17 @@ fn google_tools_body(request: &ChatCompletionRequest) -> Value {
                 } else {
                     serde_json::json!({ "result": response_value })
                 };
-                contents.push(serde_json::json!({
-                    "role": "user",
-                    "parts": [{ "functionResponse": { "name": name, "response": response } }],
-                }));
+                let mut function_response =
+                    serde_json::json!({ "name": name, "response": response });
+                if let Some(id) = provider_ids.get(tool_call_id.as_str()) {
+                    function_response["id"] = serde_json::json!(id);
+                }
+                pending_results.push(serde_json::json!({ "functionResponse": function_response }));
             }
         }
+    }
+    if !pending_results.is_empty() {
+        contents.push(serde_json::json!({ "role": "user", "parts": pending_results }));
     }
     let mut body = serde_json::json!({
         "systemInstruction": { "parts": [{ "text": request.system }] },
@@ -1930,15 +1975,14 @@ pub(crate) fn parse_google_response(parsed: &Value) -> CompletionResponse {
 pub(crate) fn parse_google_tools_response(parsed: &Value) -> ChatCompletionResponse {
     let mut text = String::new();
     let mut tool_calls = Vec::new();
-    if let Some(candidates) = parsed.get("candidates").and_then(Value::as_array)
-        && let Some(first) = candidates.first()
-        && let Some(parts) = first
-            .get("content")
-            .and_then(|content| content.get("parts"))
-            .and_then(Value::as_array)
-    {
+    let parts = parsed
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array);
+    if let Some(parts) = parts {
         for part in parts {
-            if let Some(chunk) = part.get("text").and_then(Value::as_str) {
+            if part.get("thought") != Some(&Value::Bool(true))
+                && let Some(chunk) = part.get("text").and_then(Value::as_str)
+            {
                 text.push_str(chunk);
             }
             if let Some(call) = part.get("functionCall") {
@@ -1948,8 +1992,8 @@ pub(crate) fn parse_google_tools_response(parsed: &Value) -> ChatCompletionRespo
                     .unwrap_or_default()
                     .to_string();
                 let index = tool_calls.len();
-                // Google carries no call id; pair results by the
-                // synthesized id `"{name}:{index}"` within the step.
+                // Correlate results using the internal step ID. Any
+                // provider ID remains in the original functionCall part.
                 tool_calls.push(ToolCallReq {
                     id: format!("{name}:{index}"),
                     name,
@@ -1970,6 +2014,9 @@ pub(crate) fn parse_google_tools_response(parsed: &Value) -> ChatCompletionRespo
         text,
         tool_calls,
         finish_reason,
+        google_parts: parts
+            .filter(|_| finish_reason == FinishReason::ToolCalls)
+            .cloned(),
         usage: parse_google_usage(parsed),
     }
 }
@@ -2028,7 +2075,9 @@ fn bedrock_tools_body(request: &ChatCompletionRequest) -> Value {
                     "content": [{ "text": degraded_audio_text(text, fallback) }],
                 }));
             }
-            ChatMessage::Assistant { text, tool_calls } => {
+            ChatMessage::Assistant {
+                text, tool_calls, ..
+            } => {
                 flush_results(&mut messages, &mut pending_results);
                 let mut content: Vec<Value> = Vec::new();
                 if !text.is_empty() {
@@ -2122,6 +2171,7 @@ fn parse_bedrock_tools_response(parsed: &Value) -> ChatCompletionResponse {
         text,
         tool_calls,
         finish_reason,
+        google_parts: None,
         usage: CompletionUsage {
             input_tokens: u64_field(&usage, "inputTokens").unwrap_or(0),
             output_tokens: u64_field(&usage, "outputTokens").unwrap_or(0),
@@ -2210,6 +2260,7 @@ fn parse_mistral_tools_response(parsed: &Value) -> Result<ChatCompletionResponse
         text,
         tool_calls,
         finish_reason,
+        google_parts: None,
         usage: CompletionUsage {
             input_tokens: u64_field(&usage, "prompt_tokens").unwrap_or(0),
             output_tokens: u64_field(&usage, "completion_tokens").unwrap_or(0),
@@ -2645,6 +2696,16 @@ impl ChatClient {
             "{}/model/{}/converse",
             self.base_url,
             percent_encode_segment(model)
+        )
+    }
+
+    pub(crate) fn redacted_failure_message(&self, error: &ProviderError) -> String {
+        crate::model_error::model_error_text(
+            &error.to_string(),
+            &[
+                &self.api_key,
+                self.workspace_id.as_deref().unwrap_or_default(),
+            ],
         )
     }
 

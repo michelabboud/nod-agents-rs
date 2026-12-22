@@ -30,6 +30,7 @@
 //! `refresh()` after settle (plan §3.2 — Slice 1 is refresh-only; no
 //! token streaming exists yet).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -860,6 +861,7 @@ impl TurnExecutor {
         let mut ran_non_read_tool = false;
         let mut uncertain_calls: Vec<nod_ports::ToolCall> = Vec::new();
         let mut dispatch_rounds = 0usize;
+        let mut loaded_tools = HashSet::new();
         // Steered messages drained after the previous tool round;
         // taken into the next step's request, then cleared.
         let mut pending_steered: Vec<SteeredMessage> = Vec::new();
@@ -876,7 +878,7 @@ impl TurnExecutor {
             }
 
             let step_steered = std::mem::take(&mut pending_steered);
-            let request = build_step_request_with_history(
+            let mut request = build_step_request_with_history(
                 ctx,
                 cancel.clone(),
                 loop_history(ctx, &entries),
@@ -885,6 +887,11 @@ impl TurnExecutor {
                 &step_steered,
                 &steer_queue,
             );
+            for tool in &mut request.tools {
+                if loaded_tools.contains(&tool.name) {
+                    tool.deferred_namespace = None;
+                }
+            }
             let mut lease_wait: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
                 match &lease_lost {
                     Some(token) => Box::pin(token.cancelled()),
@@ -1043,6 +1050,7 @@ impl TurnExecutor {
                     });
                 }
                 let def = tool_defs.iter().find(|tool| tool.name == call.name);
+                let is_tool_search = call.name == crate::tools::TOOL_SEARCH_NAME;
 
                 // Argument validation against the bound schema
                 // runs before admission and dispatch (upstream
@@ -1122,7 +1130,13 @@ impl TurnExecutor {
                         total_usage,
                         ran_non_read_tool,
                     ),
-                    verdict = tools.classify_read_only(call) => verdict,
+                    verdict = async {
+                        if is_tool_search {
+                            Some(true)
+                        } else {
+                            tools.classify_read_only(call).await
+                        }
+                    } => verdict,
                 };
                 let read_only =
                     classified.unwrap_or_else(|| def.is_some_and(|tool| tool.read_only));
@@ -1201,6 +1215,13 @@ impl TurnExecutor {
                             return Err(DispatchStop::Deadline);
                         }
                         entered_dispatch = true;
+                        if is_tool_search {
+                            return Ok(crate::tools::load_deferred_tools(
+                                &call.arguments,
+                                tool_defs,
+                                &mut loaded_tools,
+                            ));
+                        }
                         Ok(tools.dispatch_classified(call, &dispatch_ctx, classified).await)
                     } => result,
                 };
@@ -2146,6 +2167,7 @@ pub trait DelegateSpawner: Send + Sync {
 /// already acted.
 pub struct ExecutorDelegateSpawner {
     pub agent: Arc<dyn Agent>,
+    agent_for_child: Option<Arc<dyn Fn() -> Arc<dyn Agent> + Send + Sync>>,
     pub tools: Arc<dyn ToolRegistry>,
     /// Child-bound definitions (`bind_tool_defs` with
     /// `is_delegate_child=true`): no `delegate`, no parent-only
@@ -2168,6 +2190,7 @@ impl ExecutorDelegateSpawner {
     ) -> Self {
         Self {
             agent,
+            agent_for_child: None,
             tools,
             tool_defs,
             system_prompt: String::new(),
@@ -2175,6 +2198,16 @@ impl ExecutorDelegateSpawner {
             timeout: DELEGATE_TIMEOUT,
             executor: TurnExecutor::default(),
         }
+    }
+
+    /// Create execution-local model state for each child when the
+    /// delegate service and its base agent are shared across turns.
+    pub fn with_agent_for_child(
+        mut self,
+        factory: impl Fn() -> Arc<dyn Agent> + Send + Sync + 'static,
+    ) -> Self {
+        self.agent_for_child = Some(Arc::new(factory));
+        self
     }
 }
 
@@ -2205,9 +2238,10 @@ impl DelegateSpawner for ExecutorDelegateSpawner {
             wall_clock: self.executor.wall_clock.min(self.timeout),
             ..self.executor
         };
+        let child_agent = self.agent_for_child.as_ref().map(|factory| factory());
         let plan = executor
             .execute_with_tools(
-                self.agent.as_ref(),
+                child_agent.as_deref().unwrap_or(self.agent.as_ref()),
                 self.tools.as_ref(),
                 &child_ctx,
                 child_cancel.clone(),
@@ -2879,6 +2913,73 @@ mod tests {
 
     fn registry_with(name: &str, outcome: ToolDispatch) -> FakeRegistry {
         FakeRegistry::new(HashMap::from([(name.to_string(), outcome)]))
+    }
+
+    #[tokio::test]
+    async fn tool_search_advertises_only_matches_for_the_rest_of_this_turn() {
+        struct SearchAgent(Mutex<Vec<TurnRequest>>);
+
+        #[async_trait::async_trait]
+        impl Agent for SearchAgent {
+            async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+                let mut seen = self.0.lock().unwrap();
+                seen.push(request);
+                Ok(match seen.len() {
+                    1 => AgentOutcome::tool_calls(
+                        vec![ToolCall {
+                            id: "search".to_string(),
+                            name: "nod_tool_search".to_string(),
+                            arguments: serde_json::json!({
+                                "query": "mcp__office__list_events",
+                                "limit": 1,
+                            }),
+                        }],
+                        None,
+                    ),
+                    2 => AgentOutcome::tool_calls(
+                        vec![tool_call("use", "mcp__office__list_events")],
+                        None,
+                    ),
+                    _ => AgentOutcome::succeeded("Found events.", None),
+                })
+            }
+        }
+
+        let mut matched = test_def("mcp__office__list_events", true);
+        matched.deferred_namespace = Some("office".to_string());
+        matched.deferred_guide = Some("Calendar guide".to_string());
+        let mut unmatched = test_def("mcp__office__archive_mail", false);
+        unmatched.deferred_namespace = matched.deferred_namespace.clone();
+        let defs = vec![matched, unmatched];
+        let registry = registry_with(
+            "mcp__office__list_events",
+            ToolDispatch::completed("events"),
+        );
+        let agent = SearchAgent(Mutex::new(Vec::new()));
+        let plan = execute_with(&agent, &registry, &defs, false).await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        let seen = agent.0.lock().unwrap();
+        assert_eq!(seen[0].tools, defs);
+        for request in &seen[1..] {
+            let advertised: Vec<_> = request
+                .tools
+                .iter()
+                .filter(|def| !def.is_deferred())
+                .map(|def| def.name.as_str())
+                .collect();
+            assert_eq!(advertised, ["mcp__office__list_events"]);
+        }
+        let ToolExchange::Results(results) = &seen[1].tool_exchange[1] else {
+            panic!("expected the search result");
+        };
+        assert!(!results[0].is_error);
+        assert!(results[0].content.contains("Calendar guide"));
+        assert!(!results[0].content.contains("mcp__office__archive_mail"));
+        assert_eq!(
+            *registry.calls.lock().unwrap(),
+            ["mcp__office__list_events"]
+        );
+        assert!(defs.iter().all(ToolDef::is_deferred));
     }
 
     #[tokio::test]
