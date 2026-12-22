@@ -123,7 +123,7 @@ pub fn proactive_refusal(action: &str, proactive: bool) -> Option<String> {
 
 /// Concrete `ActionExecutor` dispatch over per-family handlers
 /// (upstream composition executor order, `composition.ts`):
-/// proactive guard, computer actions, `NOD_browser` replay,
+/// proactive guard, site-read replay, computer actions, committing browser steps,
 /// `NOD_vault_allow`, remaining `NOD_*` management actions, then
 /// connected-app actions (managed toolkit, `CONNECTED_*`,
 /// `LOCAL_FILES_*`, `mcp__*`). A family with no handler wired fails
@@ -133,6 +133,7 @@ pub fn proactive_refusal(action: &str, proactive: bool) -> Option<String> {
 pub struct RoutingExecutor {
     pub computer: Option<Arc<dyn ActionExecutor>>,
     pub browser: Option<Arc<dyn ActionExecutor>>,
+    pub site_read: Option<Arc<dyn ActionExecutor>>,
     pub vault: Option<Arc<dyn ActionExecutor>>,
     pub personal: Option<Arc<dyn ActionExecutor>>,
     pub apps: Option<Arc<dyn ActionExecutor>>,
@@ -149,7 +150,9 @@ impl ActionExecutor for RoutingExecutor {
         if let Some(message) = proactive_refusal(action, context.proactive) {
             return Err(ExecFailure::NotRun(message));
         }
-        let (handler, family) = if action.starts_with("COMPUTER_") {
+        let (handler, family) = if is_site_read_approval(action, args) {
+            (&self.site_read, "site read")
+        } else if action.starts_with("COMPUTER_") {
             (&self.computer, "computer use")
         } else if action == "NOD_browser" {
             (&self.browser, "browser")
@@ -184,6 +187,279 @@ fn browser_exec_error(error: nod_ports::BrowserError) -> ExecFailure {
     } else {
         ExecFailure::Failed(message)
     }
+}
+
+pub(crate) const FETCH_CONTENT_ACTION: &str = "fetch_content";
+pub(crate) const SITE_READ_UNVERIFIED: &str =
+    "The owner's read rules could not be verified. This action did not contact the site.";
+pub(crate) const SITE_READ_DENIED: &str =
+    "The owner's read rules forbid this URL. This action did not contact the site.";
+pub(crate) const SITE_READ_RULES_CHANGED: &str = "The owner's read rules changed since the confirmation was requested. This action did not contact the site.";
+
+fn browser_navigation_kind(args: &Value) -> Option<&str> {
+    args.get("step")
+        .unwrap_or(args)
+        .get("action")
+        .and_then(Value::as_str)
+        .filter(|action| matches!(*action, "open" | "reload" | "back" | "forward"))
+}
+
+pub(crate) fn is_site_read_approval(action: &str, args: &Value) -> bool {
+    action == FETCH_CONTENT_ACTION
+        || (action == "NOD_browser" && browser_navigation_kind(args).is_some())
+}
+
+pub(crate) fn parse_site_read_url(raw: &str) -> Result<url::Url, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("A site URL cannot contain control characters.".into());
+    }
+    nod_providers::browser::validate_browser_url(raw).map_err(|error| error.to_string())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct BrowserNavigationSnapshot {
+    pub(crate) browser_id: Uuid,
+    pub(crate) step: nod_ports::BrowserAction,
+}
+
+impl BrowserNavigationSnapshot {
+    pub(crate) fn url(&self) -> Result<&str, String> {
+        use nod_ports::BrowserActionKind::{Open, Reload};
+
+        let url = match self.step.action {
+            Open => self.step.url.as_deref(),
+            Reload if self.step.url.is_none() && self.step.expect_origin.is_some() => {
+                self.step.expect_url.as_deref()
+            }
+            _ => None,
+        }
+        .ok_or("The browser navigation has no bound destination URL.")?;
+        let parsed = parse_site_read_url(url)?;
+        if parsed.as_str() != url {
+            return Err(
+                "The browser destination URL did not match its saved canonical URL.".into(),
+            );
+        }
+        if self.step.action == Reload
+            && self.step.expect_origin.as_deref()
+                != Some(parsed.origin().ascii_serialization().as_str())
+        {
+            return Err("The saved reload origin does not match its destination URL.".into());
+        }
+        Ok(url)
+    }
+}
+
+pub(crate) fn parse_fetch_content_url(raw: &str) -> Result<url::Url, String> {
+    let url = parse_site_read_url(raw)?;
+    if url.port().is_some_and(|port| !matches!(port, 80 | 443)) {
+        return Err(
+            "Only public HTTP and HTTPS destinations on ports 80 or 443 are permitted.".into(),
+        );
+    }
+    Ok(url)
+}
+
+fn fetch_content_url(args: &Value) -> Option<&str> {
+    let object = args.as_object()?;
+    let raw = object.get("url")?.as_str()?;
+    let url = parse_fetch_content_url(raw).ok()?;
+    (object.len() == 1 && url.as_str() == raw).then_some(raw)
+}
+
+pub(crate) async fn fetch_site_text(url: &str) -> Result<String, ExecFailure> {
+    fetch_site_text_with(
+        url,
+        &nod_providers::public_web::SystemResolver,
+        |url, address| async move {
+            nod_providers::public_web::fetch_pinned(
+                &url,
+                &address,
+                crate::thread::FETCH_CONTENT_MAX_BYTES,
+                false,
+                nod_providers::public_web::Purpose::Preview,
+                crate::thread::FETCH_CONTENT_TIMEOUT,
+            )
+            .await
+        },
+    )
+    .await
+}
+
+pub(crate) async fn fetch_site_text_with<Fut>(
+    url: &str,
+    resolver: &dyn nod_providers::public_web::AddressResolver,
+    fetch: impl FnOnce(url::Url, String) -> Fut,
+) -> Result<String, ExecFailure>
+where
+    Fut: std::future::Future<Output = Result<nod_providers::public_web::PublicResponse, String>>,
+{
+    let (url, address) = nod_providers::public_web::public_url(url, resolver)
+        .await
+        .map_err(ExecFailure::NotRun)?;
+    let response = fetch(url, address).await.map_err(ExecFailure::Failed)?;
+    let content_type = response
+        .headers
+        .get("content-type")
+        .map(|value| value.to_lowercase())
+        .unwrap_or_default();
+    if !content_type.is_empty()
+        && !content_type.starts_with("text/")
+        && !content_type.contains("json")
+        && !content_type.contains("html")
+    {
+        return Err(ExecFailure::Failed(format!(
+            "fetch_content only returns text content. The site returned {content_type}."
+        )));
+    }
+    Ok(String::from_utf8_lossy(&response.body).into_owned())
+}
+
+/// Recheck the saved owner's policy before any site access, after the approval is claimed.
+pub struct SiteReadApprovalExecutor {
+    pub trust: Arc<crate::trust::Trust>,
+    pub computer: Option<Arc<dyn nod_ports::Computer>>,
+}
+
+impl SiteReadApprovalExecutor {
+    async fn recheck(
+        &self,
+        action: &str,
+        args: &Value,
+        context: &ExecContext,
+    ) -> Result<String, ExecFailure> {
+        use crate::trust::{SiteReadVerdict, TrustBasis};
+
+        if !matches!(
+            context
+                .basis
+                .clone()
+                .and_then(|value| serde_json::from_value(value).ok()),
+            Some(TrustBasis::Approved)
+        ) {
+            return Err(ExecFailure::NotRun(
+                "This site read has no claimed approval. The action did not run.".into(),
+            ));
+        }
+        let check = self
+            .trust
+            .site_read(action, args)
+            .await
+            .map_err(|_| ExecFailure::NotRun(SITE_READ_UNVERIFIED.into()))?;
+        if check.verdict == SiteReadVerdict::Deny {
+            return Err(ExecFailure::NotRun(SITE_READ_DENIED.into()));
+        }
+        let approved_revision = context
+            .details
+            .as_ref()
+            .and_then(|details| details.get("siteReadRulesRevision"))
+            .and_then(Value::as_str);
+        if approved_revision != Some(check.rules_revision.as_str()) {
+            return Err(ExecFailure::NotRun(SITE_READ_RULES_CHANGED.into()));
+        }
+        Ok(check.rules_revision)
+    }
+
+    async fn replay_fetch<Fut>(
+        &self,
+        args: &Value,
+        context: &ExecContext,
+        fetch: impl FnOnce(String) -> Fut,
+    ) -> Result<Value, ExecFailure>
+    where
+        Fut: std::future::Future<Output = Result<String, ExecFailure>>,
+    {
+        let url = fetch_content_url(args).ok_or_else(|| {
+            ExecFailure::NotRun(
+                "The saved fetch has no valid, exact URL. The action did not run.".into(),
+            )
+        })?;
+        self.recheck(FETCH_CONTENT_ACTION, args, context).await?;
+        let text = fetch(url.to_string()).await?;
+        Ok(json!(nod_runtime::guard::bound_output(&text)))
+    }
+}
+
+#[async_trait::async_trait]
+impl ActionExecutor for SiteReadApprovalExecutor {
+    async fn execute(
+        &self,
+        action: &str,
+        args: &Value,
+        context: &ExecContext,
+    ) -> Result<Value, ExecFailure> {
+        if let Some(message) = proactive_refusal(action, context.proactive) {
+            return Err(ExecFailure::NotRun(message));
+        }
+        if action == FETCH_CONTENT_ACTION {
+            return self
+                .replay_fetch(
+                    args,
+                    context,
+                    |url| async move { fetch_site_text(&url).await },
+                )
+                .await;
+        }
+        if action != "NOD_browser" {
+            return Err(ExecFailure::NotRun(
+                "Unknown site-read action. The action did not run.".into(),
+            ));
+        }
+        let snapshot: BrowserNavigationSnapshot =
+            serde_json::from_value(args.clone()).map_err(|_| {
+                ExecFailure::NotRun(
+                    "Invalid browser navigation snapshot. The action did not run.".into(),
+                )
+            })?;
+        let url = snapshot.url().map_err(ExecFailure::NotRun)?;
+        let Some(computer) = &self.computer else {
+            return Err(ExecFailure::NotRun(
+                "The browser engine is unavailable. The action did not run.".into(),
+            ));
+        };
+        let policy_args = browser_navigation_policy_args(snapshot.step.action, url);
+        let revision = self.recheck(action, &policy_args, context).await?;
+        let browser_id = snapshot.browser_id.to_string();
+        let signal = CancellationToken::new();
+        if snapshot.step.action == nod_ports::BrowserActionKind::Reload {
+            let current = computer
+                .current_page(&browser_id, None, signal.clone())
+                .await
+                .map_err(|error| {
+                    ExecFailure::NotRun(format!(
+                        "Could not verify the reload target: {error}. The action did not run."
+                    ))
+                })?;
+            snapshot
+                .step
+                .expectations()
+                .check(&current.origin, &current.url, current.target.as_deref())
+                .map_err(browser_exec_error)?;
+            if !self
+                .trust
+                .site_read_rules_match(&revision)
+                .await
+                .map_err(|_| ExecFailure::NotRun(SITE_READ_UNVERIFIED.into()))?
+            {
+                return Err(ExecFailure::NotRun(SITE_READ_RULES_CHANGED.into()));
+            }
+        }
+        let observation = computer
+            .act(&browser_id, &snapshot.step, signal)
+            .await
+            .map_err(browser_exec_error)?;
+        Ok(
+            json!({ "text": nod_runtime::guard::bound_output(&observation.text), "url": observation.url }),
+        )
+    }
+}
+
+pub(crate) fn browser_navigation_policy_args(
+    kind: nod_ports::BrowserActionKind,
+    url: &str,
+) -> Value {
+    json!({ "action": kind, "url": url })
 }
 
 /// Confirmed `NOD_browser` replay (Slice 8 Part B; upstream
@@ -234,6 +510,17 @@ impl ActionExecutor for BrowserApprovalExecutor {
         let step: nod_ports::BrowserAction =
             serde_json::from_value(args.get("step").cloned().unwrap_or_else(|| args.clone()))
                 .map_err(|error| not_run("browser step", &error))?;
+        if matches!(
+            step.action,
+            nod_ports::BrowserActionKind::Open
+                | nod_ports::BrowserActionKind::Reload
+                | nod_ports::BrowserActionKind::Back
+                | nod_ports::BrowserActionKind::Forward
+        ) {
+            return Err(ExecFailure::NotRun(
+                "Browser navigation requires a site-read check. The action did not run.".into(),
+            ));
+        }
         let approved_page: nod_ports::BrowserPage =
             serde_json::from_value(args.get("page").cloned().unwrap_or(Value::Null))
                 .map_err(|error| not_run("browser page", &error))?;
@@ -800,6 +1087,9 @@ const NOD_ACTIONS: &[(&str, &str)] = &[
 ];
 
 pub fn action_title(action: &str) -> (String, String) {
+    if action == FETCH_CONTENT_ACTION {
+        return (String::new(), "Fetch a web page".to_string());
+    }
     if action == "NOD_read_source" {
         return (String::new(), "Read source observations".to_string());
     }
@@ -1024,10 +1314,29 @@ fn browser_content(args: &Value) -> Value {
 
 /// Fields and body shared by the approval card and deterministic question.
 pub fn approval_content(action: &str, args: &Value) -> Value {
+    if action == FETCH_CONTENT_ACTION {
+        return match fetch_content_url(args) {
+            Some(url) => json!({"fields": [{"label": "URL", "value": url}]}),
+            None => json!({}),
+        };
+    }
     if action == "NOD_workspace_command" {
         return workspace_content(args);
     }
     if action == "NOD_browser" {
+        if let Some(kind) = browser_navigation_kind(args) {
+            return serde_json::from_value::<BrowserNavigationSnapshot>(args.clone())
+                .ok()
+                .and_then(|snapshot| {
+                    snapshot.url().ok().map(|url| {
+                        json!({"fields": [
+                            {"label": "Action", "value": kind},
+                            {"label": "URL", "value": url},
+                        ]})
+                    })
+                })
+                .unwrap_or_else(|| json!({}));
+        }
         return browser_content(args);
     }
     if action.starts_with("NOD_") || action.starts_with("CONNECTED_") || action.starts_with("mcp__")
@@ -1182,7 +1491,10 @@ pub fn render_approval_question(
 }
 
 fn requires_complete_operation_question(action: &str) -> bool {
-    matches!(action, "NOD_workspace_command" | "NOD_browser")
+    matches!(
+        action,
+        "NOD_workspace_command" | "NOD_browser" | FETCH_CONTENT_ACTION
+    )
 }
 
 const OPERATION_QUESTION_INCOMPLETE: &str = "This confirmation does not show the complete saved action. Request a new confirmation. The action did not run.";
@@ -1193,9 +1505,17 @@ fn question_shows_operation(action: &str, args: &Value, question: &str) -> bool 
     }
     let mut operation = String::new();
     append_approval_content(&mut operation, &approval_content(action, args));
-    operation
-        .strip_prefix('\n')
-        .is_some_and(|details| question.contains(details))
+    let Some(details) = operation.strip_prefix('\n') else {
+        return false;
+    };
+    if is_site_read_approval(action, args) {
+        return question.match_indices(details).any(|(start, text)| {
+            (start == 0 || question[..start].ends_with('\n'))
+                && (start + text.len() == question.len()
+                    || question[start + text.len()..].starts_with('\n'))
+        });
+    }
+    question.contains(details)
 }
 
 // ---------------------------------------------------------------------------
@@ -2234,6 +2554,11 @@ impl Approvals {
         if !req.args.is_object() {
             return Err(ApprovalError::plain("The action has no arguments to save."));
         }
+        if is_site_read_approval(&req.action, &req.args) && req.allowed {
+            return Err(ApprovalError::conflict_not_run(
+                "Site-read approval snapshots require a one-time confirmation.",
+            ));
+        }
         let file_observation = matches!(
             req.action.as_str(),
             "LOCAL_FILES_READ" | "LOCAL_FILES_IMPORT"
@@ -3107,7 +3432,8 @@ impl Approvals {
                         source_message_id: row.try_get("source_message_id").unwrap_or(None),
                         details,
                         expected_revision,
-                        basis: None,
+                        basis: is_site_read_approval(&action, &args)
+                            .then(|| crate::trust::TrustBasis::Approved.to_value()),
                         instruction_change: enriched_change,
                         proactive,
                     };
@@ -3804,12 +4130,14 @@ mod tests {
     async fn routing_executor_dispatches_by_family() {
         let computer_calls = new_calls();
         let browser_calls = new_calls();
+        let site_read_calls = new_calls();
         let vault_calls = new_calls();
         let personal_calls = new_calls();
         let apps_calls = new_calls();
         let routing = RoutingExecutor {
             computer: Some(recording_handler(&computer_calls, Ok(json!(1)))),
             browser: Some(recording_handler(&browser_calls, Ok(json!(2)))),
+            site_read: Some(recording_handler(&site_read_calls, Ok(json!(6)))),
             vault: Some(recording_handler(&vault_calls, Ok(json!(3)))),
             personal: Some(recording_handler(&personal_calls, Ok(json!(4)))),
             apps: Some(recording_handler(&apps_calls, Ok(json!(5)))),
@@ -3818,6 +4146,7 @@ mod tests {
         for action in [
             "COMPUTER_ACT",
             "NOD_browser",
+            FETCH_CONTENT_ACTION,
             "NOD_vault_allow",
             "NOD_schedule_create",
             "GMAIL_SEND_EMAIL",
@@ -3831,6 +4160,7 @@ mod tests {
         let taken = |mutex: &Arc<std::sync::Mutex<Vec<String>>>| mutex.lock().unwrap().clone();
         assert_eq!(taken(&computer_calls), vec!["COMPUTER_ACT"]);
         assert_eq!(taken(&browser_calls), vec!["NOD_browser"]);
+        assert_eq!(taken(&site_read_calls), vec![FETCH_CONTENT_ACTION]);
         assert_eq!(taken(&vault_calls), vec!["NOD_vault_allow"]);
         assert_eq!(taken(&personal_calls), vec!["NOD_schedule_create"]);
         assert_eq!(
@@ -3933,7 +4263,7 @@ mod tests {
     type RecordedBrowserActs = Arc<std::sync::Mutex<Vec<(String, nod_ports::BrowserAction)>>>;
 
     struct FakeApprovalComputer {
-        page: nod_ports::BrowserPage,
+        page: std::sync::Mutex<nod_ports::BrowserPage>,
         page_error: Option<nod_ports::BrowserError>,
         acts: RecordedBrowserActs,
     }
@@ -4045,7 +4375,7 @@ mod tests {
         ) -> nod_ports::BrowserResult<nod_ports::BrowserPage> {
             match &self.page_error {
                 Some(error) => Err(error.clone()),
-                None => Ok(self.page.clone()),
+                None => Ok(self.page.lock().unwrap().clone()),
             }
         }
 
@@ -4119,7 +4449,7 @@ mod tests {
         let acts = Arc::new(std::sync::Mutex::new(Vec::new()));
         (
             FakeApprovalComputer {
-                page,
+                page: std::sync::Mutex::new(page),
                 page_error: None,
                 acts: acts.clone(),
             },
@@ -4535,6 +4865,402 @@ mod tests {
             .await
             .expect("initialize schema");
         (pool, owner)
+    }
+
+    const EXACT_SITE_URL: &str = "https://example.com/article?topic=rust&path=a%2Fb#notes";
+    const ASK_SITE_RULE: &str = "Ask before reading example.com.";
+    const NEVER_SITE_RULE: &str = "Never read example.com.";
+
+    #[test]
+    fn site_read_confirmation_requires_the_complete_url() {
+        let browser_id = Uuid::new_v4();
+        for (action, args) in [
+            (FETCH_CONTENT_ACTION, json!({"url": EXACT_SITE_URL})),
+            (
+                "NOD_browser",
+                json!({
+                    "browserId": browser_id,
+                    "step": {"action": "open", "url": EXACT_SITE_URL},
+                }),
+            ),
+            (
+                "NOD_browser",
+                json!({
+                    "browserId": browser_id,
+                    "step": {"action": "reload", "expectOrigin": "https://example.com", "expectUrl": EXACT_SITE_URL},
+                }),
+            ),
+        ] {
+            let mut question = "Approve this site read?".to_string();
+            append_approval_content(&mut question, &approval_content(action, &args));
+            assert!(question_shows_operation(action, &args, &question));
+            assert!(question.contains(&format!("URL: {EXACT_SITE_URL}")));
+            assert!(!question_shows_operation(
+                action,
+                &args,
+                &question.replace("#notes", "")
+            ));
+            assert!(!question_shows_operation(
+                action,
+                &args,
+                &format!("{question}-other")
+            ));
+            assert!(thread::parse_apps_call(&json!({ "action": action, "args": args })).is_err());
+        }
+    }
+
+    struct SiteReadReview(std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl nod_ports::ReviewModel for SiteReadReview {
+        async fn review(
+            &self,
+            instructions: &str,
+            input: &Value,
+            _: Option<&nod_ports::DecisionQuestion>,
+            _: Option<&Value>,
+        ) -> Result<Value, String> {
+            use std::sync::atomic::Ordering::SeqCst;
+
+            assert_eq!(instructions, crate::trust::SITE_READ_INSTRUCTIONS);
+            assert_eq!(input["action"]["arguments"]["url"], EXACT_SITE_URL);
+            if self.0.load(SeqCst) {
+                return Err("review service unavailable".to_string());
+            }
+            let verdict = match input["userRules"].as_str() {
+                None => "allow",
+                Some(NEVER_SITE_RULE) => "deny",
+                Some(rules) if rules.starts_with(ASK_SITE_RULE) => "ask",
+                other => panic!("unexpected site rules: {other:?}"),
+            };
+            Ok(json!({"siteRead": verdict}))
+        }
+    }
+
+    #[derive(Default)]
+    struct SiteReadNetwork(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl nod_providers::public_web::AddressResolver for SiteReadNetwork {
+        async fn resolve(&self, host: &str) -> Result<Vec<(String, u16)>, String> {
+            self.0.lock().unwrap().push(format!("resolve {host}"));
+            Ok(vec![("93.184.216.34".into(), 4)])
+        }
+    }
+
+    struct StubSiteReadExecutor {
+        executor: SiteReadApprovalExecutor,
+        network: Arc<SiteReadNetwork>,
+        fail_fetch: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ActionExecutor for StubSiteReadExecutor {
+        async fn execute(
+            &self,
+            action: &str,
+            args: &Value,
+            context: &ExecContext,
+        ) -> Result<Value, ExecFailure> {
+            if action != FETCH_CONTENT_ACTION {
+                return self.executor.execute(action, args, context).await;
+            }
+            self.executor
+                .replay_fetch(args, context, |url| async move {
+                    fetch_site_text_with(&url, self.network.as_ref(), |url, address| async move {
+                        assert_eq!(address, "93.184.216.34");
+                        self.network.0.lock().unwrap().push(url.to_string());
+                        if self.fail_fetch {
+                            return Err("fetch interrupted after dispatch".to_string());
+                        }
+                        Ok(nod_providers::public_web::PublicResponse {
+                            status: 200,
+                            headers: std::collections::HashMap::from([(
+                                "content-type".into(),
+                                "text/plain".into(),
+                            )]),
+                            body: b"saved fetch response".to_vec(),
+                        })
+                    })
+                    .await
+                })
+                .await
+        }
+    }
+
+    async fn set_site_read_test_rules(pool: &PgPool, owner: &str, rules: &str) {
+        sqlx::query(
+            "INSERT INTO preferences(owner_id,rules) VALUES($1,$2)              ON CONFLICT(owner_id) DO UPDATE SET rules=excluded.rules",
+        )
+        .bind(owner)
+        .bind(rules)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SiteReadCase {
+        Confirm,
+        AllowBefore,
+        Decline,
+        NeverBefore,
+        UnavailableBefore,
+        LaterNever,
+        ChangedRules,
+        ChangedTab,
+        UnavailableOnReplay,
+        Interrupted,
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn site_reads_replay_only_the_confirmed_snapshot_once() {
+        use nod_runtime::tools::{ToolDispatch, ToolDispatchContext};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let (pool, owner) = bot_scope_pool("approved-site-read").await;
+        for (kind, case) in [
+            ("fetch", SiteReadCase::Confirm),
+            ("fetch", SiteReadCase::Decline),
+            ("fetch", SiteReadCase::LaterNever),
+            ("fetch", SiteReadCase::Interrupted),
+            ("open", SiteReadCase::Confirm),
+            ("open", SiteReadCase::AllowBefore),
+            ("open", SiteReadCase::NeverBefore),
+            ("open", SiteReadCase::UnavailableBefore),
+            ("open", SiteReadCase::LaterNever),
+            ("open", SiteReadCase::ChangedRules),
+            ("open", SiteReadCase::UnavailableOnReplay),
+            ("reload", SiteReadCase::Confirm),
+            ("reload", SiteReadCase::ChangedTab),
+        ] {
+            let review = Arc::new(SiteReadReview(std::sync::atomic::AtomicBool::new(
+                case == SiteReadCase::UnavailableBefore,
+            )));
+            set_site_read_test_rules(
+                &pool,
+                &owner,
+                match case {
+                    SiteReadCase::NeverBefore => NEVER_SITE_RULE,
+                    SiteReadCase::AllowBefore => "",
+                    _ => ASK_SITE_RULE,
+                },
+            )
+            .await;
+            let trust = Arc::new(crate::trust::Trust {
+                pool: pool.clone(),
+                owner_id: owner.clone(),
+                review: Arc::new(crate::trust::TrustReview {
+                    review: review.clone(),
+                    decisions: None,
+                }),
+            });
+            let page = nod_ports::BrowserPage {
+                origin: "https://example.com".into(),
+                url: EXACT_SITE_URL.into(),
+                target: Some("approved-tab".into()),
+                ..Default::default()
+            };
+            let (computer, acts) = fake_approval_computer(page);
+            let computer = Arc::new(computer);
+            let network = Arc::new(SiteReadNetwork::default());
+            let mut approvals = Approvals::new(pool.clone(), owner.clone());
+            approvals.executor = Some(Arc::new(RoutingExecutor {
+                site_read: Some(Arc::new(StubSiteReadExecutor {
+                    executor: SiteReadApprovalExecutor {
+                        trust: trust.clone(),
+                        computer: Some(computer.clone()),
+                    },
+                    network: network.clone(),
+                    fail_fetch: case == SiteReadCase::Interrupted,
+                })),
+                ..Default::default()
+            }));
+            let approvals = Arc::new(approvals);
+            let built = thread::build_tool_registry(
+                &pool,
+                &owner,
+                Some(approvals.clone()),
+                Some(trust),
+                None,
+                None,
+                None,
+                Some(computer.clone()),
+                None,
+                "/workspaces".into(),
+            )
+            .await
+            .unwrap();
+            let thread_id = bot_scope_thread(&pool, &owner).await;
+            let turn_id =
+                bot_scope_turn(&pool, &owner, thread_id, None, "running", "user", None, 1).await;
+            let message_id = bot_scope_message(
+                &pool,
+                &owner,
+                thread_id,
+                turn_id,
+                "user",
+                None,
+                1,
+                "Read this site",
+            )
+            .await;
+            let session_id: Uuid = sqlx::query_scalar(
+                "UPDATE turns SET message_id=$2 WHERE id=$1 RETURNING session_id",
+            )
+            .bind(turn_id)
+            .bind(message_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let ctx = ToolDispatchContext {
+                turn_id,
+                thread_id,
+                session_id,
+                fence_token: 1,
+                cancel: CancellationToken::new(),
+                is_delegate_child: false,
+            };
+            let action = if kind == "fetch" {
+                FETCH_CONTENT_ACTION
+            } else {
+                "NOD_browser"
+            };
+            let (name, arguments) = match kind {
+                "fetch" => (FETCH_CONTENT_ACTION, json!({"url": EXACT_SITE_URL})),
+                "reload" => (
+                    "browser",
+                    json!({"action": "reload", "url": "https://unused.example/"}),
+                ),
+                _ => ("browser", json!({"action": "open", "url": EXACT_SITE_URL})),
+            };
+            let call = nod_ports::ToolCall {
+                id: "read-site".into(),
+                name: name.into(),
+                arguments,
+            };
+            let dispatched = built.registry.dispatch(&call, &ctx).await;
+            if case == SiteReadCase::AllowBefore {
+                assert!(matches!(dispatched, ToolDispatch::Completed(_)));
+                let recorded = acts.lock().unwrap();
+                assert_eq!(recorded.len(), 1);
+                assert_eq!(recorded[0].1.url.as_deref(), Some(EXACT_SITE_URL));
+                continue;
+            }
+            assert!(acts.lock().unwrap().is_empty(), "{kind} {case:?}");
+            assert!(network.0.lock().unwrap().is_empty(), "{kind} {case:?}");
+            if matches!(
+                case,
+                SiteReadCase::NeverBefore | SiteReadCase::UnavailableBefore
+            ) {
+                assert!(
+                    matches!(dispatched, ToolDispatch::Failed(message) if message.contains("owner"))
+                );
+                let count: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM approvals WHERE turn_id=$1")
+                        .bind(turn_id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(count, 0);
+                continue;
+            }
+            assert_eq!(dispatched, ToolDispatch::AppConfirmation, "{kind} {case:?}");
+            let (approval_id, confirmation_id, saved_action, args, question): (Uuid, Uuid, String, Value, String) =
+                sqlx::query_as(
+                    "SELECT a.id,a.confirmation_message_id,a.action,a.args,m.text FROM approvals a                      JOIN messages m ON m.id=a.confirmation_message_id WHERE a.turn_id=$1 AND a.status='pending'",
+                ).bind(turn_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(saved_action, action);
+            assert!(question.contains(&format!("URL: {EXACT_SITE_URL}")));
+            if kind == "fetch" {
+                assert_eq!(args, json!({"url": EXACT_SITE_URL}));
+            } else {
+                assert_eq!(args["browserId"], session_id.to_string());
+                let snapshot: BrowserNavigationSnapshot = serde_json::from_value(args).unwrap();
+                assert_eq!(snapshot.url().unwrap(), EXACT_SITE_URL);
+            }
+
+            let mut input = bot_scope_input(thread_id, None, Some(confirmation_id), approval_id);
+            input.answer.as_mut().unwrap().approved = Some(case != SiteReadCase::Decline);
+            let mut tx = pool.begin().await.unwrap();
+            let accepted = approvals
+                .accept_chat(&mut tx, &input)
+                .await
+                .unwrap()
+                .unwrap();
+            tx.commit().await.unwrap();
+            let AcceptOutcome::Confirmed {
+                turn_id: resume, ..
+            } = accepted
+            else {
+                panic!("expected an approval resume for {kind} {case:?}: {accepted:?}");
+            };
+            match case {
+                SiteReadCase::LaterNever => {
+                    set_site_read_test_rules(&pool, &owner, NEVER_SITE_RULE).await
+                }
+                SiteReadCase::ChangedRules => {
+                    set_site_read_test_rules(
+                        &pool,
+                        &owner,
+                        "Ask before reading example.com. Ask before reading another.example.",
+                    )
+                    .await
+                }
+                SiteReadCase::ChangedTab => {
+                    computer.page.lock().unwrap().target = Some("changed-tab".into())
+                }
+                SiteReadCase::UnavailableOnReplay => review.0.store(true, SeqCst),
+                _ => {}
+            }
+            let (first, second) = tokio::join!(
+                approvals.execute_confirmed(resume),
+                approvals.execute_confirmed(resume),
+            );
+            let first = first.unwrap();
+            let second = second.unwrap();
+            assert!(!(first.is_some() && second.is_some()), "{kind} {case:?}");
+            let outcome = first.or(second);
+            assert!(approvals.execute_confirmed(resume).await.unwrap().is_none());
+            let status: String = sqlx::query_scalar("SELECT status FROM approvals WHERE id=$1")
+                .bind(approval_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let expected = match case {
+                SiteReadCase::Confirm => "completed",
+                SiteReadCase::Decline => "declined",
+                SiteReadCase::Interrupted => "uncertain",
+                _ => "expired",
+            };
+            assert_eq!(status, expected, "{kind} {case:?}: {outcome:?}");
+            if case == SiteReadCase::LaterNever {
+                assert!(outcome.unwrap().contains("forbid this URL"));
+            }
+            let network = network.0.lock().unwrap();
+            let acts = acts.lock().unwrap();
+            if kind == "fetch" && matches!(case, SiteReadCase::Confirm | SiteReadCase::Interrupted)
+            {
+                assert_eq!(*network, ["resolve example.com", EXACT_SITE_URL]);
+            } else {
+                assert!(network.is_empty(), "{kind} {case:?}: {network:?}");
+            }
+            if kind != "fetch" && case == SiteReadCase::Confirm {
+                assert_eq!(acts.len(), 1);
+                assert_eq!(acts[0].0, session_id.to_string());
+                if kind == "reload" {
+                    assert_eq!(acts[0].1.action, nod_ports::BrowserActionKind::Reload);
+                    assert_eq!(acts[0].1.expect_url.as_deref(), Some(EXACT_SITE_URL));
+                    assert_eq!(acts[0].1.expect_target.as_deref(), Some("approved-tab"));
+                } else {
+                    assert_eq!(acts[0].1.action, nod_ports::BrowserActionKind::Open);
+                    assert_eq!(acts[0].1.url.as_deref(), Some(EXACT_SITE_URL));
+                }
+            } else {
+                assert!(acts.is_empty(), "{kind} {case:?}: {acts:?}");
+            }
+        }
     }
 
     struct TaskApprovalReview;

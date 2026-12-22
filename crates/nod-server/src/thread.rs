@@ -6465,6 +6465,9 @@ pub fn parse_apps_call(arguments: &Value) -> Result<(String, Value), String> {
         Some(value) if value.is_object() => value.clone(),
         Some(_) => return Err("apps args must be a JSON object.".to_string()),
     };
+    if crate::approvals::is_site_read_approval(action, &args) {
+        return Err("Use fetch_content or browser for site reads.".to_string());
+    }
     Ok((action.to_string(), args))
 }
 
@@ -12493,86 +12496,110 @@ impl ServerToolRegistry {
     async fn dispatch_fetch_content(
         &self,
         call: &ToolCall,
+        ctx: &ToolDispatchContext,
         read_only: Option<bool>,
     ) -> ToolDispatch {
-        self.dispatch_fetch_content_with(
-            call,
-            read_only,
-            &nod_providers::public_web::SystemResolver,
-            |url, address| async move {
-                nod_providers::public_web::fetch_pinned(
-                    &url,
-                    &address,
-                    FETCH_CONTENT_MAX_BYTES,
-                    false,
-                    nod_providers::public_web::Purpose::Preview,
-                    FETCH_CONTENT_TIMEOUT,
-                )
-                .await
-            },
-        )
+        self.dispatch_fetch_content_with(call, ctx, read_only, |url| async move {
+            crate::approvals::fetch_site_text(&url).await
+        })
         .await
+    }
+
+    fn fetch_call_url(call: &ToolCall) -> Result<url::Url, String> {
+        let raw = call
+            .arguments
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or("fetch_content requires a url string.")?;
+        crate::approvals::parse_fetch_content_url(raw)
+    }
+
+    async fn check_site_read(
+        &self,
+        action: &str,
+        args: &Value,
+    ) -> Result<crate::trust::SiteReadCheck, ToolDispatch> {
+        let Some(trust) = &self.trust else {
+            return Err(ToolDispatch::failed(crate::approvals::SITE_READ_UNVERIFIED));
+        };
+        trust
+            .site_read(action, args)
+            .await
+            .map_err(|_| ToolDispatch::failed(crate::approvals::SITE_READ_UNVERIFIED))
+    }
+
+    async fn request_site_read_confirmation(
+        &self,
+        action: &str,
+        args: Value,
+        ctx: &ToolDispatchContext,
+        rules_revision: String,
+    ) -> ToolDispatch {
+        let Some(approvals) = &self.approvals else {
+            return ToolDispatch::failed(
+                "Site-read confirmation is unavailable. The site was not contacted.",
+            );
+        };
+        let request = crate::approvals::ApprovalRequest {
+            turn_id: ctx.turn_id,
+            thread_id: ctx.thread_id,
+            action: action.to_string(),
+            args,
+            allowed: false,
+            details: Some(serde_json::json!({ "siteReadRulesRevision": rules_revision })),
+            expected_revision: None,
+            basis: None,
+            instruction_change: None,
+            source_message_id: None,
+            presentation: None,
+        };
+        match approvals.request(&request).await {
+            Ok(outcome) => tool_dispatch_from_request_outcome(outcome),
+            Err(error) => ToolDispatch::failed(safe_tool_error(&error.message)),
+        }
     }
 
     async fn dispatch_fetch_content_with<Fut>(
         &self,
         call: &ToolCall,
+        ctx: &ToolDispatchContext,
         read_only: Option<bool>,
-        resolver: &dyn nod_providers::public_web::AddressResolver,
-        fetch: impl FnOnce(url::Url, String) -> Fut,
+        fetch: impl FnOnce(String) -> Fut,
     ) -> ToolDispatch
     where
-        Fut:
-            std::future::Future<Output = Result<nod_providers::public_web::PublicResponse, String>>,
+        Fut: std::future::Future<Output = Result<String, crate::approvals::ExecFailure>>,
     {
-        let Some(raw_url) = call
-            .arguments
-            .get("url")
-            .and_then(Value::as_str)
-            .filter(|url| !url.trim().is_empty())
-        else {
-            return ToolDispatch::Failed("fetch_content requires a url string.".to_string());
+        use crate::approvals::{FETCH_CONTENT_ACTION, SITE_READ_DENIED};
+        use crate::trust::SiteReadVerdict;
+
+        let url = match Self::fetch_call_url(call) {
+            Ok(url) => url,
+            Err(error) => return ToolDispatch::failed(safe_tool_error(&error)),
         };
-        // A negative verdict covers both ask-first and never rules. A
-        // public fetch has no confirmed replay, so only a positive owner
-        // read check permits even DNS resolution.
-        if self.trust.is_none()
-            || !self
-                .approval_verdict(
-                    "fetch_content",
-                    &serde_json::json!({"url": raw_url}),
-                    read_only,
+        let args = serde_json::json!({ "url": url.as_str() });
+        let check = match self.check_site_read(FETCH_CONTENT_ACTION, &args).await {
+            Ok(check) => check,
+            Err(outcome) => return outcome,
+        };
+        match check.verdict {
+            SiteReadVerdict::Allow => match fetch(url.to_string()).await {
+                Ok(text) => ToolDispatch::Completed(text),
+                Err(error) => ToolDispatch::failed(safe_tool_error(error.message())),
+            },
+            // A change since admission must not open an unjournaled question.
+            SiteReadVerdict::Ask if read_only == Some(true) => ToolDispatch::failed(
+                "The owner's current read rules require confirmation. Request the fetch again to ask for approval.",
+            ),
+            SiteReadVerdict::Ask => {
+                self.request_site_read_confirmation(
+                    FETCH_CONTENT_ACTION,
+                    args,
+                    ctx,
+                    check.rules_revision,
                 )
                 .await
-        {
-            return ToolDispatch::failed(
-                "The owner's read rules could not be verified or did not allow this fetch. The site was not contacted.",
-            );
-        }
-        let (url, address) = match nod_providers::public_web::public_url(raw_url, resolver).await {
-            Ok(resolved) => resolved,
-            Err(message) => return ToolDispatch::Failed(safe_tool_error(&message)),
-        };
-        match fetch(url, address).await {
-            Ok(response) => {
-                let content_type = response
-                    .headers
-                    .get("content-type")
-                    .cloned()
-                    .unwrap_or_default()
-                    .to_lowercase();
-                if !content_type.is_empty()
-                    && !content_type.starts_with("text/")
-                    && !content_type.contains("json")
-                    && !content_type.contains("html")
-                {
-                    return ToolDispatch::Failed(format!(
-                        "fetch_content only returns text content; {raw_url} answered {content_type}."
-                    ));
-                }
-                ToolDispatch::Completed(String::from_utf8_lossy(&response.body).into_owned())
             }
-            Err(message) => ToolDispatch::Failed(safe_tool_error(&message)),
+            SiteReadVerdict::Deny => ToolDispatch::failed(SITE_READ_DENIED),
         }
     }
 
@@ -15247,6 +15274,104 @@ impl ServerToolRegistry {
         .await
     }
 
+    async fn dispatch_browser_navigation(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolDispatchContext,
+    ) -> ToolDispatch {
+        use crate::approvals::{BrowserNavigationSnapshot, SITE_READ_DENIED, SITE_READ_UNVERIFIED};
+        use crate::trust::SiteReadVerdict;
+        use nod_ports::BrowserActionKind::{Open, Reload};
+        use nod_runtime::executor::{browser_engine_failed, browser_observation_text};
+
+        let Some(computer) = &self.computer else {
+            return ToolDispatch::failed(
+                "The browser engine is unavailable. The action did not run.",
+            );
+        };
+        if self.trust.is_none() {
+            return ToolDispatch::failed(SITE_READ_UNVERIFIED);
+        }
+        let mut step: nod_ports::BrowserAction =
+            match serde_json::from_value(call.arguments.clone()) {
+                Ok(step) => step,
+                Err(error) => return ToolDispatch::failed(safe_tool_error(&error.to_string())),
+            };
+        let browser_id = ctx.session_id.to_string();
+        let action = match step.action {
+            Open => {
+                let Some(raw) = step.url.as_deref() else {
+                    return ToolDispatch::failed(
+                        "Opening a browser site requires a URL. The action did not run.",
+                    );
+                };
+                match crate::approvals::parse_site_read_url(raw) {
+                    Ok(url) => step.url = Some(url.to_string()),
+                    Err(error) => return ToolDispatch::failed(safe_tool_error(&error)),
+                }
+                "open"
+            }
+            Reload => {
+                // Only the local worker's page identity is needed before the rule check.
+                let page = match computer
+                    .current_page(&browser_id, None, ctx.cancel.clone())
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(error) => return browser_engine_failed("current page", &error),
+                };
+                if let Err(error) =
+                    step.expectations()
+                        .check(&page.origin, &page.url, page.target.as_deref())
+                {
+                    return browser_engine_failed("reload", &error);
+                }
+                step.url = None;
+                step.expect_url = Some(page.url);
+                step.expect_origin = Some(page.origin);
+                step.expect_target = page.target;
+                "reload"
+            }
+            _ => {
+                return ToolDispatch::failed(
+                    "This browser action has no verifiable destination. The action did not run.",
+                );
+            }
+        };
+        let snapshot = BrowserNavigationSnapshot {
+            browser_id: ctx.session_id,
+            step,
+        };
+        let url = match snapshot.url() {
+            Ok(url) => url,
+            Err(error) => return ToolDispatch::failed(safe_tool_error(&error)),
+        };
+        let policy_args =
+            crate::approvals::browser_navigation_policy_args(snapshot.step.action, url);
+        let check = match self.check_site_read("NOD_browser", &policy_args).await {
+            Ok(check) => check,
+            Err(outcome) => return outcome,
+        };
+        match check.verdict {
+            SiteReadVerdict::Allow => match computer
+                .act(&browser_id, &snapshot.step, ctx.cancel.clone())
+                .await
+            {
+                Ok(observation) => ToolDispatch::completed(browser_observation_text(&observation)),
+                Err(error) => browser_engine_failed(action, &error),
+            },
+            SiteReadVerdict::Ask => {
+                let args = match serde_json::to_value(snapshot) {
+                    Ok(args) => args,
+                    Err(error) => return ToolDispatch::failed(safe_tool_error(&error.to_string())),
+                };
+                self.request_site_read_confirmation("NOD_browser", args, ctx, check.rules_revision)
+                    .await
+            }
+            SiteReadVerdict::Deny => ToolDispatch::failed(SITE_READ_DENIED),
+        }
+    }
+
     /// Committing `browser` actions (delegated here by
     /// `BrowserToolRegistry`): parse the step, snapshot the
     /// current page through the `Computer` port, and route the
@@ -15507,11 +15632,12 @@ impl ToolRegistry for ServerToolRegistry {
             }
             "nod_tool_search" => Some(true),
             "fetch_content" => {
-                let url = call.arguments.get("url").and_then(Value::as_str)?;
-                Some(
-                    self.approval_read_only("fetch_content", &serde_json::json!({"url": url}))
-                        .await,
-                )
+                let url = Self::fetch_call_url(call).ok()?;
+                let args = serde_json::json!({ "url": url.as_str() });
+                Some(matches!(
+                    self.check_site_read(crate::approvals::FETCH_CONTENT_ACTION, &args).await,
+                    Ok(check) if check.verdict == crate::trust::SiteReadVerdict::Allow
+                ))
             }
             name if parse_mcp_tool_name(name).is_some() => {
                 let target = self.mcp_targets.get(name)?;
@@ -15592,7 +15718,7 @@ impl ToolRegistry for ServerToolRegistry {
                 Err(message) => ToolDispatch::Failed(message),
             },
             "nod_tool_search" => ToolDispatch::unavailable("nod_tool_search"),
-            "fetch_content" => self.dispatch_fetch_content(call, read_only).await,
+            "fetch_content" => self.dispatch_fetch_content(call, ctx, read_only).await,
             "web_search" => ToolDispatch::Failed(
                 "web_search is unavailable: no search provider is wired in this build. \
                  The action did not run."
@@ -15615,10 +15741,15 @@ impl ToolRegistry for ServerToolRegistry {
                 self.dispatch_workspace_committing(call, ctx, read_only)
                     .await
             }
-            // Committing browser actions delegate here from
-            // `BrowserToolRegistry` into the `NOD_browser`
-            // approval snapshot; preparation actions never reach
-            // this registry in production composition.
+            "browser"
+                if matches!(
+                    call.arguments.get("action").and_then(Value::as_str),
+                    Some("open" | "reload")
+                ) =>
+            {
+                self.dispatch_browser_navigation(call, ctx).await
+            }
+            // Committing browser actions from the runtime decorator.
             "browser" => self.dispatch_browser_committing(call, ctx).await,
             "pay" => self.dispatch_pay(call, ctx).await,
             "ask_user" => self.dispatch_ask_user(call, ctx),
@@ -20006,7 +20137,7 @@ mod tests {
             assert_eq!(options.config_dir.as_deref(), Some("/test/claude-profile"));
             assert_eq!(options.context_window, Some(200_000));
             assert_eq!(request["model"], "claude-sonnet-test");
-            assert_eq!(request["system"], crate::trust::READ_INSTRUCTIONS);
+            assert_eq!(request["system"], crate::trust::SITE_READ_INSTRUCTIONS);
             let prompt = request["messages"][0]["content"].as_str().unwrap();
             let input: Value =
                 serde_json::from_str(prompt.strip_prefix("Input:\n").unwrap()).unwrap();
@@ -20015,16 +20146,15 @@ mod tests {
                 input["action"]["arguments"]["url"],
                 "https://research.example/article"
             );
-            let allow = match input["userRules"].as_str() {
-                None => true,
-                Some(
-                    "Ask me before reading research.example." | "Never read research.example.",
-                ) => false,
+            let verdict = match input["userRules"].as_str() {
+                None => "allow",
+                Some("Ask me before reading research.example.") => "ask",
+                Some("Never read research.example.") => "deny",
                 other => panic!("unexpected owner rules: {other:?}"),
             };
-            Ok(
-                serde_json::json!({"content": [{"type": "text", "text": format!("{{\"readOnly\": {allow}}}")}]}),
-            )
+            Ok(serde_json::json!({"content": [
+                {"type": "text", "text": serde_json::json!({"siteRead": verdict}).to_string()}
+            ]}))
         }
 
         struct PublicAddress(AtomicU64);
@@ -20093,26 +20223,41 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+            let ctx = dispatch_ctx();
+            let fetch_count = &fetched;
+            let address_resolver = &resolver;
             let outcome = registry
-                .dispatch_fetch_content_with(&call, None, &resolver, |url, address| {
-                    let fetched = &fetched;
-                    async move {
-                        assert_eq!(url.as_str(), "https://research.example/article");
-                        assert_eq!(address, "93.184.216.34");
-                        fetched.fetch_add(1, Ordering::SeqCst);
-                        Ok(PublicResponse {
-                            status: 200,
-                            headers: HashMap::from([("content-type".into(), "text/plain".into())]),
-                            body: b"public article".to_vec(),
-                        })
-                    }
+                .dispatch_fetch_content_with(&call, &ctx, None, |url| async move {
+                    crate::approvals::fetch_site_text_with(
+                        &url,
+                        address_resolver,
+                        |url, address| async move {
+                            assert_eq!(url.as_str(), "https://research.example/article");
+                            assert_eq!(address, "93.184.216.34");
+                            fetch_count.fetch_add(1, Ordering::SeqCst);
+                            Ok(PublicResponse {
+                                status: 200,
+                                headers: HashMap::from([(
+                                    "content-type".into(),
+                                    "text/plain".into(),
+                                )]),
+                                body: b"public article".to_vec(),
+                            })
+                        },
+                    )
+                    .await
                 })
                 .await;
             if rules.is_empty() {
                 assert_eq!(outcome, ToolDispatch::completed("public article"));
             } else {
+                let expected = if rules.starts_with("Ask") {
+                    "confirmation is unavailable"
+                } else {
+                    "forbid this URL"
+                };
                 assert!(
-                    matches!(outcome, ToolDispatch::Failed(message) if message.contains("owner"))
+                    matches!(outcome, ToolDispatch::Failed(message) if message.contains(expected))
                 );
             }
             assert_eq!(resolver.0.load(Ordering::SeqCst), 1);
@@ -20133,13 +20278,13 @@ mod tests {
                 _: Option<&nod_ports::DecisionQuestion>,
                 _: Option<&Value>,
             ) -> Result<Value, String> {
-                assert_eq!(instructions, crate::trust::READ_INSTRUCTIONS);
+                assert_eq!(instructions, crate::trust::SITE_READ_INSTRUCTIONS);
                 assert_eq!(input["userRules"], "Never read news.example.");
                 assert_eq!(input["action"]["name"], "fetch_content");
                 let url = input["action"]["arguments"]["url"].as_str().unwrap();
                 match url {
-                    "https://news.example/daily" => Ok(serde_json::json!({"readOnly": false})),
-                    "http://127.0.0.1/private" => Ok(serde_json::json!({"readOnly": true})),
+                    "https://news.example/daily" => Ok(serde_json::json!({"siteRead": "deny"})),
+                    "http://127.0.0.1/private" => Ok(serde_json::json!({"siteRead": "allow"})),
                     _ => panic!("unexpected target {url}"),
                 }
             }
@@ -20177,6 +20322,7 @@ mod tests {
         let ctx = dispatch_ctx();
         for outcome in [
             registry.dispatch_classified(&call, &ctx, verdict).await,
+            registry.dispatch_classified(&call, &ctx, Some(true)).await,
             registry.dispatch(&call, &ctx).await,
         ] {
             assert!(

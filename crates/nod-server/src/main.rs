@@ -419,11 +419,17 @@ fn build_approvals(
             apps: Some(std::sync::Arc::new(
                 nod_server::integrations::IntegrationsActionExecutor::new(integrations.clone()),
             )),
-            browser: browser_engine.map(|engine| {
+            browser: browser_engine.clone().map(|engine| {
                 std::sync::Arc::new(nod_server::approvals::BrowserApprovalExecutor {
                     computer: engine,
                 }) as std::sync::Arc<dyn nod_server::approvals::ActionExecutor>
             }),
+            site_read: Some(std::sync::Arc::new(
+                nod_server::approvals::SiteReadApprovalExecutor {
+                    trust: trust.clone(),
+                    computer: browser_engine,
+                },
+            )),
             // Slice 9 Part B: `NOD_vault_allow` upstream
             // `allow()` is pure validation (no credential
             // entry), so the vault slot is always wired.
