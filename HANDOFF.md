@@ -4,7 +4,7 @@ The 1.37.0 alpha candidate builds on checkpoint 1.36.44 (`ccb92f0`). Use the [re
 
 ## Previous checkpoint
 
-Current candidate — [1.36.44 follow-up repairs and verification](docs/handoffs/2026-12-20-1.36.44-candidate.md). Release 1.37.0 remains blocked pending the checklist.
+Paused 2026-12-21 after [1.37.1 connector fix](docs/handoffs/2026-12-21-1.37.1-connector-fix.md) (`ad7500e`, checkpoint/1.37.1, pushed) and a hygiene pass. The fixed server runs detached on 127.0.0.1:4310; log at `/tmp/nod-server-1.37.1.log`. Current candidate — [1.36.44 follow-up repairs and verification](docs/handoffs/2026-12-20-1.36.44-candidate.md). Release 1.37.0 remains blocked pending the checklist.
 
 ## Historical status before recovery
 
