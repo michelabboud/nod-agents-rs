@@ -193,7 +193,11 @@ struct Loaded {
 /// retired bots' entries. Editing, archiving, or forgetting
 /// another chat's note fails with "That note was saved in another
 /// chat…". New entries created by a bot chat are stamped with its
-/// id; bot chats cannot change skills.
+/// id; bot chats cannot change skills. A verbatim clone of
+/// another chat's entry at its path is silently deduped (the
+/// retained original already holds that entry, upstream parity);
+/// a clone differing in any field, including the bot stamp,
+/// fails with the other-chat error.
 pub fn within<T, F>(
     tree: &mut Tree,
     chat: Option<&str>,
@@ -2211,5 +2215,57 @@ mod within_tests {
             "another chat's note is restored by the guard"
         );
         assert_eq!(tree.skills.len(), 1, "bot chats cannot change skills");
+    }
+
+    #[test]
+    fn bot_chat_identical_clone_of_main_note_is_silently_deduped() {
+        let mut tree = two_chat_tree();
+        let retired = HashSet::new();
+        within(&mut tree, Some("bot-1"), &retired, |tree| {
+            // Verbatim clone of the main chat's entry at its path.
+            tree.entries.push(entry("main-note", "main text", None));
+            Ok(())
+        })
+        .unwrap();
+        let main_notes: Vec<&Entry> = tree
+            .entries
+            .iter()
+            .filter(|item| item.slug == "main-note")
+            .collect();
+        assert_eq!(main_notes.len(), 1, "identical clone leaves one entry");
+        assert_eq!(*main_notes[0], entry("main-note", "main text", None));
+        assert_eq!(main_notes[0].bot, None, "original stays unstamped");
+        assert_eq!(tree.entries.len(), 2, "bot note is untouched");
+    }
+
+    #[test]
+    fn bot_chat_differing_clone_of_main_note_errors() {
+        let mut tree = two_chat_tree();
+        let retired = HashSet::new();
+        let result = within(&mut tree, Some("bot-1"), &retired, |tree| {
+            tree.entries
+                .push(entry("main-note", "different text", None));
+            Ok(())
+        });
+        assert!(
+            result.unwrap_err().message.contains("another chat"),
+            "differing collision must fail closed"
+        );
+    }
+
+    #[test]
+    fn bot_chat_clone_differing_only_by_bot_stamp_errors() {
+        let mut tree = two_chat_tree();
+        let retired = HashSet::new();
+        let result = within(&mut tree, Some("bot-1"), &retired, |tree| {
+            // Same text as the main note, but claiming bot ownership.
+            tree.entries
+                .push(entry("main-note", "main text", Some("bot-1")));
+            Ok(())
+        });
+        assert!(
+            result.unwrap_err().message.contains("another chat"),
+            "any field difference, including bot, must fail closed"
+        );
     }
 }
