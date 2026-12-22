@@ -1,4 +1,22 @@
-# Full-parity audit — upstream Nod (TS) vs Rust port
+# Parity audit — upstream Nod and the Rust port
+
+The tables record the port audit against upstream commit `23b3df84` and
+its follow-up batches through 1.36.1. They are a baseline for comparing
+behaviour. Check the [current route inventory](03-architecture-and-inventory.md#http-api-inventory),
+[backlog](../BACKLOG.md), and [release checklist](release-checklist.md)
+for changes and evidence after the audit.
+
+- Linked-device WhatsApp uses the in-process `whatsapp-rust` adapter.
+  A real pairing is still an owner-run release check.
+- The server ships with upstream analytics, trace sharing, feedback
+  delivery, and onboarding email disabled. The route classifications
+  record the shape of those surfaces, not enabled delivery.
+- The [release workflow](../.github/workflows/release.yml) builds unsigned
+  binaries for Linux, macOS, and Windows. Signed installers and
+  publishing self-host images remain separate work.
+- The [release gate review of `bc04c6a`](reviews/2026-12-20-release-gate-review-bc04c6a.md)
+  is blocking. The audit's zero-GAP count describes the historical
+  classification and does not clear that review.
 
 > **Correction, 2026-12-14.** A DONE row means that the route exists. It does
 > not prove that each request field was handled. `PATCH /api/account` was DONE
@@ -49,12 +67,11 @@ synthesizes the four audits, records the
 fixes, and gives the final classification of every audited upstream
 surface.
 
-## Final classifications
+## Classifications at audit close
 
-- **DONE** — Rust implements the surface equivalently (same method+path,
-  dispatch chain, or provider behavior). A DONE route may still answer
-  fail-closed when an external dependency is unconfigured, exactly like
-  upstream's no-config branch.
+- **DONE** meant the audit found the route, dispatch path, or provider
+  at the candidate under review. The audit did not verify every request
+  field or exercise every external dependency.
 - **SEAM-EXTERNAL** — upstream itself depends on an external binary, process,
   or owner-run step, and Rust retains that boundary: agent-browser binary,
   Kokoro TTS and Whisper STT sidecars, the Baileys linked-WhatsApp sidecar,
@@ -912,7 +929,7 @@ packaging signing (D9), the computer-use helper (D13), screenshot
 capture (D14), the browser worker bundle (P6), and registry
 publishing (P9). No desktop GAP remains.
 
-## Final table — every audited surface
+## Audit-close table — every audited surface
 
 DONE groups below name the surfaces compactly; every non-DONE surface is
 listed on its own row. GAP is empty.
@@ -1072,7 +1089,7 @@ HTML report surface, recorded tier (batch 4, E7).
 | browser/workspace sidecars + docker-proxy runtime (P6; batch 4: runtime proxy, Dockerfiles, networks DONE; browser worker bundle production SEAM-EXTERNAL, same surface as providers container row) | SEAM-EXTERNAL |
 | registry + multi-arch release publishing (P9; batch 4: owner registry decision, CI never pushes) | SEAM-EXTERNAL |
 
-## VERSION decision
+## Version decision at audit close
 
 GAP count after the remainder pass is **0 rows** (0 server + 0
 tools + 0 providers + 0 desktop/packaging/evals, with a few

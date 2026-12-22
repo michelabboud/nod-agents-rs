@@ -1,10 +1,16 @@
 # 02 — Nod workflows and diagrams
 
-Each workflow names its trigger, actors, ordered steps, invariants and
-failure behaviour. "Owner" is the signed-in user; "server" is Nod's
-policy/storage/HTTP process; "runtime" is the agent loop (Pi today, Rust
-harness after Phase 4); "checker" is the decision model behind the trust
-check. Diagram code is Mermaid; the Rust docs site can render it as-is.
+These diagrams describe the original Nod workflows at the
+[upstream research snapshot](01-original-nod.md). The owner is the
+signed-in user. The server handles HTTP, policy, and storage. The runtime
+is the agent loop, and the checker is the model behind the trust check.
+GitHub renders the diagrams with Mermaid.
+
+The [Rust architecture](../ARCHITECTURE.md) and [parity audit](parity-audit.md)
+describe the Rust implementation. It uses a native runtime and desktop,
+ships `nod-artifacts` in the workspace image, and implements linked
+WhatsApp through an in-process adapter. Upstream feedback, trace sharing,
+analytics, and onboarding email are disabled in the Rust build.
 
 ## System context
 
@@ -22,10 +28,10 @@ flowchart TB
   classDef pink fill:#ff91ac,stroke:#191919,color:#191919
 ```
 
-One Node process serves the React client, the Fastify API, the runtime
-and the schedulers; containers run the workspace and browser. The Rust
-target keeps this picture and swaps the Node process for one `nod-server`
-binary (the web client stays React, served statically).
+In the original, one Node process serves the React client, the
+Fastify API, the runtime, and the schedulers. Containers run the workspace
+and browser. The Rust port serves the built React client from
+`nod-server` and uses a PostgreSQL-backed job queue inside the server.
 
 ## W1 — Chat turn (the main loop)
 
@@ -396,9 +402,9 @@ workspace containers, then execs the server. The server initialises the
 schema (`CREATE TABLE IF NOT EXISTS` …), registers the thread-drain
 queue, schedulers and observers, and listens. Shutdown closes the app
 (waiting for pending usage writes — a failed write fails shutdown) then
-the pool. The Rust server mirrors this order without the Node
-pre-flight; desktop mode swaps the launcher for the shell's
-per-launch token and `parentPort` readiness messages (see Phase 5).
+the pool. The Rust desktop starts its server with a per-launch
+token and waits for a healthy HTTP response. See the
+[desktop decision](desktop-decision.md) for the launch contract.
 Updates pause new work through a work-admission gate: requests get a
 503 while the runtime prepares an update, background consumers drain,
 and the drain is bounded (30 s) before the process exits.

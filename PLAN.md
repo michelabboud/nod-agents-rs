@@ -1,13 +1,15 @@
 # Plan
 
-The plans ready for execution (see [docs/plans/README.md](docs/plans/README.md) for the Ember execution guide, shared gates, and execution order), and the ones completed before them. Details live in `docs/plans/`.
+Implementation plans and their status are indexed below. The [plan guide](docs/plans/README.md) lists the shared checks.
 
-Development stage: mvp (default; the owner decides when to promote to `production` — graduation criteria are in [docs/release-checklist.md](docs/release-checklist.md)).
+Development stage is minimum viable product (`mvp`). The owner decides when to promote to `production` using the [release checklist](docs/release-checklist.md).
+
+The [release gate review of `bc04c6a`](docs/reviews/2026-12-20-release-gate-review-bc04c6a.md) is blocking. Its fixes and focused re-review are the release prerequisite.
 
 | Plan | What it does | Status | Written | Approved | Updated |
 |---|---|---|---|---|---|
 | [Rust artifact tool](docs/plans/2026-12-18-rust-artifact-tool.md) | `nod-artifacts`: Rust-first artifact making from JSON specs, Python as fallback, plus new kinds (diagrams, dashboards, templates, QR, EPUB, maps, email, SQLite and more) | done 2026-12-18 (1.36.32) | 2026-12-18 | 2026-12-18 | 2026-12-18 |
-| [Plan 01: Model effort setting](docs/plans/2026-12-14-plan-01-model-effort-setting.md) | Wires saved model effort levels into every provider request format (`next task`) | done 2026-12-15 | 2026-12-14 | 2026-12-15 | 2026-12-15 |
+| [Plan 01: Model effort setting](docs/plans/2026-12-14-plan-01-model-effort-setting.md) | Applies saved model effort levels to supported provider request formats | done 2026-12-15 | 2026-12-14 | 2026-12-15 | 2026-12-15 |
 | [Plan 02: 1.36.9 onboarding & lease follow-ups](docs/plans/2026-12-14-plan-02-onboarding-and-lease-followups.md) | Closes 1.36.9 review items `I1`/`M1`/`M2`/`I5`/`I6` and flaky job-lease test (`1.36.9 gate`) | done 2026-12-15 | 2026-12-14 | 2026-12-15 | 2026-12-15 |
 | [Plan 03: Server ops & models hygiene](docs/plans/2026-12-14-plan-03-server-ops-and-models-hygiene.md) | Bounded SIGTERM shutdown, keyless local servers, key removal, OAuth refresh durability, sweeps/pruning, schedule cleanup | done 2026-12-15 | 2026-12-14 | 2026-12-15 | 2026-12-15 |
 | [Plan 04: Runtime safety & tool UX](docs/plans/2026-12-14-plan-04-runtime-safety-and-tool-ux.md) | Read-only `bash`, DB/service error redaction, speech/browser unknown outcome, dismissed question, session dedup, `/clear` notice, 307/308 redirect guard, tool labels, desktop hint | done 2026-12-15 | 2026-12-14 | 2026-12-15 | 2026-12-15 |

@@ -18,6 +18,33 @@
 >   reference for behavior (launch contract, auth injection,
 >   feature set), not as the implementation shape.
 
+## Running the Rust desktop
+
+Build with `cargo build --locked -p nod-desktop -p nod-server --bin nod-desktop --bin nod-server`.
+Install the Linux development packages listed in the
+[CI workflow](../.github/workflows/ci.yml) if you build on Linux.
+
+- **Local mode.** The [launcher](../crates/nod-desktop/src/launch.rs)
+  starts the sibling `nod-server` executable and waits for
+  `GET /api/health`. It looks for a built web client under `dist/web`
+  beside the executable. It uses `DATABASE_URL` from the desktop process
+  environment when set, or starts PostgreSQL from the sibling
+  `postgres/bin` directory. `NOD_SERVER_BIN` and `NOD_POSTGRES_BIN` are
+  path overrides. The desktop authenticates with a per-launch token.
+  The [profile Vault key](adr/0002-desktop-vault-key-file.md) persists
+  across launches.
+- **Remote mode.** Save a server URL and bearer token in the app, or set
+  `NOD_DESKTOP_MODE=remote`, `NOD_DESKTOP_URL`, and `NOD_DESKTOP_TOKEN`.
+  Configure `NOD_AUTH_TOKEN` on that server and use its value as the
+  bearer token. The browser-only access-key flow does not sign in the
+  desktop. See the [client](../crates/nod-desktop/src/client.rs) and
+  [configuration loader](../crates/nod-desktop/src/state.rs).
+
+The [release workflow](../.github/workflows/release.yml) builds unsigned
+binaries. See the [packaging scripts](../crates/nod-desktop/packaging/README.md)
+and the [windowed release check](release-checklist.md#12-windowed-desktop-gpui-smoke-on-every-target-os)
+for the remaining steps.
+
 ## Upstream desktop evidence (inspected at `~/projects/nod`, `desktop/`)
 
 Upstream ships an Electron app (`desktop/package.json`: `nod-desktop`,
@@ -60,7 +87,7 @@ Upstream ships an Electron app (`desktop/package.json`: `nod-desktop`,
   notice-only on RPM — fetching signed manifests from GitHub
   releases of `n8n-io/nod`.
 
-## What the Rust server already provides (both shells need only this)
+## Rust server launch contract
 
 - Desktop-mode env validation: `NOD_DESKTOP=true` requires a UUID
   `NOD_DESKTOP_OWNER_ID` and a ≥43-char `[A-Za-z0-9_-]`
@@ -73,11 +100,11 @@ Upstream ships an Electron app (`desktop/package.json`: `nod-desktop`,
   Phase 5 slice 1 Part B).
 - `/api/health` for the shell to poll while the engine boots.
 
-Either shell therefore treats the Rust binary exactly as upstream
-treats the TS server: fork it with the env contract above, wait for
-readiness on the bound port, load the SPA from loopback.
+The native desktop launches the server with this contract and renders
+its own interface against the HTTP API. The server separately serves the
+single-page application (SPA) from the configured web root.
 
-## Trade-off: Electron parity (5a) vs Tauri 2 (5b)
+## Original Electron and Tauri comparison
 
 | Criterion | Electron parity (5a) | Tauri 2.13.0 (5b) |
 |---|---|---|
@@ -88,14 +115,11 @@ readiness on the bound port, load the SPA from loopback.
 | Updates / signing | Existing signing, notarisation, NSIS/Flatpak pipeline carries over | Tauri updater + own signing/notarisation per OS — the heavy part |
 | Risk coupling | Decouples shell risk from server parity | Couples release risk to the server cutover; WebView quirks surface late |
 
-One line: Electron buys schedule safety and pixel parity now;
-Tauri buys size, memory, and a smaller trusted base later — but
-only pays off once the server is at parity and all three OS
-builds pass release smoke (`docs/05` exit criteria).
+The sizes above were estimates in the original proposal.
 
-## Recommendation
+## Original recommendation
 
-Follow the plan already in `docs/05-migration-plan.md`:
+The [migration plan](05-migration-plan.md) originally proposed these two stages.
 
 1. **5a — Electron parity first**: keep the upstream shell
    unchanged, pointed at the Rust server, preserving the
@@ -105,9 +129,9 @@ Follow the plan already in `docs/05-migration-plan.md`:
    builds (macOS, Windows, Linux) pass install/update/uninstall
    smoke tests.
 
-## OWNER DECISION REQUIRED
+## Questions from the original proposal
 
-Before any desktop code is written, the owner must confirm:
+The proposal asked the owner to decide the following.
 
 1. **Electron-first (recommended) vs Tauri-first** — sequence only,
    or is the end state also open?
@@ -117,7 +141,6 @@ Before any desktop code is written, the owner must confirm:
    build, and does the custom upstream updater carry over to 5a
    unchanged?
 
-Until these are answered, Phase 5 work stays server-side only:
-keep the `NOD_DESKTOP` contract and absolute
-`NOD_WEB_ROOT`/`NOD_DATA_ROOT` behaviour intact regardless of
-which shell eventually spawns the binary.
+The owner chose native GPUI on 2026-12-09. The
+[release checklist](release-checklist.md) covers the remaining packaging
+and signing checks.

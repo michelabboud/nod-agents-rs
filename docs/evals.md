@@ -1,34 +1,30 @@
 # Evals — deterministic recorded harness and the live-model gate
 
-Status: Phase 6 slice 1 is in tree. Part A landed the harness as
-`nod_server::evals` (`crates/nod-server/src/evals.rs`): scenario
-schema, recorded-agent replay, scorer, suite report, and exit codes.
-Part B landed the corpus (`crates/nod-server/evals/fixtures/`, 15
-scenarios) and the report-wiring tests. The live-model half is
-**not** built and remains an explicit owner-run manual gate (below).
-Nothing here claims a live run happened.
+The [recorded harness](../crates/nod-server/src/evals.rs) replays 15
+scenarios through the Rust turn executor. The [nod-evals command](../crates/nod-server/src/bin/nod-evals.rs)
+runs the corpus and renders saved reports. The live-model check is
+[owner-run](#owner-run-manual-live-model-gate).
 
-Three evidence lines, always reported separately (migration plan
-rule): unit fixtures, Tier 2 DB suites, and live evals are never
-merged into one number.
+Report recorded fixtures, database tests, and live-model evaluations as
+separate results.
 
 | Line | What | Runs |
 |---|---|---|
-| Tier 1 recorded (this slice) | Recorded fixtures replayed through the real `nod-runtime` executor inside `nod_server::evals`; the harness cannot construct a provider client | Default `cargo test --workspace`; no DB, network, or credentials |
-| Tier 2 DB suites | Existing `#[ignore]` suites (`phase4_runtime`, `phase1`, integrations) against a disposable Postgres | Manual only, `-- --ignored` with `TEST_DATABASE_URL` |
-| Live-model gate | Real models against real scenarios, upstream-style | Owner-run manual only. Never CI. See the gate section below |
+| Tier 1 recorded | Fixtures replay through the real `nod-runtime` executor without network access, a database, or credentials | `cargo test --locked --workspace` and `nod-evals run` in continuous integration (CI) |
+| Tier 2 PostgreSQL suites | Tests marked `#[ignore]` run against a disposable PostgreSQL instance | The [CI workflow](../.github/workflows/ci.yml) sets `TEST_DATABASE_URL` and runs them with `-- --ignored`. See [CONTRIBUTING.md](../CONTRIBUTING.md#checks-before-a-commit) to run them locally |
+| Live-model gate | Real models run real scenarios | Owner-run only |
 
 ## Running the recorded harness
 
 ```bash
 # Corpus replay + determinism (Part A entry):
-cargo test -p nod-server --test evals
+cargo test --locked -p nod-server --test evals
 
 # Corpus + report/exit wiring (Part B entry):
-cargo test -p nod-server --test evals_harness
+cargo test --locked -p nod-server --test evals_harness
 
 # Per-scenario PASS lines:
-cargo test -p nod-server --test evals_harness -- --nocapture
+cargo test --locked -p nod-server --test evals_harness -- --nocapture
 ```
 
 No environment variables are needed. A failing scenario prints each
@@ -42,27 +38,26 @@ returns a `SuiteReport` — `total`, `passed`, `failed`, and per-scenario
 `results` (`id`, `passed`, `checks[]` with `name`/`passed`/`detail`) —
 serialized by `suite_report_json` as pretty JSON with stable field
 order and no timestamps, so repeated runs are byte-identical. Exit
-codes: `EXIT_PASS` (0) when all scenarios pass, `EXIT_FAIL` (1) when
-any fail, `EXIT_ERROR` (2) for load/parse errors, which never reach a
-report and are mapped by the caller.
+codes are `EXIT_PASS` (0) when all scenarios pass, `EXIT_FAIL` (1) when
+any fail, and `EXIT_ERROR` (2) for usage or input errors. A directory with
+no fixtures or a scenario with no steps or expectations is an input error.
 
-Standalone recorded CLI (E7, gap-4): `crates/nod-server/src/bin/nod-evals.rs`
-links the harness library only; the server binary stays pure.
+The standalone command-line interface (CLI) uses the recorded harness.
+It supports these three commands.
 
 ```bash
-cargo run -p nod-server --bin nod-evals -- run crates/nod-server/evals/fixtures \
+cargo run --locked -p nod-server --bin nod-evals -- run crates/nod-server/evals/fixtures \
   > report.json        # PASS/FAIL lines on stderr; pure JSON report on stdout
-cargo run -p nod-server --bin nod-evals -- report report.json --out report.html
-cargo run -p nod-server --bin nod-evals -- markdown report.json   # CI summary
+cargo run --locked -p nod-server --bin nod-evals -- report report.json --out report.html
+cargo run --locked -p nod-server --bin nod-evals -- markdown report.json   # CI summary
 ```
 
 `report` renders one self-contained HTML file (inline SVG bars, no
 external resources); `markdown` is the CI-summary form. Both carry
 the recorded-only line: recorded output never implies a live result.
-Upstream's live commands (doctor/models/refs/compare/gate/merge/
-runs/tiers/judge, LongMemEval/WhisperBench) are E2–E6 SEAM-EXTERNAL
-owner-run surface — the CLI refuses them by name and never stub-runs
-a live model.
+The CLI rejects upstream live commands such as `doctor`, `gate`, and
+`judge`. Use the [owner-run gate](#owner-run-manual-live-model-gate) for
+results from real models.
 
 ## Corpus format
 
@@ -140,17 +135,15 @@ the gate today is a recorded owner decision, not a command:
    the summary line below.
 3. **Record the result on its own line**: date, commit, model, tier,
    scenarios/attempts, pass rate, spend, and where the report lives.
-   This is what fills the `[EVAL LINE]` placeholder in `README.md`.
-   Until a real run is recorded there, Phase 4/6 exit is not claimed
-   on eval evidence — and the deterministic harness above never
-   counts toward that line.
+   Copy the summary into the release record using the
+   [sign-off template](release-checklist.md#4-sign-off-template).
 4. **Inconclusive is not pass.** Provider or infra faults are
    excluded and retried per the suite's own policy; a run with no
    scored attempts, or a missing baseline comparison where one was
    required, records as inconclusive.
 5. **Never** move any part of this gate into CI, never let the
    recorded harness print or imply a live result, and never backfill
-   the EVAL line from memory. A capture/recording mode, when built,
+   the sign-off from memory. A capture/recording mode, when built,
    follows the same rule: explicit owner opt-in only, credentials
    checked before any network call, never in CI.
 

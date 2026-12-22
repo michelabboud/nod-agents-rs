@@ -1,9 +1,9 @@
-# Deterministic eval fixtures (Phase 6 slice 1)
+# Deterministic evaluation fixtures
 
 Each `*.json` file here is one recorded scenario replayed by
 `nod_server::evals` through the real `nod-runtime` turn executor.
-There are no live model calls, no database, and no network: the
-recorded steps *are* the model, and `tools` *is* the registry.
+Recorded steps supply model responses and `tools` supplies the scripted
+registry. Replay needs no database, network, or live models.
 
 ## Format (version 1)
 
@@ -49,7 +49,7 @@ Top level:
   `summary_contains`), `history_contains` / `history_not_contains`
   (last captured step), `tool_results_seen`, `summarizer_calls`.
 
-## Starter corpus
+## Corpus
 
 - `01-simple-reply.json` — plain text turn.
 - `02-tool-loop-completed.json` — tool result feeds the next step.
@@ -75,8 +75,11 @@ this directory readable.
 ## Running
 
 ```text
-cargo test -p nod-server --test evals
+cargo test --locked -p nod-server --test evals
+cargo run --locked -p nod-server --bin nod-evals -- run crates/nod-server/evals/fixtures
 ```
 
 The suite report (`SuiteReport` JSON) is deterministic: sorted
-fixture order, no timestamps or run-specific ids.
+fixture order, no timestamps or run-specific IDs. See the
+[eval guide](../../../docs/evals.md#running-the-recorded-harness) for
+report commands.

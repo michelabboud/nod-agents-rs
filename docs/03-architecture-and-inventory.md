@@ -1,54 +1,44 @@
 # 03 — Architecture map, API and database inventory
 
-## Codebase map (original → Rust target)
+## Codebase map
 
-| Original | Responsibility | Rust target crate |
+[ARCHITECTURE.md](../ARCHITECTURE.md) shows the seven workspace crates and their
+Cargo dependencies. The table maps the upstream directories to the Rust code.
+
+| Original | Responsibility | Rust implementation |
 | --- | --- | --- |
-| `src/shared/` | Browser-safe contracts (messages, configuration, models, trust, memory types) | `nod-shared` (serde types, no I/O) |
-| `src/ports/` | Capability traits: `Agent`, `Computer`/`Workspace`, `IntegrationProvider`, `MessagingTransport`, `SpeechProvider`, `CredentialKeyStore`, `DecisionModel`, `MemoryCurator`, `FlightSearch`, `LinkPreviewProvider`, analytics/feedback/trace sinks, `PrivateObjectStore`, keep-awake/trash/desktop ports | `nod-ports` (traits + intent types + errors) |
-| `src/providers/pi/` | Pi harness adapter: sessions, checkpoints, compaction policy, model catalog/fallback, usage, skills, Claude-CLI bridge, audio codec | Phase 1–3: Node sidecar behind `Agent` port. Phase 4: `nod-providers::pi` replaced by native harness in `nod-runtime` |
-| `src/providers/docker/` | Workspace exec + artifact file programs + network sidecar scripts | `nod-providers::docker` via Bollard (Phase 4); CLI exec retained until then |
-| `src/providers/container-browser/` + `agent-browser/` | Browser bridge/worker protocol over Unix socket; `agent-browser` binary driver; public-address SSRF guard | `nod-providers::browser` (Rust bridge/worker; same wire protocol, Phase 4) |
-| `src/providers/composio/` | Composio ToolRouter client, proxy, downloads, identity, sent-mail readers | `nod-providers::composio` (plain HTTPS client, Phase 3) |
-| `src/providers/chat-sdk/` | Telegram + WhatsApp Cloud + WhatsApp linked (Baileys) transports | `nod-providers::telegram` (raw Bot API over `reqwest`; teloxide rejected as stale), `::whatsapp` (HTTPS Cloud API, text/reaction-only inbound; linked mode sidecar until parity, Phase 3) |
-| `src/providers/openai|elevenlabs|openrouter/` | Speech providers | `nod-providers::speech` over `reqwest` (Phase 3) |
-| `src/providers/local-speech/` | Local Whisper/Kokoro via transformers.js workers; Spellophone phonemizer (GPL) | Sidecar process retained; native `whisper-rs` evaluated Phase 4 (no stable `ort`) |
-| `src/providers/keychain|filesystem|environment/` | `CredentialKeyStore` implementations | `nod-providers::keystores` (`keyring` crate + env/file) (Phase 3) |
-| `src/providers/discovered/` | Remote MCP/API/CLI transport + OAuth discovery | `nod-providers::discovered` (`rmcp` client + `oauth2`, Phase 3) |
-| `src/providers/n8n|posthog|otlp/` | Feedback/onboarding/trace webhooks, PostHog analytics, OTLP telemetry | `nod-providers::telemetry` (reqwest + `opentelemetry`, Phase 3) |
-| `src/providers/public-web/` | Link previews (icon/image/map tile) | `nod-providers::link_preview` (reqwest + SSRF guard, Phase 3) |
-| `src/runtime/` | Turn loop, tools/codemode/tool-search, prompt assembly, browser-run diffing, time annotation | `nod-runtime` (Phase 4 native; sidecar-driven before) |
-| `src/server/` | HTTP API, trust/vault/ledger policy, memory, schedules, proactivity, channels orchestration, composition root | `nod-server` (Axum binary; policy modules ported Phase 1–2) |
-| `src/web/` | React client | Unchanged React build, served by Axum; Vite dev proxy in development |
-| `src/apps/` | App definition JSON contracts + icons + guides | Data files, validated by `nod-server` at startup (Phase 1) |
-| `desktop/` | Electron shell + embedded Postgres + packaging | Electron shell first (Phase 5a); Tauri 2 app behind flag (Phase 5b) |
-| `evals/`, `tests/` | Eval harness; disposable-schema tests | `nod-evals` crate (Phase 6); Rust `testcontainers` suites per phase |
-
-Import-boundary parity: the original's `check-architecture.mjs` table
-(`web→web,shared`; `ports→ports,shared`; `runtime→runtime,ports,shared`;
-`providers→providers,ports,shared`;
-`server→server,ports,shared` + composition-only access to
-runtime/providers) becomes Cargo's dependency graph. Vendor crates
-(reqwest clients for Composio/Telegram/…, Bollard, teloxide) may appear
-only in `nod-providers`; only `nod-server::composition` reads the
-environment.
+| `src/shared/` | Wire contracts for messages, settings, and agent operations | `nod-shared` |
+| `src/ports/` | Runtime and provider interfaces | `nod-ports` |
+| `src/providers/pi/` | Sessions, compaction, model access, and Claude relay | `nod-runtime`; `nod-providers::llm`, `model_oauth`, and `claude_relay` |
+| `src/providers/docker/` | Workspace commands and files | `nod-providers::workspace` via `docker exec`; the workspace image also ships the standalone `nod-artifacts` command |
+| `src/providers/container-browser/` | Browser bridge and worker | `nod-providers::browser`; the external worker still uses `agent-browser` |
+| `src/providers/composio/` | App catalog, tool calls, downloads, identity, and activity | `nod-providers::composio`, `composio_provider`, `composio_files`, and `composio_activity` |
+| `src/providers/chat-sdk/` | Telegram and WhatsApp | `nod-providers::telegram`, `whatsapp`, and the linked-device adapter using `whatsapp-rust` |
+| `src/providers/openai/`, `elevenlabs/`, `openrouter/` | Hosted speech providers | `nod-providers::speech` |
+| `src/providers/local-speech/` | Local Whisper and Kokoro worker | External worker protocol. The [included sidecar](../crates/nod-server/sidecars/local-speech/README.md) is a scaffold |
+| Upstream key stores | Credential key storage | `nod-providers::key_stores`; environment, Linux file, and macOS Keychain stores |
+| `src/providers/discovered/` | Remote Model Context Protocol (MCP), HTTP, and command-line integrations | `nod-providers::discovered`; `rmcp` client, legacy server-sent events, and OAuth discovery |
+| `src/providers/n8n/`, `posthog/`, `otlp/` | Feedback, analytics, and telemetry delivery | `nod-providers::n8n`, `posthog`, and `otlp`; server composition disables upstream delivery |
+| `src/providers/public-web/` | Public link previews | `nod-providers::public_web` |
+| `src/runtime/` | Turn loop, tools, prompt assembly, and session handling | `nod-runtime`; `nod-server` wires tools to policy and providers |
+| `src/server/`, `src/apps/` | HTTP endpoints, policy, storage, and app catalog | `nod-server` |
+| `src/web/` | React client | Built from the pinned upstream checkout and served from `NOD_WEB_ROOT` |
+| `desktop/` | Desktop app and local server launcher | `nod-desktop`, a native GPUI app, with [packaging scripts](../crates/nod-desktop/packaging/README.md) |
+| `evals/`, `tests/` | Evaluations and integration tests | `nod-server::evals`, the `nod-evals` binary, and Cargo tests |
 
 ## HTTP API inventory
 
-Base: `http://127.0.0.1:4310` (roughly 140 routes). All `/api` routes
-require the owner key (header/cookie exchange via `POST /api/access`, or
-the desktop per-launch token) except: verified webhooks at the literal
-paths `/api/webhooks/composio`, `/api/webhooks/telegram`,
-`/api/webhooks/whatsapp` (plus WhatsApp `GET` verification) — the
-exemption is a fixed literal table, not a pattern, and must be pinned by
-a test per provider id — well-formed OAuth callbacks, `POST /api/access`,
-`GET /api/privacy`, and single-use app sign-in capability pages.
-Responses are JSON; errors carry the specific cause (secret-redacted).
-Route registration order is part of the contract (for example
-`/api/schedules/ideas` must win over `/api/schedules/:id`, and
-`/api/apps/mcp` over `/api/apps/:slug`). The `/api/events` SSE stream
-sends an immediate refresh, a 15 s keepalive, and drops `working`
-events. Grouped inventory (method + path):
+The local server defaults to `http://127.0.0.1:4310`.
+Most API routes require an access-key cookie, a configured bearer token,
+or a desktop per-launch token. [Server route registration](../crates/nod-server/src/lib.rs)
+and the [access middleware](../crates/nod-server/src/access.rs) define the
+exceptions, including health, access exchange, privacy, OAuth callbacks,
+capability links, and channel and integration webhooks. Webhook handlers
+apply their own verification.
+The `/api/events` server-sent event stream sends an immediate refresh and a
+15-second keepalive.
+
+Main route groups (method and path):
 
 - **System:** `GET /api/health`, `GET /api/desktop/status` (desktop
   only), `GET /api/configuration`, `GET /api/privacy`,
@@ -56,12 +46,16 @@ events. Grouped inventory (method + path):
 - **Chat/state:** `GET /api/state`, `GET /api/messages`,
   `GET /api/messages/search`, `GET /api/messages/around/:id`,
   `POST /api/messages`, `POST /api/messages/audio`,
-  `POST /api/messages/:id/reaction`, `POST /api/messages/:id/dismiss`,
+  `POST /api/messages/:id/reaction`, `POST /api/messages/:id/pass`,
+  `POST /api/messages/:id/dismiss`,
   `POST /api/conversation/reset`,
   `POST /api/conversation/restart-context`, `POST /api/thread/stop`,
   `POST /api/interactions/:id/select`,
   `POST /api/interactions/:id/dismiss`.
+- **Bots:** `POST /api/bots`, `PATCH|DELETE /api/bots/:id`,
+  `GET /api/bots/:id/messages`.
 - **Uploads/artifacts:** `POST /api/uploads`, `POST /api/uploads/renew`,
+  `POST /api/artifacts/upload`, `POST /api/artifacts/renew`,
   `GET /api/artifacts`, `GET /api/artifacts/:id`,
   `GET /api/artifacts/:id/metadata`, `GET /api/artifacts/:id/versions`,
   `DELETE /api/artifacts/:id`.
@@ -80,7 +74,7 @@ events. Grouped inventory (method + path):
   `PUT /api/schedules/:id/model`, `POST /api/schedules/:id/preview`,
   `POST /api/schedules/:id/run`,
   `POST /api/schedules/:id/runs/:turnId/stop`, `GET /api/schedule-runs`,
-  `POST /api/schedules/ideas` (client-side naming in web app).
+  `GET /api/schedules/ideas`.
 - **Memory/personal:** `GET /api/memory`, `PATCH /api/memory`,
   `GET /api/memory/export`, `POST /api/memory/import`,
   `POST /api/memory/notes`, `PATCH /api/memory/notes/:area/:slug`,
@@ -90,14 +84,22 @@ events. Grouped inventory (method + path):
   `GET /api/memory/skills/:name/history`,
   `PATCH /api/memory/skills/:name`, `DELETE /api/memory/skills/:name`,
   `POST /api/memory/skills/:name/restore`, `GET /api/prepared/:id`,
-  `GET /api/preferences` (via account/preferences routes),
-  `GET /api/phone-offer`, `GET /api/sleep-notice`.
+  `GET|PATCH /api/preferences`, `POST /api/phone-offer`,
+  `GET|POST /api/sleep-notice`, `POST /api/sleep-notice/seen`.
+- **Skills:** `POST /api/memory/skills`, `POST /api/memory/skill-archive/restore`,
+  `POST /api/memory/skill-archive/forget`,
+  `GET /api/memory/added-skills/local`, `POST /api/memory/added-skills`,
+  `POST /api/memory/added-skills/preview`,
+  `POST /api/memory/added-skills/:name/confirm`,
+  `DELETE /api/memory/added-skills/:name`. See
+  [added_skills.rs](../crates/nod-server/src/added_skills.rs) and
+  [learned_skills.rs](../crates/nod-server/src/learned_skills.rs).
 - **Vault/trust/usage:** `GET /api/vault`, `POST /api/vault`,
-  `GET /api/vault/:id/details`, `GET /api/vault/:id/password`,
-  `GET /api/vault/:id/card-number`, `GET /api/vault/:id/icon`,
+  `POST /api/vault/:id/details`, `POST /api/vault/:id/password`,
+  `POST /api/vault/:id/card-number`, `GET /api/vault/:id/icon`,
   `PATCH /api/vault/:id`, `DELETE /api/vault/:id`,
   `POST /api/vault/import`, `GET /api/vault/activity`,
-  `GET /api/payment-requests/:id`,
+  `GET|POST /api/payment-requests/:id`,
   `GET /api/payment-requests/:id/status`,
   `GET /api/trust`, `GET /api/trust/entries`,
   `GET /api/trust/entries/:id/steps`, `GET /api/trust/commands/:id`,
@@ -109,7 +111,7 @@ events. Grouped inventory (method + path):
   `GET /api/apps/:id/icon`, `POST /api/apps/:slug/connect`,
   `GET /api/apps/callback`,
   `POST /api/apps/:slug/accounts/:connectionId/disconnect`,
-  `POST /api/apps/connect/:capability`,
+  `GET|POST /api/apps/connect/:capability`,
   `POST /api/apps/mcp`, `PATCH /api/apps/mcp/:service`,
   `GET /api/apps/discovery/:id`,
   `POST /api/apps/discovery/:id/instance`,
@@ -118,7 +120,7 @@ events. Grouped inventory (method + path):
 - **Models:** `GET /api/models`, `POST /api/models/keys`,
   `GET /api/models/azure`, `POST /api/models/endpoints`,
   `PUT /api/models/selection`, `PUT /api/models/backups`,
-  `PUT /api/models/routes`, `PATCH /api/models/connections/:id`,
+  `PUT /api/models/routes`, `DELETE /api/models/connections/:id`,
   `POST /api/models/connections/:id/refresh`, `POST /api/models/oauth`,
   `GET /api/models/oauth/status/:attempt`, `DELETE /api/models/oauth/:attempt`,
   `POST /api/models/oauth/complete`, `GET /api/models/oauth/callback`.
@@ -128,13 +130,14 @@ events. Grouped inventory (method + path):
   `POST /api/onboarding/updates-email`,
   `POST /api/onboarding/suggestions`.
 - **Channels:** `GET /api/channels`, `GET /api/channel-settings`,
-  `PATCH /api/channel-settings/:provider`,
+  `PUT|DELETE /api/channel-settings/:provider`,
   `POST /api/channel-settings/:provider/reconnect`,
   `POST /api/channel-settings/telegram/pairing`,
   `GET|POST|DELETE /api/channel-settings/whatsapp/pairing`,
   `POST /api/channel-settings/whatsapp/phone`,
-  `POST /api/webhooks/:provider` (telegram/whatsapp; composio ingest at
-  `/api/webhooks/composio`).
+  `GET|POST /api/webhooks/telegram`,
+  `GET|POST /api/webhooks/whatsapp`, and the integration webhook
+  `POST /api/webhooks/composio` when that integration is configured.
 - **Speech:** `GET /api/speech`, `POST /api/speech/prepare`,
   `POST /api/speech/preview`, `POST /api/speech/voices/refresh`.
 - **Computer/local files (desktop only):** `GET /api/computer-use`,
@@ -147,21 +150,22 @@ events. Grouped inventory (method + path):
   `POST /api/feedback/drafts/:id/send`,
   `POST /api/link-preview/opened`.
 
-Migration rule: routes move in the phase order of §05; Phase 0 ships
-`/api/health` + `/api/configuration` only. Unknown `/api/*` returns 404
-JSON; unknown non-API paths serve the SPA shell (original behaviour).
+After access checks, the router returns a JSON 404 for unknown API paths. The
+[web router](../crates/nod-server/src/web.rs) serves static files and
+uses the single-page application entry point for browser navigation.
 
-## Database inventory (PostgreSQL 17, 54 app tables + pg-boss schema)
+## Database inventory
 
-The original creates tables with `CREATE TABLE IF NOT EXISTS` in module
-`initialize*` functions (no migration framework). The Rust port keeps the
-same DDL (applied by `sqlx` at startup in Phase 1) so a database is
-shareable between implementations during the migration.
+The [schema initializer](../crates/nod-server/src/db.rs) applies the
+PostgreSQL schema at startup. It records migrations and includes
+Rust-specific state such as `session_appends`, `nod_jobs`, and
+`nod_job_schedules`. These groups summarize application state.
 
 - **Core conversation:** `threads`, `turns` (lease + `fence_token`),
   `turn_events`, `model_call_traces`, `messages`, `approvals`,
   `card_offers`, `card_interactions`, `artifacts`, `audio_messages`,
-  `preferences`, `nod_locks`.
+  `preferences`, `nod_locks`, `session_appends`.
+- **Bots:** `bots` and bot references on messages, turns, and other records.
 - **Tasks/schedules:** `tasks`, `schedules`, `schedule_runs`,
   `schedule_ideas`, `first_briefs`.
 - **Vault/payments:** `vault_entries`, `vault_cards`, `vault_key_check`,
@@ -171,38 +175,48 @@ shareable between implementations during the migration.
   `discovered_connections`, `discovered_connection_proposals`.
 - **Channels:** `channel_settings`, `channel_sessions`,
   `channel_session_keys`, `channel_inbox`, `channel_outbox`,
-  `channel_poll_offsets` (Telegram polling cursors, created by the
-  chat provider), `chat_verification_submissions`,
+  `channel_poll_offsets` (polling cursors), `chat_verification_submissions`,
   `chat_verification_questions`.
 - **Models/usage:** `model_connections`, `model_settings`,
-  `model_usage` (sole cost ledger), `app_actions`, `spending_limits`,
+  `model_usage` (usage ledger), `app_actions`, `spending_limits`,
   `preparation_reservations`.
 - **Memory/proactivity:** `proactive_issues`, `proactive_closures`,
   `proactive_sources`, `proactive_evidence`, `analytics_task_categories`
   (memory notes themselves live as `MEMORY.md` in `private_objects`).
 - **Account/feedback/misc:** `account_settings`,
   `onboarding_suggestions`, `feedback_drafts`, `feedback_submissions`,
-  `private_objects` (versioned object store: artifacts, Pi session
-  transcripts `.jsonl`, `memory/MEMORY.md`).
+  `browser_cleanup_pending`, and `schema_migrations`.
+- **Skills and private objects:** `added_skills`, `added_skill_drafts`,
+  and `private_objects`, the versioned store for artifacts, JSON Lines
+  session logs, and memory.
 
-Queues: pg-boss `thread-drain` (turns), scheduler jobs, and memory/
-schedule timers. The Rust worker claims over the same `turns` rows, so
-no pg-boss schema compatibility is required — only `turns` semantics
-(queued → running with lease/fence → terminal statuses
-`completed|failed|waiting`, `withdrawn`, `context_exhausted`). Note the
-original claim is a blocking `FOR UPDATE` transaction under a
-single-concurrency sequential drain (see §02 W1); whether the Rust
-worker replicates that blocking behaviour or deliberately changes it
-(`SKIP LOCKED`) is an explicit Phase 1 decision with claim-matrix tests.
+The [turn worker](../crates/nod-server/src/thread.rs) uses leases and
+fence tokens on `turns`. The [background job worker](../crates/nod-server/src/jobs.rs)
+uses `nod_job_queues`, `nod_jobs`, and `nod_job_schedules`.
 
-## Configuration (composition-only env reads)
+## Configuration
 
-Server env (`.env.example`): `PORT` (4310), `NOD_HOST`, `NOD_DATA_ROOT`,
-`DATABASE_URL`, `DATABASE_POOL_MAX` (12), `LLM_PROVIDER`/`LLM_MODEL` +
-keys for the 40 API-key providers, `NOD_TRUST_MODEL`, TTS/STT
-model+voice, `NOD_VAULT_KEY`,
-container names, analytics/OTEL/feedback toggles, Telegram/WhatsApp
-settings. Desktop mode adds `NOD_DESKTOP=true`, `NOD_DESKTOP_OWNER_ID`,
-`NOD_DESKTOP_AUTH_TOKEN`, absolute `NOD_DATA_ROOT`/`NOD_WEB_ROOT`.
-The Rust `composition.rs` is the only module reading these (plus
-`dotenvy` loading), mirroring the original rule.
+The [development environment template](../.env.example) covers the
+server, desktop launcher, integrations, and tests. The server's
+[configuration loader](../crates/nod-server/src/composition.rs) reads
+`.env` plus the process environment. Provider and tool setup in
+[main.rs](../crates/nod-server/src/main.rs) reads additional settings.
+
+- The development server binds to `127.0.0.1:4310` by default. Set
+  `NOD_HOST` and `PORT` to change it. Set `DATABASE_URL` for PostgreSQL
+  and `DATABASE_POOL_MAX` for the connection limit (default 12).
+- `NOD_DATA_ROOT` defaults to `.local` and `NOD_WEB_ROOT` to `dist/web`.
+  Set `NOD_PUBLIC_URL` when using a public HTTPS origin. Set
+  `NOD_AUTH_TOKEN` to accept a bearer token. Without it, local browser
+  sign-in uses the access key.
+- The desktop launcher sets `NOD_DESKTOP=true`, `NOD_DESKTOP_OWNER_ID`,
+  and `NOD_DESKTOP_AUTH_TOKEN` for its server. See the
+  [desktop decision](desktop-decision.md) for local and remote modes.
+- Configure model credentials through the app. The environment template
+  lists provider, container, and speech settings. Set `NOD_DOCS_ROOT` to
+  make a local documentation corpus available to the documentation tools.
+  Export `OTEL_EXPORTER_OTLP_ENDPOINT` in the server process environment to
+  enable OpenTelemetry usage export. The server initializes this exporter
+  before loading `.env`.
+- Public deployment uses the separate
+  [self-host environment template](../deployment/self-host/.env.example).

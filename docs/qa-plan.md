@@ -5,12 +5,29 @@ xhigh effort), report-only lane at commit 969f8c8 (VERSION 1.36.6),
 marked UNVERIFIED by the reviewer; no builds or tests were run.
 -->
 
-# QA plan and code review — nod-agents-rs 1.36.6
+# Quality assurance plan
 
-Scope: QA plan (Deliverable 1 of the hexe review at 1.36.6). The companion
-code review with numbered findings F1-F26 is in code-review-1.36.6.md.
+The [continuous integration (CI) workflow](../.github/workflows/ci.yml)
+uses the pinned Rust toolchain and a disposable PostgreSQL service. It runs
+formatting, Clippy, workspace tests, the ignored server tests, the recorded
+evaluation corpus, and server and desktop builds. Use
+[CONTRIBUTING.md](../CONTRIBUTING.md#checks-before-a-commit) for local
+commands.
 
-# Deliverable 1 — Full QA plan
+[Docker CI](../.github/workflows/ci-docker.yml) validates the self-host
+stack with synthetic web and browser artifacts and checks message
+persistence. The [release workflow](../.github/workflows/release.yml)
+builds unsigned binaries for Linux, macOS, and Windows. Follow the
+[release checklist](release-checklist.md) for evidence from packaged,
+windowed desktop use, real external integrations, and owner-run live
+evaluations.
+
+## Review baseline and proposed QA gates (1.36.6)
+
+The inventory and proposed gates below came from the 2026-12-12 review of
+`969f8c8`. Its counts and source-line references apply to that candidate.
+The companion [code review](code-review-1.36.6.md) records findings
+F1–F26.
 
 ## 1. Existing test inventory
 
@@ -34,9 +51,9 @@ The inventory can be independently reproduced without compiling:
 
 ```bash
 git grep -nE '#\[(test|tokio::test|gpui::test)\]' \
-  HEAD -- 'crates/**/*.rs'
+  969f8c8 -- 'crates/**/*.rs'
 
-git grep -nE '#\[ignore' HEAD -- 'crates/**/*.rs'
+git grep -nE '#\[ignore' 969f8c8 -- 'crates/**/*.rs'
 ```
 
 ### Unit and default integration coverage
@@ -74,9 +91,9 @@ Evidence includes `T/phase4_runtime.rs:1-6,155,2015,3070,4908,6439,6986`, `T/pha
 
 `fresh_boot` deserves separate attention. Its role needs permission to create disposable databases, and it uses the PostgreSQL maintenance database to manage them. A plain application database account may be insufficient. `T/fresh_boot.rs:1-15`.
 
-The documented current policy is manual execution. `docs/evals.md:15-19`.
-
-**My recommendation is to promote all 108 tests to required CI on disposable infrastructure.** Their manual-only status leaves the most important production paths outside the ordinary merge gate.
+At the time of the review, these tests were manual. The current
+[CI workflow](../.github/workflows/ci.yml) runs the ignored server suite
+on disposable PostgreSQL.
 
 ## 2. Existing evals corpus
 
@@ -127,22 +144,25 @@ cargo run --locked -p nod-server --bin nod-evals -- \
 
 Expected exit codes are 0 for success, 1 for failed scenarios and 2 for loading or parsing errors. `docs/evals.md:40-65`, `S/bin/nod-evals.rs:66-85`.
 
-The CLI itself needs additional protections against empty or ineffective suites. See F21.
+The review identified empty or ineffective suites in F21. The current
+[harness](../crates/nod-server/src/evals.rs) rejects an empty fixture
+directory and a scenario that has no steps or expectations.
 
 ## 3. Existing CI and what it misses
 
-### Current workflows
+### Workflows at the time of the review
 
 | Workflow | Trigger | Existing checks |
 |---|---|---|
 | `.github/workflows/ci.yml:3-37` | PR and push to main | Ubuntu, formatting, Clippy with warnings denied, workspace tests and release server build |
 | `.github/workflows/ci-docker.yml:18-73` | Push to main and manual dispatch | Compose validation, fixture web artifact, Docker build and basic image inspection |
 
-The repository pins Rust 1.100.0. The main workflow installs stable explicitly. I would make the effective compiler version visible and deterministic in every job. `rust-toolchain.toml:1-11`, `.github/workflows/ci.yml:17-20`.
-
-I found no existing workflow gate for the complete ignored suite, cross-platform desktop packages, measured coverage, upgrade fixtures, real self-host installation, or release smoke evidence.
-
-The current workflows' actual latest results are **UNVERIFIED**.
+The workflow then installed stable explicitly. Today it uses
+[rust-toolchain.toml](../rust-toolchain.toml) and prints the effective
+compiler version. The ignored server suite and cross-platform unsigned
+release build now have workflow definitions. Measured coverage, upgrade
+fixtures, a clean self-host installation, and packaged release smoke
+still need their own evidence.
 
 ## 4. Recommended gate matrix
 
@@ -354,7 +374,7 @@ Signing, notarization, packaged protocol registration and update behavior requir
 | 2 | Tool actions repeated following overflow | Script a committed update followed by overflow and successful compaction |
 | 3 | Message information lost between HTTP, storage and clients | Complete round trip with attachment, reply, structured answer and presentation |
 | 4 | Missing session entries following a crash | Interrupt between turn settlement and session append |
-| 5 | Manual-only database coverage | Run all 108 ignored declarations on disposable CI infrastructure |
+| 5 | Database test coverage was manual at 1.36.6 | The CI workflow now runs the ignored server suite against disposable PostgreSQL |
 | 6 | Production model readiness | Configure, select, disconnect and replace a model without restarting |
 | 7 | Job ownership and lease transitions | Deterministically overlap claim expiry and completion |
 | 8 | Upgrade and interrupted migration | Restore representative earlier schemas and restart initialization |

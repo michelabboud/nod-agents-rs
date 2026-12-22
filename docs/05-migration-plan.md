@@ -1,17 +1,25 @@
 # 05 — Migration plan
 
-Principle: **parity before optimisation.** Each phase ports behaviour
-behind the original port boundaries, proves it with fixtures captured
-from the TypeScript implementation, and only then deletes the Node
-counterpart for that subsystem. The database schema and HTTP API never
-fork: one PostgreSQL database and one API shape serve old and new code
-throughout, so rollback is always "run the other binary".
+The phased port closed on 2026-12-11 under the criteria in the
+[parity audit](parity-audit.md). The phases below record the original
+plan and its intended exit checks. See [PROGRESS.md](../PROGRESS.md) for
+completed work and [the release checklist](release-checklist.md) for
+current release requirements.
 
-## Sidecar policy (what stays Node, and when it dies)
+The plan put **parity before optimisation**. The phases aimed to keep
+the upstream port boundaries and verify behaviour with TypeScript fixtures
+before replacing each subsystem. The Rust port follows the upstream public
+interface and PostgreSQL data model. It has its own migration and job
+state. Follow the [backup and restore procedure](self-host.md#volumes-backup-and-restore)
+when moving an installation.
 
-Three components have no mature stable Rust equivalent today. They run
-as local sidecar processes behind the same ports, speaking the existing
-wire protocols, until their removal criteria are met:
+## Sidecars
+
+The native runtime replaced Pi. Linked WhatsApp runs in-process through
+`whatsapp-rust`, with real pairing still an owner-run release check.
+Local speech still needs an external inference worker. The included
+[sidecar](../crates/nod-server/sidecars/local-speech/README.md) implements
+the protocol only. The table records the original sidecar proposals.
 
 | Sidecar | Interface | Removal criteria |
 | --- | --- | --- |
@@ -19,12 +27,12 @@ wire protocols, until their removal criteria are met:
 | WhatsApp linked device (Baileys) | Existing `MessagingTransport` events over local socket/stdio | Proven Rust linked-device stack **or** an explicit product decision to drop linked mode |
 | Local speech models + GPL phonemizer | Worker protocol (job JSON over stdio/IPC) | `ort` ships stable + Kokoro parity fixtures pass; phonemizer remains a separate process regardless (licence) |
 
-Sidecars never see provider keys (same rule as containers) and are
-launched only by the composition root.
+The plan required sidecars to run without provider keys. See the
+[security invariants](06-security-invariants.md#secrets).
 
-## Phases
+## Original phases
 
-### Phase 0 — Scaffold and parity harness *(this slice)*
+### Phase 0 — Scaffold and parity harness
 
 - Rust workspace mirroring the import boundaries (`nod-shared`,
   `nod-ports`, `nod-runtime`, `nod-providers`, `nod-server`).
@@ -40,15 +48,15 @@ launched only by the composition root.
 
 ### Phase 1 — Server core parity
 
-> **Status (0.5.0): Phases 1a + 1b core landed.** Complete schema
+> **Historical checkpoint (0.5.0).** The Phase 1a and 1b core had landed. Complete schema
 > (55 tables, startup recoveries), access hardening (Host/Origin/
 > cross-site/security headers/rate limit), lease sweep + stranded
 > startup failure + read-only retry gate, account/session/preferences
 > routes, `/api/state`, `/api/messages`, `/api/thread/stop`,
 > `/api/events` SSE, transactional intake with burst coalescing,
-> bounded claim worker, and fenced stub settlement are implemented
-> and live-verified. **Phase 1b remains:** uploads/artifacts routes
-> and the remaining route inventory (see §03).
+> bounded claim worker, and fenced stub settlement were marked
+> implemented and live-verified at that checkpoint. Uploads and artifact routes landed later. See the
+> [current route inventory](03-architecture-and-inventory.md#http-api-inventory).
 
 - Apply the full original DDL (all tables/indexes in §03) idempotently
   at startup via SQLx; bind `owner_id` scoping on every query.
@@ -107,6 +115,10 @@ launched only by the composition root.
 
 ### Phase 4 — Agent runtime and computer (native)
 
+The port uses the Rust runtime and the workspace supervisor over
+`docker exec`. The [parity audit](parity-audit.md) records the remaining
+differences in the runtime, workspace, and browser tools.
+
 - Native runtime behind the `Agent` port (own trait over `reqwest`;
   `genai`/`rig-core`/`async-openai` compared in a spike, none
   load-bearing): Pi-session equivalents (saved transcripts in
@@ -131,6 +143,11 @@ launched only by the composition root.
 
 ### Phase 5 — Web serving and desktop
 
+The [desktop decision](desktop-decision.md) selected native GPUI.
+The server serves a built web bundle from `NOD_WEB_ROOT`.
+
+Original proposal:
+
 - Axum serves the React build (`ServeDir` + SPA fallback, `/api/*` 404
   JSON wins); development mode reverse-proxies to Vite like the
   original middleware, with the same `fs.deny` set.
@@ -144,6 +161,13 @@ launched only by the composition root.
   browser) at desktop and narrow widths.
 
 ### Phase 6 — Evals, self-host and release
+
+[Recorded evaluations](evals.md) run through the `nod-evals` binary
+in the `nod-server` crate. The live-model release check remains
+owner-run. [Self-hosting](self-host.md) uses pinned web and browser
+bundles and a Compose stack.
+
+Original proposal:
 
 - Port the eval harness (`nod-evals`, `clap`): scenarios, judge, gate,
   LongMemEval/WhisperBench runners — scenario JSON stays compatible.
@@ -168,7 +192,7 @@ launched only by the composition root.
   reset), sandbox isolation, approvals/Vault fencing, owner isolation,
   channel/schedule delivery. No tautological or copy/CSS tests.
 
-## Risks and open questions
+## Risks evaluated during planning
 
 1. **Pi parity is the long pole.** Checkpoint repair, overflow
    compact-and-retry and codemode semantics are subtle; the Phase 4
@@ -202,7 +226,7 @@ launched only by the composition root.
    `Math.fround` staging vs Rust `f32`; `Intl.Segmenter` behaviour in
    memory/trust facts. Each needs golden vectors from the TS code.
 
-## Decisions needed from the owner
+## Questions raised in the original plan
 
 - WhatsApp Cloud: preserve text-only inbound, or deliberately extend
   to media (a product change, not a migration detail)?
@@ -210,7 +234,7 @@ launched only by the composition root.
   behaviour) or generalise to verified provider ids?
 - Drain worker: replicate bounded blocking semantics, or accept the
   `SKIP LOCKED` optimisation at cutover?
-- Desktop end state: Tauri 2 replacement, or Electron shell retained?
+- Desktop shell choice. The owner selected [GPUI](desktop-decision.md).
 - GPL phonemizer: permanent sidecar process, or a future Rust G2P
   replacement (quality risk per language)?
 

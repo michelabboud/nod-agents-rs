@@ -1,9 +1,8 @@
-# Release checklist — owner manual QA, review gate, and governance
+# Release checklist — owner checks, review gate, and governance
 
-This runbook collects the checks only the owner can run, the review gate
-required before a `v*` release tag, and the repository governance actions.
-CI cannot perform the §1 checks, and no result is claimed until it is
-recorded in the sign-off template (§4). The checks follow
+Use this checklist for owner-run quality assurance (QA), the review gate
+before a `v*` release tag, and repository settings. Record manual results
+in the [sign-off template](#4-sign-off-template). The checks follow
 [docs/qa-plan.md](qa-plan.md) (§4 release evidence, §6 flake policy,
 §7 live-model policy, §8 desktop release smoke) and
 [docs/evals.md](evals.md). Backlog origin:
@@ -13,7 +12,7 @@ Apply this checklist to every `v*` release candidate. `checkpoint/*` tags
 do not require the §2 review gate; they still record the §4 candidate
 commit and `VERSION`.
 
-Before starting, record the candidate:
+Record the release candidate before running the checks.
 
 - Candidate commit: `<full SHA>`
 - `VERSION`: `<value of VERSION at the candidate>`
@@ -92,16 +91,15 @@ row `pass` without evidence from the packaged candidate.
 Use a real phone and a number or account the owner controls. Use a test
 recipient only; never pair against production contacts.
 
-1. Start WhatsApp pairing from Channel settings. The server issues a
-   pairing URL/code (the `pairingUrl` in the pairing response) with an
-   expiry.
-2. Complete linked-device pairing in the WhatsApp app before the expiry.
+1. Choose WhatsApp Linked in Channel settings. Wait for the linked-device
+   QR code and its expiry. This is the device-linking step.
+2. Complete device linking in the WhatsApp app before the code expires.
 3. Send a message to Nod over the paired channel and confirm the reply
    arrives end to end.
 4. Restart the server and confirm the pairing persists and the channel
    reconnects without re-pairing.
-5. Exercise cancel/disconnect: cancel the pairing and confirm the device
-   is unlinked and the server reports the channel disconnected.
+5. Cancel an unfinished pairing and confirm it stops. Disconnect the
+   connected channel separately and confirm that it reports disconnected.
 
 Record the phone platform and app version, the date, and the result in
 §4. A pairing that only works against a mock or sidecar stub is
@@ -122,7 +120,7 @@ rendering with the real pinned bundle is this manual check.
    `sh deployment/self-host/setup.sh` (if `.env` does not exist yet),
    then `sh deployment/self-host/install.sh`.
 3. Confirm the browser service is healthy (Compose reports
-   `service_healthy` for the `/data/control.sock` healthcheck) and the
+   `healthy` for the browser's `/data/control.sock` healthcheck) and the
    app answers: `curl -fsS http://127.0.0.1:4310/api/health` returns
    `{"ok":true}`.
 4. Run one real browser task end to end (open a page, read its content,
@@ -162,14 +160,16 @@ commit:
    or explicitly accepted by the owner with a recorded rationale.
 3. The security invariants in
    [docs/06-security-invariants.md](06-security-invariants.md) were
-   re-checked: nothing is sent to the upstream vendor (analytics, trace
-   sharing, feedback, and onboarding email stay forced off), and the
-   fail-closed guards (vault, approvals, private-link and SSRF limits,
-   atomic writes) are intact.
-4. The standard gates pass on the candidate commit: formatting check,
-   clippy with warnings denied, the workspace test suite, the ignored
-   PostgreSQL suite, and the release build (commands in
-   [docs/plans/README.md](plans/README.md)).
+   re-checked: analytics, trace sharing, feedback delivery, and onboarding
+   email to upstream stay disabled. The fail-closed guards (Vault,
+   approvals, private links, server-side request forgery (SSRF) limits,
+   and atomic writes) are intact.
+4. Run the [standard checks](plans/README.md#standard-verification-gate)
+   on the candidate commit and record the release build result. The
+   [release workflow](../.github/workflows/release.yml) requires a successful
+   push CI run for the exact commit and a tag that matches `VERSION`.
+   Run the workflow manually on a branch to build unsigned archives
+   without publishing a release.
 5. The §1 sign-off in §4 is complete with no unwaived `fail` or
    `inconclusive` row.
 
@@ -178,9 +178,9 @@ affected §1 rows before tagging.
 
 ## 3. Owner GitHub repository settings (BACKLOG.md, Ideas)
 
-- [ ] Enable **Settings → Code security → Private vulnerability
-  reporting** on `github.com/michelabboud/nod-agents-rs` (repository
-  Settings, then Code security, then Private vulnerability reporting).
+- [ ] Enable **Private vulnerability reporting** under
+  **Settings → Advanced Security** for `michelabboud/nod-agents-rs`.
+  [GitHub setup instructions](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository)
 - [ ] Confirm the **Security → Report a vulnerability** entry point
   named in [SECURITY.md](../SECURITY.md) is offered on the repository and
   opens the private report form. Do not file a junk report to test it;
@@ -218,9 +218,9 @@ Release decision:
 - Waiver (owner and reason, if any): `<name, date, reason>`
 - Signed (owner): `<name>` — Date: `<date>`
 
-`inconclusive` counts as not `pass`. A waiver is recorded by the owner
-with a reason; blocker-severity security findings are never waived to
-obtain a release.
+An `inconclusive` result blocks release unless the owner records a
+waiver and reason. Blocker-severity security findings must be fixed
+before release.
 
 ## 5. Development stage (declared in PLAN.md)
 

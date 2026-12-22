@@ -18,14 +18,16 @@
 | Desktop window body fits the window (sidebar and setup panel scroll, composer stays visible) | Done 2026-12-18 in 1.36.19, see [CHANGELOG.md](CHANGELOG.md) |
 | Live-testing fix: agent artifacts work end to end (all five kinds checked, Artifacts page viewer fixed) | Done 2026-12-18 in 1.36.20, see [CHANGELOG.md](CHANGELOG.md) |
 | Discovery: Rust crates for a Rust-first artifact tool (Python as fallback), with new artifact kinds | Done 2026-12-18 in 1.36.21, see [the report](docs/reports/2026-12-18-rust-artifact-crates-discovery.md) |
-| CI repaired (Docker manifest, CJK fonts); release workflow compiles for Linux, macOS and Windows | Done 2026-12-19 in 1.36.33, see [CHANGELOG.md](CHANGELOG.md) |
-| Windows build fix; release workflow builds all three binaries; Postgres tests isolated from each other | Done 2026-12-19 in 1.36.34, see [CHANGELOG.md](CHANGELOG.md) |
+| CI repaired for the Docker manifest and fonts. Release workflow added for Linux, macOS, and Windows | Done 2026-12-19 in 1.36.33, see [CHANGELOG.md](CHANGELOG.md) |
+| Windows build fix; release workflow builds all three binaries. Fixed test isolation and ordering failures | Done 2026-12-19 in 1.36.34, see [CHANGELOG.md](CHANGELOG.md) |
 | Windows build: the Unix-only Vault key-file code compiled only on Unix | Done 2026-12-19 in 1.36.37, see [CHANGELOG.md](CHANGELOG.md) |
 | Release gate review (Astra + Sol via hexe) of `bc04c6a`: blocking, fixes pending | Recorded 2026-12-20 in 1.36.38, see [the review](docs/reviews/2026-12-20-release-gate-review-bc04c6a.md) |
-| Rust artifact tool, task 1: `nod-artifacts` crate, spec envelope, path confinement, limits, `cargo deny` gate, `subtitles` kind | Done 2026-12-18 in 1.36.22, see [CHANGELOG.md](CHANGELOG.md) |
+| Rust artifact tool, task 1: `nod-artifacts` crate, spec envelope, path confinement, limits, and the `subtitles` kind | Done 2026-12-18 in 1.36.22, see [CHANGELOG.md](CHANGELOG.md) |
 | Rust artifact tool, tasks 3 and 10: shared document model and font locator (1.36.23); `inspect` for PDF, spreadsheets, CSV, Word, PowerPoint, images and text, with PDF page previews | Done 2026-12-18 in 1.36.24, see [CHANGELOG.md](CHANGELOG.md) |
 | Rust artifact tool, tasks 2–9: six lanes merged, 23 Rust artifact kinds registered (charts, diagrams, HTML pages, PDF and templates via Typst, Markdown, xlsx, csv, docx, pptx on rpptx, image, QR, GIF, archive, calendar, contact, email, SQLite, maps, EPUB, notebook, feed, subtitles) | Done 2026-12-18 in 1.36.26, see [CHANGELOG.md](CHANGELOG.md) |
 | Rust artifact tool: deep-review fixes for `inspect`, task 12 (HTML titles from `<title>`), document-model text-loss fix | Done 2026-12-18 in 1.36.25, see [CHANGELOG.md](CHANGELOG.md) |
 | Rust artifact tool, task 11: tool in the workspace image, skill and reference Rust-first, live check of every kind through agent turns and of the Python fallback; batches 1 and 2 ruled | Done 2026-12-18 in 1.36.31, see [the live check](docs/reports/2026-12-18-artifact-tool-live-check.md) |
+| Rust artifact tool, task 11 review fixes and plan close-out | Done 2026-12-18 in 1.36.32, see [the plan](docs/plans/2026-12-18-rust-artifact-tool.md) |
+| README hero artwork added | Done 2026-12-20 in 1.36.39, see [the artwork record](docs/assets/README.md) |
 
-**Next:** choose from [BACKLOG.md](BACKLOG.md). Open follow-ups include the `thinkingLevelMap` implementation slice and the staged GPUI bot themes picker.
+**Next** — Resolve the [release gate findings](docs/reviews/2026-12-20-release-gate-review-bc04c6a.md) and record a focused re-review. The [backlog](BACKLOG.md) lists the model effort-map follow-up and other open work.
