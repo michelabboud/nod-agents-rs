@@ -71,15 +71,13 @@ scratch was removed. Nothing else qualified: `target/release`
 volumes may hold stopped projects' databases); old `/tmp/nod*`
 debris (757M) awaits the owner's word.
 
-Worktrees (54): the main checkout; 34 Hexe runs locked
-`owner=hexe … state=retained_pending_cleanup` (25 Codex-called,
-9 Claude-called); 3 lanes locked to `coord-ad914472` (B1 merged
-into integration, gate-parity ready-to-merge, queued-turns
-paused until 2026-12-22 17:51 with partial B2); and 16 detached
-Muse subagent worktrees from parent session
-`01a2734d-2aaf-7e81-89c7-5f5657a38763` (not the session that
-wrote this handoff). No live process was found working in the
-Hexe, lane, or Muse worktrees.
+Update 2026-12-22: only the main checkout remains. The 34 Hexe, 16
+Muse and 3 lane worktrees were removed on the owner's word. Uncommitted
+or unreachable work was first pushed, unverified, to 27
+`rescue/<worktree>-2026-12-22` branches; the partial B2 work is on
+`rescue/fix-queued-turns-gemini-2026-12-22`. Git-ignored lane notes are in
+`~/.quarantine/inbox/2026-12-22_nod-agents-rs_lane-notes-*`. To reopen one:
+`git worktree add ../nod-agents-rs_lanes/<name> <branch>`.
 
 ### Open for the owner
 
