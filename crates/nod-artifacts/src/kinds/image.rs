@@ -1002,6 +1002,52 @@ mod tests {
         picture.save(dir.join(name)).unwrap();
     }
 
+    #[test]
+    fn image_edit_cannot_overwrite_its_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::new(dir.path()).unwrap();
+        write_png(dir.path(), "photo.png", &sample(12, 8));
+        let input = dir.path().join("photo.png");
+        let original = std::fs::read(&input).unwrap();
+        let spec = serde_json::json!({
+            "kind": "image", "output": "./photo.png", "input": "photo.png",
+            "operations": [{"op": "resize", "width": 4}]
+        });
+        std::fs::write(dir.path().join("spec.json"), spec.to_string()).unwrap();
+
+        let result = crate::make_from_file("spec.json", &root);
+        assert_eq!(
+            std::fs::read(input).unwrap(),
+            original,
+            "the edit changed its input"
+        );
+        assert!(result.unwrap_err().to_string().contains("overwrite"));
+    }
+
+    #[test]
+    fn image_grid_refuses_an_output_hard_linked_to_an_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::new(dir.path()).unwrap();
+        write_png(dir.path(), "first.png", &sample(6, 4));
+        write_png(dir.path(), "second.png", &sample(8, 6));
+        let input = dir.path().join("second.png");
+        let output = dir.path().join("grid.png");
+        let original = std::fs::read(&input).unwrap();
+        std::fs::hard_link(&input, &output).unwrap();
+
+        let result = crate::registry::make(
+            serde_json::json!({
+                "kind": "image", "mode": "grid", "output": "grid.png",
+                "inputs": ["first.png", "second.png"], "columns": 2,
+                "cell": {"width": 4, "height": 4}
+            }),
+            &root,
+        );
+        assert!(result.unwrap_err().to_string().contains("overwrite"));
+        assert_eq!(std::fs::read(input).unwrap(), original);
+        assert_eq!(std::fs::read(output).unwrap(), original);
+    }
+
     fn make(dir: &tempfile::TempDir, output: &str, spec: serde_json::Value) -> Result<Vec<u8>> {
         let root = Root::new(dir.path()).unwrap();
         let spec: Spec = crate::kind::parse_spec(spec)?;

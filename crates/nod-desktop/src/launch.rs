@@ -356,11 +356,30 @@ enum StateFileWrite {
 
 const ATOMIC_WRITE_TEMP_PREFIX: &str = ".write-";
 
+/// Replaces the file with complete, synced bytes in both Unix and Windows.
+pub(crate) fn replace_bytes_atomic_0600(path: &Path, body: &[u8]) -> io::Result<()> {
+    publish_bytes_atomic_0600(path, body, StateFileWrite::Replace)
+}
+
 /// Atomically writes `body` to `path`: temp file in the same
 /// directory (mode `0600` on Unix), `sync_all`, publish, then
 /// directory sync. Shared by the owner identity and the embedded
 /// Postgres state (both hold secrets in dedicated profile dirs).
 fn write_bytes_atomic_0600(path: &Path, body: &[u8], mode: StateFileWrite) -> io::Result<()> {
+    publish_bytes_atomic_0600(path, body, mode)?;
+    #[cfg(unix)]
+    {
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        if matches!(mode, StateFileWrite::Create) {
+            File::open(dir)?.sync_all()?;
+        } else if let Ok(dir_file) = File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    Ok(())
+}
+
+fn publish_bytes_atomic_0600(path: &Path, body: &[u8], mode: StateFileWrite) -> io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!("{ATOMIC_WRITE_TEMP_PREFIX}{}", Uuid::new_v4()));
     let mut options = OpenOptions::new();
@@ -371,30 +390,40 @@ fn write_bytes_atomic_0600(path: &Path, body: &[u8], mode: StateFileWrite) -> io
         options.mode(0o600);
     }
     let mut file = options.open(&tmp)?;
-    let write_result = (|| -> io::Result<()> {
-        file.write_all(body)?;
-        file.sync_all()?;
-        drop(file);
-        match mode {
-            StateFileWrite::Create => {
-                // Publish complete bytes without replacing a concurrent creator's state.
-                fs::hard_link(&tmp, path)?;
-                fs::remove_file(&tmp)?;
-            }
-            StateFileWrite::Replace => fs::rename(&tmp, path)?,
-        }
+    let write_result = (|| {
         #[cfg(unix)]
-        if matches!(mode, StateFileWrite::Create) {
-            File::open(dir)?.sync_all()?;
-        } else if let Ok(dir_file) = File::open(dir) {
-            let _ = dir_file.sync_all();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        Ok(())
+        file.write_all(body)?;
+        file.flush()?;
+        file.sync_all()
     })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&tmp);
+    drop(file);
+
+    let result = write_result.and_then(|()| match mode {
+        StateFileWrite::Create => {
+            // Publish complete bytes without replacing a concurrent creator's state.
+            fs::hard_link(&tmp, path)?;
+            fs::remove_file(&tmp)
+        }
+        // This replaces an existing file on Windows as well as Unix.
+        StateFileWrite::Replace => fs::rename(&tmp, path),
+    });
+    if let Err(error) = &result
+        && let Err(cleanup) = fs::remove_file(&tmp)
+        && cleanup.kind() != io::ErrorKind::NotFound
+    {
+        return Err(io::Error::new(
+            error.kind(),
+            format!(
+                "{error}. Failed to remove temporary file {}: {cleanup}",
+                tmp.display()
+            ),
+        ));
     }
-    write_result
+    result
 }
 
 /// Atomically writes `{"ownerId": ...}` to `profile.json` —
