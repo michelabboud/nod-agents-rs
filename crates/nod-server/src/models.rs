@@ -1856,7 +1856,8 @@ use nod_providers::llm::{
     ChatClient, DiscoveredModel, ProviderError, bedrock_catalog, bedrock_runtime_base_url,
     bundled_long_tail_models, enrich_endpoint_models, fetch_models_dev, get_json, long_tail_wire,
     models_dev_context_window, models_dev_cost, models_dev_entry, models_dev_input_modalities,
-    models_dev_max_tokens, models_dev_name, models_dev_reasoning, radius_catalog, vertex_catalog,
+    models_dev_max_tokens, models_dev_name, models_dev_reasoning, radius_catalog,
+    vendored_thinking_level_map, vertex_catalog,
 };
 
 pub const API_KEY_CONNECTION_PROVIDERS: &[&str] = &[
@@ -2471,6 +2472,23 @@ fn generic_base(provider: &str) -> Option<(&'static str, &'static str, &'static 
     })
 }
 
+/// Supported efforts for a reasoning model (upstream pi-ai
+/// `getSupportedThinkingLevels`): levels mapped to `null` drop
+/// out, and `xhigh`/`max` appear only when the map gives them a
+/// non-null value; absent keys keep the canonical level.
+fn supported_efforts_for(map: Option<&Map<String, Value>>) -> Vec<String> {
+    nod_shared::EFFORT_LEVELS
+        .iter()
+        .copied()
+        .filter(|level| match map.and_then(|m| m.get(*level)) {
+            Some(Value::Null) => false,
+            Some(_) => true,
+            None => !matches!(*level, "xhigh" | "max"),
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_definitions(
     provider: &str,
@@ -2486,6 +2504,23 @@ fn build_definitions(
     for model in discovered {
         let entry = snapshot.and_then(|snap| models_dev_entry(snap, dev_provider, &model.id));
         let reasoning = entry.is_some_and(models_dev_reasoning) || model.reasoning;
+        // Effective thinkingLevelMap: live-discovery map wins,
+        // then the vendored Pi catalog extract; reasoning models
+        // only (upstream definition() stamps the model as-is and
+        // the effort clamp ignores maps on non-reasoning models).
+        let thinking_level_map = if reasoning {
+            model
+                .thinking_level_map
+                .clone()
+                .or_else(|| vendored_thinking_level_map(provider, api, &model.id))
+        } else {
+            None
+        };
+        let efforts: Vec<String> = if reasoning {
+            supported_efforts_for(thinking_level_map.as_ref())
+        } else {
+            vec!["off".to_string()]
+        };
         let mut modalities: Vec<String> = entry
             .map(models_dev_input_modalities)
             .filter(|list| !list.is_empty())
@@ -2509,11 +2544,7 @@ fn build_definitions(
         let mut choice = json!({
             "id": model.id,
             "name": name,
-            "efforts": if reasoning {
-                json!(["off", "low", "medium", "high"])
-            } else {
-                json!(["off"])
-            },
+            "efforts": efforts,
         });
         if modalities.iter().any(|m| m == "image") {
             choice["images"] = json!(true);
@@ -2524,11 +2555,10 @@ fn build_definitions(
         if let Some(context) = context_window {
             choice["contextWindow"] = js_num(context as f64);
         }
-        // No thinkingLevelMap is stamped: no built-in catalog
-        // source (models.dev snapshot, live discovery) carries
-        // one, so clamping falls back to the canonical ladder.
-        // Specs that do carry a map (custom connections) are
-        // honored by thread::effort_config_for.
+        // The effective thinkingLevelMap (resolved above) is
+        // stamped into the spec so thread::effort_config_for
+        // clamps against the same map upstream carries; models
+        // without any map keep the canonical ladder.
         let mut spec = json!({
             "id": model.id,
             "name": name,
@@ -2555,6 +2585,9 @@ fn build_definitions(
         if let Some(compat) = &compat {
             spec["compat"] = compat.clone();
         }
+        if let Some(map) = &thinking_level_map {
+            spec["thinkingLevelMap"] = Value::Object(map.clone());
+        }
         definitions.push(ModelDefinition { choice, spec });
     }
     definitions
@@ -2576,6 +2609,7 @@ fn snapshot_only_models(
             cost: None,
             input_modalities: Vec::new(),
             reasoning: false,
+            thinking_level_map: None,
         })
         .collect())
 }
@@ -2627,6 +2661,7 @@ fn parse_cloudflare_workers_models(parsed: &Value) -> Result<Vec<DiscoveredModel
                 cost: None,
                 input_modalities: Vec::new(),
                 reasoning: false,
+                thinking_level_map: None,
             })
         })
         .collect()
@@ -6526,6 +6561,32 @@ mod tests {
             "https://api.ant-ling.com/v1"
         );
         assert_eq!(definitions[0].spec["api"], "openai-completions");
+        // Nod antLingModel map, not the Pi catalog map (whose
+        // medium/high values differ).
+        assert_eq!(
+            definitions[0].spec["thinkingLevelMap"],
+            json!({
+                "off": "disabled",
+                "minimal": null,
+                "low": null,
+                "medium": "enabled",
+                "high": null,
+                "xhigh": null,
+                "max": null,
+            })
+        );
+        assert_ne!(
+            definitions[0].spec["thinkingLevelMap"],
+            json!({
+                "off": "off",
+                "minimal": null,
+                "low": null,
+                "medium": null,
+                "high": "high",
+                "xhigh": null,
+                "max": null,
+            })
+        );
     }
 
     // G2: Bedrock arm intersects locals with the paginated live
@@ -7595,6 +7656,7 @@ mod tests {
             cost: None,
             input_modalities: Vec::new(),
             reasoning,
+            thinking_level_map: None,
         };
         let reasoning_definitions = build_definitions(
             "openai",
@@ -7607,9 +7669,17 @@ mod tests {
             None,
         );
         assert_eq!(reasoning_definitions.len(), 1);
+        // No-map reasoning model: canonical ladder without
+        // xhigh/max (upstream getSupportedThinkingLevels).
         assert_eq!(
             reasoning_definitions[0].efforts(),
-            ["off", "low", "medium", "high"]
+            ["off", "minimal", "low", "medium", "high"]
+        );
+        assert!(
+            reasoning_definitions[0]
+                .spec
+                .get("thinkingLevelMap")
+                .is_none()
         );
         let plain_definitions = build_definitions(
             "openai",
@@ -7635,6 +7705,119 @@ mod tests {
                 assert_eq!(parsed["effort"], json!(effort));
             }
         }
+    }
+
+    fn discovered_with_map(
+        id: &str,
+        reasoning: bool,
+        thinking_level_map: Option<Map<String, Value>>,
+    ) -> DiscoveredModel {
+        DiscoveredModel {
+            id: id.to_string(),
+            name: None,
+            context_window: None,
+            max_tokens: None,
+            cost: None,
+            input_modalities: Vec::new(),
+            reasoning,
+            thinking_level_map,
+        }
+    }
+
+    #[test]
+    fn build_definitions_stamps_vendored_map_verbatim() {
+        let definitions = build_definitions(
+            "anthropic",
+            "anthropic-messages",
+            "https://api.anthropic.com",
+            vec![discovered_with_map("claude-fable-5", true, None)],
+            None,
+            "anthropic",
+            None,
+            None,
+        );
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(
+            definitions[0].spec["thinkingLevelMap"],
+            json!({ "off": null, "xhigh": "xhigh", "max": "max" })
+        );
+        // off maps to null so it drops out; absent levels stay.
+        assert_eq!(
+            definitions[0].efforts(),
+            ["minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+    }
+
+    #[test]
+    fn build_definitions_dynamic_map_wins_over_vendored() {
+        let dynamic: Map<String, Value> =
+            serde_json::from_value(json!({ "high": "HIGH" })).unwrap();
+        let definitions = build_definitions(
+            "anthropic",
+            "anthropic-messages",
+            "https://api.anthropic.com",
+            vec![discovered_with_map("claude-fable-5", true, Some(dynamic))],
+            None,
+            "anthropic",
+            None,
+            None,
+        );
+        assert_eq!(
+            definitions[0].spec["thinkingLevelMap"],
+            json!({ "high": "HIGH" })
+        );
+        assert_eq!(
+            definitions[0].efforts(),
+            ["off", "minimal", "low", "medium", "high"]
+        );
+    }
+
+    #[test]
+    fn build_definitions_gates_map_on_reasoning() {
+        let dynamic: Map<String, Value> = serde_json::from_value(json!({ "off": null })).unwrap();
+        let definitions = build_definitions(
+            "anthropic",
+            "anthropic-messages",
+            "https://api.anthropic.com",
+            vec![discovered_with_map("claude-fable-5", false, Some(dynamic))],
+            None,
+            "anthropic",
+            None,
+            None,
+        );
+        assert!(definitions[0].spec.get("thinkingLevelMap").is_none());
+        assert_eq!(definitions[0].efforts(), ["off"]);
+    }
+
+    #[test]
+    fn stamped_openrouter_free_clamps_off_to_minimal() {
+        let definitions = build_definitions(
+            "openrouter",
+            "openai-completions",
+            "https://openrouter.ai/api/v1",
+            vec![discovered_with_map("openrouter/free", true, None)],
+            None,
+            "openrouter",
+            Some(json!({ "thinkingFormat": "openrouter" })),
+            None,
+        );
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(
+            definitions[0].spec["thinkingLevelMap"],
+            json!({ "off": null })
+        );
+        let config = crate::thread::effort_config_for("off", &definitions[0].spec);
+        assert!(config.reasoning);
+        assert_eq!(
+            config.thinking_level_map,
+            definitions[0].spec["thinkingLevelMap"].as_object().cloned()
+        );
+        let clamped = nod_ports::agent::clamp_thinking_level(
+            config.reasoning,
+            config.thinking_level_map.as_ref(),
+            config.effort.as_deref(),
+        );
+        assert_eq!(clamped.as_deref(), Some("minimal"));
     }
 
     fn route_test_row(id: Uuid) -> ModelRow {

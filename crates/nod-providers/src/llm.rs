@@ -29,7 +29,7 @@ use nod_ports::agent::{ModelEffortConfig, clamp_thinking_level};
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default)]
@@ -342,6 +342,11 @@ pub struct DiscoveredModel {
     pub cost: Option<ModelCost>,
     pub input_modalities: Vec<String>,
     pub reasoning: bool,
+    /// Live-discovery `thinkingLevelMap` (canonical level to wire
+    /// value, `null` removes the level) when the provider's own
+    /// catalog carries one. `None` defers to the vendored catalog
+    /// extract at definition-build time.
+    pub thinking_level_map: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2872,6 +2877,7 @@ impl ChatClient {
                 cost: None,
                 input_modalities: Vec::new(),
                 reasoning: false,
+                thinking_level_map: None,
             });
         }
         Ok(models)
@@ -2923,6 +2929,7 @@ impl ChatClient {
                 cost: None,
                 input_modalities: Vec::new(),
                 reasoning: false,
+                thinking_level_map: None,
             });
         }
         if models.is_empty() && missing_generation_methods {
@@ -3009,6 +3016,11 @@ impl ChatClient {
         let reasoning = item.get("reasoning").is_some_and(|value| {
             value.as_bool().unwrap_or(false) || value.get("supported_efforts").is_some()
         });
+        let thinking_level_map = item
+            .get("reasoning")
+            .and_then(|value| value.get("supported_efforts"))
+            .and_then(Value::as_array)
+            .and_then(|efforts| effort_map_from_supported(efforts));
         let cost = item.get("pricing").and_then(|pricing| {
             let scale = |key: &str| -> Option<f64> {
                 pricing
@@ -3041,6 +3053,7 @@ impl ChatClient {
             cost,
             input_modalities: modalities,
             reasoning,
+            thinking_level_map,
         }
     }
 
@@ -3068,6 +3081,7 @@ impl ChatClient {
                 cost: None,
                 input_modalities: Vec::new(),
                 reasoning: false,
+                thinking_level_map: None,
             });
         }
         Ok(models)
@@ -3129,6 +3143,7 @@ impl ChatClient {
                 cost: None,
                 input_modalities: modalities,
                 reasoning,
+                thinking_level_map: None,
             });
         }
         if models.is_empty() && !missing_capabilities.is_empty() {
@@ -3410,6 +3425,67 @@ pub fn models_dev_provider_id(provider: &str) -> Option<&'static str> {
     }
 }
 
+/// Vendored upstream `thinkingLevelMap` extract from the Pi
+/// catalog (`@earendil-works/pi-ai` 1.7.0 bundled data): nested
+/// `{provider:{api:{id:map}}}` for mapped models only, with nod's
+/// definition-time overlays applied (the `antLingModel` map from
+/// `model-catalog.ts` replaces the Pi ant-ling map;
+/// `openrouter/free` carries the synthesized `{off: null}` from
+/// `supportedModel`). Regenerate by re-extracting from the pinned
+/// pi-ai data dir on a pin bump and re-applying those overlays.
+const THINKING_LEVEL_MAPS_JSON: &str = include_str!("thinking_level_maps.json");
+
+static THINKING_LEVEL_MAPS: OnceLock<Value> = OnceLock::new();
+
+/// Vendored `thinkingLevelMap` for a `(provider, api, id)` triple,
+/// or `None` on a catalog miss (fail-safe: no map is stamped and
+/// the canonical ladder applies).
+pub fn vendored_thinking_level_map(
+    provider: &str,
+    api: &str,
+    id: &str,
+) -> Option<Map<String, Value>> {
+    let root = THINKING_LEVEL_MAPS
+        .get_or_init(|| serde_json::from_str(THINKING_LEVEL_MAPS_JSON).unwrap_or(Value::Null));
+    root.get(provider)?.get(api)?.get(id)?.as_object().cloned()
+}
+
+/// Upstream `effortMap` (pi/models.ts): every canonical level maps
+/// to its wire value when offered (`off` rides as `'none'`), else
+/// `null`. Returns `None` when no known wire value is offered, so
+/// an unrecognized effort list keeps the canonical ladder instead
+/// of an all-`null` map.
+fn effort_map_from_supported(offered: &[Value]) -> Option<Map<String, Value>> {
+    let offered: Vec<&str> = offered.iter().filter_map(Value::as_str).collect();
+    let mut map = Map::new();
+    let mut any = false;
+    for level in nod_shared::EFFORT_LEVELS {
+        let wire = if level == "off" { "none" } else { level };
+        if offered.contains(&wire) {
+            any = true;
+            map.insert(level.to_string(), Value::String(wire.to_string()));
+        } else {
+            map.insert(level.to_string(), Value::Null);
+        }
+    }
+    any.then_some(map)
+}
+
+/// Nod's hardcoded ant-ling `thinkingLevelMap` (upstream
+/// `antLingModel`, model-catalog.ts). Stamped directly onto the
+/// bundled model; the vendored extract carries the same map.
+fn ant_ling_thinking_level_map() -> Map<String, Value> {
+    Map::from_iter([
+        ("off".to_string(), Value::String("disabled".to_string())),
+        ("minimal".to_string(), Value::Null),
+        ("low".to_string(), Value::Null),
+        ("medium".to_string(), Value::String("enabled".to_string())),
+        ("high".to_string(), Value::Null),
+        ("xhigh".to_string(), Value::Null),
+        ("max".to_string(), Value::Null),
+    ])
+}
+
 /// Bundled-catalog models for a long-tail provider (upstream
 /// `nativeCatalog` bundled semantics: definitions only, no live
 /// validation call). `ant-ling` is absent from models.dev, so its
@@ -3434,6 +3510,7 @@ pub fn bundled_long_tail_models(
             }),
             input_modalities: vec!["text".to_string()],
             reasoning: true,
+            thinking_level_map: Some(ant_ling_thinking_level_map()),
         }]);
     }
     let dev_id = models_dev_provider_id(provider).unwrap_or(provider);
@@ -3447,6 +3524,7 @@ pub fn bundled_long_tail_models(
             cost: models_dev_cost(entry),
             input_modalities: models_dev_input_modalities(entry),
             reasoning: models_dev_reasoning(entry),
+            thinking_level_map: None,
         })
         .collect())
 }
@@ -3572,6 +3650,7 @@ pub async fn bedrock_catalog(
             cost: None,
             input_modalities: Vec::new(),
             reasoning: false,
+            thinking_level_map: None,
         })
         .collect())
 }
@@ -3759,6 +3838,32 @@ fn parse_radius_models(config: &Value) -> Result<Vec<DiscoveredModel>, ProviderE
                 _ => None,
             }
         });
+        // Optional thinkingLevelMap (upstream radius schema:
+        // partial record over the seven levels, string <= 50 or
+        // null). A present-but-invalid map fails the catalog
+        // decode instead of silently dropping levels.
+        let thinking_level_map = match item.get("thinkingLevelMap") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(entries)) => {
+                let mut map = Map::new();
+                for (level, value) in entries {
+                    if !nod_shared::EFFORT_LEVELS.contains(&level.as_str()) {
+                        return Err(invalid_catalog_field("thinkingLevelMap"));
+                    }
+                    match value {
+                        Value::Null => {
+                            map.insert(level.clone(), Value::Null);
+                        }
+                        Value::String(wire) if wire.chars().count() <= 50 => {
+                            map.insert(level.clone(), Value::String(wire.clone()));
+                        }
+                        _ => return Err(invalid_catalog_field("thinkingLevelMap")),
+                    }
+                }
+                Some(map)
+            }
+            Some(_) => return Err(invalid_catalog_field("thinkingLevelMap")),
+        };
         let model = DiscoveredModel {
             id: id.to_string(),
             name: Some(name.to_string()),
@@ -3767,6 +3872,7 @@ fn parse_radius_models(config: &Value) -> Result<Vec<DiscoveredModel>, ProviderE
             cost,
             input_modalities: input,
             reasoning,
+            thinking_level_map,
         };
         match models.iter_mut().find(|existing| existing.id == model.id) {
             Some(existing) => *existing = model,
@@ -3902,20 +4008,25 @@ pub async fn list_endpoint_models(
                 .filter(|n| *n > 0)
                 .or_else(|| u64_field(item, "context_window").filter(|n| *n > 0))
                 .or_else(|| u64_field(item, "max_model_len").filter(|n| *n > 0));
-            let reasoning = item
+            let efforts = item
                 .get("reasoning")
                 .and_then(|r| r.get("supported_efforts"))
-                .and_then(Value::as_array)
-                .is_some_and(|efforts| {
-                    efforts.iter().any(|e| {
-                        e.as_str().is_some_and(|level| {
-                            matches!(
-                                level,
-                                "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-                            )
-                        })
+                .and_then(Value::as_array);
+            let reasoning = efforts.is_some_and(|list| {
+                list.iter().any(|e| {
+                    e.as_str().is_some_and(|level| {
+                        matches!(
+                            level,
+                            "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                        )
                     })
-                });
+                })
+            });
+            let thinking_level_map = if reasoning {
+                efforts.and_then(|list| effort_map_from_supported(list))
+            } else {
+                None
+            };
             models.push(DiscoveredModel {
                 id: id.to_string(),
                 name: None,
@@ -3924,6 +4035,7 @@ pub async fn list_endpoint_models(
                 cost: None,
                 input_modalities: Vec::new(),
                 reasoning,
+                thinking_level_map,
             });
         }
         return Ok((candidate.clone(), models));
@@ -6473,6 +6585,107 @@ mod tests {
         );
     }
 
+    #[test]
+    fn vendored_thinking_level_maps_resolve_by_triple_key() {
+        let fable =
+            vendored_thinking_level_map("anthropic", "anthropic-messages", "claude-fable-5")
+                .expect("fable-5 vendored map");
+        assert_eq!(
+            Value::Object(fable),
+            json!({ "xhigh": "xhigh", "max": "max", "off": null })
+        );
+        let openai = vendored_thinking_level_map("openai", "openai-responses", "gpt-6.2-sol")
+            .expect("openai gpt-6.2-sol map");
+        assert_eq!(openai.get("minimal"), Some(&Value::Null));
+        let codex =
+            vendored_thinking_level_map("openai-codex", "openai-codex-responses", "gpt-6.2-sol")
+                .expect("codex gpt-6.2-sol map");
+        assert_eq!(
+            codex.get("minimal"),
+            Some(&Value::String("low".to_string()))
+        );
+        let free =
+            vendored_thinking_level_map("openrouter", "openai-completions", "openrouter/free")
+                .expect("synthesized openrouter/free map");
+        assert_eq!(Value::Object(free), json!({ "off": null }));
+        let antling =
+            vendored_thinking_level_map("ant-ling", "openai-completions", "Ling-3.1-flash")
+                .expect("ant-ling vendored map");
+        assert_eq!(antling, ant_ling_thinking_level_map());
+        assert!(vendored_thinking_level_map("anthropic", "anthropic-messages", "nope").is_none());
+        assert!(
+            vendored_thinking_level_map("anthropic", "openai-completions", "claude-fable-5")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn discovered_openai_model_maps_supported_efforts() {
+        let item = json!({
+            "id": "m",
+            "reasoning": { "supported_efforts": ["none", "low", "high"] },
+        });
+        let model = ChatClient::discovered_openai_model(&item, "m", 1.0);
+        assert!(model.reasoning);
+        assert_eq!(
+            model.thinking_level_map.map(Value::Object),
+            Some(json!({
+                "off": "none",
+                "minimal": null,
+                "low": "low",
+                "medium": null,
+                "high": "high",
+                "xhigh": null,
+                "max": null,
+            }))
+        );
+        let unknown = json!({
+            "id": "m",
+            "reasoning": { "supported_efforts": ["bogus"] },
+        });
+        let model = ChatClient::discovered_openai_model(&unknown, "m", 1.0);
+        assert!(model.reasoning);
+        assert_eq!(model.thinking_level_map, None);
+    }
+
+    #[test]
+    fn radius_models_carry_validated_thinking_level_map() {
+        let base = |extra: Value| {
+            let mut model = json!({
+                "id": "r",
+                "name": "R",
+                "reasoning": true,
+                "input": ["text"],
+                "contextWindow": 128_000,
+                "maxTokens": 8192,
+            });
+            model
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!({ "models": [model] })
+        };
+        let models = parse_radius_models(&base(json!({
+            "thinkingLevelMap": { "off": null, "high": "HIGH" }
+        })))
+        .unwrap();
+        assert_eq!(
+            models[0].thinking_level_map.clone().map(Value::Object),
+            Some(json!({ "off": null, "high": "HIGH" }))
+        );
+        let models = parse_radius_models(&base(json!({}))).unwrap();
+        assert_eq!(models[0].thinking_level_map, None);
+        for invalid in [
+            json!({ "thinkingLevelMap": "high" }),
+            json!({ "thinkingLevelMap": { "bogus": "high" } }),
+            json!({ "thinkingLevelMap": { "high": 3 } }),
+            json!({ "thinkingLevelMap": { "high": "x".repeat(51) } }),
+        ] {
+            let err = parse_radius_models(&base(invalid)).unwrap_err();
+            assert!(matches!(err, ProviderError::Decode { .. }), "{err:?}");
+        }
+    }
+
     #[tokio::test]
     async fn radius_catalog_pins_literal_base_and_filters() {
         // The declared literal base must equal the override root;
@@ -6558,6 +6771,7 @@ mod tests {
             cost: None,
             input_modalities: Vec::new(),
             reasoning: false,
+            thinking_level_map: None,
         }
     }
 
