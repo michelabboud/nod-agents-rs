@@ -171,6 +171,31 @@ mod tests {
     }
 
     #[test]
+    fn rejects_cues_collapsing_at_output_precision() {
+        for vtt in [false, true] {
+            let error = render(
+                spec(serde_json::json!([
+                    { "start": 3, "end": 4, "text": "valid" },
+                    { "start": 1.0001, "end": 1.0004, "text": "too short" },
+                ])),
+                vtt,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_json()["field"], "cues[1].end");
+
+            let valid = render(
+                spec(serde_json::json!([
+                    { "start": 1.0004, "end": 1.0006, "text": "one output millisecond" },
+                ])),
+                vtt,
+            )
+            .unwrap();
+            let separator = if vtt { '.' } else { ',' };
+            assert!(valid.contains(&format!("00:00:01{separator}000 --> 00:00:01{separator}001")));
+        }
+    }
+
+    #[test]
     fn caption_text_cannot_inject_a_timing_line() {
         let out = render(
             spec(serde_json::json!([{ "start": 0, "end": 1, "text": "a --> b" }])),
