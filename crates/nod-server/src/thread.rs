@@ -2979,7 +2979,7 @@ pub async fn wake_thread_at_on_conn(
 }
 
 /// Trait-shaped chat clear on a caller-owned connection: cancel the
-/// main-session turns (no withdraw) and set both context markers.
+/// main-session turns (no withdraw) and advance the main-chat markers.
 /// The trait carries no message id/channel/acknowledge, so no
 /// `/clear` turn or message rows are written here; callers that can
 /// supply them should use
@@ -3004,14 +3004,26 @@ pub async fn clear_chat_context_on_conn(
         all: false,
     };
     cancel_turns_core(conn, owner_id, thread_id, &scope, false, registry).await?;
-    sqlx::query(
-        "UPDATE threads SET chat_restarted_at=clock_timestamp(),\
-         chat_cleared_at=clock_timestamp(),updated_at=now() WHERE id=$1 AND owner_id=$2",
+    stamp_main_chat_clear(conn, owner_id, thread_id).await?;
+    Ok(())
+}
+
+pub(crate) async fn stamp_main_chat_clear(
+    conn: &mut PgConnection,
+    owner_id: &str,
+    thread_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let updated = sqlx::query(
+        "UPDATE threads SET main_chat_restarted_at=statement_timestamp(), \
+         chat_cleared_at=statement_timestamp(), updated_at=now() WHERE id=$1 AND owner_id=$2",
     )
     .bind(thread_id)
     .bind(owner_id)
-    .execute(&mut *conn)
+    .execute(conn)
     .await?;
+    if updated.rows_affected() == 0 {
+        return Err(sqlx::Error::RowNotFound);
+    }
     Ok(())
 }
 
@@ -3021,7 +3033,7 @@ pub const CHAT_CLEARED_MESSAGE: &str = "Started a fresh chat. Your tasks, files,
 /// Full upstream `clearChatContext` on a caller-owned connection
 /// (thread.ts:1332-1387): replay fingerprint on
 /// `clear:{messageId}` + channel, main-session cancel without
-/// withdraw, succeeded `/clear` turn, both context markers, the
+/// withdraw, succeeded `/clear` turn, the main-chat markers, the
 /// `/clear` user message, and the optional acknowledgement message.
 pub async fn clear_chat_context_with_message_on_conn(
     conn: &mut PgConnection,
@@ -3150,14 +3162,7 @@ async fn clear_message(
     .bind(channel)
     .execute(&mut *conn)
     .await?;
-    sqlx::query(
-        "UPDATE threads SET chat_restarted_at=clock_timestamp(),\
-         chat_cleared_at=clock_timestamp(),updated_at=now() WHERE id=$1 AND owner_id=$2",
-    )
-    .bind(thread_id)
-    .bind(owner_id)
-    .execute(&mut *conn)
-    .await?;
+    stamp_main_chat_clear(conn, owner_id, thread_id).await?;
     sqlx::query(
         "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,created_at) \
          VALUES($1,$2,$3,$4,'user','/clear',clock_timestamp())",
@@ -4605,6 +4610,8 @@ async fn fetch_seed_rows(
     restarted_at: Option<OffsetDateTime>,
 ) -> Result<Vec<SeedMessageRow>, sqlx::Error> {
     let withdrawn = crate::approvals::withdrawn_sql("m");
+    // The clear command and acknowledgement remain in the transcript, but
+    // they were never part of a model exchange.
     let rows: Vec<SeedMessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT m.id, m.turn_id, m.role, m.text FROM messages m \
          WHERE m.owner_id = $1 AND m.thread_id = $2 AND m.hidden_at IS NULL \
@@ -4617,7 +4624,8 @@ async fn fetch_seed_rows(
            AND m.bot_id IS NOT DISTINCT FROM (SELECT cur.bot_id FROM turns cur WHERE cur.id = $3 AND cur.owner_id = $1) \
            AND (m.turn_id IS NULL OR EXISTS( \
              SELECT 1 FROM turns t WHERE t.id = m.turn_id \
-               AND t.owner_id = m.owner_id AND t.session_id = $7)) \
+               AND t.owner_id = m.owner_id AND t.session_id = $7 \
+               AND NOT COALESCE(t.source_id = 'clear:' || t.message_id::text, false))) \
            AND NOT EXISTS (SELECT 1 FROM session_appends a WHERE a.owner_id = m.owner_id \
                            AND a.session_id = $7 AND a.turn_id = m.turn_id) \
          ORDER BY m.created_at DESC, m.id DESC LIMIT $8",
@@ -4754,13 +4762,19 @@ async fn load_session_in_tx(
     seed: Option<SessionSeed>,
     window: Option<u64>,
 ) -> Result<SessionLoad, ObjectStoreError> {
-    let restarted_at: Option<OffsetDateTime> =
-        sqlx::query_scalar("SELECT chat_restarted_at FROM threads WHERE id = $1 AND owner_id = $2")
-            .bind(thread_id)
-            .bind(owner_id)
-            .fetch_optional(tx.as_mut())
-            .await?
-            .flatten();
+    // Only the main session observes its clear. Honor the existing
+    // thread-wide marker for every session, including stored appends.
+    let restarted_at: Option<OffsetDateTime> = sqlx::query_scalar(
+        "SELECT CASE WHEN id = $3 THEN GREATEST(chat_restarted_at, main_chat_restarted_at) \
+                     ELSE chat_restarted_at END \
+         FROM threads WHERE id = $1 AND owner_id = $2",
+    )
+    .bind(thread_id)
+    .bind(owner_id)
+    .bind(session_id)
+    .fetch_optional(tx.as_mut())
+    .await?
+    .flatten();
     let marker = restarted_at.map(|at| {
         at.format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_else(|_| at.to_string())
@@ -5392,7 +5406,10 @@ async fn queue_session_entries(
     };
     let inserted = sqlx::query(
         "INSERT INTO session_appends(owner_id, session_id, turn_id, context_restarted_at, entries)
-         SELECT u.owner_id, u.session_id, u.id, CASE WHEN $4 THEN $5 ELSE th.chat_restarted_at END, $3
+         SELECT u.owner_id, u.session_id, u.id,
+                CASE WHEN $4 THEN $5
+                     WHEN u.session_id = th.id THEN GREATEST(th.chat_restarted_at, th.main_chat_restarted_at)
+                     ELSE th.chat_restarted_at END, $3
          FROM turns u JOIN threads th ON th.id=u.thread_id AND th.owner_id=u.owner_id
          WHERE u.owner_id=$1 AND u.id=$2",
     )
@@ -17779,7 +17796,8 @@ async fn warn_cancelled_tool_writes(
          JOIN threads th ON th.id = u.thread_id AND th.owner_id = u.owner_id \
          WHERE u.id = ANY($3) AND u.owner_id = $1 AND u.thread_id = $2 \
          AND u.status = 'cancelled' \
-         AND th.chat_restarted_at IS NOT DISTINCT FROM $5 \
+         AND (CASE WHEN u.session_id = th.id THEN GREATEST(th.chat_restarted_at, th.main_chat_restarted_at) \
+                   ELSE th.chat_restarted_at END) IS NOT DISTINCT FROM $5 \
          AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.owner_id=$1 AND m.stream_id='tool-uncertain:' || u.id) \
          AND EXISTS (SELECT 1 FROM turn_events e WHERE e.turn_id = u.id \
                      AND e.type IN ('tool_write_pending', 'tool_outcome_unknown') \

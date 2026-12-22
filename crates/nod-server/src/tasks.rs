@@ -688,24 +688,12 @@ impl TaskRuntime for ThreadTaskRuntime {
         conn: &mut PgConnection,
         thread_id: Uuid,
     ) -> ServiceResult<()> {
-        // Slice 2 scope: the restart/clear marker only (plan Slice 2
-        // IN). Upstream `clearChatContext` additionally cancels
-        // main-session turns and inserts `/clear` rows under a
-        // caller-supplied message id — the trait carries neither,
-        // so that fuller behavior stays with its future caller.
-        let updated = sqlx::query(
-            "UPDATE threads SET chat_restarted_at=clock_timestamp(), \
-                    chat_cleared_at=clock_timestamp(),updated_at=now() \
-             WHERE id=$1 AND owner_id=$2",
-        )
-        .bind(thread_id)
-        .bind(&self.owner_id)
-        .execute(&mut *conn)
-        .await?;
-        if updated.rows_affected() == 0 {
-            return Err(ServiceError::not_found("Thread not found."));
-        }
-        Ok(())
+        crate::thread::stamp_main_chat_clear(conn, &self.owner_id, thread_id)
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::RowNotFound => ServiceError::not_found("Thread not found."),
+                error => ServiceError::db(error),
+            })
     }
 
     fn abort_turns(&self, ids: &[Uuid]) {
