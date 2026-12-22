@@ -80,6 +80,7 @@ use axum::{
 use nod_shared::{Configuration, HealthResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use time::OffsetDateTime;
 use tokio::sync::Notify;
@@ -1520,6 +1521,490 @@ struct SubmitResponse {
     message_id: Uuid,
     turn_id: Uuid,
     thread_id: Uuid,
+    /// Masked receipt text (upstream `messageText`): present only
+    /// on the verification-accept path, never the submitted code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message_text: Option<String>,
+    /// Upstream `verificationStatus`
+    /// (`pending|submitted|unavailable`): accept path only;
+    /// a cancelled receipt folds to `unavailable` on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verification_status: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Verification accept (upstream chat-verification.ts `accept`), text
+// route leg. A security code typed (or dictated onto this route) in
+// answer to a waiting payment request is never stored, logged, or
+// submitted as an ordinary message: it is matched to exactly one
+// pending payment under the thread lock, stored only as masked
+// placeholder text plus an HMAC fingerprint, and handed to
+// `Payments::submit_code` outside the reserve transaction. Fail
+// closed: an absent key store is a 503, never a plaintext fallthrough.
+// ---------------------------------------------------------------------------
+
+const VERIF_MASKED_TEXT: &str = "Security code sent securely.";
+const VERIF_PENDING_TEXT: &str = "Security code received securely.";
+const VERIF_CANCELLED_TEXT: &str = "Security code cancelled before sending.";
+const VERIF_UNAVAILABLE_TEXT: &str = "Verification is temporarily unavailable. Try again.";
+const VERIF_CODE_ONLY_TEXT: &str = "Send just the card's security code.";
+const VERIF_NO_LONGER_AVAILABLE_TEXT: &str = "This verification request is no longer available.";
+const VERIF_REQUEST_GONE_TEXT: &str =
+    "This payment request is no longer available. Continue the task to request a new one.";
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = Sha256::digest(key);
+        block[..32].copy_from_slice(&hashed);
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner: Vec<u8> = block.iter().map(|b| b ^ 0x36).collect();
+    inner.extend_from_slice(message);
+    let inner_hash = Sha256::digest(&inner);
+    let mut outer: Vec<u8> = block.iter().map(|b| b ^ 0x5c).collect();
+    outer.extend_from_slice(&inner_hash);
+    Sha256::digest(&outer).to_vec()
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..left.len() {
+        diff |= left[i] ^ right[i];
+    }
+    diff == 0
+}
+
+/// Upstream fingerprint: HMAC over a derived key of the JSON tuple
+/// `[ownerId, channel, clientMessageId, code]`, hex-encoded. Only
+/// the fingerprint is ever persisted.
+async fn verification_fingerprint(
+    state: &AppState,
+    client_message_key: &str,
+    code: &str,
+) -> Result<String, ApiError> {
+    let Some(keys) = &state.vault_keys else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            VERIF_UNAVAILABLE_TEXT,
+        ));
+    };
+    let key = keys
+        .get_key()
+        .await
+        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, VERIF_UNAVAILABLE_TEXT))?;
+    let derived = hmac_sha256(&key, b"nod:chat-verification:fingerprint:v1");
+    let payload = serde_json::to_string(&[
+        state.owner_id.clone(),
+        "web".to_string(),
+        client_message_key.to_string(),
+        code.to_string(),
+    ])
+    .map_err(|e| ApiError::internal("verification_fingerprint", e))?;
+    Ok(hex_lower(&hmac_sha256(&derived, payload.as_bytes())))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum VerifGate {
+    Ordinary,
+    Code(String),
+    /// Code-bearing text (wrapped, multilingual, or labeled) with
+    /// no extractable bare code: held (409) while a payment waits,
+    /// never submitted as ordinary chat in that state.
+    Held,
+}
+
+fn code_like(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let has_keyword = [
+        "security code",
+        "code",
+        "codigo",
+        "código",
+        "pin",
+        "otp",
+        "passcode",
+        "verification",
+        "cvv",
+        "cvc",
+    ]
+    .iter()
+    .any(|keyword| lower.contains(keyword));
+    has_keyword
+        && text
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|run| (3..=8).contains(&run.len()))
+}
+
+fn verif_gate(text: &str) -> VerifGate {
+    let labeled = payments::security_code_in(text);
+    match payments::classify_verification_reply(text) {
+        payments::VerificationReply::Code(code) => VerifGate::Code(labeled.unwrap_or(code)),
+        payments::VerificationReply::Wrapped => labeled.map_or(VerifGate::Held, VerifGate::Code),
+        payments::VerificationReply::Invalid | payments::VerificationReply::Ordinary => {
+            match labeled {
+                Some(code) => VerifGate::Code(code),
+                None if code_like(text) => VerifGate::Held,
+                None => VerifGate::Ordinary,
+            }
+        }
+    }
+}
+
+/// Waiting-payment derivation (upstream `pending` +
+/// `waitingTurnSql`): pending vault payments whose turn waits on
+/// credentials in this thread/channel, not superseded by a newer
+/// started turn. Caller supplies the LIMIT (2 at accept).
+const VERIF_PENDING_SQL: &str = "SELECT p.id, p.turn_id FROM vault_payments p \
+     JOIN turns u ON u.id = p.turn_id AND u.owner_id = p.owner_id \
+     JOIN threads th ON th.id = p.thread_id AND th.owner_id = p.owner_id \
+     WHERE p.owner_id = $1 AND p.status = 'pending' AND p.thread_id = $2 \
+       AND th.archived_at IS NULL AND u.channel = 'web' \
+       AND u.status = 'waiting' AND u.waiting_reason = 'credentials' \
+       AND NOT EXISTS (SELECT 1 FROM turns newer WHERE newer.owner_id = u.owner_id \
+         AND newer.session_id = u.session_id AND newer.id <> u.id \
+         AND newer.started_at IS NOT NULL AND u.started_at IS NOT NULL \
+         AND newer.started_at >= u.started_at) \
+       AND ($3::uuid IS NULL OR p.id = $3) \
+     ORDER BY u.created_at DESC LIMIT 2";
+
+/// Recent-turn fallback derivation (upstream accept no-request
+/// branch): the newest live turn in this thread, supersession-aware.
+const VERIF_RECENT_TURN_SQL: &str = "SELECT u.channel FROM turns u \
+     JOIN threads th ON th.id = u.thread_id AND th.owner_id = u.owner_id \
+     WHERE u.owner_id = $1 AND u.thread_id = $2 AND th.archived_at IS NULL \
+       AND u.status IN ('queued','running','waiting') \
+       AND (u.created_at > now() - interval '10 minutes' \
+            OR u.status IN ('queued','running')) \
+       AND NOT EXISTS (SELECT 1 FROM turns newer WHERE newer.owner_id = u.owner_id \
+         AND newer.session_id = u.session_id AND newer.id <> u.id \
+         AND newer.source = 'user' AND newer.created_at >= u.created_at \
+         AND newer.status IN ('queued','running','waiting')) \
+     ORDER BY u.created_at DESC LIMIT 1";
+
+#[allow(clippy::too_many_arguments)]
+async fn verification_accept(
+    state: &AppState,
+    pool: &PgPool,
+    text: &str,
+    client_message_id: Option<Uuid>,
+    thread_pin: Option<Uuid>,
+    chat_cleared_at: Option<Option<OffsetDateTime>>,
+    reply_to_message_id: Option<Uuid>,
+    presented_id: Option<Uuid>,
+    has_attachments: bool,
+) -> Result<Option<SubmitResponse>, ApiError> {
+    let Some(payments_service) = &state.payments else {
+        // Unwired (no payments service): preserve the documented
+        // stub behavior — a presented id 409s, anything else falls
+        // through to ordinary submit.
+        if presented_id.is_some() {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                VERIF_NO_LONGER_AVAILABLE_TEXT,
+            ));
+        }
+        return Ok(None);
+    };
+    let gate = verif_gate(text);
+    // Upstream accept gate: an explicit request id with anything
+    // but an extractable code (or any attachment) holds the text.
+    if presented_id.is_some() && (!matches!(gate, VerifGate::Code(_)) || has_attachments) {
+        return Err(ApiError::new(StatusCode::CONFLICT, VERIF_CODE_ONLY_TEXT));
+    }
+    if gate == VerifGate::Ordinary && presented_id.is_none() {
+        return Ok(None);
+    }
+    if matches!(gate, VerifGate::Code(_)) && has_attachments {
+        return Err(ApiError::new(StatusCode::CONFLICT, VERIF_CODE_ONLY_TEXT));
+    }
+    let code = match &gate {
+        VerifGate::Code(code) => Some(code.clone()),
+        _ => None,
+    };
+    // Fetch the fingerprint key before taking the thread lock
+    // (key verification may need a pool connection). Fail closed.
+    let fingerprint = match &code {
+        Some(code) => {
+            let client_key = client_message_id
+                .map(|id| id.to_string())
+                .unwrap_or_default();
+            Some(verification_fingerprint(state, &client_key, code).await?)
+        }
+        None => None,
+    };
+    let active_thread_id = thread::active_thread(pool, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("verification_thread", e))?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("verification_tx", e))?;
+    thread::lock_thread(&mut tx, &state.owner_id)
+        .await
+        .map_err(|e| ApiError::internal("verification_lock", e))?;
+    // Thread pin (upstream: conversation reset), exactly as on the
+    // approval fast-path below.
+    if thread_pin.is_some_and(|pinned| pinned != active_thread_id) {
+        tx.rollback().await.ok();
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "This conversation has been reset.",
+        ));
+    }
+    // chatClearedAt pin inside the lock, before any accept lookup.
+    if let Some(expected_cleared) = chat_cleared_at {
+        let current: (bool,) = sqlx::query_as(
+            "SELECT chat_cleared_at IS NOT DISTINCT FROM $2::timestamptz \
+             FROM threads WHERE id = $1 AND owner_id = $3",
+        )
+        .bind(active_thread_id)
+        .bind(expected_cleared)
+        .bind(&state.owner_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal("verification_cleared", e))?;
+        if !current.0 {
+            tx.rollback().await.ok();
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "This message was cancelled when the chat was cleared.",
+            ));
+        }
+    }
+    // Idempotent replay (upstream previous-message dedup): a prior
+    // verification submission under this clientMessageId returns
+    // its stored receipt; a fingerprint mismatch is a conflict.
+    // A prior ordinary message falls through to ordinary replay.
+    if let Some(client_id) = client_message_id {
+        let previous: Option<(String, Option<Uuid>, String, String, Option<Uuid>)> =
+            sqlx::query_as(
+                "SELECT s.status, m.turn_id, s.code_fingerprint, s.request_id, \
+                 m.reply_to_message_id \
+                 FROM messages m \
+                 JOIN chat_verification_submissions s ON s.message_id = m.id \
+                 WHERE m.id = $1 AND m.owner_id = $2",
+            )
+            .bind(client_id)
+            .bind(&state.owner_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| ApiError::internal("verification_replay", e))?;
+        if let Some((status, turn_id, stored_fingerprint, stored_request, stored_reply)) = previous
+        {
+            let fingerprint_ok = match &fingerprint {
+                Some(fingerprint) => constant_time_eq(&stored_fingerprint, fingerprint),
+                None => false,
+            };
+            let request_ok =
+                presented_id.is_none_or(|presented| stored_request == presented.to_string());
+            if !fingerprint_ok || !request_ok || stored_reply != reply_to_message_id {
+                tx.rollback().await.ok();
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "message ID is already in use",
+                ));
+            }
+            tx.rollback().await.ok();
+            let wire_status = match status.as_str() {
+                "pending" => "pending",
+                "submitted" => "submitted",
+                _ => "unavailable",
+            };
+            let stored_text: (String,) = sqlx::query_as("SELECT text FROM messages WHERE id = $1")
+                .bind(client_id)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| ApiError::internal("verification_replay_text", e))?;
+            return Ok(Some(SubmitResponse {
+                message_id: client_id,
+                turn_id: turn_id.unwrap_or(active_thread_id),
+                thread_id: active_thread_id,
+                message_text: Some(stored_text.0),
+                verification_status: Some(wire_status.to_string()),
+            }));
+        }
+        let ordinary_previous: Option<(Uuid,)> =
+            sqlx::query_as("SELECT id FROM messages WHERE id = $1 AND owner_id = $2")
+                .bind(client_id)
+                .bind(&state.owner_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| ApiError::internal("verification_replay", e))?;
+        if ordinary_previous.is_some() {
+            tx.rollback().await.ok();
+            return Ok(None);
+        }
+    }
+    // Reply binding: a bound payment question constrains the
+    // target; a dangling reply target never matches.
+    let mut bound_request: Option<Uuid> = None;
+    if let Some(reply_id) = reply_to_message_id {
+        let bound: Option<(String,)> = sqlx::query_as(
+            "SELECT q.request_id FROM chat_verification_questions q \
+             JOIN messages m ON m.id = q.message_id \
+             WHERE q.message_id = $1 AND m.owner_id = $2 AND m.thread_id = $3",
+        )
+        .bind(reply_id)
+        .bind(&state.owner_id)
+        .bind(active_thread_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal("verification_binding", e))?;
+        if let Some((request_id,)) = bound {
+            bound_request = Uuid::parse_str(&request_id).ok();
+        } else {
+            let reply_exists: Option<(Uuid,)> = sqlx::query_as(
+                "SELECT id FROM messages WHERE id = $1 AND owner_id = $2 AND thread_id = $3",
+            )
+            .bind(reply_id)
+            .bind(&state.owner_id)
+            .bind(active_thread_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| ApiError::internal("verification_reply", e))?;
+            if reply_exists.is_none() {
+                tx.rollback().await.ok();
+                return Err(ApiError::new(StatusCode::CONFLICT, VERIF_REQUEST_GONE_TEXT));
+            }
+        }
+    }
+    if let (Some(presented), Some(bound)) = (presented_id, bound_request)
+        && presented != bound
+    {
+        tx.rollback().await.ok();
+        return Err(ApiError::new(StatusCode::CONFLICT, VERIF_REQUEST_GONE_TEXT));
+    }
+    let target_request = presented_id.or(bound_request);
+    let pending: Vec<(Uuid, Uuid)> = sqlx::query_as(VERIF_PENDING_SQL)
+        .bind(&state.owner_id)
+        .bind(active_thread_id)
+        .bind(target_request)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal("verification_pending", e))?;
+    if code.is_none() {
+        // Held text: a waiting payment holds it (409); with
+        // nothing waiting it is ordinary conversation.
+        tx.rollback().await.ok();
+        return if !pending.is_empty() || target_request.is_some() {
+            Err(ApiError::new(StatusCode::CONFLICT, VERIF_CODE_ONLY_TEXT))
+        } else {
+            Ok(None)
+        };
+    }
+    let code = code.unwrap();
+    if pending.is_empty() {
+        if target_request.is_some() {
+            tx.rollback().await.ok();
+            return Err(ApiError::new(StatusCode::CONFLICT, VERIF_REQUEST_GONE_TEXT));
+        }
+        let recent: Option<(String,)> = sqlx::query_as(VERIF_RECENT_TURN_SQL)
+            .bind(&state.owner_id)
+            .bind(active_thread_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| ApiError::internal("verification_recent", e))?;
+        tx.rollback().await.ok();
+        return match recent {
+            Some((channel,)) if channel != "web" => Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "Open the secure payment link in Nod. Nod did not use this code.",
+            )),
+            Some(_) => Err(ApiError::new(StatusCode::CONFLICT, VERIF_CODE_ONLY_TEXT)),
+            None => Ok(None),
+        };
+    }
+    if pending.len() > 1 {
+        tx.rollback().await.ok();
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "More than one payment needs a security code. Reply to the payment request you want to complete.",
+        ));
+    }
+    let (payment_id, payment_turn_id) = pending[0];
+    let fingerprint = fingerprint.unwrap_or_default();
+    let message_id = client_message_id.unwrap_or_else(Uuid::new_v4);
+    sqlx::query(
+        "INSERT INTO messages(id, owner_id, role, text, display_text, thread_id, \
+         turn_id, attachments, reply_to_message_id) \
+         VALUES($1, $2, 'user', $3, $4, $5, $6, '[]'::jsonb, $7)",
+    )
+    .bind(message_id)
+    .bind(&state.owner_id)
+    .bind(VERIF_PENDING_TEXT)
+    .bind(VERIF_PENDING_TEXT)
+    .bind(active_thread_id)
+    .bind(payment_turn_id)
+    .bind(reply_to_message_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal("verification_insert", e))?;
+    sqlx::query(
+        "INSERT INTO chat_verification_submissions(message_id, request_id, status, code_fingerprint) \
+         VALUES($1, $2, 'pending', $3)",
+    )
+    .bind(message_id)
+    .bind(payment_id.to_string())
+    .bind(&fingerprint)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal("verification_submission", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("verification_commit", e))?;
+    state.events.refresh();
+    // Payment entry runs outside the reserve transaction exactly
+    // once (Payments claims the pending payment atomically).
+    let pre_cancelled = state.shutdown_token.is_cancelled();
+    let outcome = if pre_cancelled {
+        None
+    } else {
+        payments_service
+            .submit_code(payment_turn_id, &code, payment_id, &|| {
+                state.shutdown_token.is_cancelled()
+            })
+            .await
+            .ok()
+    };
+    let (wire_status, stored_status, final_text) = match outcome {
+        Some(outcome) if outcome.status == "submitted" && !outcome.not_entered => {
+            ("submitted", "submitted", VERIF_MASKED_TEXT)
+        }
+        Some(outcome) if outcome.not_entered => ("unavailable", "cancelled", VERIF_CANCELLED_TEXT),
+        _ if pre_cancelled => ("unavailable", "cancelled", VERIF_CANCELLED_TEXT),
+        _ => ("unavailable", "unavailable", VERIF_MASKED_TEXT),
+    };
+    sqlx::query("UPDATE chat_verification_submissions SET status = $1 WHERE message_id = $2")
+        .bind(stored_status)
+        .bind(message_id)
+        .execute(pool)
+        .await
+        .map_err(|e| ApiError::internal("verification_status", e))?;
+    sqlx::query("UPDATE messages SET text = $1, display_text = $1 WHERE id = $2")
+        .bind(final_text)
+        .bind(message_id)
+        .execute(pool)
+        .await
+        .map_err(|e| ApiError::internal("verification_text", e))?;
+    state.events.refresh();
+    state.wake.notify_waiters();
+    Ok(Some(SubmitResponse {
+        message_id,
+        turn_id: payment_turn_id,
+        thread_id: active_thread_id,
+        message_text: Some(final_text.to_string()),
+        verification_status: Some(wire_status.to_string()),
+    }))
 }
 
 async fn submit_message(
@@ -1679,24 +2164,49 @@ async fn submit_message(
             "Invalid card choice.",
         ));
     }
-    // Upstream verification acceptance (`verification.accept`) has
-    // no Rust owner on this route (the same documented gap as the
-    // audio route in speech.rs): it never matches here, so a
-    // presented verificationRequestId takes upstream's no-match
-    // branch and answers 409 instead of submitting the text as an
-    // ordinary message. The masked-accept leg (code-bearing text
-    // matched to a waiting request) stays unwired.
-    if body.verification_request_id.is_some() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "This verification request is no longer available.",
-        ));
+    // Verification acceptance (upstream `verification.accept`):
+    // a code matched to exactly one waiting payment answers with
+    // the masked receipt; a presented id with no match 409s and
+    // never submits as ordinary chat. Skipped for bot chats, for
+    // approval answers, and for non-custom question answers
+    // (upstream app.ts); a custom (`custom:true`) question answer
+    // IS screened. The mutual-exclusion refinements above already
+    // 400 any presented id combined with an answer kind.
+    let question_is_custom = body
+        .question_answer
+        .as_ref()
+        .is_some_and(|value| value.get("custom") == Some(&Value::Bool(true)));
+    let skip_verification_accept = body.bot_id.is_some()
+        || body.approval_answer.is_some()
+        || (body.question_answer.is_some() && !question_is_custom);
+    if skip_verification_accept {
+        if body.verification_request_id.is_some() {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                VERIF_NO_LONGER_AVAILABLE_TEXT,
+            ));
+        }
+    } else if let Some(receipt) = verification_accept(
+        &state,
+        &pool,
+        &text,
+        body.client_message_id,
+        body.thread_id,
+        body.chat_cleared_at,
+        body.reply_to_message_id,
+        body.verification_request_id,
+        has_attachments,
+    )
+    .await?
+    {
+        return Ok(Json(receipt));
     }
 
     // Approval-answer precedence (upstream thread.ts): questionAnswer
     // > clicked approvalAnswer > precomputed > plain-chat classifier.
     if let Some(service) = &state.approvals
         && body.question_answer.is_none()
+        && body.verification_request_id.is_none()
     {
         let active_thread_id = thread::active_thread(&pool, &state.owner_id)
             .await
@@ -1781,6 +2291,8 @@ async fn submit_message(
                         message_id,
                         turn_id,
                         thread_id: active_thread_id,
+                        message_text: None,
+                        verification_status: None,
                     }));
                 }
                 Some(approvals::AcceptOutcome::Waiting { .. }) | None => {
@@ -1913,6 +2425,8 @@ async fn submit_message(
         message_id: outcome.message_id,
         turn_id: outcome.turn_id,
         thread_id: outcome.thread_id,
+        message_text: None,
+        verification_status: None,
     }))
 }
 
