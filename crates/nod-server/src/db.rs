@@ -474,6 +474,7 @@ const REMAINING_STATEMENTS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS vault_payments_pending ON vault_payments(owner_id,created_at) WHERE status='pending'",
     "CREATE TABLE IF NOT EXISTS chat_verification_submissions (message_id uuid PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, request_id text NOT NULL, status text NOT NULL DEFAULT 'pending', code_fingerprint text NOT NULL)",
     "CREATE TABLE IF NOT EXISTS chat_verification_questions (message_id uuid PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, request_id text NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS chat_verification_submissions_request ON chat_verification_submissions(request_id)",
     // Channels (channels.ts, channel-settings.ts, channel-session.ts,
     // chat-sdk poll offsets).
     "CREATE TABLE IF NOT EXISTS channel_inbox ( source_id text PRIMARY KEY, provider text NOT NULL, account_id text NOT NULL, sender_id text NOT NULL, thread_id text NOT NULL, text text NOT NULL, received_at timestamptz NOT NULL, turn_id uuid REFERENCES turns(id), state text NOT NULL DEFAULT 'pending', created_at timestamptz NOT NULL DEFAULT now(), message_id uuid, owner_id text NOT NULL, channel text )",

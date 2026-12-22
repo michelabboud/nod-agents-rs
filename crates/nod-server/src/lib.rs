@@ -20,6 +20,7 @@ pub mod browser_handoff;
 pub mod channel_settings;
 pub mod channel_transports;
 pub mod channels;
+pub mod chat_verification;
 pub mod composition;
 pub mod cron;
 pub mod curator;
@@ -470,6 +471,7 @@ struct MessagesResponse {
     thread_id: Uuid,
     messages: Vec<thread::MessageView>,
     has_more: bool,
+    verification_requests: Vec<chat_verification::PendingRequest>,
 }
 
 fn parse_before_cursor(raw: &str) -> Result<(OffsetDateTime, Option<Uuid>), ApiError> {
@@ -499,10 +501,14 @@ async fn list_messages(
     let (thread_id, messages, has_more) = thread::list_messages(pool, &state.owner_id, before)
         .await
         .map_err(|e| ApiError::internal("list_messages", e))?;
+    let verification_requests = chat_verification::pending_requests(pool, &state.owner_id, "web")
+        .await
+        .map_err(|e| ApiError::internal("verification_pending", e))?;
     Ok(Json(MessagesResponse {
         thread_id,
         messages,
         has_more,
+        verification_requests,
     }))
 }
 
@@ -1520,6 +1526,10 @@ struct SubmitResponse {
     message_id: Uuid,
     turn_id: Uuid,
     thread_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification_status: Option<String>,
 }
 
 async fn submit_message(
@@ -1679,18 +1689,99 @@ async fn submit_message(
             "Invalid card choice.",
         ));
     }
-    // Upstream verification acceptance (`verification.accept`) has
-    // no Rust owner on this route (the same documented gap as the
-    // audio route in speech.rs): it never matches here, so a
-    // presented verificationRequestId takes upstream's no-match
-    // branch and answers 409 instead of submitting the text as an
-    // ordinary message. The masked-accept leg (code-bearing text
-    // matched to a waiting request) stays unwired.
-    if body.verification_request_id.is_some() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "This verification request is no longer available.",
-        ));
+    // Upstream verification acceptance (`verification.accept`,
+    // chat-verification.ts) runs after the refinements and before
+    // approval intake. It is skipped only for non-custom
+    // questionAnswer / approvalAnswer (those already 400 with a
+    // verificationRequestId above); custom question answers are
+    // screened. When payments or vault keys are unwired the
+    // documented no-match stub is preserved exactly. The audio
+    // route's receiptOnly/persistVerification hooks stay unwired in
+    // speech.rs; the text route passes no persist hooks.
+    let question_answer_custom = body
+        .question_answer
+        .as_ref()
+        .and_then(|value| value.get("custom"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    let skip_verification = body.approval_answer.is_some()
+        || (body.question_answer.is_some() && !question_answer_custom);
+    if !skip_verification {
+        match (&state.payments, &state.vault_keys) {
+            (Some(payments), Some(keys)) => {
+                let events = state.events.clone();
+                let service = chat_verification::ChatVerification::new(
+                    pool.clone(),
+                    state.owner_id.clone(),
+                    Some(keys.clone()),
+                    Arc::new(chat_verification::PaymentsSubmitter(payments.clone())),
+                    None,
+                    Arc::new(move || events.refresh()),
+                );
+                let shutdown = state.shutdown_token.clone();
+                let mut input = chat_verification::VerificationInput::new(
+                    body.client_message_id.unwrap_or_else(Uuid::new_v4),
+                );
+                input.thread_id = body.thread_id;
+                input.reply_to_message_id = body.reply_to_message_id;
+                input.verification_request_id = body.verification_request_id;
+                input.bot_id = body.bot_id;
+                input.attachment_ids = requested_attachment_ids.clone();
+                input.chat_cleared_at = body.chat_cleared_at;
+                input.cancelled = Arc::new(move || shutdown.is_cancelled());
+                match service.accept(&text, input).await {
+                    Ok(Some(receipt)) => {
+                        state.events.refresh();
+                        state.wake.notify_waiters();
+                        return Ok(Json(SubmitResponse {
+                            message_id: receipt.message_id,
+                            turn_id: receipt.turn_id,
+                            thread_id: receipt.thread_id,
+                            message_text: Some(receipt.message_text),
+                            verification_status: Some(receipt.verification_status),
+                        }));
+                    }
+                    Ok(None) => {
+                        if body.verification_request_id.is_some() {
+                            return Err(ApiError::new(
+                                StatusCode::CONFLICT,
+                                "This verification request is no longer available.",
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        return Err(match error {
+                            chat_verification::AcceptError::Conflict(message) => {
+                                ApiError::new(StatusCode::CONFLICT, &message)
+                            }
+                            chat_verification::AcceptError::Unavailable => ApiError::new(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                chat_verification::UNAVAILABLE_503,
+                            ),
+                            chat_verification::AcceptError::Cleared => ApiError::new(
+                                StatusCode::CONFLICT,
+                                chat_verification::CLEARED_MESSAGE,
+                            ),
+                            chat_verification::AcceptError::Aborted => ApiError::new(
+                                StatusCode::CONFLICT,
+                                chat_verification::TEXT_CANCELLED,
+                            ),
+                            chat_verification::AcceptError::Db(db_error) => {
+                                ApiError::internal("chat_verification", db_error)
+                            }
+                        });
+                    }
+                }
+            }
+            _ => {
+                if body.verification_request_id.is_some() {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "This verification request is no longer available.",
+                    ));
+                }
+            }
+        }
     }
 
     // Approval-answer precedence (upstream thread.ts): questionAnswer
@@ -1781,6 +1872,8 @@ async fn submit_message(
                         message_id,
                         turn_id,
                         thread_id: active_thread_id,
+                        message_text: None,
+                        verification_status: None,
                     }));
                 }
                 Some(approvals::AcceptOutcome::Waiting { .. }) | None => {
@@ -1913,6 +2006,8 @@ async fn submit_message(
         message_id: outcome.message_id,
         turn_id: outcome.turn_id,
         thread_id: outcome.thread_id,
+        message_text: None,
+        verification_status: None,
     }))
 }
 
