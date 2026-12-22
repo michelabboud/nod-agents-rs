@@ -26,8 +26,12 @@
 //! - D-audiomsg-1 superseded: `POST /api/messages/audio` lands here
 //!   (Slice 7 research upstream §5.1 / rust §3.4) over the landed
 //!   `prepare_attachments`/`persist_submission` intake hooks. The
-//!   verification-code pre-submit path remains unwired on this
-//!   route (see `submit_audio_message`).
+//!   verification-code pre-submit path (`verification.accept`) is
+//!   wired on this route (see `submit_audio_message`): pending
+//!   snapshot before parse, id derivation, masked reserve + entry,
+//!   receipt stored on the audio claim row. When payments or the
+//!   vault key store is unwired it keeps the fail-closed stub
+//!   shape (presented id 409s, code-like text stays ordinary).
 //! - `automatic_speech_voice` is stubbed to the router default
 //!   (Phase 4 owns language matching, plan §8.2). GAP-2 C3
 //!   CLASSIFY-DEFER: this is upstream's own fallback when its
@@ -59,6 +63,7 @@ use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 
 use crate::account::Preferences;
+use crate::payments::{Payments, VerificationReply, classify_verification_reply, security_code_in};
 use crate::{ApiError, AppState};
 
 /// Upstream `appPages['/settings/voice']` literal
@@ -1314,6 +1319,8 @@ struct AudioMessageInput {
     reply_quote: Option<String>,
     seen_message_id: Option<Uuid>,
     question_answer: Option<Value>,
+    verification_request_id: Option<Uuid>,
+    bot_id: Option<Uuid>,
     client_message_id: Uuid,
     thread_id: Uuid,
     chat_cleared_at: Option<Option<time::OffsetDateTime>>,
@@ -1343,6 +1350,7 @@ fn parse_audio_input(raw: &Value) -> Result<AudioMessageInput, ApiError> {
         "threadId",
         "chatClearedAt",
         "verificationRequestId",
+        "botId",
     ];
     if object.keys().any(|key| !ALLOWED.contains(&key.as_str())) {
         return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE));
@@ -1407,6 +1415,12 @@ fn parse_audio_input(raw: &Value) -> Result<AudioMessageInput, ApiError> {
         Some(value) => Some(value.clone()),
     };
     let reply_to_message_id = optional_uuid("replyToMessageId")?;
+    let verification_request_id = optional_uuid("verificationRequestId")?;
+    // Upstream audio refine: a question answer never carries a
+    // verification request (the code screen owns that path).
+    if question_answer.is_some() && verification_request_id.is_some() {
+        return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE));
+    }
     if let Some(answer) = &question_answer {
         let carries_choices = answer
             .as_object()
@@ -1432,6 +1446,8 @@ fn parse_audio_input(raw: &Value) -> Result<AudioMessageInput, ApiError> {
         reply_quote,
         seen_message_id: optional_uuid("seenMessageId")?,
         question_answer,
+        verification_request_id,
+        bot_id: optional_uuid("botId")?,
         client_message_id: required_uuid("clientMessageId")?,
         thread_id: required_uuid("threadId")?,
         chat_cleared_at,
@@ -1567,6 +1583,724 @@ impl crate::thread::PersistSubmission for AudioPersist {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Verification-code acceptance on the audio route (upstream
+// `chat-verification.ts` `pending`/`accept`, driven from
+// `audio-messages.ts`): the transcript is screened before ordinary
+// submission so a spoken security code is masked, stored only as
+// an HMAC fingerprint, and entered against the one waiting payment
+// request it matches. Self-contained here (state payments + vault
+// keys); the shared text-route service extraction stays with the
+// verif-accept slice and must keep these texts/SQL identical.
+// ---------------------------------------------------------------------------
+
+const VERIF_MASKED_TEXT: &str = "Security code sent securely.";
+const VERIF_PENDING_TEXT: &str = "Security code received securely.";
+const VERIF_CANCELLED_TEXT: &str = "Security code cancelled before sending.";
+const VERIF_UNAVAILABLE_MESSAGE: &str =
+    "This payment request is no longer available. Continue the task to request a new one.";
+const VERIF_SECURITY_CODE_ONLY: &str = "Send just the card’s security code.";
+const VERIF_KEY_UNAVAILABLE: &str = "Verification is temporarily unavailable. Try again.";
+const VERIF_NO_LONGER_AVAILABLE: &str = "This verification request is no longer available.";
+
+/// Upstream `waitingTurnSql('u', 'credentials')` (turn-chain.ts):
+/// waiting on credentials, thread unarchived, not superseded by a
+/// newer turn (`started_at >=`). Derived expiry: no TTL column.
+fn waiting_credentials_sql() -> &'static str {
+    "u.status='waiting' AND u.waiting_reason='credentials' \
+     AND EXISTS(SELECT 1 FROM threads wt WHERE wt.id=u.thread_id AND wt.owner_id=u.owner_id AND wt.archived_at IS NULL) \
+     AND NOT EXISTS(SELECT 1 FROM turns newer WHERE newer.owner_id=u.owner_id AND newer.session_id=u.session_id AND newer.id<>u.id AND newer.started_at>=u.started_at)"
+}
+
+/// RFC 2104 HMAC-SHA256 over `sha2` (no new crate; same construction
+/// as `traces::hmac_sha256`).
+fn verif_hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = Sha256::digest(key);
+        block[..32].copy_from_slice(&hashed);
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner: Vec<u8> = block.iter().map(|b| b ^ 0x36).collect();
+    inner.extend_from_slice(message);
+    let inner_hash = Sha256::digest(&inner);
+    let mut outer: Vec<u8> = block.iter().map(|b| b ^ 0x5c).collect();
+    outer.extend_from_slice(&inner_hash);
+    Sha256::digest(&outer).to_vec()
+}
+
+fn verif_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Length gate, then a constant-time XOR fold (upstream
+/// `timingSafeEqual` over the hex strings; never `==`).
+fn verif_fingerprint_eq(stored: &str, derived: &str) -> bool {
+    let (a, b) = (stored.as_bytes(), derived.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// Upstream fingerprint (`chat-verification.ts`): subkey
+/// `HMAC(master, "nod:chat-verification:fingerprint:v1")`, then
+/// `HMAC(subkey, JSON[owner, channel, clientMessageId, code])` hex.
+/// Any key failure is the constant 503, raised before any insert
+/// and before ordinary fall-through (fail-closed).
+async fn verification_fingerprint(
+    keys: &crate::vault::CheckedKeyStore,
+    owner_id: &str,
+    channel: &str,
+    client_message_id: Uuid,
+    code: &str,
+) -> Result<String, ApiError> {
+    let master = keys
+        .get_key()
+        .await
+        .map_err(|_| ApiError::new(crate::status_code(503), VERIF_KEY_UNAVAILABLE))?;
+    let subkey = verif_hmac_sha256(&master, b"nod:chat-verification:fingerprint:v1");
+    let payload = serde_json::to_vec(&[
+        owner_id.to_string(),
+        channel.to_string(),
+        client_message_id.to_string(),
+        code.to_string(),
+    ])
+    .map_err(|_| ApiError::new(crate::status_code(503), VERIF_KEY_UNAVAILABLE))?;
+    Ok(verif_hex(&verif_hmac_sha256(&subkey, &payload)))
+}
+
+/// Upstream `codeBearingPaymentReply`: a standalone 3-4 digit
+/// number plus a standalone code word (code/código/pin/otp/
+/// passcode/verification/cvv/cvc), boundaries not letter/number.
+fn code_bearing_payment_reply(text: &str) -> bool {
+    let lower: Vec<char> = text.to_lowercase().chars().collect();
+    let boundary = |index: isize| -> bool {
+        if index < 0 {
+            return true;
+        }
+        match lower.get(index as usize) {
+            None => true,
+            Some(c) => !c.is_alphanumeric(),
+        }
+    };
+    let mut has_digits = false;
+    let mut i = 0usize;
+    while i < lower.len() {
+        if lower[i].is_ascii_digit() {
+            let start = i;
+            while i < lower.len() && lower[i].is_ascii_digit() {
+                i += 1;
+            }
+            let run = i - start;
+            if (3..=4).contains(&run)
+                && boundary(start as isize - 1)
+                && boundary(i as isize)
+            {
+                has_digits = true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if !has_digits {
+        return false;
+    }
+    const WORDS: &[&str] = &[
+        "code", "código", "pin", "otp", "passcode", "verification", "cvv", "cvc",
+    ];
+    for word in WORDS {
+        let word_chars: Vec<char> = word.chars().collect();
+        if word_chars.len() > lower.len() {
+            continue;
+        }
+        for start in 0..=(lower.len() - word_chars.len()) {
+            if lower[start..start + word_chars.len()] == word_chars[..]
+                && boundary(start as isize - 1)
+                && boundary((start + word_chars.len()) as isize)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// One row of upstream `pending('web')`.
+#[derive(Debug, Clone)]
+struct PendingVerification {
+    id: Uuid,
+    turn_id: Uuid,
+    bot_id: Option<Uuid>,
+}
+
+/// Upstream `pending(channel)`: the owner's pending payments on
+/// waiting-credentials turns, oldest first, capped at 50.
+async fn pending_verifications(
+    pool: &PgPool,
+    owner_id: &str,
+) -> Result<Vec<PendingVerification>, ApiError> {
+    let sql = format!(
+        "SELECT r.id, u.id AS turn_id, u.bot_id \
+         FROM vault_payments r JOIN turns u ON u.id=r.turn_id \
+         WHERE r.owner_id=$1 AND u.owner_id=$1 AND u.channel='web' \
+           AND r.status='pending' AND {} \
+         ORDER BY u.created_at, r.id LIMIT 50",
+        waiting_credentials_sql()
+    );
+    let rows: Vec<(Uuid, Uuid, Option<Uuid>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(owner_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| ApiError::internal("audio_verify_pending", e))?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, turn_id, bot_id)| PendingVerification {
+            id,
+            turn_id,
+            bot_id,
+        })
+        .collect())
+}
+
+/// Upstream audio derivation: with no presented id and snapshot
+/// rows for this chat (bot filter), exactly one eligible row (the
+/// reply turn's, when replying) fixes the request id; zero or
+/// several eligible rows is the reply-again 409.
+fn derive_verification_request_id(
+    presented: Option<Uuid>,
+    snapshot: &[PendingVerification],
+    bot_id: Option<Uuid>,
+    reply_turn_id: Option<Uuid>,
+) -> Result<Option<Uuid>, ApiError> {
+    if presented.is_some() {
+        return Ok(presented);
+    }
+    let chat_requests: Vec<&PendingVerification> = snapshot
+        .iter()
+        .filter(|pending| pending.bot_id == bot_id)
+        .collect();
+    if chat_requests.is_empty() {
+        return Ok(None);
+    }
+    let eligible: Vec<&PendingVerification> = match reply_turn_id {
+        None => chat_requests,
+        Some(turn_id) => chat_requests
+            .into_iter()
+            .filter(|pending| pending.turn_id == turn_id)
+            .collect(),
+    };
+    if eligible.len() != 1 {
+        return Err(ApiError::new(
+            crate::status_code(409),
+            "Reply to the verification request you want to complete and record the code again.",
+        ));
+    }
+    Ok(Some(eligible[0].id))
+}
+
+fn verif_conflict(message: &str) -> ApiError {
+    ApiError::new(crate::status_code(409), message)
+}
+
+fn verif_cancelled() -> ApiError {
+    ApiError::new(crate::status_code(409), AUDIO_CANCELLED_MESSAGE)
+}
+
+/// Audio `persistVerification` on a caller connection (upstream
+/// audio `persist`): store the response on the claim row and
+/// attribute collected speech usage to the turn.
+async fn persist_verification_on_conn(
+    conn: &mut sqlx::PgConnection,
+    owner_id: &str,
+    client_message_id: Uuid,
+    usage_ids: &[String],
+    turn_id: Uuid,
+    response: &Value,
+) -> Result<(), ApiError> {
+    sqlx::query("UPDATE audio_messages SET response=$3 WHERE owner_id=$1 AND message_id=$2")
+        .bind(owner_id)
+        .bind(client_message_id)
+        .bind(response)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| ApiError::internal("audio_verify_persist", e))?;
+    for usage_id in usage_ids {
+        sqlx::query("UPDATE model_usage SET turn_id=$2 WHERE id=$1 AND owner_id=$3")
+            .bind(usage_id)
+            .bind(turn_id)
+            .bind(owner_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| ApiError::internal("audio_verify_usage", e))?;
+    }
+    Ok(())
+}
+
+/// Audio verification input (upstream `VerificationInput` with
+/// `channel: 'web'` fixed and `persistVerification` always present).
+struct AudioVerifyInput {
+    client_message_id: Uuid,
+    thread_id: Uuid,
+    reply_to_message_id: Option<Uuid>,
+    verification_request_id: Option<Uuid>,
+    bot_id: Option<Uuid>,
+    has_attachments: bool,
+    chat_cleared_at: Option<Option<time::OffsetDateTime>>,
+    receipt_only: bool,
+}
+
+enum ReserveOutcome {
+    Ordinary,
+    Responded(Value),
+    Reserved {
+        thread_id: Uuid,
+        turn_id: Uuid,
+        payment_id: Uuid,
+        code: String,
+    },
+}
+
+/// Upstream `accept` for the audio route: gate, then one reserve
+/// transaction (lock → pin → chat-cleared pin → replay dedup →
+/// reply binding → pending LIMIT 2 → masked insert + submission
+/// row), then entry outside any transaction via
+/// `Payments::submit_code`, one status UPDATE, and the audio
+/// persist hook in its own transaction. `Ok(None)` is the ordinary
+/// fall-through; the code never reaches a message, turn, log, or
+/// response. No numeric attempt cap: upstream parity (the
+/// exactly-once entry claim bounds retries); the design-doc cap
+/// decision stays with the coordinator.
+async fn accept_audio_verification(
+    state: &AppState,
+    payments: &Payments,
+    keys: &crate::vault::CheckedKeyStore,
+    text: &str,
+    input: &AudioVerifyInput,
+    usage_ids: &[String],
+    cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<Option<Value>, ApiError> {
+    let owner_id = state.owner_id.clone();
+    let pool = state.require_pool()?.clone();
+    if cancelled() {
+        return Err(verif_cancelled());
+    }
+    let bare_code = matches!(
+        classify_verification_reply(text),
+        VerificationReply::Code(_)
+    );
+    let code = security_code_in(text);
+    let code_like = code.is_some() || code_bearing_payment_reply(text);
+    if !bare_code && !code_like && input.verification_request_id.is_none() {
+        return Ok(None);
+    }
+    if code.is_none() && input.verification_request_id.is_some() {
+        return Err(verif_conflict(VERIF_SECURITY_CODE_ONLY));
+    }
+    if input.has_attachments && input.verification_request_id.is_some() {
+        return Err(verif_conflict(VERIF_SECURITY_CODE_ONLY));
+    }
+
+    let outcome = {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| ApiError::internal("audio_verify_tx", e))?;
+        match reserve_audio_verification(
+            &mut tx, &owner_id, keys, input, code.as_deref(), code_like, usage_ids, cancelled,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                tx.commit()
+                    .await
+                    .map_err(|e| ApiError::internal("audio_verify_commit", e))?;
+                outcome
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
+        }
+    };
+
+    let (thread_id, turn_id, payment_id, reserved_code) = match outcome {
+        ReserveOutcome::Ordinary => return Ok(None),
+        ReserveOutcome::Responded(response) => return Ok(Some(response)),
+        ReserveOutcome::Reserved {
+            thread_id,
+            turn_id,
+            payment_id,
+            code,
+        } => (thread_id, turn_id, payment_id, code),
+    };
+    state.events.refresh();
+    let status: &'static str = if cancelled() {
+        "cancelled"
+    } else {
+        match payments
+            .submit_code(turn_id, &reserved_code, payment_id, cancelled)
+            .await
+        {
+            Ok(outcome) if outcome.not_entered => "cancelled",
+            Ok(outcome) => outcome.status,
+            Err(_) => "unavailable",
+        }
+    };
+    let response_text = if status == "cancelled" {
+        VERIF_CANCELLED_TEXT
+    } else {
+        VERIF_MASKED_TEXT
+    };
+    let wire_status = if status == "cancelled" {
+        "unavailable"
+    } else {
+        status
+    };
+    let response = json!({
+        "threadId": thread_id,
+        "turnId": turn_id,
+        "messageId": input.client_message_id,
+        "messageText": response_text,
+        "verificationStatus": wire_status,
+    });
+    sqlx::query(
+        "WITH changed AS (UPDATE chat_verification_submissions SET status=$2 WHERE message_id=$1 RETURNING message_id) \
+         UPDATE messages SET text=$3 WHERE id IN (SELECT message_id FROM changed)",
+    )
+    .bind(input.client_message_id)
+    .bind(status)
+    .bind(response_text)
+    .execute(&pool)
+    .await
+    .map_err(|e| ApiError::internal("audio_verify_status", e))?;
+    if status == "cancelled" {
+        state.events.refresh();
+        return Err(verif_cancelled());
+    }
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("audio_verify_persist_tx", e))?;
+    persist_verification_on_conn(
+        tx.as_mut(),
+        &owner_id,
+        input.client_message_id,
+        usage_ids,
+        turn_id,
+        &response,
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("audio_verify_persist_commit", e))?;
+    state.events.refresh();
+    Ok(Some(response))
+}
+
+/// The reserve transaction of `accept_audio_verification`. On
+/// error the caller rolls back; conflict/cleared/pin outcomes are
+/// raised here only after the lock, mirroring upstream ordering.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+async fn reserve_audio_verification(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner_id: &str,
+    keys: &crate::vault::CheckedKeyStore,
+    input: &AudioVerifyInput,
+    code: Option<&str>,
+    code_like: bool,
+    usage_ids: &[String],
+    cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<ReserveOutcome, ApiError> {
+    crate::thread::lock_thread(tx, owner_id)
+        .await
+        .map_err(|e| ApiError::internal("audio_verify_lock", e))?;
+    if cancelled() {
+        return Err(verif_cancelled());
+    }
+    let active_thread_id = crate::thread::active_thread_on_conn(tx.as_mut(), owner_id)
+        .await
+        .map_err(|e| ApiError::internal("audio_verify_thread", e))?;
+    if active_thread_id != input.thread_id {
+        return Err(verif_conflict(
+            "This conversation has been reset. Reload it before continuing.",
+        ));
+    }
+    // Upstream messageIntakeSignal equivalent (lib.rs approval
+    // pattern): a stale chatClearedAt 409s before any lookup.
+    if let Some(expected_cleared) = input.chat_cleared_at {
+        let current: (bool,) = sqlx::query_as(
+            "SELECT chat_cleared_at IS NOT DISTINCT FROM $2::timestamptz \
+             FROM threads WHERE id = $1 AND owner_id = $3",
+        )
+        .bind(active_thread_id)
+        .bind(expected_cleared)
+        .bind(owner_id)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(|e| ApiError::internal("audio_verify_cleared", e))?;
+        if !current.0 {
+            return Err(verif_conflict(
+                "This message was cancelled when the chat was cleared.",
+            ));
+        }
+    }
+    // Replay dedup by clientMessageId (previous-branch).
+    let previous: Option<(
+        String,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT m.owner_id,m.thread_id,m.turn_id,m.reply_to_message_id,m.text,u.owner_id AS turn_owner_id,\
+         u.channel,v.request_id,v.status,v.code_fingerprint \
+         FROM messages m LEFT JOIN turns u ON u.id=m.turn_id \
+         LEFT JOIN chat_verification_submissions v ON v.message_id=m.id WHERE m.id=$1",
+    )
+    .bind(input.client_message_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|e| ApiError::internal("audio_verify_previous", e))?;
+    if input.receipt_only
+        && previous
+            .as_ref()
+            .and_then(|row| row.7.as_deref())
+            .is_none()
+    {
+        return Ok(ReserveOutcome::Ordinary);
+    }
+    if let Some(previous) = previous {
+        if previous.7.is_none() {
+            // Previous ordinary message; audio passes no
+            // persistOrdinary hook, so this falls through ordinary.
+            return Ok(ReserveOutcome::Ordinary);
+        }
+        let Some(code) = code else {
+            return Err(verif_conflict(VERIF_SECURITY_CODE_ONLY));
+        };
+        let derived = verification_fingerprint(
+            keys,
+            owner_id,
+            "web",
+            input.client_message_id,
+            code,
+        )
+        .await?;
+        let presented_text = input
+            .verification_request_id
+            .map(|id| id.to_string());
+        let mismatch = previous.0 != owner_id
+            || previous.5.as_deref() != Some(owner_id)
+            || previous.6.as_deref() != Some("web")
+            || previous.1 != Some(active_thread_id)
+            || previous.3 != input.reply_to_message_id
+            || (presented_text.is_some()
+                && previous.7.as_deref() != presented_text.as_deref())
+            || input.has_attachments
+            || !previous
+                .9
+                .as_deref()
+                .is_some_and(|stored| verif_fingerprint_eq(stored, &derived));
+        if mismatch {
+            return Err(verif_conflict(
+                "This message ID is already in use. Send this as a new message.",
+            ));
+        }
+        let wire_status = match previous.8.as_deref() {
+            Some("pending") => "pending",
+            Some("submitted") => "submitted",
+            _ => "unavailable",
+        };
+        let response = json!({
+            "threadId": previous.1,
+            "turnId": previous.2,
+            "messageId": input.client_message_id,
+            "messageText": previous.4,
+            "verificationStatus": wire_status,
+        });
+        let turn_id = previous.2.unwrap_or(active_thread_id);
+        persist_verification_on_conn(
+            tx.as_mut(),
+            owner_id,
+            input.client_message_id,
+            usage_ids,
+            turn_id,
+            &response,
+        )
+        .await?;
+        return Ok(ReserveOutcome::Responded(response));
+    }
+    // Reply binding: a bound question fixes the request; codes
+    // cannot attach to an arbitrary turn.
+    let mut turn_id: Option<Uuid> = None;
+    let mut request_text: Option<String> = input
+        .verification_request_id
+        .map(|id| id.to_string());
+    if let Some(reply_to) = input.reply_to_message_id {
+        let target: Option<(Uuid, Option<String>)> = sqlx::query_as(
+            "SELECT u.id,q.request_id FROM messages m JOIN turns u ON u.id=m.turn_id \
+             LEFT JOIN chat_verification_questions q ON q.message_id=m.id \
+             WHERE m.id=$1 AND m.owner_id=$2 AND u.owner_id=$2 AND u.channel='web' AND m.thread_id=$3",
+        )
+        .bind(reply_to)
+        .bind(owner_id)
+        .bind(active_thread_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|e| ApiError::internal("audio_verify_reply", e))?;
+        let Some((bound_turn, bound_request)) = target else {
+            return Err(verif_conflict(
+                "The reply is unavailable in this conversation.",
+            ));
+        };
+        turn_id = Some(bound_turn);
+        if let Some(bound) = bound_request {
+            if request_text.as_deref().is_some_and(|presented| presented != bound) {
+                return Err(verif_conflict(VERIF_UNAVAILABLE_MESSAGE));
+            }
+            request_text = Some(bound);
+        } else {
+            let has_payment: Option<(i32,)> = sqlx::query_as(
+                "SELECT 1 FROM vault_payments WHERE owner_id=$1 AND thread_id=$2 AND turn_id=$3 LIMIT 1",
+            )
+            .bind(owner_id)
+            .bind(active_thread_id)
+            .bind(bound_turn)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|e| ApiError::internal("audio_verify_reply_payment", e))?;
+            if request_text.is_some() || has_payment.is_some() {
+                return Err(verif_conflict(VERIF_UNAVAILABLE_MESSAGE));
+            }
+        }
+    }
+    // Pending match: exactly one live request may take the code.
+    let match_sql = format!(
+        "SELECT r.id::text,r.turn_id FROM vault_payments r JOIN turns u ON u.id=r.turn_id \
+         WHERE r.owner_id=$1 AND u.owner_id=$1 AND u.channel='web' AND r.thread_id=$5 \
+           AND r.status='pending' AND u.channel='web' AND {} \
+           AND ($3::uuid IS NULL OR r.turn_id=$3) AND ($4::text IS NULL OR r.id::text=$4) \
+           AND u.bot_id IS NOT DISTINCT FROM $6::uuid \
+         ORDER BY u.created_at,r.id LIMIT 2",
+        waiting_credentials_sql()
+    );
+    let requests: Vec<(String, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(match_sql.as_str()))
+        .bind(owner_id)
+        .bind("web")
+        .bind(turn_id)
+        .bind(request_text.as_deref())
+        .bind(active_thread_id)
+        .bind(input.bot_id)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(|e| ApiError::internal("audio_verify_match", e))?;
+    if requests.is_empty() {
+        if request_text.is_some() {
+            return Err(verif_conflict(VERIF_UNAVAILABLE_MESSAGE));
+        }
+        let waiting: Option<(String, bool)> = sqlx::query_as(
+            "SELECT u.channel,u.bot_id IS DISTINCT FROM $6::uuid AS elsewhere \
+             FROM vault_payments r JOIN turns u ON u.id=r.turn_id \
+             WHERE r.owner_id=$1 AND u.owner_id=$1 AND r.thread_id=$3 AND r.status='pending' \
+               AND (u.status IN ('queued','running','waiting') \
+                 OR COALESCE(u.finished_at,u.created_at)>now()-interval '10 minutes') \
+               AND (r.turn_id=$5::uuid OR NOT EXISTS( \
+                 SELECT 1 FROM turns newer WHERE newer.owner_id=u.owner_id AND newer.session_id=u.session_id \
+                   AND newer.id<>u.id AND newer.created_at>u.created_at \
+                   AND newer.created_at<now()-interval '10 minutes')) \
+               AND ($4::boolean OR u.channel='web') \
+             ORDER BY elsewhere,u.created_at DESC,r.id LIMIT 1",
+        )
+        .bind(owner_id)
+        .bind("web")
+        .bind(active_thread_id)
+        .bind(code_like)
+        .bind(turn_id)
+        .bind(input.bot_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|e| ApiError::internal("audio_verify_waiting", e))?;
+        if let Some((waiting_channel, elsewhere)) = waiting {
+            let directing = if waiting_channel != "web" {
+                "Open the secure payment link in Nod. Nod did not use this code."
+            } else if elsewhere {
+                "Send this code in the chat that asked for it. Nod did not use it."
+            } else {
+                VERIF_SECURITY_CODE_ONLY
+            };
+            return Err(verif_conflict(directing));
+        }
+        return Ok(ReserveOutcome::Ordinary);
+    }
+    if requests.len() != 1 {
+        return Err(verif_conflict(
+            "More than one payment needs a security code. Reply to the payment request you want to complete.",
+        ));
+    }
+    if input.has_attachments || code.is_none() {
+        return Err(verif_conflict(VERIF_SECURITY_CODE_ONLY));
+    }
+    let code = code.unwrap().to_string();
+    let (payment_text, matched_turn_id) = requests.into_iter().next().expect("exactly one");
+    let fingerprint = verification_fingerprint(
+        keys,
+        owner_id,
+        "web",
+        input.client_message_id,
+        &code,
+    )
+    .await?;
+    if cancelled() {
+        return Err(verif_cancelled());
+    }
+    sqlx::query(
+        "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,reply_to_message_id) \
+         VALUES($1,$2,'user',$3,$4,$5,$6)",
+    )
+    .bind(input.client_message_id)
+    .bind(owner_id)
+    .bind(VERIF_PENDING_TEXT)
+    .bind(active_thread_id)
+    .bind(matched_turn_id)
+    .bind(input.reply_to_message_id)
+    .execute(tx.as_mut())
+    .await
+    .map_err(|e| ApiError::internal("audio_verify_insert", e))?;
+    sqlx::query(
+        "INSERT INTO chat_verification_submissions(message_id,request_id,code_fingerprint) VALUES($1,$2,$3)",
+    )
+    .bind(input.client_message_id)
+    .bind(&payment_text)
+    .bind(&fingerprint)
+    .execute(tx.as_mut())
+    .await
+    .map_err(|e| ApiError::internal("audio_verify_submission", e))?;
+    if cancelled() {
+        return Err(verif_cancelled());
+    }
+    let payment_id = payment_text
+        .parse::<Uuid>()
+        .map_err(|_| ApiError::internal("audio_verify_payment_id", "unparseable payment id"))?;
+    Ok(ReserveOutcome::Reserved {
+        thread_id: active_thread_id,
+        turn_id: matched_turn_id,
+        payment_id,
+        code,
+    })
+}
+
 /// `POST /api/messages/audio` (upstream `audio-messages.ts`): one
 /// audio part ≤25 MiB + one `message` field; fingerprint claim in
 /// Phase A (replay verbatim / 409 on reuse-with-different-content),
@@ -1576,18 +2310,33 @@ impl crate::thread::PersistSubmission for AudioPersist {
 /// in the submission transaction. Rate limit (120/min) and auth are
 /// applied by the route assembly in `lib.rs`, like `/api/messages`.
 ///
-/// Unwired parity gaps, recorded rather than approximated: the
-/// upstream verification-code pre-submit acceptance
-/// (`verification.accept`) has no Rust owner on this route, so a
-/// security-code transcript submits as an ordinary message; the
-/// model-ready pre-check likewise defers to the worker's
-/// fail-closed settle. Both are Slice 7 follow-ups for their owners.
+/// Verification pre-submit (upstream `verification.pending` +
+/// `accept` with the audio `persistVerification` hook): the
+/// pending snapshot is taken before the multipart parse, the
+/// request id is derived after transcription when absent, and a
+/// matching code is masked + entered instead of submitted
+/// ordinary. Recorded residuals: the upstream llmReady Phase A
+/// bypass (snapshot non-empty) is not ported — this route keeps
+/// deferring model readiness to the worker's fail-closed settle;
+/// the failure-presentation message is suppressed because the
+/// persist hook is present (upstream guard), so no presenter is
+/// wired; and there is no numeric attempt cap (upstream parity,
+/// see `accept_audio_verification`).
 async fn submit_audio_message(
     State(state): State<AppState>,
     mut multipart: Multipart,
 ) -> Result<Response, ApiError> {
     let pool = state.require_pool()?.clone();
     let service = require_service(&state)?;
+    let verification_wired = state.payments.is_some() && state.vault_keys.is_some();
+    // Upstream snapshots pending('web') before the multipart parse;
+    // an unwired verification service snapshots empty (the route
+    // then only 409s a presented id, below).
+    let verification_snapshot: Vec<PendingVerification> = if verification_wired {
+        pending_verifications(&pool, &state.owner_id).await?
+    } else {
+        Vec::new()
+    };
 
     // --- multipart shape: exactly one file + one message field ---
     let mut audio: Option<(Vec<u8>, String, String)> = None;
@@ -1659,6 +2408,7 @@ async fn submit_audio_message(
             "This conversation has been reset. Reload it before continuing.",
         ));
     }
+    let mut reply_turn_id: Option<Uuid> = None;
     {
         let mut tx = pool
             .begin()
@@ -1678,15 +2428,18 @@ async fn submit_audio_message(
             }
         }
         if let Some(reply_to) = input.reply_to_message_id {
-            let owner_thread: Option<(Uuid,)> =
-                sqlx::query_as("SELECT thread_id FROM messages WHERE id=$1 AND owner_id=$2")
-                    .bind(reply_to)
-                    .bind(&state.owner_id)
-                    .fetch_optional(tx.as_mut())
-                    .await
-                    .map_err(|e| ApiError::internal("audio_reply", e))?;
+            let owner_thread: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+                "SELECT thread_id, turn_id FROM messages WHERE id=$1 AND owner_id=$2",
+            )
+            .bind(reply_to)
+            .bind(&state.owner_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|e| ApiError::internal("audio_reply", e))?;
             match owner_thread {
-                Some((thread_id,)) if thread_id == input.thread_id => {}
+                Some((thread_id, turn_id)) if thread_id == input.thread_id => {
+                    reply_turn_id = turn_id;
+                }
                 _ => return Err(audio_bad_request(GENERIC_SUPPLIED_MESSAGE)),
             }
         }
@@ -1801,6 +2554,68 @@ async fn submit_audio_message(
     }
     let audio_caption = (!input.text.is_empty()).then(|| input.text.clone());
 
+    // --- verification pre-submit (upstream accept before Phase B) ---
+    let audio_code_like = !matches!(
+        classify_verification_reply(&merged_text),
+        VerificationReply::Ordinary
+    ) || security_code_in(&merged_text).is_some();
+    let effective_verification_id = derive_verification_request_id(
+        input.verification_request_id,
+        &verification_snapshot,
+        input.bot_id,
+        reply_turn_id,
+    )?;
+    if let (Some(payments), Some(keys)) = (&state.payments, &state.vault_keys) {
+        let shutdown = state.shutdown_token.clone();
+        let request_token = token.clone();
+        let cancelled = move || request_token.is_cancelled() || shutdown.is_cancelled();
+        let usage_snapshot: Vec<String> = match usage_ids.lock() {
+            Ok(ids) => ids.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let verify_input = AudioVerifyInput {
+            client_message_id: input.client_message_id,
+            thread_id: input.thread_id,
+            reply_to_message_id: input.reply_to_message_id,
+            verification_request_id: effective_verification_id,
+            bot_id: input.bot_id,
+            has_attachments: !input.attachment_ids.is_empty(),
+            chat_cleared_at: input.chat_cleared_at,
+            receipt_only: audio_code_like
+                && effective_verification_id.is_none()
+                && input.reply_to_message_id.is_none(),
+        };
+        let accepted = accept_audio_verification(
+            &state,
+            payments,
+            keys,
+            &merged_text,
+            &verify_input,
+            &usage_snapshot,
+            &cancelled,
+        )
+        .await?;
+        if let Some(response) = accepted {
+            drop(guard);
+            state.events.refresh();
+            state.wake.notify_waiters();
+            return Ok(Json(response).into_response());
+        }
+        if effective_verification_id.is_some() {
+            return Err(ApiError::new(
+                crate::status_code(409),
+                VERIF_NO_LONGER_AVAILABLE,
+            ));
+        }
+    } else if effective_verification_id.is_some() {
+        // Unwired service: a presented id takes the no-match 409
+        // (snapshot is empty, so derivation cannot add one).
+        return Err(ApiError::new(
+            crate::status_code(409),
+            VERIF_NO_LONGER_AVAILABLE,
+        ));
+    }
+
     // --- Phase B: submit with in-tx prepare + persist hooks ---
     let response_holder: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
     let options = crate::thread::SubmitUserMessageOptions {
@@ -1813,6 +2628,7 @@ async fn submit_audio_message(
         seen_message_id: input.seen_message_id,
         client_message_id: Some(input.client_message_id),
         question_answer: input.question_answer.clone(),
+        bot_id: input.bot_id,
         audio_caption: audio_caption.clone(),
         attachments: input
             .attachment_ids
@@ -2846,5 +3662,659 @@ mod tests {
         // No saved voice (no pool): cloud-inclusive flag stands.
         assert_eq!(body["transcription"], json!(true));
         assert!(body.get("transcriptionFormat").is_none());
+    }
+
+    // --- verification accept (audio route) ---
+
+    fn audio_input_json(extra: &str) -> Value {
+        serde_json::from_str(&format!(
+            "{{\"text\":\"\",\"clientMessageId\":\"{}\",\"threadId\":\"{}\"{}}}",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            extra
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn audio_input_parses_verification_and_bot_fields() {
+        let request_id = Uuid::new_v4();
+        let bot_id = Uuid::new_v4();
+        let parsed = parse_audio_input(&audio_input_json(&format!(
+            ",\"verificationRequestId\":\"{request_id}\",\"botId\":\"{bot_id}\""
+        )))
+        .map_err(|e| e.message().to_string())
+        .expect("verification fields parse");
+        assert_eq!(parsed.verification_request_id, Some(request_id));
+        assert_eq!(parsed.bot_id, Some(bot_id));
+    }
+
+    #[test]
+    fn audio_input_question_answer_forbids_verification_id() {
+        let reply = Uuid::new_v4();
+        let request_id = Uuid::new_v4();
+        let rejected = parse_audio_input(&audio_input_json(&format!(
+            ",\"replyToMessageId\":\"{reply}\",\"questionAnswer\":{{\"custom\":true}},\"verificationRequestId\":\"{request_id}\""
+        )));
+        assert!(rejected.is_err(), "questionAnswer + verification id is 400");
+    }
+
+    #[test]
+    fn code_bearing_payment_reply_cases() {
+        assert!(code_bearing_payment_reply("my code is 739"));
+        assert!(code_bearing_payment_reply("o código é 739"));
+        assert!(code_bearing_payment_reply("passcode 7395 please"));
+        assert!(!code_bearing_payment_reply("7395"));
+        assert!(!code_bearing_payment_reply("invoice total is 1200 dollars"));
+        assert!(!code_bearing_payment_reply("abc739 code"));
+        assert!(!code_bearing_payment_reply("codeword 739"));
+        assert!(!code_bearing_payment_reply("hello transcript"));
+    }
+
+    #[test]
+    fn verification_fingerprint_matches_upstream_vector() {
+        let master = [7u8; 32];
+        let subkey = verif_hmac_sha256(&master, b"nod:chat-verification:fingerprint:v1");
+        let payload = serde_json::to_vec(&[
+            "audio-verif-test-owner".to_string(),
+            "web".to_string(),
+            "11111111-1111-1111-1111-111111111111".to_string(),
+            "7395".to_string(),
+        ])
+        .unwrap();
+        let derived = verif_hex(&verif_hmac_sha256(&subkey, &payload));
+        assert_eq!(
+            derived,
+            "e684ddddfcf798cdafaa4f5ca3835fef3913bc7f31225c5f3ea8456efe3017a6"
+        );
+        assert!(verif_fingerprint_eq(&derived, &derived));
+        assert!(!verif_fingerprint_eq(&derived, "00"));
+        assert!(!verif_fingerprint_eq(&derived, &derived.to_uppercase()));
+    }
+
+    #[test]
+    fn derive_verification_request_id_cases() {
+        let bot = Uuid::new_v4();
+        let turn_a = Uuid::new_v4();
+        let turn_b = Uuid::new_v4();
+        let pending_a = PendingVerification {
+            id: Uuid::new_v4(),
+            turn_id: turn_a,
+            bot_id: None,
+        };
+        let pending_b = PendingVerification {
+            id: Uuid::new_v4(),
+            turn_id: turn_b,
+            bot_id: None,
+        };
+        let pending_bot = PendingVerification {
+            id: Uuid::new_v4(),
+            turn_id: turn_b,
+            bot_id: Some(bot),
+        };
+        let presented = Uuid::new_v4();
+        let ok = |result: Result<Option<Uuid>, ApiError>| {
+            result.map_err(|e| e.message().to_string()).unwrap()
+        };
+        assert_eq!(
+            ok(derive_verification_request_id(Some(presented), &[], None, None)),
+            Some(presented)
+        );
+        assert_eq!(
+            ok(derive_verification_request_id(None, &[], None, None)),
+            None
+        );
+        assert_eq!(
+            ok(derive_verification_request_id(
+                None,
+                &[pending_a.clone()],
+                None,
+                None
+            )),
+            Some(pending_a.id)
+        );
+        assert!(derive_verification_request_id(
+            None,
+            &[pending_a.clone(), pending_b.clone()],
+            None,
+            None
+        )
+        .is_err());
+        assert_eq!(
+            ok(derive_verification_request_id(
+                None,
+                &[pending_a.clone(), pending_b.clone()],
+                None,
+                Some(turn_b)
+            )),
+            Some(pending_b.id)
+        );
+        assert!(derive_verification_request_id(
+            None,
+            &[pending_a.clone()],
+            None,
+            Some(turn_b)
+        )
+        .is_err());
+        assert_eq!(
+            ok(derive_verification_request_id(
+                None,
+                &[pending_bot],
+                None,
+                None
+            )),
+            None,
+            "bot rows do not derive for the main chat"
+        );
+    }
+
+    struct CaptureBrowser {
+        entered: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::payments::PaymentBrowser for CaptureBrowser {
+        async fn page_origin(&self, _: &str) -> Result<String, String> {
+            Ok("https://shop.example.test".to_string())
+        }
+        async fn destinations(
+            &self,
+            _: &str,
+            _: &Value,
+        ) -> Result<(String, Value), String> {
+            Ok((
+                "checkout".to_string(),
+                json!({"payButton": "https://shop.example.test"}),
+            ))
+        }
+        async fn capture(&self, _: &str) -> Result<Vec<u8>, String> {
+            Ok(vec![1, 2, 3])
+        }
+        async fn fill(
+            &self,
+            fill: &crate::payments::CardFill,
+            _: &(dyn Fn() -> bool + Send + Sync),
+        ) -> Result<(), crate::payments::FillFailure> {
+            self.entered
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(fill.security_code.clone());
+            Ok(())
+        }
+    }
+
+    struct SeededVerification {
+        thread_id: Uuid,
+        turn_id: Uuid,
+        question_id: Uuid,
+        payment_id: Uuid,
+    }
+
+    async fn seed_waiting_payment(
+        pool: &PgPool,
+        owner: &str,
+        keys: &crate::vault::CheckedKeyStore,
+    ) -> SeededVerification {
+        crate::vault::save_card(
+            pool,
+            keys,
+            owner,
+            &json!({
+                "kind": "card", "label": "Visa", "cardholder": "Fixture Owner",
+                "expiryMonth": 12,
+                "expiryYear": time::OffsetDateTime::now_utc().year() + 2,
+                "cardNumber": "4111111111111111",
+            }),
+        )
+        .await
+        .expect("seed card");
+        let (card_id,): (String,) =
+            sqlx::query_as("SELECT id FROM vault_cards WHERE owner_id=$1 ORDER BY updated_at DESC LIMIT 1")
+                .bind(owner)
+                .fetch_one(pool)
+                .await
+                .expect("seeded card id");
+        let seeded = SeededVerification {
+            thread_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            question_id: Uuid::new_v4(),
+            payment_id: Uuid::new_v4(),
+        };
+        sqlx::query("INSERT INTO threads(id,owner_id) VALUES($1,$2)")
+            .bind(seeded.thread_id)
+            .bind(owner)
+            .execute(pool)
+            .await
+            .expect("seed thread");
+        sqlx::query(
+            "INSERT INTO turns(id,owner_id,thread_id,session_id,source,prompt,channel,status,waiting_reason,started_at) \
+             VALUES($1,$2,$3,$3,'user','Pay the invoice','web','waiting','credentials',now())",
+        )
+        .bind(seeded.turn_id)
+        .bind(owner)
+        .bind(seeded.thread_id)
+        .execute(pool)
+        .await
+        .expect("seed waiting turn");
+        sqlx::query(
+            "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,$2,'assistant','Enter the security code.',$3,$4)",
+        )
+        .bind(seeded.question_id)
+        .bind(owner)
+        .bind(seeded.thread_id)
+        .bind(seeded.turn_id)
+        .execute(pool)
+        .await
+        .expect("seed question");
+        sqlx::query(
+            "INSERT INTO vault_payments(id,owner_id,thread_id,turn_id,origin,amount_minor,currency,card_id,fields,document,destinations,submit_selector,card_version,browser_id) \
+             VALUES($1,$2,$3,$4,'https://shop.example.test',4320,'EUR',$5,$6,'',$7,NULL,NULL,$8)",
+        )
+        .bind(seeded.payment_id)
+        .bind(owner)
+        .bind(seeded.thread_id)
+        .bind(seeded.turn_id)
+        .bind(card_id)
+        .bind(json!({"number": "#number", "expiryMonth": "#month", "expiryYear": "#year", "securityCode": "#cvv"}))
+        .bind(json!({"payButton": "https://shop.example.test"}))
+        .bind(seeded.thread_id.to_string())
+        .execute(pool)
+        .await
+        .expect("seed payment");
+        sqlx::query(
+            "INSERT INTO chat_verification_questions(message_id,request_id) VALUES($1,$2)",
+        )
+        .bind(seeded.question_id)
+        .bind(seeded.payment_id.to_string())
+        .execute(pool)
+        .await
+        .expect("seed question binding");
+        seeded
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn audio_verification_accept_suite() {
+        use sqlx::postgres::PgPoolOptions;
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+        let pool = PgPoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect to disposable Postgres");
+        let owner = format!("audio-verif-test-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner)
+            .await
+            .expect("initialize schema");
+        let keys = Arc::new(crate::vault::CheckedKeyStore::new(
+            Arc::new(crate::vault::EnvKeyStore {
+                value: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_string()),
+            }),
+            pool.clone(),
+            owner.clone(),
+        ));
+        let seeded = seed_waiting_payment(&pool, &owner, &keys).await;
+        let entered: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let payments = crate::payments::Payments::new(
+            pool.clone(),
+            owner.clone(),
+            Some(keys.clone()),
+            Arc::new(CaptureBrowser {
+                entered: entered.clone(),
+            }),
+            Arc::new(crate::payments::DeterministicPaymentPresenter),
+            Arc::new(crate::payments::PaymentResumeAdapter::new(owner.clone())),
+            Arc::new(crate::payments::NoopAnalytics),
+        );
+        let mut state = AppState::new(
+            Some(pool.clone()),
+            nod_shared::Configuration::default(),
+            PathBuf::from("dist/web"),
+        );
+        state.owner_id.clone_from(&owner);
+        let never = || false;
+        let verify = |client_message_id: Uuid,
+                      reply_to: Option<Uuid>,
+                      request_id: Option<Uuid>|
+         -> AudioVerifyInput {
+            AudioVerifyInput {
+                client_message_id,
+                thread_id: seeded.thread_id,
+                reply_to_message_id: reply_to,
+                verification_request_id: request_id,
+                bot_id: None,
+                has_attachments: false,
+                chat_cleared_at: None,
+                receipt_only: false,
+            }
+        };
+
+        // Snapshot sees the seeded waiting payment.
+        let snapshot = pending_verifications(&pool, &owner)
+            .await
+            .map_err(|e| e.message().to_string())
+            .unwrap();
+        assert_eq!(snapshot.len(), 1, "pending snapshot: {snapshot:?}");
+        assert_eq!(snapshot[0].id, seeded.payment_id);
+
+        // Ordinary text without an id falls through untouched.
+        let ordinary_id = Uuid::new_v4();
+        let ordinary = accept_audio_verification(
+            &state,
+            &payments,
+            &keys,
+            "hello transcript",
+            &verify(ordinary_id, None, None),
+            &[],
+            &never,
+        )
+        .await
+        .map_err(|e| e.message().to_string())
+        .unwrap();
+        assert!(ordinary.is_none(), "ordinary fall-through: {ordinary:?}");
+
+        // Prose with a presented id never submits ordinary.
+        let prose = accept_audio_verification(
+            &state,
+            &payments,
+            &keys,
+            "hello",
+            &verify(Uuid::new_v4(), None, Some(seeded.payment_id)),
+            &[],
+            &never,
+        )
+        .await
+        .expect_err("prose with id conflicts");
+        assert_eq!(prose.message(), VERIF_SECURITY_CODE_ONLY);
+
+        // A code with an unknown id is the no-match 409, no rows.
+        let unknown_id = Uuid::new_v4();
+        let unknown = accept_audio_verification(
+            &state,
+            &payments,
+            &keys,
+            "7395",
+            &verify(unknown_id, None, Some(Uuid::new_v4())),
+            &[],
+            &never,
+        )
+        .await
+        .expect_err("unknown id conflicts");
+        assert_eq!(unknown.message(), VERIF_UNAVAILABLE_MESSAGE);
+        let (rows,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM messages WHERE id=$1")
+                .bind(unknown_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, 0, "no-match writes no message");
+
+        // Match via the bound question: masked receipt, code
+        // entered exactly once, receipt persisted on the claim row.
+        let match_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO audio_messages(owner_id,message_id,thread_id,fingerprint) VALUES($1,$2,$3,'seed')",
+        )
+        .bind(&owner)
+        .bind(match_id)
+        .bind(seeded.thread_id)
+        .execute(&pool)
+        .await
+        .expect("seed audio claim");
+        let matched = accept_audio_verification(
+            &state,
+            &payments,
+            &keys,
+            "7395",
+            &verify(match_id, Some(seeded.question_id), None),
+            &[],
+            &never,
+        )
+        .await
+        .map_err(|e| e.message().to_string())
+        .unwrap()
+        .expect("match responds");
+        assert_eq!(matched["messageText"], VERIF_MASKED_TEXT);
+        assert_eq!(matched["verificationStatus"], "submitted");
+        assert_eq!(matched["turnId"], seeded.turn_id.to_string());
+        assert!(
+            !matched.to_string().contains("7395"),
+            "response carries no code: {matched}"
+        );
+        assert_eq!(
+            entered.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            vec!["7395".to_string()],
+            "code entered exactly once"
+        );
+        let (stored_text,): (String,) =
+            sqlx::query_as("SELECT text FROM messages WHERE id=$1")
+                .bind(match_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_text, VERIF_MASKED_TEXT);
+        let (sub_status, sub_request, fingerprint): (String, String, String) = sqlx::query_as(
+            "SELECT status,request_id,code_fingerprint FROM chat_verification_submissions WHERE message_id=$1",
+        )
+        .bind(match_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(sub_status, "submitted");
+        assert_eq!(sub_request, seeded.payment_id.to_string());
+        assert_eq!(fingerprint.len(), 64, "hex fingerprint only");
+        assert!(!fingerprint.contains("7395"));
+        let (leaks,): (i64,) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM messages WHERE owner_id=$1 AND text LIKE '%7395%') \
+             + (SELECT count(*) FROM turns WHERE owner_id=$1 AND prompt LIKE '%7395%')",
+        )
+        .bind(&owner)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(leaks, 0, "code plaintext in no message or turn prompt");
+        let (stored_response,): (Option<Value>,) = sqlx::query_as(
+            "SELECT response FROM audio_messages WHERE owner_id=$1 AND message_id=$2",
+        )
+        .bind(&owner)
+        .bind(match_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let stored_response = stored_response.expect("persisted receipt");
+        assert_eq!(stored_response["messageText"], VERIF_MASKED_TEXT);
+        assert!(!stored_response.to_string().contains("7395"));
+
+        // Replay: same id + same code returns the receipt without
+        // re-entry; same id + different code is the in-use 409.
+        let replay = accept_audio_verification(
+            &state,
+            &payments,
+            &keys,
+            "7395",
+            &verify(match_id, Some(seeded.question_id), None),
+            &[],
+            &never,
+        )
+        .await
+        .map_err(|e| e.message().to_string())
+        .unwrap()
+        .expect("replay responds");
+        assert_eq!(replay, matched);
+        assert_eq!(
+            entered.lock().unwrap_or_else(|p| p.into_inner()).len(),
+            1,
+            "replay never re-enters"
+        );
+        let wrong = accept_audio_verification(
+            &state,
+            &payments,
+            &keys,
+            "7396",
+            &verify(match_id, Some(seeded.question_id), None),
+            &[],
+            &never,
+        )
+        .await
+        .expect_err("different code on used id conflicts");
+        assert_eq!(
+            wrong.message(),
+            "This message ID is already in use. Send this as a new message."
+        );
+
+        // Consumed request: a fresh code with the old id is the
+        // unavailable 409 and enters nothing.
+        let late = accept_audio_verification(
+            &state,
+            &payments,
+            &keys,
+            "7395",
+            &verify(Uuid::new_v4(), None, Some(seeded.payment_id)),
+            &[],
+            &never,
+        )
+        .await
+        .expect_err("consumed request conflicts");
+        assert_eq!(late.message(), VERIF_UNAVAILABLE_MESSAGE);
+        assert_eq!(
+            entered.lock().unwrap_or_else(|p| p.into_inner()).len(),
+            1,
+            "consumed request never re-enters"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn audio_route_verification_match_and_no_match() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use sqlx::postgres::PgPoolOptions;
+        use tower::ServiceExt;
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
+        let pool = PgPoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect to disposable Postgres");
+        let owner = format!("audio-verif-route-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner)
+            .await
+            .expect("initialize schema");
+        let keys = Arc::new(crate::vault::CheckedKeyStore::new(
+            Arc::new(crate::vault::EnvKeyStore {
+                value: Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".to_string()),
+            }),
+            pool.clone(),
+            owner.clone(),
+        ));
+        let seeded = seed_waiting_payment(&pool, &owner, &keys).await;
+        let entered: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let payments = Arc::new(crate::payments::Payments::new(
+            pool.clone(),
+            owner.clone(),
+            Some(keys.clone()),
+            Arc::new(CaptureBrowser {
+                entered: entered.clone(),
+            }),
+            Arc::new(crate::payments::DeterministicPaymentPresenter),
+            Arc::new(crate::payments::PaymentResumeAdapter::new(owner.clone())),
+            Arc::new(crate::payments::NoopAnalytics),
+        ));
+        let (mut speech_fake, _) = fake("openai", true);
+        speech_fake.transcript = Ok("7395".to_string());
+        let (router_speech, _) = router_with(
+            (speech_fake, FakeState::default()),
+            fake("openrouter", false),
+            fake("openrouter", false),
+            fake("elevenlabs", false),
+        );
+        let mut state = AppState::new(
+            Some(pool.clone()),
+            nod_shared::Configuration::default(),
+            PathBuf::from("dist/web"),
+        );
+        state.owner_id.clone_from(&owner);
+        state.speech = Some(Arc::new(SpeechService::new(router_speech)));
+        state.payments = Some(payments);
+        state.vault_keys = Some(keys);
+        let data_root = std::env::temp_dir().join(format!("nod-audio-verif-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&data_root).expect("temp data root");
+        state.data_root.clone_from(&data_root);
+        let app = crate::router(state);
+
+        let post_audio = |app: axum::Router, message: Value, audio: &'static [u8]| {
+            let boundary = "audioveriftestboundary";
+            let mut body: Vec<u8> = Vec::new();
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.ogg\"\r\nContent-Type: audio/ogg\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(audio);
+            body.extend_from_slice(
+                format!(
+                    "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"message\"\r\n\r\n{message}\r\n--{boundary}--\r\n"
+                )
+                .as_bytes(),
+            );
+            async move {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/api/messages/audio")
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let value: Value =
+                    serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, value, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+
+        let match_client = Uuid::new_v4();
+        let (status, body, raw) = post_audio(
+            app.clone(),
+            json!({
+                "text": "",
+                "clientMessageId": match_client,
+                "threadId": seeded.thread_id,
+                "verificationRequestId": seeded.payment_id,
+            }),
+            b"synthetic-audio-bytes",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "audio match: {body}");
+        assert_eq!(body["messageText"], VERIF_MASKED_TEXT);
+        assert_eq!(body["verificationStatus"], "submitted");
+        assert!(!raw.contains("7395"), "route response carries no code: {raw}");
+        assert_eq!(
+            entered.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            vec!["7395".to_string()]
+        );
+
+        let (status, body, _raw) = post_audio(
+            app,
+            json!({
+                "text": "",
+                "clientMessageId": Uuid::new_v4(),
+                "threadId": seeded.thread_id,
+                "verificationRequestId": Uuid::new_v4(),
+            }),
+            b"synthetic-audio-bytes-2",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "audio no-match: {body}");
+        assert_eq!(body["error"], VERIF_UNAVAILABLE_MESSAGE);
+        assert_eq!(
+            entered.lock().unwrap_or_else(|p| p.into_inner()).len(),
+            1,
+            "no-match enters nothing"
+        );
     }
 }
