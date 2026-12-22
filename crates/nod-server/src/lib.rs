@@ -2441,6 +2441,15 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/trust/export", get(ledger::export_handler))
         .route("/api/usage/work", get(ledger::work_usage_handler))
+        .route(
+            "/api/webhooks/telegram",
+            get(channels::telegram_webhook_get),
+        )
+        // Axum otherwise uses the public WhatsApp GET handler for HEAD too.
+        .route(
+            "/api/webhooks/whatsapp",
+            axum::routing::head(channels::whatsapp_verify),
+        )
         .route("/api/{*path}", axum::routing::any(api_not_found))
         .merge(schedules::routes())
         .merge(tasks::routes())
@@ -2532,6 +2541,45 @@ pub fn router(state: AppState) -> Router {
 mod tests {
     use super::*;
     use axum::extract::{Path, Query, State};
+
+    #[tokio::test]
+    async fn telegram_status_requires_login_but_webhook_ingress_stays_public() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let mut state = AppState::new(None, Configuration::default(), PathBuf::new());
+        state.auth.access_key = Some("test-access-key".into());
+        state.auth.port = 8080;
+        let app = router(state);
+        // No channel drain is installed. Its 503 proves we reached the handler.
+        for (method, provider, login, expected) in [
+            ("GET", "telegram", false, StatusCode::UNAUTHORIZED),
+            ("GET", "telegram", true, StatusCode::SERVICE_UNAVAILABLE),
+            ("POST", "telegram", false, StatusCode::SERVICE_UNAVAILABLE),
+            ("GET", "whatsapp", false, StatusCode::SERVICE_UNAVAILABLE),
+            ("POST", "whatsapp", false, StatusCode::SERVICE_UNAVAILABLE),
+            ("HEAD", "telegram", false, StatusCode::UNAUTHORIZED),
+            ("HEAD", "whatsapp", false, StatusCode::UNAUTHORIZED),
+        ] {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(format!("/api/webhooks/{provider}"))
+                .header("host", "127.0.0.1:8080");
+            if login {
+                request = request.header("cookie", "nod-access-8080=test-access-key");
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                expected,
+                "{method} {provider} login={login}"
+            );
+        }
+    }
 
     fn reset_state(pool: Option<PgPool>, memory_pool: PgPool, owner: &str) -> AppState {
         let configuration = Configuration {

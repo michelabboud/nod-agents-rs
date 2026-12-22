@@ -70,6 +70,9 @@ use crate::tasks::{CancelScope, CancelledTask, CancelledTurns, EnqueueOptions, T
 
 pub use nod_runtime::TurnFence;
 
+mod model_review;
+pub use model_review::ModelsReviewModel;
+
 pub const MODEL_UNCONFIGURED_TEXT: &str =
     "No model is configured for this build, so no actions were taken. Your message was saved.";
 
@@ -3737,30 +3740,6 @@ impl Summarizer for ModelSessionSummarizer {
             .selection
             .ok_or_else(|| ModelFailure::simple(ModelFailureKind::Unavailable))?;
         let access = current_candidate_access(&self.models, &selection).await?;
-        if let ChatKind::ClaudeRelay(config_dir) = &access.kind {
-            // Relay summarizer (plan G6): same anthropic body the
-            // relay agent builds for a text-only turn.
-            let prompt = summarize_prompt(&request);
-            let mut body = serde_json::json!({
-                "model": access.model_id.clone(),
-                "max_tokens": 16384,
-                "system": request.instructions,
-                "messages": [{ "role": "user", "content": prompt }],
-            });
-            apply_relay_summarizer_effort(&mut body, access.effort.as_ref());
-            let options = relay_options(config_dir.as_deref(), access.context_window);
-            return match nod_providers::claude_relay_complete(&body, &cancel, &options).await {
-                Ok(message) => Ok(relay_message_text(&message)),
-                Err(error) => Err(nod_providers::model_failure_for(&error)),
-            };
-        }
-        let client = nod_providers::ChatClient::new(
-            &access.api,
-            &access.base_url,
-            &access.api_key,
-            access.workspace_id.clone(),
-        )
-        .with_provider(access.provider.clone());
         let completion = nod_providers::llm::CompletionRequest {
             system: request.instructions.clone(),
             prompt: summarize_prompt(&request),
@@ -3770,10 +3749,14 @@ impl Summarizer for ModelSessionSummarizer {
             effort: access.effort.clone(),
             max_tokens: None,
         };
-        match client.complete(&completion).await {
-            Ok(response) => Ok(response.text),
-            Err(error) => Err(nod_providers::model_failure_for(&error)),
-        }
+        let result = if let Some((body, options)) = access.relay_text_request(&completion) {
+            nod_providers::claude_relay_complete(&body, &cancel, &options)
+                .await
+                .map(|message| relay_message_text(&message))
+        } else {
+            access.complete_wire_text(&completion).await
+        };
+        result.map_err(|error| nod_providers::model_failure_for(&error))
     }
 }
 
@@ -3808,6 +3791,51 @@ struct ChatAccess {
     /// and stamps a `None` cost when unbounded rather than
     /// inventing one.
     pricing: PreparationPricing,
+}
+
+impl ChatAccess {
+    fn relay_text_request(
+        &self,
+        request: &nod_providers::llm::CompletionRequest,
+    ) -> Option<(Value, nod_providers::ClaudeRelayOptions)> {
+        let ChatKind::ClaudeRelay(config_dir) = &self.kind else {
+            return None;
+        };
+        let system = match &request.schema {
+            Some(schema) => format!(
+                "{}\nReply only with JSON that conforms to this response schema:\n{schema}",
+                request.system
+            ),
+            None => request.system.clone(),
+        };
+        let mut body = serde_json::json!({
+            "model": request.model,
+            "max_tokens": request.max_tokens.unwrap_or(16_384),
+            "system": system,
+            "messages": [{ "role": "user", "content": request.prompt }],
+        });
+        apply_relay_summarizer_effort(&mut body, request.effort.as_ref());
+        Some((
+            body,
+            relay_options(config_dir.as_deref(), self.context_window),
+        ))
+    }
+
+    async fn complete_wire_text(
+        &self,
+        request: &nod_providers::llm::CompletionRequest,
+    ) -> Result<String, nod_providers::llm::ProviderError> {
+        nod_providers::ChatClient::new(
+            &self.api,
+            &self.base_url,
+            &self.api_key,
+            self.workspace_id.clone(),
+        )
+        .with_provider(self.provider.clone())
+        .complete(request)
+        .await
+        .map(|response| response.text)
+    }
 }
 
 /// Relay options for a `claude_cli` selection (plan G6): `None`
@@ -12405,6 +12433,36 @@ impl ServerToolRegistry {
         call: &ToolCall,
         read_only: Option<bool>,
     ) -> ToolDispatch {
+        self.dispatch_fetch_content_with(
+            call,
+            read_only,
+            &nod_providers::public_web::SystemResolver,
+            |url, address| async move {
+                nod_providers::public_web::fetch_pinned(
+                    &url,
+                    &address,
+                    FETCH_CONTENT_MAX_BYTES,
+                    false,
+                    nod_providers::public_web::Purpose::Preview,
+                    FETCH_CONTENT_TIMEOUT,
+                )
+                .await
+            },
+        )
+        .await
+    }
+
+    async fn dispatch_fetch_content_with<Fut>(
+        &self,
+        call: &ToolCall,
+        read_only: Option<bool>,
+        resolver: &dyn nod_providers::public_web::AddressResolver,
+        fetch: impl FnOnce(url::Url, String) -> Fut,
+    ) -> ToolDispatch
+    where
+        Fut:
+            std::future::Future<Output = Result<nod_providers::public_web::PublicResponse, String>>,
+    {
         let Some(raw_url) = call
             .arguments
             .get("url")
@@ -12429,21 +12487,11 @@ impl ServerToolRegistry {
                 "The owner's read rules could not be verified or did not allow this fetch. The site was not contacted.",
             );
         }
-        let resolver = nod_providers::public_web::SystemResolver;
-        let (url, address) = match nod_providers::public_web::public_url(raw_url, &resolver).await {
+        let (url, address) = match nod_providers::public_web::public_url(raw_url, resolver).await {
             Ok(resolved) => resolved,
             Err(message) => return ToolDispatch::Failed(safe_tool_error(&message)),
         };
-        let fetched = nod_providers::public_web::fetch_pinned(
-            &url,
-            &address,
-            FETCH_CONTENT_MAX_BYTES,
-            false,
-            nod_providers::public_web::Purpose::Preview,
-            FETCH_CONTENT_TIMEOUT,
-        )
-        .await;
-        match fetched {
+        match fetch(url, address).await {
             Ok(response) => {
                 let content_type = response
                     .headers
@@ -15376,6 +15424,11 @@ async fn read_share_file(path: &std::path::Path) -> Result<Vec<u8>, ShareFileRea
 
 #[async_trait::async_trait]
 impl ToolRegistry for ServerToolRegistry {
+    fn redact_tool_result(&self, text: &str) -> String {
+        let secrets = crate::redaction::known_tool_secrets(self.models.as_deref());
+        crate::redaction::TextRedactor::new(&secrets).redact(text)
+    }
+
     async fn classify_read_only(&self, call: &ToolCall) -> Option<bool> {
         let name = call.name.as_str();
         let action = call
@@ -15772,6 +15825,10 @@ struct JournaledToolRegistry<'a> {
 impl ToolRegistry for JournaledToolRegistry<'_> {
     async fn dispatch(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch {
         self.inner.dispatch(call, ctx).await
+    }
+
+    fn redact_tool_result(&self, text: &str) -> String {
+        self.inner.redact_tool_result(text)
     }
 
     async fn classify_read_only(&self, call: &ToolCall) -> Option<bool> {
@@ -19883,6 +19940,132 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn public_fetch_uses_selected_claude_relay_and_honours_site_rules() {
+        use nod_providers::public_web::{AddressResolver, PublicResponse};
+
+        fn relay_reply(
+            request: &Value,
+            options: &nod_providers::ClaudeRelayOptions,
+        ) -> Result<Value, nod_providers::llm::ProviderError> {
+            assert_eq!(options.config_dir.as_deref(), Some("/test/claude-profile"));
+            assert_eq!(options.context_window, Some(200_000));
+            assert_eq!(request["model"], "claude-sonnet-test");
+            assert_eq!(request["system"], crate::trust::READ_INSTRUCTIONS);
+            let prompt = request["messages"][0]["content"].as_str().unwrap();
+            let input: Value =
+                serde_json::from_str(prompt.strip_prefix("Input:\n").unwrap()).unwrap();
+            assert_eq!(input["action"]["name"], "fetch_content");
+            assert_eq!(
+                input["action"]["arguments"]["url"],
+                "https://research.example/article"
+            );
+            let allow = match input["userRules"].as_str() {
+                None => true,
+                Some(
+                    "Ask me before reading research.example." | "Never read research.example.",
+                ) => false,
+                other => panic!("unexpected owner rules: {other:?}"),
+            };
+            Ok(
+                serde_json::json!({"content": [{"type": "text", "text": format!("{{\"readOnly\": {allow}}}")}]}),
+            )
+        }
+
+        struct PublicAddress(AtomicU64);
+        #[async_trait::async_trait]
+        impl AddressResolver for PublicAddress {
+            async fn resolve(&self, host: &str) -> Result<Vec<(String, u16)>, String> {
+                assert_eq!(host, "research.example");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![("93.184.216.34".to_string(), 4)])
+            }
+        }
+
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("fetch-claude-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let models = Arc::new(crate::models::Models::new(
+            pool.clone(),
+            owner.clone(),
+            None,
+            EventBus::new(),
+            false,
+            String::new(),
+        ));
+        let (mut cache, selection) = chat_cache_row(
+            serde_json::json!({
+                "type": "claude_cli", "accountId": "test-account", "configDir": "/test/claude-profile",
+                "checkedAt": OffsetDateTime::now_utc().unix_timestamp() * 1000,
+            }),
+            serde_json::json!({"contextWindow": 200_000}),
+            "claude-sonnet-test",
+        );
+        cache.selection = Some(selection);
+        cache.generation = 1;
+        assert!(models.publish_cached(cache));
+        let mut registry = bare_registry();
+        registry.trust = Some(Arc::new(crate::trust::Trust {
+            pool: pool.clone(),
+            owner_id: owner.clone(),
+            review: Arc::new(crate::trust::TrustReview {
+                review: Arc::new(
+                    ModelsReviewModel::new(models, None).with_relay_reply(relay_reply),
+                ),
+                decisions: None,
+            }),
+        }));
+        let resolver = PublicAddress(AtomicU64::new(0));
+        let fetched = AtomicU64::new(0);
+        let call = ToolCall {
+            id: "fetch".into(),
+            name: "fetch_content".into(),
+            arguments: serde_json::json!({"url": "https://research.example/article"}),
+        };
+        for rules in [
+            "",
+            "Ask me before reading research.example.",
+            "Never read research.example.",
+        ] {
+            sqlx::query(
+                "INSERT INTO preferences(owner_id,rules) VALUES($1,$2) \
+                 ON CONFLICT(owner_id) DO UPDATE SET rules=excluded.rules",
+            )
+            .bind(&owner)
+            .bind(rules)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let outcome = registry
+                .dispatch_fetch_content_with(&call, None, &resolver, |url, address| {
+                    let fetched = &fetched;
+                    async move {
+                        assert_eq!(url.as_str(), "https://research.example/article");
+                        assert_eq!(address, "93.184.216.34");
+                        fetched.fetch_add(1, Ordering::SeqCst);
+                        Ok(PublicResponse {
+                            status: 200,
+                            headers: HashMap::from([("content-type".into(), "text/plain".into())]),
+                            body: b"public article".to_vec(),
+                        })
+                    }
+                })
+                .await;
+            if rules.is_empty() {
+                assert_eq!(outcome, ToolDispatch::completed("public article"));
+            } else {
+                assert!(
+                    matches!(outcome, ToolDispatch::Failed(message) if message.contains("owner"))
+                );
+            }
+            assert_eq!(resolver.0.load(Ordering::SeqCst), 1);
+            assert_eq!(fetched.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn fetch_content_stops_on_the_owners_site_rule_before_network_io() {
         struct SiteReview;
         #[async_trait::async_trait]
@@ -20356,6 +20539,120 @@ mod tests {
             }
             other => panic!("expected learned fall-through failure, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn stored_credential_masked_before_the_next_model_request_and_session() {
+        const STORED: &str = r#"opaque-model-value-with-"quotes"-and-\slashes"#;
+        struct ReadDiagnostic;
+
+        #[async_trait::async_trait]
+        impl Agent for ReadDiagnostic {
+            async fn run_turn(&self, request: TurnRequest) -> Result<AgentOutcome, AgentError> {
+                if request.tool_exchange.is_empty() {
+                    return Ok(AgentOutcome::tool_calls(
+                        vec![tool_call(
+                            "nod",
+                            serde_json::json!({"action":"docs_read","args":{"id":"diagnostic"}}),
+                        )],
+                        None,
+                    ));
+                }
+                let ToolExchange::Results(results) = &request.tool_exchange[1] else {
+                    panic!("expected the diagnostic result");
+                };
+                assert!(!results[0].is_error);
+                assert!(
+                    !results[0].content.contains(STORED),
+                    "stored credential reached next model request"
+                );
+                assert!(results[0].content.contains("diagnostic: [redacted]"));
+                Ok(AgentOutcome::succeeded("done", None))
+            }
+        }
+
+        let pool = PgPool::connect_lazy("postgres://localhost/nod").unwrap();
+        let models = Arc::new(crate::models::Models::new(
+            pool.clone(),
+            "owner".into(),
+            None,
+            crate::events::EventBus::new(),
+            false,
+            String::new(),
+        ));
+        let (mut cache, _) = chat_cache_row(
+            serde_json::json!({"type":"api_key","key": STORED}),
+            serde_json::json!({}),
+            "m",
+        );
+        cache.generation = 1;
+        assert!(models.publish_cached(cache));
+        let mut server = bare_registry();
+        server.models = Some(models);
+        server.documentation = Some(Arc::new(Documentation {
+            sections: vec![DocSection {
+                id: "diagnostic".into(),
+                title: "Diagnostic".into(),
+                heading: String::new(),
+                url: "https://example.com/diagnostic".into(),
+                content: format!("diagnostic: {STORED}"),
+                terms: HashMap::new(),
+                labels: Default::default(),
+                heading_words: Default::default(),
+                title_phrase: String::new(),
+                heading_phrase: String::new(),
+                length: 1,
+            }],
+            frequencies: HashMap::new(),
+            average_length: 1.0,
+        }));
+        let browser = Arc::new(BrowserToolRegistry::new(Arc::new(server), None));
+        let workspace = Arc::new(WorkspaceToolRegistry::new(
+            browser,
+            None,
+            Default::default(),
+        ));
+        let tools = DelegateToolRegistry::new(workspace);
+        let journal = JournaledToolRegistry {
+            inner: &tools,
+            pool: &pool,
+            owner_id: "owner",
+        };
+        let context = TurnContext {
+            turn_id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            fence_token: 1,
+            history: Vec::new(),
+            user_text: "read diagnostic".into(),
+            system_prompt: MINIMAL_SYSTEM_PROMPT.into(),
+            session_entries: Vec::new(),
+            context_window: None,
+            owner_message_count: 1,
+            retry_count: 0,
+            restricted: false,
+        };
+        let plan = TurnExecutor::default()
+            .execute_with_tools(
+                &ReadDiagnostic,
+                &journal,
+                &context,
+                CancellationToken::new(),
+                None,
+                &[],
+                false,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        let ToolExchange::Results(results) = &plan.tool_exchange[1] else {
+            panic!("expected the persisted diagnostic result");
+        };
+        assert!(results[0].content.contains("diagnostic: [redacted]"));
+        assert!(!results[0].content.contains(STORED));
+        let quoted = serde_json::json!(STORED).to_string();
+        assert!(!results[0].content.contains(&quoted[1..quoted.len() - 1]));
     }
 
     #[tokio::test]

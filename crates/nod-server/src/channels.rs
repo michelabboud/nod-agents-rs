@@ -986,8 +986,7 @@ fn attachments_json(msg: &InboundMessage) -> Value {
 #[path = "channel_verification_tests.rs"]
 mod channel_verification_tests;
 
-// ---- Webhook entry (merged outside auth in lib.rs; the paths
-// ---- are already auth-exempt in access.rs) ------------------------
+// ---- Webhook entry ------------------------------------------------
 
 fn json_error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
@@ -997,7 +996,7 @@ fn json_error(status: StatusCode, message: &str) -> Response {
 /// accepts GET for every provider; the Telegram transport answers
 /// 405 for non-POST (chat-sdk receive) and the channels layer
 /// answers 404 when Telegram is not configured.
-async fn telegram_webhook_get(State(state): State<AppState>) -> Response {
+pub(crate) async fn telegram_webhook_get(State(state): State<AppState>) -> Response {
     let Some(drain) = ChannelDrain::from_state(&state) else {
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1068,7 +1067,7 @@ async fn telegram_webhook(
     }
 }
 
-async fn whatsapp_verify(
+pub(crate) async fn whatsapp_verify(
     State(state): State<AppState>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
@@ -1447,7 +1446,7 @@ pub fn webhook_routes() -> Router<AppState> {
     Router::new()
         .route(
             "/api/webhooks/telegram",
-            axum::routing::get(telegram_webhook_get).post(telegram_webhook),
+            axum::routing::post(telegram_webhook),
         )
         .route(
             "/api/webhooks/whatsapp",

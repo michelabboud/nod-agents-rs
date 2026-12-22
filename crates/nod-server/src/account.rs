@@ -669,7 +669,7 @@ pub async fn model_setup(
     })?;
     models
         .onboarding_usable()
-        .map_err(|message| ApiError::new(StatusCode::CONFLICT, message))?;
+        .map_err(|message| ApiError::new(StatusCode::CONFLICT, &message))?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 

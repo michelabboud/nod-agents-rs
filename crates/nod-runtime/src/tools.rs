@@ -167,6 +167,11 @@ pub enum ToolWriteOutcome {
 pub trait ToolRegistry: Send + Sync {
     async fn dispatch(&self, call: &ToolCall, ctx: &ToolDispatchContext) -> ToolDispatch;
 
+    /// Mask host-known secrets before the executor formats, records or sends results.
+    fn redact_tool_result(&self, text: &str) -> String {
+        text.to_string()
+    }
+
     /// Classify a specific call when a tool definition covers multiple actions.
     async fn classify_read_only(&self, _call: &ToolCall) -> Option<bool> {
         None

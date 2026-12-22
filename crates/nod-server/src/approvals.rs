@@ -735,8 +735,12 @@ pub struct StaticPresenter;
 impl ConfirmationPresenter for StaticPresenter {
     async fn present(&self, description: &ApprovalDescription) -> Result<Presentation, String> {
         let title = approval_title(&description.action).title;
+        let mut question = format!("Approve this action? {title}");
+        if requires_complete_operation_question(&description.action) {
+            question = render_approval_question(question, description)?;
+        }
         Ok(Presentation {
-            question: format!("Approve this action? {title}"),
+            question,
             card_question: None,
             action_label: Some(title),
             decline: None,
@@ -948,7 +952,7 @@ fn workspace_content(args: &Value) -> Value {
             fields.push(json!({"label": "Timeout (seconds)", "value": workspace_timeout_seconds(args).to_string()}));
             let mut card = json!({"fields": fields});
             if long {
-                set_card_body(&mut card, command);
+                card["body"] = json!(command);
             }
             card
         }
@@ -956,10 +960,76 @@ fn workspace_content(args: &Value) -> Value {
     }
 }
 
+/// Render the same page and step that BrowserApprovalExecutor checks on replay.
+fn browser_content(args: &Value) -> Value {
+    let (page, step) = (&args["page"], &args["step"]);
+    let (Some(origin), Some(action)) = (page["origin"].as_str(), step["action"].as_str()) else {
+        return json!({});
+    };
+    if origin.is_empty() || action.is_empty() {
+        return json!({});
+    }
+    let mut fields = vec![
+        json!({"label": "Site", "value": origin}),
+        json!({"label": "Action", "value": action}),
+    ];
+    if let Some(url) = page["url"].as_str().filter(|url| *url != origin) {
+        fields.push(json!({"label": "Page", "value": url}));
+    }
+    for (key, label) in [("controls", "Controls"), ("dropTarget", "Drop target")] {
+        if let Some(controls) = page[key].as_array() {
+            let names: Vec<_> = controls
+                .iter()
+                .filter_map(|control| {
+                    Some(format!(
+                        "{} {}",
+                        control["role"].as_str()?,
+                        control["name"].as_str()?
+                    ))
+                })
+                .collect();
+            if !names.is_empty() {
+                fields.push(json!({"label": label, "value": names.join(", ")}));
+            }
+        }
+    }
+    let submits = &page["submits"];
+    if let (Some(method), Some(to)) = (submits["method"].as_str(), submits["to"].as_str()) {
+        fields.push(json!({"label": "Form submission", "value": format!("{method} {to}")}));
+    } else if submits.is_string() {
+        fields.push(json!({"label": "Form submission", "value": "Destination unknown"}));
+    }
+    if let Some(dialog) = page["dialog"].as_str() {
+        fields.push(json!({"label": "Dialog", "value": dialog}));
+    }
+    for (key, label) in [
+        ("selector", "Selector"),
+        ("targetSelector", "Target selector"),
+        ("text", "Value"),
+        ("key", "Key"),
+        ("script", "Script"),
+        ("x", "X coordinate"),
+        ("y", "Y coordinate"),
+        ("points", "Gesture points"),
+        ("durationMs", "Duration (milliseconds)"),
+    ] {
+        if let Some(value) = step.get(key).filter(|value| !value.is_null()) {
+            let text = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_string);
+            fields.push(json!({"label": label, "value": text}));
+        }
+    }
+    json!({"fields": fields})
+}
+
 /// Fields and body shared by the approval card and deterministic question.
 pub fn approval_content(action: &str, args: &Value) -> Value {
     if action == "NOD_workspace_command" {
         return workspace_content(args);
+    }
+    if action == "NOD_browser" {
+        return browser_content(args);
     }
     if action.starts_with("NOD_") || action.starts_with("CONNECTED_") || action.starts_with("mcp__")
     {
@@ -1037,6 +1107,98 @@ pub fn approval_content(action: &str, args: &Value) -> Value {
     out
 }
 
+/// Add the same rows and text the approval card shows, preserving whitespace.
+fn append_approval_content(question: &mut String, content: &Value) {
+    if let Some(fields) = content.get("fields").and_then(Value::as_array) {
+        for field in fields {
+            if let (Some(label), Some(value)) = (field["label"].as_str(), field["value"].as_str()) {
+                question.push_str(&format!("\n{label}: {value}"));
+            }
+        }
+    }
+    if let Some(body) = content.get("body").and_then(Value::as_str) {
+        question.push_str(&format!("\n\n{body}"));
+        if content.get("bodyCut") == Some(&Value::Bool(true)) {
+            question.push_str(" [truncated]");
+        }
+    }
+}
+
+/// Produce the owner-facing question before it is saved with the operation.
+pub fn render_approval_question(
+    mut question: String,
+    description: &ApprovalDescription,
+) -> Result<String, String> {
+    use nod_ports::ChannelProvider;
+
+    let content = approval_content(&description.action, &description.args);
+    if description.action == "NOD_browser" && content.get("fields").is_none() {
+        return Err("The browser page or action could not be shown for confirmation. The action did not run.".to_string());
+    }
+    let details_start = question.len();
+    append_approval_content(&mut question, &content);
+    if requires_complete_operation_question(&description.action)
+        && let Some(provider) = description.channel.as_deref().and_then(|channel| {
+            ChannelProvider::parse(channel.split(':').next().unwrap_or_default())
+        })
+    {
+        use crate::channel_transports::contains_private_link;
+        use nod_providers::format::{telegram_text, whatsapp_text};
+        use nod_providers::telegram::TELEGRAM_TEXT_LIMIT;
+        use nod_providers::whatsapp::WHATSAPP_TEXT_LIMIT;
+
+        // Keep the saved operation literal through the channel's Markdown
+        // renderer, and refuse if it cannot fit in one confirmation.
+        let details = question.split_off(details_start);
+        let unavailable = || {
+            "This channel cannot show the whole action in one confirmation message. Request it from the Nod desktop app. The action did not run.".to_string()
+        };
+        let details = details.strip_prefix('\n').ok_or_else(unavailable)?;
+        if details
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+            || (provider == ChannelProvider::Whatsapp && details.contains("```"))
+            || contains_private_link(details)
+        {
+            return Err(unavailable());
+        }
+        // A fence longer than any run of tildes in the saved details
+        // keeps those details inside the code block.
+        let longest = details
+            .split(|ch| ch != '~')
+            .map(str::len)
+            .max()
+            .unwrap_or(0);
+        let fence = "~".repeat((longest + 1).max(3));
+        question.push_str(&format!("\n\n{fence}\n{details}\n{fence}"));
+        let (formatted, limit) = match provider {
+            ChannelProvider::Telegram => (telegram_text(&question), TELEGRAM_TEXT_LIMIT),
+            ChannelProvider::Whatsapp => (whatsapp_text(&question), WHATSAPP_TEXT_LIMIT),
+        };
+        if formatted.encode_utf16().count() > limit {
+            return Err(unavailable());
+        }
+    }
+    Ok(question)
+}
+
+fn requires_complete_operation_question(action: &str) -> bool {
+    matches!(action, "NOD_workspace_command" | "NOD_browser")
+}
+
+const OPERATION_QUESTION_INCOMPLETE: &str = "This confirmation does not show the complete saved action. Request a new confirmation. The action did not run.";
+
+fn question_shows_operation(action: &str, args: &Value, question: &str) -> bool {
+    if !requires_complete_operation_question(action) {
+        return true;
+    }
+    let mut operation = String::new();
+    append_approval_content(&mut operation, &approval_content(action, args));
+    operation
+        .strip_prefix('\n')
+        .is_some_and(|details| question.contains(details))
+}
+
 // ---------------------------------------------------------------------------
 // Service.
 // ---------------------------------------------------------------------------
@@ -1078,6 +1240,7 @@ pub struct Approvals {
     pub repeat_classifier: Option<Arc<dyn RepeatClassifier>>,
     pub preflight: Arc<dyn ApprovalPreflight>,
     pub redactor: Option<TextRedactor>,
+    model_store: Option<Arc<crate::models::Models>>,
 }
 
 impl Approvals {
@@ -1095,7 +1258,13 @@ impl Approvals {
             repeat_classifier: None,
             preflight: Arc::new(NoopPreflight),
             redactor: None,
+            model_store: None,
         }
+    }
+
+    pub fn with_model_store(mut self, models: Option<Arc<crate::models::Models>>) -> Self {
+        self.model_store = models;
+        self
     }
 
     /// Startup sweep (upstream createApprovals): approvals left in
@@ -1982,9 +2151,15 @@ impl Approvals {
             .await
             .map_err(ApprovalError::db)?;
             if let Some(row) = pending {
+                let question: String = row.get("question");
+                if !question_shows_operation(&req.action, &req.args, &question) {
+                    return Err(ApprovalError::conflict_not_run(
+                        OPERATION_QUESTION_INCOMPLETE,
+                    ));
+                }
                 return Ok(Inspect::Pending {
                     approval_id: row.get("id"),
-                    question: row.get("question"),
+                    question,
                 });
             }
         }
@@ -2229,6 +2404,11 @@ impl Approvals {
                         ..ApprovalError::plain(&message)
                     })?,
             };
+            if !question_shows_operation(&req.action, &req.args, &presentation.question) {
+                return Err(ApprovalError::conflict_not_run(
+                    OPERATION_QUESTION_INCOMPLETE,
+                ));
+            }
             if presentation.question.trim().is_empty() {
                 return Err(ApprovalError::plain(
                     "The confirmation formatter did not produce a valid question.",
@@ -2763,7 +2943,9 @@ impl Approvals {
         let executor = self.executor.clone();
         let mut tx = self.pool.begin().await.map_err(ApprovalError::db)?;
         let row = sqlx::query(
-            "SELECT a.*,u.source AS turn_source FROM approvals a JOIN turns u ON u.id=a.turn_id \
+            "SELECT a.*,u.source AS turn_source,m.text AS confirmation_text FROM approvals a \
+             JOIN turns u ON u.id=a.turn_id \
+             LEFT JOIN messages m ON m.id=a.confirmation_message_id AND m.owner_id=a.owner_id \
              WHERE a.execution_turn_id=$1 AND a.owner_id=$2 AND a.status='confirmed' FOR UPDATE OF a",
         )
         .bind(turn_id)
@@ -2794,6 +2976,18 @@ impl Approvals {
             let mut refused = (action == "CONNECTED_HTTP"
                 && details.as_ref().and_then(|value| value.get("requestComplete")) != Some(&Value::Bool(true)))
                 .then(|| "This HTTP approval was saved without a complete request preview. Ask for a new confirmation. The request was not sent.".to_string());
+            if requires_complete_operation_question(&action) {
+                let question: Option<String> = row
+                    .try_get("confirmation_text")
+                    .map_err(ApprovalError::db)?;
+                if !question_shows_operation(
+                    &action,
+                    &args,
+                    question.as_deref().unwrap_or_default(),
+                ) {
+                    refused = Some(OPERATION_QUESTION_INCOMPLETE.to_string());
+                }
+            }
             if refused.is_none()
                 && let Some(change) = &instruction_change
                 && let Err(error) =
@@ -2896,7 +3090,12 @@ impl Approvals {
                         proactive,
                     };
                     match executor.execute(&action, &args, &context).await {
-                        Ok(result) => ("completed".to_string(), Some(result), None),
+                        Ok(result) => {
+                            let secrets =
+                                crate::redaction::known_tool_secrets(self.model_store.as_deref());
+                            let result = crate::redaction::redact_value(&result, &secrets);
+                            ("completed".to_string(), Some(result), None)
+                        }
                         Err(ExecFailure::NotRun(message)) => (
                             "expired".to_string(),
                             None,
@@ -2956,12 +3155,17 @@ impl Approvals {
         .fetch_all(&self.pool)
         .await
         .map_err(ApprovalError::db)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let secrets = crate::redaction::known_tool_secrets(self.model_store.as_deref());
         Ok(rows
             .iter()
             .map(|row| {
                 let action: String = row.get("action");
                 let status: String = row.get("status");
                 let result: Option<Value> = row.try_get("result").unwrap_or(None);
+                let result = result.map(|value| crate::redaction::redact_value(&value, &secrets));
                 let error = result
                     .as_ref()
                     .and_then(|r| r.get("error"))
@@ -3447,11 +3651,12 @@ mod tests {
     }
 
     #[test]
-    fn workspace_card_shows_long_command_in_body_with_cut_marker_and_defaults() {
-        let command = format!("  {}", "é".repeat(4000));
+    fn workspace_card_shows_complete_long_command_and_defaults() {
+        let command = format!("  {}\necho end ", "é".repeat(9988));
         let card = approval_content("NOD_workspace_command", &json!({"command": command}));
-        assert_eq!(card["body"], command.chars().take(4000).collect::<String>());
-        assert_eq!(card["bodyCut"], true);
+        assert_eq!(card["body"].as_str().unwrap().chars().count(), 10_000);
+        assert_eq!(card["body"], command);
+        assert!(card.get("bodyCut").is_none());
         assert_eq!(card["fields"][0]["value"], "Workspace root");
         assert_eq!(card["fields"][1]["value"], "3540");
         let command = "x".repeat(501);
@@ -3472,6 +3677,21 @@ mod tests {
                 ])
             );
         }
+    }
+
+    #[test]
+    fn saved_workspace_confirmation_cannot_omit_the_command_tail() {
+        let action = "NOD_workspace_command";
+        let prefix = "x".repeat(CARD_BODY_CHARS);
+        let command = format!("{prefix}\necho end");
+        let args = json!({"command": command});
+        let earlier_question = format!(
+            "Can Nod go ahead: Run a workspace command?\nWorking directory: Workspace root\nTimeout (seconds): 3540\n\n{prefix} [truncated]"
+        );
+        assert!(!question_shows_operation(action, &args, &earlier_question));
+        let mut question = "Can Nod go ahead?".to_string();
+        append_approval_content(&mut question, &approval_content(action, &args));
+        assert!(question_shows_operation(action, &args, &question));
     }
 
     #[test]

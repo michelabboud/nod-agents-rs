@@ -182,11 +182,10 @@ fn build_trust(
             owner_id.clone(),
             typesafe_key.clone(),
         ));
-    let review: std::sync::Arc<dyn nod_ports::ReviewModel> =
-        std::sync::Arc::new(ModelsReviewModel {
-            models: models.clone(),
-            decisions: Some(main_decisions),
-        });
+    let review = std::sync::Arc::new(nod_server::thread::ModelsReviewModel::new(
+        models.clone(),
+        Some(main_decisions),
+    ));
     // Trust decision model (upstream `trustDecisions`): only
     // `NOD_TRUST_MODEL=decision` puts it on the trust path;
     // `selected`/`llm` keep the LLM review fallback in
@@ -410,7 +409,8 @@ fn build_approvals(
     std::sync::Arc<SkillAddPreflight>,
 ) {
     let trust = build_trust(state, pool.clone(), owner_id.clone());
-    let mut service = nod_server::approvals::Approvals::new(pool, owner_id);
+    let mut service = nod_server::approvals::Approvals::new(pool, owner_id)
+        .with_model_store(state.models.clone());
     service.executor = Some(std::sync::Arc::new(
         nod_server::approvals::RoutingExecutor {
             apps: Some(std::sync::Arc::new(
@@ -2761,168 +2761,6 @@ impl nod_ports::DecisionModel for ResolvingDecisionModel {
     }
 }
 
-struct ModelsReviewModel {
-    models: std::sync::Arc<nod_server::models::Models>,
-    /// Main decision model behind the question bridge
-    /// (upstream composition `ModelReview`): a question check
-    /// tries decisions first, then the LLM path below.
-    decisions: Option<std::sync::Arc<dyn nod_ports::DecisionModel>>,
-}
-
-fn parse_review_json(text: &str) -> Option<serde_json::Value> {
-    fn balanced(body: &str) -> Option<serde_json::Value> {
-        let start = body.find('{')?;
-        let end = body.rfind('}')?;
-        if end < start {
-            return None;
-        }
-        serde_json::from_str(&body[start..=end]).ok()
-    }
-    if let Some(parsed) = balanced(text) {
-        return Some(parsed);
-    }
-    let fenced = text
-        .split("```")
-        .nth(1)
-        .map(|chunk| chunk.strip_prefix("json").unwrap_or(chunk))
-        .unwrap_or("");
-    balanced(fenced)
-}
-
-#[async_trait::async_trait]
-impl nod_ports::ReviewModel for ModelsReviewModel {
-    async fn review(
-        &self,
-        instructions: &str,
-        input: &serde_json::Value,
-        question: Option<&nod_ports::DecisionQuestion>,
-        response_schema: Option<&serde_json::Value>,
-    ) -> Result<serde_json::Value, String> {
-        // Question bridge (upstream composition `ModelReview`):
-        // a structured question tries the main decision model
-        // first; an unconfigured/absent answer (null) falls
-        // through to the LLM path below, errors propagate.
-        if let (Some(question), Some(decisions)) = (question, &self.decisions) {
-            let request = nod_ports::DecisionRequest {
-                instructions: instructions.to_string(),
-                input: input.clone(),
-                question: question.clone(),
-                additional_questions: Vec::new(),
-                include_model: false,
-            };
-            match decisions.check(request, None).await {
-                Ok(value) if !value.is_null() => return Ok(value),
-                Ok(_) => {}
-                Err(message) => return Err(message),
-            }
-        }
-        let cache = self.models.snapshot();
-        let selection = cache
-            .selection
-            .clone()
-            .or_else(|| self.models.light_selection_now())
-            .ok_or_else(|| "The review model is not configured.".to_string())?;
-        let row = cache
-            .rows
-            .iter()
-            .find(|row| row.record.id == selection.connection_id)
-            .ok_or_else(|| "The review model is not configured.".to_string())?;
-        if row.record.status != "connected" {
-            return Err("The review model is not configured.".to_string());
-        }
-        let definition = row
-            .record
-            .models
-            .iter()
-            .find(|model| model.id() == selection.model_id)
-            .ok_or_else(|| "The review model is not configured.".to_string())?;
-        let credential = row
-            .record
-            .credential
-            .clone()
-            .ok_or_else(|| "The review model is not configured.".to_string())?;
-        let api_key = credential
-            .get("key")
-            .and_then(serde_json::Value::as_str)
-            .filter(|key| !key.is_empty())
-            .or_else(|| credential.get("access").and_then(serde_json::Value::as_str))
-            .unwrap_or("")
-            .to_string();
-        // Keyless local endpoints (type "endpoint") need no key.
-        if api_key.is_empty()
-            && credential.get("type").and_then(serde_json::Value::as_str) != Some("endpoint")
-        {
-            return Err("The review model is not configured.".to_string());
-        }
-        let spec = &definition.spec;
-        let api = spec
-            .get("api")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("openai-completions")
-            .to_string();
-        let base_url = spec
-            .get("baseUrl")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if base_url.is_empty() {
-            return Err("The review model is not configured.".to_string());
-        }
-        let workspace_id = credential
-            .get("workspaceId")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let client = nod_providers::llm::ChatClient::new(&api, &base_url, &api_key, workspace_id)
-            .with_provider(row.record.provider.clone());
-        let mut prompt = format!("Input:\n{input}");
-        if let Some(question) = question {
-            let choices: Vec<String> = question
-                .choices
-                .iter()
-                .map(|choice| {
-                    format!(
-                        "{} ({})",
-                        serde_json::to_string(&choice.value).unwrap_or_else(|_| "null".to_string()),
-                        choice.description
-                    )
-                })
-                .collect();
-            prompt.push_str(&format!(
-                "\n\nQuestion \"{}\": choose exactly one of: {}.\nAnswer with JSON only, exactly: {{\"{}\": <choice>, \"probability\": <number from 0 to 1>}}",
-                question.name,
-                choices.join("; "),
-                question.name
-            ));
-            if let Some(extra) = &question.instructions
-                && !extra.is_empty()
-            {
-                prompt.push_str(&format!("\n{extra}"));
-            }
-        }
-        let request = nod_providers::llm::CompletionRequest {
-            system: instructions.to_string(),
-            prompt,
-            model: definition.id().to_string(),
-            schema: response_schema.cloned(),
-            images: Vec::new(),
-            effort: Some(nod_server::thread::effort_config_for(
-                &selection.effort,
-                spec,
-            )),
-            max_tokens: None,
-        };
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client.complete(&request),
-        )
-        .await
-        .map_err(|_| "The review model timed out.".to_string())?
-        .map_err(|error| error.to_string())?;
-        parse_review_json(&response.text)
-            .ok_or_else(|| "The review model returned no JSON.".to_string())
-    }
-}
-
 /// Plain-chat approval interpreter over `Trust::answer`
 /// (upstream `interpret` slot): reply text only; review
 /// failures mean "no decision", matching upstream's
@@ -3091,7 +2929,7 @@ impl nod_server::approvals::ConfirmationPresenter for DeterministicPresenter {
         &self,
         description: &nod_server::approvals::ApprovalDescription,
     ) -> Result<nod_server::approvals::Presentation, String> {
-        use nod_server::approvals::{approval_content, approval_title};
+        use nod_server::approvals::{approval_title, render_approval_question};
         if description.action == "CONNECTED_HTTP" {
             use nod_ports::ChannelProvider;
             use nod_providers::format::{telegram_text, whatsapp_text};
@@ -3192,47 +3030,8 @@ impl nod_server::approvals::ConfirmationPresenter for DeterministicPresenter {
             return gmail_delete_presentation(description);
         }
         let title = approval_title(&description.action).title;
-        let where_clause = if description.action == "NOD_browser" {
-            let control = match description.args.get("control") {
-                Some(serde_json::Value::String(text)) => text.clone(),
-                Some(serde_json::Value::Array(items)) => items
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                _ => String::new(),
-            };
-            match description
-                .args
-                .get("website")
-                .and_then(serde_json::Value::as_str)
-            {
-                Some(website) if !control.is_empty() => {
-                    format!(" ({control} on {website})")
-                }
-                Some(website) => format!(" ({website})"),
-                None => String::new(),
-            }
-        } else {
-            String::new()
-        };
-        let mut question = format!("Can Nod go ahead: {title}{where_clause}?");
-        let content = approval_content(&description.action, &description.args);
-        if let Some(fields) = content.get("fields").and_then(serde_json::Value::as_array) {
-            for field in fields {
-                let label = field.get("label").and_then(serde_json::Value::as_str);
-                let value = field.get("value").and_then(serde_json::Value::as_str);
-                if let (Some(label), Some(value)) = (label, value) {
-                    question.push_str(&format!("\n{label}: {value}"));
-                }
-            }
-        }
-        if let Some(body) = content.get("body").and_then(serde_json::Value::as_str) {
-            question.push_str(&format!("\n\n{body}"));
-            if content.get("bodyCut") == Some(&serde_json::Value::Bool(true)) {
-                question.push_str(" [truncated]");
-            }
-        }
+        let question =
+            render_approval_question(format!("Can Nod go ahead: {title}?"), description)?;
         Ok(nod_server::approvals::Presentation {
             question,
             card_question: None,
@@ -4300,6 +4099,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_form_card_and_question_show_the_replay_snapshot() {
+        use nod_server::approvals::{ApprovalDescription, ConfirmationPresenter, approval_content};
+        let description = ApprovalDescription {
+            turn_id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            channel: None,
+            action: "NOD_browser".into(),
+            args: json!({
+                "website": "stale.example", "control": "Cancel",
+                "page": {
+                    "origin": "https://store.example", "url": "https://store.example/order",
+                    "controls": [{"role":"button", "name":"Place order"}],
+                    "submits": {"method":"POST", "to":"https://pay.example/checkout"}
+                },
+                "step": {"action":"press", "selector":"#submit", "key":"Enter"}
+            }),
+            details: None,
+            work: None,
+        };
+        let question = DeterministicPresenter
+            .present(&description)
+            .await
+            .unwrap()
+            .question;
+        let card = approval_content(&description.action, &description.args).to_string();
+        for view in [&card, &question] {
+            for detail in [
+                "https://store.example",
+                "Place order",
+                "POST",
+                "https://pay.example/checkout",
+                "press",
+                "#submit",
+                "Enter",
+            ] {
+                assert!(view.contains(detail), "missing {detail} in {view}");
+            }
+            assert!(!view.contains("stale.example") && !view.contains("Cancel"));
+        }
+    }
+
+    #[tokio::test]
     async fn workspace_question_shows_the_saved_operation() {
         use nod_server::approvals::{ApprovalDescription, ConfirmationPresenter};
         let mut description = ApprovalDescription {
@@ -4322,13 +4163,19 @@ mod tests {
         description.args = json!({"tool":"edit", "path":"a b.md"});
         let rendered = DeterministicPresenter.present(&description).await.unwrap();
         assert!(rendered.question.contains("Operation: edit\nPath: a b.md"));
-        description.args = json!({"command": "x".repeat(4001)});
+        let command = format!("{}\necho end ", "x".repeat(9990));
+        description.args = json!({"command": command});
         let rendered = DeterministicPresenter.present(&description).await.unwrap();
-        assert!(
-            rendered
-                .question
-                .ends_with(&format!("{} [truncated]", "x".repeat(4000)))
-        );
+        assert!(rendered.question.ends_with(&command));
+
+        for channel in ["telegram:123", "whatsapp:456"] {
+            description.channel = Some(channel.into());
+            let error = DeterministicPresenter
+                .present(&description)
+                .await
+                .unwrap_err();
+            assert!(error.contains("whole action") && error.contains("did not run"));
+        }
     }
 
     #[tokio::test]

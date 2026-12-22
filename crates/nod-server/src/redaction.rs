@@ -469,7 +469,14 @@ fn secret_variants(secrets: &[String], minimum_length: usize) -> Vec<String> {
     let mut variants: Vec<String> = Vec::new();
     let mut variant_seen: HashSet<String> = HashSet::new();
     for value in &values {
-        for variant in [value.clone(), encode_uri_component(value)] {
+        // Tool results can contain JSON text, including escaped values.
+        let quoted = Value::String(value.clone()).to_string();
+        let json_literal = &quoted[1..quoted.len() - 1];
+        for variant in [
+            value.clone(),
+            encode_uri_component(value),
+            json_literal.to_string(),
+        ] {
             if variant_seen.insert(variant.clone()) {
                 variants.push(variant);
             }
@@ -1361,6 +1368,15 @@ pub fn environment_secrets(environment: &[(String, String)]) -> Vec<String> {
                 secrets.push(decoded);
             }
         }
+    }
+    secrets
+}
+
+/// Secret values the server already holds for model-facing tool output.
+pub(crate) fn known_tool_secrets(models: Option<&crate::models::Models>) -> Vec<String> {
+    let mut secrets = environment_secrets_from_process();
+    if let Some(models) = models {
+        models.append_credential_secrets(&mut secrets);
     }
     secrets
 }
