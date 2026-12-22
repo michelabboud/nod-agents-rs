@@ -952,7 +952,10 @@ pub async fn get_preferences(State(state): State<AppState>) -> ApiResult<Prefere
     let pool = state.require_pool()?;
     read_preferences(pool, &state.owner_id)
         .await
-        .map(Json)
+        .map(|mut preferences| {
+            preferences.local_files_enabled &= state.auth.desktop;
+            Json(preferences)
+        })
         .map_err(|e| ApiError::internal("get_preferences", e))
 }
 
@@ -961,7 +964,7 @@ pub async fn patch_preferences(
     Json(body): Json<Value>,
 ) -> ApiResult<Preferences> {
     let pool = state.require_pool()?;
-    update_preferences(pool, &state.owner_id, &body)
+    update_preferences(pool, &state.owner_id, &body, state.auth.desktop)
         .await
         .map(Json)
 }
@@ -971,7 +974,13 @@ pub async fn update_preferences(
     pool: &PgPool,
     owner_id: &str,
     patch: &Value,
+    desktop: bool,
 ) -> Result<Preferences, ApiError> {
+    if !desktop && patch.get("localFilesEnabled").and_then(Value::as_bool) == Some(true) {
+        return Err(bad_request(
+            "Local files can only be enabled in desktop mode.".to_string(),
+        ));
+    }
     let mut tx = pool
         .begin()
         .await
@@ -982,13 +991,14 @@ pub async fn update_preferences(
     let current = read_preferences_on_conn(tx.as_mut(), owner_id)
         .await
         .map_err(|e| ApiError::internal("patch_preferences_read", e))?;
-    let next = apply_preferences_patch(&current, patch).map_err(bad_request)?;
+    let mut next = apply_preferences_patch(&current, patch).map_err(bad_request)?;
     upsert_preferences_on_conn(tx.as_mut(), owner_id, &next)
         .await
         .map_err(|e| ApiError::internal("patch_preferences_save", e))?;
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("patch_preferences_commit", e))?;
+    next.local_files_enabled &= desktop;
     Ok(next)
 }
 
@@ -1756,6 +1766,59 @@ mod tests {
 
         let cleared = apply_preferences_patch(&patched, &json!({ "timeZone": null })).unwrap();
         assert_eq!(cleared.time_zone, None);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn hosted_preferences_cannot_enable_local_files() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let owner = format!("local-files-preference-{}", Uuid::new_v4());
+        crate::db::initialize_database(&pool, &owner).await.unwrap();
+        let mut state = AppState::new(
+            Some(pool.clone()),
+            nod_shared::Configuration::default(),
+            std::path::PathBuf::new(),
+        );
+        state.owner_id = owner.clone();
+        let enable = json!({ "localFilesEnabled": true });
+
+        let refused = patch_preferences(State(state.clone()), Json(enable.clone()))
+            .await
+            .expect_err("hosted mode cannot enable local files");
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(
+            !read_preferences(&pool, &owner)
+                .await
+                .unwrap()
+                .local_files_enabled
+        );
+
+        state.auth.desktop = true;
+        let Json(desktop) = patch_preferences(State(state.clone()), Json(enable))
+            .await
+            .ok()
+            .expect("desktop mode can enable local files");
+        assert!(desktop.local_files_enabled);
+
+        state.auth.desktop = false;
+        let Json(hosted) = get_preferences(State(state.clone())).await.ok().unwrap();
+        assert!(
+            !hosted.local_files_enabled,
+            "a saved desktop opt-in is inactive on hosted servers"
+        );
+        let Json(updated) = patch_preferences(State(state), Json(json!({ "hourCycle": "h24" })))
+            .await
+            .ok()
+            .expect("ordinary preferences can still be updated");
+        assert!(!updated.local_files_enabled);
+        assert!(
+            read_preferences(&pool, &owner)
+                .await
+                .unwrap()
+                .local_files_enabled
+        );
     }
 
     #[test]

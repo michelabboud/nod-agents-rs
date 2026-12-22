@@ -368,7 +368,7 @@ pub struct Integrations {
     provider: Arc<dyn IntegrationProvider>,
     provider_id: String,
     base_url: String,
-    callback_return_to_window: bool,
+    desktop: bool,
     events: EventBus,
     analytics: Option<Arc<AnalyticsService>>,
     vault_keys: Option<Arc<CheckedKeyStore>>,
@@ -395,7 +395,7 @@ impl Integrations {
         owner_id: String,
         provider: Arc<dyn IntegrationProvider>,
         base_url: String,
-        callback_return_to_window: bool,
+        desktop: bool,
         events: EventBus,
         analytics: Option<Arc<AnalyticsService>>,
         vault_keys: Option<Arc<CheckedKeyStore>>,
@@ -417,7 +417,7 @@ impl Integrations {
             provider,
             provider_id,
             base_url,
-            callback_return_to_window,
+            desktop,
             events,
             analytics,
             vault_keys,
@@ -458,14 +458,14 @@ impl Integrations {
         self
     }
 
-    /// Wire the local-files service slice (Gap-4 row 17):
-    /// composition builds it only when a trash resolves
-    /// (row 16); absent keeps the hosted-mode executor 503.
+    /// Only desktop servers may register the local-files service.
     pub fn with_local_files(
         mut self,
         local_files: Option<Arc<crate::local_files::LocalFilesService>>,
     ) -> Self {
-        self.local_files = local_files;
+        if self.desktop {
+            self.local_files = local_files;
+        }
         self
     }
 
@@ -1380,7 +1380,7 @@ impl Integrations {
             provider: self.provider.clone(),
             provider_id: self.provider_id.clone(),
             base_url: self.base_url.clone(),
-            callback_return_to_window: self.callback_return_to_window,
+            desktop: self.desktop,
             events: self.events.clone(),
             analytics: self.analytics.clone(),
             vault_keys: self.vault_keys.clone(),
@@ -7047,7 +7047,7 @@ async fn callback_handler(
             }
         }
     }
-    let destination = if service.callback_return_to_window {
+    let destination = if service.desktop {
         "desktop"
     } else {
         return_to.as_str()
@@ -9445,6 +9445,33 @@ mod execution_surface_tests {
             .await
             .expect("rejected is a value");
         assert_eq!(rejected["code"], json!("invalid_search_arguments"));
+    }
+
+    #[tokio::test]
+    async fn hosted_integrations_refuse_local_file_registration_and_dispatch() {
+        let mut service = stub_integrations().clone_for_spawn();
+        let local_files = Arc::new(crate::local_files::LocalFilesService::new(
+            service.pool.clone(),
+            service.owner_id.clone(),
+            Arc::new(nod_providers::XdgTrash::new()),
+        ));
+        service = service.with_local_files(Some(local_files.clone()));
+        assert!(service.local_files().is_none());
+
+        let action = "LOCAL_FILES_LIST";
+        let args = json!({ "path": "~/Documents" });
+        let preparation = service.prepare(action, &args).await.unwrap_err();
+        assert_eq!(preparation.status_code, 503);
+        let execution = service
+            .execute_approved(action, &args, None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(execution.status_code, 503);
+        assert!(execution.not_run);
+
+        service.desktop = true;
+        let desktop = service.with_local_files(Some(local_files));
+        assert!(desktop.local_files().is_some());
     }
 }
 

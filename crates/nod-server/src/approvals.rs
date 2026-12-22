@@ -1131,12 +1131,13 @@ impl Approvals {
 pub(crate) struct TurnRow {
     pub(crate) id: Uuid,
     pub(crate) thread_id: Uuid,
-    pub(crate) task_id: Option<String>,
+    pub(crate) task_id: Option<Uuid>,
     pub(crate) source: String,
     pub(crate) source_id: Option<String>,
     pub(crate) parent_turn_id: Option<Uuid>,
     pub(crate) message_id: Option<Uuid>,
     pub(crate) channel: String,
+    background: bool,
 }
 
 pub(crate) async fn turn_row(
@@ -1145,8 +1146,7 @@ pub(crate) async fn turn_row(
     turn_id: Uuid,
 ) -> Result<Option<TurnRow>, ApprovalError> {
     let row = sqlx::query(
-        "SELECT id,thread_id,to_jsonb(turns)->>'task_id' AS task_id,source, \
-         to_jsonb(turns)->>'source_id' AS source_id,parent_turn_id,message_id,prompt,background,channel \
+        "SELECT id,thread_id,task_id,source,source_id,parent_turn_id,message_id,background,channel \
          FROM turns WHERE id=$1 AND owner_id=$2",
     )
     .bind(turn_id)
@@ -1157,12 +1157,13 @@ pub(crate) async fn turn_row(
     Ok(row.map(|r| TurnRow {
         id: r.get("id"),
         thread_id: r.get("thread_id"),
-        task_id: r.try_get("task_id").unwrap_or(None),
+        task_id: r.get("task_id"),
         source: r.get("source"),
         source_id: r.try_get("source_id").unwrap_or(None),
         parent_turn_id: r.try_get("parent_turn_id").unwrap_or(None),
         message_id: r.try_get("message_id").unwrap_or(None),
         channel: r.get("channel"),
+        background: r.get("background"),
     }))
 }
 
@@ -1266,7 +1267,7 @@ pub(crate) async fn schedule_authority(
 async fn work_of(
     tx: &mut Tx<'_>,
     owner_id: &str,
-    task_id: Option<&str>,
+    task_id: Option<Uuid>,
     schedule: &Option<ScheduleAuthority>,
 ) -> Result<Option<ApprovalWork>, ApprovalError> {
     if let Some(schedule) = schedule {
@@ -1421,16 +1422,29 @@ pub async fn validate_instruction_change(
         }
     }
     if let Some(task) = change.get("task") {
-        let task_id = task.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        let expected = task.get("revision").and_then(|v| v.as_i64());
-        let stored: Option<i64> =
+        let invalid_task = || {
+            ApprovalError::conflict_not_run(
+                "The saved task revision is not valid. The action did not run.",
+            )
+        };
+        let task_id = task
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or_else(invalid_task)?;
+        let expected = task
+            .get("revision")
+            .and_then(Value::as_i64)
+            .and_then(|revision| i32::try_from(revision).ok())
+            .ok_or_else(invalid_task)?;
+        let stored: Option<i32> =
             sqlx::query_scalar("SELECT revision FROM tasks WHERE id=$1 AND owner_id=$2 FOR SHARE")
                 .bind(task_id)
                 .bind(owner_id)
                 .fetch_optional(tx.as_mut())
                 .await
                 .map_err(ApprovalError::db)?;
-        if stored != expected {
+        if stored != Some(expected) {
             return Err(ApprovalError {
                 status: 500,
                 message: "The owner changed this task while the instruction was being checked. The earlier change did not run.".to_string(),
@@ -1561,7 +1575,9 @@ impl Approvals {
                 }
                 format!(
                     "task:{}:{}:{}",
-                    task_row.get::<i64, _>("revision"),
+                    task_row
+                        .try_get::<i32, _>("revision")
+                        .map_err(ApprovalError::db)?,
                     state,
                     turn_id.map(|t| t.to_string()).unwrap_or_default()
                 )
@@ -1649,7 +1665,14 @@ impl Approvals {
                 .unwrap_or("")
                 .starts_with("task-check:");
         let background = steering_id.is_none()
-            && (["event", "schedule"].contains(&origin.source.as_str()) || scheduled_resume);
+            && (current.background
+                || matches!(origin.source.as_str(), "event" | "schedule")
+                || scheduled_resume);
+        if background && !req.allowed {
+            return Err(ApprovalError::conflict_not_run(
+                "This background session has no permission for this action. Nothing was sent or changed.",
+            ));
+        }
         let schedule = if origin.source == "schedule" {
             schedule_authority(tx, &self.owner_id, origin.id).await?
         } else {
@@ -1994,7 +2017,7 @@ impl Approvals {
             channel: current.channel.clone(),
             repeated_scope,
             work: if describing {
-                work_of(tx, &self.owner_id, current.task_id.as_deref(), &schedule).await?
+                work_of(tx, &self.owner_id, current.task_id, &schedule).await?
             } else {
                 None
             },
@@ -4290,6 +4313,200 @@ mod tests {
             .await
             .expect("initialize schema");
         (pool, owner)
+    }
+
+    struct TaskApprovalReview;
+
+    #[async_trait::async_trait]
+    impl nod_ports::ReviewModel for TaskApprovalReview {
+        async fn review(
+            &self,
+            _instructions: &str,
+            _input: &Value,
+            _question: Option<&nod_ports::DecisionQuestion>,
+            _schema: Option<&Value>,
+        ) -> Result<Value, String> {
+            Ok(json!({ "run": false }))
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn task_bound_trust_and_confirmation_load_native_task_columns() {
+        let (pool, owner) = bot_scope_pool("task-trust").await;
+        let thread_id = bot_scope_thread(&pool, &owner).await;
+        let turn_id = Uuid::new_v4();
+        let source_id = Uuid::new_v4();
+        let task_id = Uuid::new_v4();
+        let owner_request = "Prepare a draft about the release";
+        sqlx::query(
+            "INSERT INTO turns(id,owner_id,thread_id,source,prompt,status) VALUES($1,$2,$3,'user',$4,'running')",
+        )
+        .bind(turn_id)
+        .bind(&owner)
+        .bind(thread_id)
+        .bind(owner_request)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text) VALUES($1,$2,$3,$4,'user',$5)",
+        )
+        .bind(source_id)
+        .bind(&owner)
+        .bind(thread_id)
+        .bind(turn_id)
+        .bind(owner_request)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tasks(id,owner_id,turn_id,source_message_id,title,done_when,now_text,revision) \
+             VALUES($1,$2,$3,$4,'Release draft','','',7)",
+        )
+        .bind(task_id)
+        .bind(&owner)
+        .bind(turn_id)
+        .bind(source_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE turns SET task_id=$2 WHERE id=$1")
+            .bind(turn_id)
+            .bind(task_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let trust = crate::trust::Trust {
+            pool: pool.clone(),
+            owner_id: owner.clone(),
+            review: Arc::new(crate::trust::TrustReview {
+                review: Arc::new(TaskApprovalReview),
+                decisions: None,
+            }),
+        };
+        let origin = trust
+            .turn_origin_for(turn_id)
+            .await
+            .expect("task turn origin");
+        assert_eq!(origin.task_id, Some(task_id));
+        assert_eq!(origin.message_ids, [source_id]);
+        let verdict = trust
+            .check(turn_id, thread_id, "GMAIL_SEND_EMAIL", &json!({}), None)
+            .await
+            .expect("task trust captures the current revision");
+        let crate::trust::TrustVerdict::Confirm {
+            instruction_revision,
+            ..
+        } = verdict
+        else {
+            panic!("expected a confirmation verdict, got {verdict:?}");
+        };
+        assert_eq!(
+            instruction_revision["task"],
+            json!({ "id": task_id, "revision": 7 })
+        );
+
+        let mut tx = pool.begin().await.unwrap();
+        let work = work_of(&mut tx, &owner, Some(task_id), &None)
+            .await
+            .expect("load task confirmation context")
+            .expect("task confirmation context exists");
+        assert_eq!(work.title, "Release draft");
+        assert_eq!(work.owner_request.as_deref(), Some(owner_request));
+        validate_instruction_change(&mut tx, &owner, &instruction_revision)
+            .await
+            .expect("matching task revision is current");
+        let stale = json!({ "task": { "id": task_id, "revision": 6 } });
+        let missing_revision = json!({ "task": { "id": Uuid::new_v4() } });
+        for change in [&stale, &missing_revision] {
+            let error = validate_instruction_change(&mut tx, &owner, change)
+                .await
+                .unwrap_err();
+            assert!(error.not_run);
+        }
+        let other_owner = format!("other-{owner}");
+        assert!(
+            work_of(&mut tx, &other_owner, Some(task_id), &None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            validate_instruction_change(&mut tx, &other_owner, &instruction_revision)
+                .await
+                .unwrap_err()
+                .not_run
+        );
+    }
+
+    struct BackgroundApprovalExecutor;
+
+    #[async_trait::async_trait]
+    impl ActionExecutor for BackgroundApprovalExecutor {
+        async fn execute(
+            &self,
+            _action: &str,
+            _args: &Value,
+            _context: &ExecContext,
+        ) -> Result<Value, ExecFailure> {
+            Ok(json!({ "processed": true }))
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn uncovered_background_actions_do_not_prompt_or_run() {
+        let (pool, owner) = bot_scope_pool("background-approval").await;
+        let thread_id = bot_scope_thread(&pool, &owner).await;
+        let mut approvals = Approvals::new(pool.clone(), owner.clone());
+        approvals.executor = Some(Arc::new(BackgroundApprovalExecutor));
+        let turn_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO turns(id,owner_id,thread_id,source,prompt,background,status) \
+             VALUES($1,$2,$3,'schedule','Prepare a private digest',true,'running')",
+        )
+        .bind(turn_id)
+        .bind(&owner)
+        .bind(thread_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut request = ApprovalRequest {
+            turn_id,
+            thread_id,
+            action: "GMAIL_SEND_EMAIL".to_string(),
+            args: json!({}),
+            allowed: false,
+            details: None,
+            expected_revision: None,
+            basis: None,
+            instruction_change: None,
+            source_message_id: None,
+            presentation: None,
+        };
+        let error = approvals
+            .request(&request)
+            .await
+            .expect_err("uncovered background action must be refused");
+        assert!(error.not_run);
+        assert!(error.message.contains("background"), "{error:?}");
+        let (cards, messages): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM approvals WHERE turn_id=$1), \
+                    (SELECT count(*) FROM messages WHERE turn_id=$1)",
+        )
+        .bind(turn_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((cards, messages), (0, 0));
+
+        request.action = "GMAIL_LIST_MESSAGES".to_string();
+        request.allowed = true;
+        assert!(
+            matches!(approvals.request(&request).await.unwrap(), RequestOutcome::Completed(Some(value)) if value == json!({ "processed": true }))
+        );
     }
 
     async fn bot_scope_thread(pool: &PgPool, owner: &str) -> Uuid {
