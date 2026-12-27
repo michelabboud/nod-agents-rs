@@ -4,6 +4,7 @@ Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.3
 
 ## 1.37.2 — 2026-12-27
 
+- Desktop startup preserves a database whose PG_VERSION file is missing. If setup was already complete, a missing data directory also requires recovery. Restore the original cluster and matching state file before retrying.
 - Database startup now checks the actual messages and private objects tables selected by PostgreSQL. Same-named tables in other schemas can no longer block approval upgrades or suppress archive timestamps.
 
 ## 1.37.1 — 2026-12-21

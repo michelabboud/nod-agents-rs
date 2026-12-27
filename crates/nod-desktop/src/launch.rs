@@ -25,8 +25,9 @@
 //! will produce; this code never bundles binaries into the repo).
 //! The `initdb`/`postgres`/`psql` lifecycle mirrors upstream
 //! `desktop/runtime/database.mjs` `openDatabase` (same state
-//! file, same initdb flags, same URL shape), with one deliberate
-//! divergence: the `postgres` server runs as a direct child
+//! file, same initdb flags, same URL shape), with two differences.
+//! Existing data without PG_VERSION is preserved for recovery.
+//! The `postgres` server runs as a direct child
 //! owned by the [`PgProcess`] guard (terminated on
 //! shutdown/drop, like [`ServerProcess`]) instead of daemonised
 //! via `pg_ctl`, so the app lifetime owns it exactly.
@@ -1387,7 +1388,7 @@ fn pg_output_tail(text: &str) -> String {
 /// Runs `initdb` into a temp sibling then renames it to
 /// `{db_root}/data` (upstream protocol), appending the loopback
 /// config. No-op when the cluster's `PG_VERSION` file already exists.
-fn ensure_pg_data(bin_dir: &Path, db_root: &Path, password: &str) -> Result<PathBuf, LaunchError> {
+fn ensure_pg_data(bin_dir: &Path, db_root: &Path, state: &PgState) -> Result<PathBuf, LaunchError> {
     let data = db_root.join("data");
     let version = data.join("PG_VERSION");
     match fs::symlink_metadata(&version) {
@@ -1406,6 +1407,26 @@ fn ensure_pg_data(bin_dir: &Path, db_root: &Path, password: &str) -> Result<Path
             });
         }
     }
+    // New clusters are staged in a sibling. A pre-existing data path
+    // never belongs to this initialization, even after an interrupted setup.
+    match fs::symlink_metadata(&data) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !state.ready => {}
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(LaunchError::PgSetup {
+                step: "database data",
+                message: format!("Could not inspect {}: {error}", data.display()),
+            });
+        }
+        _ => {
+            return Err(LaunchError::PgSetup {
+                step: "database data",
+                message: format!(
+                    "Missing {}. Restore the original database directory before retrying. Existing files were left untouched.",
+                    version.display()
+                ),
+            });
+        }
+    }
     let suffix_full = Uuid::new_v4().simple().to_string();
     let suffix = &suffix_full[..12];
     let temporary = db_root.join(format!("data.{suffix}.tmp"));
@@ -1419,7 +1440,7 @@ fn ensure_pg_data(bin_dir: &Path, db_root: &Path, password: &str) -> Result<Path
             options.mode(0o600);
         }
         let mut file = options.open(&pwfile)?;
-        file.write_all(password.as_bytes())?;
+        file.write_all(state.password.as_bytes())?;
         file.write_all(b"\n")?;
         file.sync_all()
     })();
@@ -1486,15 +1507,6 @@ fn ensure_pg_data(bin_dir: &Path, db_root: &Path, password: &str) -> Result<Path
                 step: "initdb",
                 message: format!("could not append loopback config: {source}"),
             })?;
-        if data.exists() {
-            fs::remove_dir_all(&data).map_err(|source| LaunchError::PgSetup {
-                step: "initdb",
-                message: format!(
-                    "could not clear partial data dir {}: {source}",
-                    data.display()
-                ),
-            })?;
-        }
         fs::rename(&temporary, &data).map_err(|source| LaunchError::PgSetup {
             step: "initdb",
             message: format!("could not install data dir {}: {source}", data.display()),
@@ -1675,7 +1687,7 @@ pub fn open_embedded_postgres_with_bin(
         let _ = fs::set_permissions(&db_root, fs::Permissions::from_mode(0o700));
     }
     let mut state = load_or_create_pg_state(&db_root)?;
-    let data_dir = ensure_pg_data(bin_dir, &db_root, &state.password)?;
+    let data_dir = ensure_pg_data(bin_dir, &db_root, &state)?;
     if !state.ready {
         state.ready = true;
         write_pg_state(&db_root, &state, StateFileWrite::Replace)?;
@@ -2363,12 +2375,49 @@ mod tests {
     }
 
     #[test]
+    fn missing_cluster_marker_refuses_reinitialization() {
+        for (ready, existing) in [(true, true), (false, true), (true, false)] {
+            let dir = TestDir::new("pg-missing-marker");
+            let root = dir.path().join("database");
+            fs::create_dir(&root).unwrap();
+            let mut state = load_or_create_pg_state(&root).unwrap();
+            state.ready = ready;
+            write_pg_state(&root, &state, StateFileWrite::Replace).unwrap();
+            let data = root.join("data");
+            if existing {
+                fs::create_dir(&data).unwrap();
+                fs::write(data.join("sentinel"), "preserve").unwrap();
+            }
+            let error = open_embedded_postgres_with_bin(dir.path(), dir.path()).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    LaunchError::PgSetup {
+                        step: "database data",
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+            if existing {
+                assert_eq!(
+                    fs::read_to_string(data.join("sentinel")).unwrap(),
+                    "preserve"
+                );
+            } else {
+                assert!(!data.exists());
+            }
+        }
+    }
+
+    #[test]
     fn ensure_pg_data_reports_version_metadata_failure_before_initdb() {
         let dir = TestDir::new("pg-data-obstructed");
+        let state = load_or_create_pg_state(dir.path()).unwrap();
         let data = dir.path().join("data");
         fs::write(&data, "existing entry").unwrap();
 
-        let error = ensure_pg_data(dir.path(), dir.path(), "unused").unwrap_err();
+        let error = ensure_pg_data(dir.path(), dir.path(), &state).unwrap_err();
         assert!(
             matches!(
                 error,
