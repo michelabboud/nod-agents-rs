@@ -2,7 +2,7 @@
 
 | Phase | State |
 |---|---|
-| 2026-12-27 hosted compatibility | 1.37.3 adds schedule destination selection and delivery results, scoped recall, continuity records and the nine missing API methods. Installed client unchanged. |
+| 2026-12-28 hosted compatibility | [1.37.3 verified locally](docs/reviews/2026-12-27-hosted-parity.md) adds schedule destination selection and delivery results, scoped recall, continuity records and the nine missing API methods. Installed client unchanged. |
 | 2026-12-27 startup and schedule review | 1.37.2 verified locally. The checkpoint protects desktop data, scopes two migrations and respects model reconnects. [Upstream comparison](docs/reports/2026-12-27-nod-upstream.md) |
 | Port of Nod from TypeScript to Rust | Done 2026-12-11, by the parity standard in [docs/parity-audit.md](docs/parity-audit.md) |
 | Full code review of 1.36.6 | Done 2026-12-12: 26 findings, [docs/code-review-1.36.6.md](docs/code-review-1.36.6.md) |

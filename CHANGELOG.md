@@ -2,9 +2,10 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
-## 1.37.3 — 2026-12-27
+## 1.37.3 — 2026-12-28
 
 - Main schedules use the latest eligible submitted Telegram or WhatsApp Cloud conversation. Bot schedules stay on web. History and latest runs distinguish confirmed delivery from waiting, blocked, unconfirmed, unrouted and silent results.
+- Telegram resumes refused text parts after explicit rate limits. A reset blocks queued replies. Missing attachments produce a notice and an incomplete delivery result.
 - Direct chat requests retrieve relevant, current notes from the same chat. Compaction keeps a bounded record of requests and reported tool outcomes. Model and tool completions renew a 30-minute inactivity window up to four hours per turn.
 - Saving an edited spreadsheet creates a version and preserves the original. A stale save returns HTTP 409. Hosted clients can query desktop capabilities without activating a browser bridge.
 

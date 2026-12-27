@@ -1,8 +1,9 @@
 # Handoff
 
-## Current checkpoint, 2026-12-27
+## Current checkpoint, 2026-12-28
 
 1.37.3 implements [hosted parity](docs/adr/0006-hosted-parity.md) for delivery, memory and missing HTTP methods.
+The [review record](docs/reviews/2026-12-27-hosted-parity.md) lists checks and limits.
 A configured main schedule may now deliver to the latest eligible owner conversation.
 Validate with synthetic accounts before any rollout. The installed frontend remains pinned.
 

@@ -2,7 +2,8 @@
 
 ## 2026-12-27 scheduled delivery, continuity and hosted API
 
-Approved, in progress from 1e800cc, dev mode mvp. Work back to back in one batch.
+Approved 2026-12-27 and completed 2026-12-28 in 1.37.3 from 1e800cc, dev mode mvp.
+[Review and verification](docs/reviews/2026-12-27-hosted-parity.md). One batch.
 The coordinator owns schedule routing, history, hosted desktop responses, integration
 and Git. Separate workers own memory recall and compaction, and artifact saves.
 Use upstream e8e32558 for contracts. Keep the installed bundle unchanged.
