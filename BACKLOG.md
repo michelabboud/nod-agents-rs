@@ -4,9 +4,12 @@ Work that was found or postponed and is not done. One line per item: date, sourc
 
 ## Defects and limits
 
+- 2026-12-27 · [upstream review](docs/reports/2026-12-27-nod-upstream.md) · open — Reconcile nine missing HTTP methods and the newer bot, task and schedule contracts before updating the web bundle. Track delivery, recall, compaction, provider, browser wait, retention, native desktop and evaluation differences in the linked comparison.
+- 2026-12-27 · desktop startup review · fixed in 1.37.2, found on 32be9dc — Missing PG_VERSION can lead to replacement of an existing cluster. Preserve the profile and refuse initialization when data exists or state records a completed setup.
+
 - 2026-12-20 · [release re-review](docs/reviews/2026-12-20-release-gate-rereview-9bd83fc.md) · [1.36.44 follow-up](docs/handoffs/2026-12-20-1.36.44-candidate.md) under verification after two holds on 1.36.43. All blockers and majors require disposition against the integrated candidate. No owner waivers recorded. Browser history navigation requires explicit destinations until the worker can report the target before moving.
 
-- 2026-12-19 · CI repair · open — **Schema set-up reads `information_schema` without naming a schema.** `initialize_database` looks columns up by table name only, so a database holding the same table in two schemas fails with "more than one row returned by a subquery". Harmless with one schema (today's deployments); qualify the lookups with `table_schema = current_schema()` before anything shares a database between schemas.
+- 2026-12-19 · CI repair · fixed in 1.37.2 — Startup now resolves both the approval type and archive timestamp against the target relation. Two PostgreSQL regression tests cover duplicate table names across schemas.
 - 2026-12-18 · owner direction after the Rust crate discovery (1.36.21) · done in 1.36.32 — **Build a Rust-first artifact tool with Python as a fallback and add new artifact kinds.** See the [completed plan](docs/plans/2026-12-18-rust-artifact-tool.md) and the [crate discovery report](docs/reports/2026-12-18-rust-artifact-crates-discovery.md). Per-command approvals remain tracked below.
 
 - 2026-12-15 · plans 01-06 close-out · open — **A crash in the refresh-commit window can still need a new sign-in.** The rotated credential is committed to the vault immediately after the exchange (Plan 03 slice 3C), so the loss window is that one commit; a crash inside it loses the replacement and surfaces as a forced reconnect. Nothing durable can exist before the exchange, so this matches the upstream residual shape.
