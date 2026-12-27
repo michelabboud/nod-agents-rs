@@ -1,8 +1,17 @@
 # Handoff
 
+## Current checkpoint, 2026-12-27
+
+1.37.2 includes [startup and scheduling repairs](docs/reviews/2026-12-27-startup-schedules.md).
+The [upstream comparison](docs/reports/2026-12-27-nod-upstream.md) covers the pull through e8e32558.
+Local checks passed. No production profile, installed bundle or live process was upgraded.
+The earlier release notes below describe historical work.
+
+## Historical alpha preparation
+
 The 1.37.0 alpha candidate builds on checkpoint 1.36.44 (`ccb92f0`). Use the [release checklist](docs/release-checklist.md) and verify the exact candidate's GitHub runs before publishing. Earlier review records cover the changes named in each report.
 
-## Current handoff — paused 2026-12-21 after the 1.37.1 connector fix
+## Previous handoff — paused 2026-12-21 after the 1.37.1 connector fix
 
 Code checkpoint: `ad7500e` (`checkpoint/1.37.1`, pushed to `main`).
 Detailed version: [1.37.1 connector fix](docs/handoffs/2026-12-21-1.37.1-connector-fix.md).

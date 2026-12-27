@@ -6,7 +6,7 @@ Dev mode: mvp. Treat local profile data as sensitive. A damaged profile or a
 second database schema must never cause replacement of user data or select
 the wrong migration. Use synthetic profiles and a disposable database only.
 
-Authorized and running 2026-12-27. One maintenance batch on main, base
+Authorized and completed 2026-12-27. [Review and checks](docs/reviews/2026-12-27-startup-schedules.md). One maintenance batch on main, base
 `32be9dc`. Tasks run back to back. The coordinator owns schema detection
 (db.rs and fresh_boot.rs), desktop startup (launch.rs), schedule reconnect handling (models.rs), tests and integration.
 Three read-only Git comparisons cover server/runtime, providers/tests and
