@@ -1616,26 +1616,6 @@ impl Models {
         ) else {
             return false;
         };
-        if self.chosen(&cache, false, Some(&selection)).is_none() {
-            // workModel would throw for an unusable own/schedule pick;
-            // upstream paused() catches and returns false only when the
-            // routed selection itself cannot resolve. A resolved but
-            // unconnected selection still reports its retry state
-            // below through the backup rule.
-            if route_selection(
-                &cache.rows,
-                &cache.selection,
-                &cache.routes,
-                light.as_ref(),
-                "schedule",
-                None,
-            )
-            .is_none()
-                && own.is_none()
-            {
-                return false;
-            }
-        }
         let now_ms = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
         let paused = |choice: &Selection| -> bool {
             let Some(row) = cache
@@ -1645,9 +1625,12 @@ impl Models {
             else {
                 return false;
             };
-            requested_ids(&row.record, &choice.model_id)
-                .iter()
-                .any(|id| row.retry.get(id).and_then(Value::as_i64).unwrap_or(0) > now_ms)
+            let ids = requested_ids(&row.record, &choice.model_id);
+            // An expired retry timer cannot restore a disconnected account.
+            (!ids.is_empty() && row.record.status != "connected")
+                || ids
+                    .iter()
+                    .any(|id| row.retry.get(id).and_then(Value::as_i64).unwrap_or(0) > now_ms)
         };
         if !paused(&selection) {
             return false;
@@ -7900,6 +7883,37 @@ mod tests {
             issue: None,
             retry: Map::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn schedule_stays_paused_until_model_reconnects() {
+        let models = test_models();
+        let selection = Selection {
+            connection_id: Uuid::new_v4(),
+            model_id: "fixture".into(),
+            effort: "off".into(),
+        };
+        let mut row = route_test_row(selection.connection_id);
+        row.record.status = "reconnect".into();
+        row.record.models.push(ModelDefinition::from_value(&json!({
+            "choice": {"id": "fixture", "name": "Fixture", "efforts": ["off"]},
+            "spec": {"provider": "anthropic"}
+        })));
+        row.retry.insert("fixture".into(), json!(1));
+        {
+            let mut cache = models.cache.write().unwrap();
+            cache.rows.push(row);
+            cache.selection = Some(selection.clone());
+        }
+        assert!(models.paused_schedule_now(None));
+        assert!(models.paused_schedule_now(Some(&selection)));
+        let missing = Selection {
+            model_id: "unknown".into(),
+            ..selection
+        };
+        assert!(!models.paused_schedule_now(Some(&missing)));
+        models.cache.write().unwrap().rows[0].record.status = "connected".into();
+        assert!(!models.paused_schedule_now(None));
     }
 
     #[test]
