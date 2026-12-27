@@ -49,9 +49,29 @@ use crate::guard::{
 };
 use crate::tools::{ToolDispatch, ToolDispatchContext, ToolRegistry, UnavailableToolRegistry};
 
-/// Wall-clock bound for one turn execution (upstream
-/// `turnMaxWallClockMs`, plan §2.2 item 5): 30 minutes.
-pub const TURN_MAX_WALL_CLOCK: Duration = Duration::from_secs(30 * 60);
+/// Completed model and tool steps renew the inactivity window. Custom
+/// execution limits (including delegate timeouts) remain absolute ceilings.
+pub const TURN_MAX_WALL_CLOCK: Duration = Duration::from_secs(4 * 60 * 60);
+const TURN_INACTIVITY: Duration = Duration::from_secs(30 * 60);
+
+struct TurnTimer {
+    ceiling: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+}
+
+impl TurnTimer {
+    fn new(start: tokio::time::Instant, limit: Duration) -> Self {
+        Self {
+            ceiling: start + limit,
+            deadline: start + limit.min(TURN_INACTIVITY),
+        }
+    }
+    fn progress(&mut self, now: tokio::time::Instant) {
+        if now < self.deadline {
+            self.deadline = self.ceiling.min(now + TURN_INACTIVITY);
+        }
+    }
+}
 
 /// Default bound on tool-dispatch rounds per turn. Upstream imposes
 /// no main-turn round cap (the loop ends on model stop, `shouldStop`,
@@ -375,11 +395,7 @@ pub fn build_turn_request(ctx: &TurnContext, cancel: CancellationToken) -> TurnR
 /// carries a session log (Slice 5 replaces the last-30 slice),
 /// else the loader-supplied history unchanged.
 pub fn effective_history(ctx: &TurnContext) -> Vec<HistoryMessage> {
-    if ctx.session_entries.is_empty() {
-        ctx.history.clone()
-    } else {
-        crate::session::history_from_entries(&ctx.session_entries)
-    }
+    loop_history(ctx, &ctx.session_entries)
 }
 
 fn build_step_request_with_history(
@@ -482,10 +498,9 @@ fn classify_failure(
 
 fn loop_history(ctx: &TurnContext, entries: &[SessionEntry]) -> Vec<HistoryMessage> {
     if entries.is_empty() {
-        ctx.history.clone()
-    } else {
-        crate::session::history_from_entries(entries)
+        return ctx.history.clone();
     }
+    crate::session::history_from_entries(entries)
 }
 
 /// Run one compaction attempt over the loop-local session log and
@@ -834,6 +849,22 @@ impl TurnExecutor {
         // Slice 5 session/compaction state: a loop-local log
         // (compaction rewrites only this copy; appended entries
         // ride the settle plan for persistence).
+        let mut timer = TurnTimer::new(tokio::time::Instant::now(), self.wall_clock);
+        let mut total_usage: Option<Usage> = None;
+        let mut ran_non_read_tool = false;
+        // All summary paths share the turn deadline and preserve the
+        // accumulated usage and write status when that deadline wins.
+        macro_rules! bounded_summary {
+            ($work:expr) => {{
+                tokio::select!{
+                    biased;
+                    _=cancel.cancelled()=>return SettlePlan::cancelled(ran_non_read_tool),
+                    _=tokio::time::sleep_until(timer.deadline)=>return SettlePlan::failed(
+                        ModelFailure::simple(ModelFailureKind::Timeout),total_usage,ran_non_read_tool),
+                    value=$work=>value,
+                }
+            }};
+        }
         let mut entries = ctx.session_entries.clone();
         let mut compaction_disabled = false;
         let mut overflow_attempted = false;
@@ -843,7 +874,7 @@ impl TurnExecutor {
             let budget = crate::compaction::budget_for_window(window);
             if let crate::compaction::CompactionOutcome::Failed {
                 kind: ModelFailureKind::RateLimited,
-            } = run_compaction(
+            } = bounded_summary!(run_compaction(
                 &mut entries,
                 appended,
                 &budget,
@@ -851,9 +882,7 @@ impl TurnExecutor {
                 summary_instructions,
                 &cancel,
                 false,
-            )
-            .await
-            {
+            )) {
                 compaction_disabled = true;
             }
             if cancel.is_cancelled() {
@@ -861,12 +890,9 @@ impl TurnExecutor {
             }
         }
 
-        let deadline = tokio::time::Instant::now() + self.wall_clock;
         let mut progress = ToolProgress::new();
         let mut gate = AdmissionGate::new();
         let mut delegate_cap = delegate_child.then(DelegateStopCap::default);
-        let mut total_usage: Option<Usage> = None;
-        let mut ran_non_read_tool = false;
         let mut uncertain_calls: Vec<nod_ports::ToolCall> = Vec::new();
         let mut dispatch_rounds = 0usize;
         let mut loaded_tools = HashSet::new();
@@ -909,7 +935,7 @@ impl TurnExecutor {
                 biased;
                 _ = cancel.cancelled() => return SettlePlan::cancelled(ran_non_read_tool),
                 _ = &mut lease_wait => return SettlePlan::interrupted(ran_non_read_tool),
-                result = tokio::time::timeout_at(deadline, agent.run_turn(request)) => result,
+                result = tokio::time::timeout_at(timer.deadline, agent.run_turn(request)) => result,
             };
 
             // Cancellation/lease loss that landed while the step ran
@@ -940,7 +966,7 @@ impl TurnExecutor {
                     let failure = error.failure();
                     if failure.kind == ModelFailureKind::ContextTooLarge
                         && !ran_non_read_tool
-                        && try_overflow_compaction(
+                        && bounded_summary!(try_overflow_compaction(
                             &mut entries,
                             appended,
                             ctx,
@@ -949,8 +975,7 @@ impl TurnExecutor {
                             &cancel,
                             &mut overflow_attempted,
                             &mut compaction_disabled,
-                        )
-                        .await
+                        ))
                     {
                         continue;
                     }
@@ -958,6 +983,7 @@ impl TurnExecutor {
                 }
                 Ok(Ok(outcome)) => outcome,
             };
+            timer.progress(tokio::time::Instant::now());
             add_usage(&mut total_usage, outcome.usage);
 
             if outcome.status == AgentOutcomeStatus::Failed {
@@ -966,7 +992,7 @@ impl TurnExecutor {
                     .unwrap_or_else(|| ModelFailure::simple(ModelFailureKind::Unknown));
                 if failure.kind == ModelFailureKind::ContextTooLarge
                     && !ran_non_read_tool
-                    && try_overflow_compaction(
+                    && bounded_summary!(try_overflow_compaction(
                         &mut entries,
                         appended,
                         ctx,
@@ -975,8 +1001,7 @@ impl TurnExecutor {
                         &cancel,
                         &mut overflow_attempted,
                         &mut compaction_disabled,
-                    )
-                    .await
+                    ))
                 {
                     continue;
                 }
@@ -1135,7 +1160,7 @@ impl TurnExecutor {
                     biased;
                     _ = cancel.cancelled() => return SettlePlan::cancelled(ran_non_read_tool),
                     _ = wait_for_lease_loss() => return SettlePlan::interrupted(ran_non_read_tool),
-                    _ = tokio::time::sleep_until(deadline) => return SettlePlan::failed(
+                    _ = tokio::time::sleep_until(timer.deadline) => return SettlePlan::failed(
                         ModelFailure::simple(ModelFailureKind::Timeout),
                         total_usage,
                         ran_non_read_tool,
@@ -1216,7 +1241,7 @@ impl TurnExecutor {
                     biased;
                     _ = cancel.cancelled() => Err(DispatchStop::Cancelled),
                     _ = wait_for_lease_loss() => Err(DispatchStop::LeaseLost),
-                    _ = tokio::time::sleep_until(deadline) => Err(DispatchStop::Deadline),
+                    _ = tokio::time::sleep_until(timer.deadline) => Err(DispatchStop::Deadline),
                     result = async {
                         if can_write {
                             attempt_id = tools.begin_write(call, &dispatch_ctx).await
@@ -1229,7 +1254,7 @@ impl TurnExecutor {
                         if lease_lost.as_ref().is_some_and(CancellationToken::is_cancelled) {
                             return Err(DispatchStop::LeaseLost);
                         }
-                        if tokio::time::Instant::now() >= deadline {
+                        if tokio::time::Instant::now() >= timer.deadline {
                             return Err(DispatchStop::Deadline);
                         }
                         entered_dispatch = true;
@@ -1243,6 +1268,9 @@ impl TurnExecutor {
                         Ok(tools.dispatch_classified(call, &dispatch_ctx, classified).await)
                     } => result,
                 };
+                if dispatched.is_ok() {
+                    timer.progress(tokio::time::Instant::now());
+                }
                 let mut write_outcome = match &dispatched {
                     Ok(ToolDispatch::OutcomeUnknown(_)) => ToolWriteOutcome::Unknown,
                     Err(_) if entered_dispatch && can_write => ToolWriteOutcome::Unknown,
@@ -1525,7 +1553,7 @@ impl TurnExecutor {
                 let budget = crate::compaction::budget_for_window(window);
                 if let crate::compaction::CompactionOutcome::Failed {
                     kind: ModelFailureKind::RateLimited,
-                } = run_compaction(
+                } = bounded_summary!(run_compaction(
                     &mut entries,
                     appended,
                     &budget,
@@ -1533,9 +1561,7 @@ impl TurnExecutor {
                     summary_instructions,
                     &cancel,
                     false,
-                )
-                .await
-                {
+                )) {
                     compaction_disabled = true;
                 }
             }
@@ -2438,7 +2464,7 @@ impl ToolRegistry for DelegateToolRegistry {
     }
 }
 
-/// Run one turn with the default 30-minute wall clock and no
+/// Run one turn with the default inactivity and wall-clock limits and no
 /// lease-loss signal.
 pub async fn execute_turn(
     agent: &dyn Agent,
@@ -4197,6 +4223,48 @@ mod tests {
         assert_eq!(request.history[1].text, "kept");
     }
 
+    #[tokio::test]
+    async fn continuity_record_is_historical_data_outside_the_system_summary() {
+        use nod_ports::agent::SessionMessage;
+        let mut context = ctx();
+        context.session_entries = vec![
+            SessionEntry::message("goal", None, SessionMessage::user("Return invoice.pdf")),
+            SessionEntry::message(
+                "sensitive",
+                None,
+                SessionMessage::user("password: do-not-copy"),
+            ),
+            SessionEntry::message(
+                "tool",
+                None,
+                SessionMessage::tool_result(
+                    "a",
+                    "write",
+                    r#"{"status":"saved","path":"invoice.pdf","body":"do-not-copy"}"#,
+                    false,
+                ),
+            ),
+        ];
+        let summarizer = FakeSummarizer {
+            result: Ok("summary".to_owned()),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        crate::compaction::compact_for_overflow(
+            &mut context.session_entries,
+            &crate::compaction::budget_for_window(8192).with_keep_recent(0),
+            &summarizer,
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+        let request = build_turn_request(&context, CancellationToken::new());
+        assert_eq!(request.history[0].text, "summary");
+        assert_eq!(request.history[1].role, "assistant");
+        assert!(request.history[1].text.contains("Return invoice.pdf"));
+        assert!(request.history[1].text.contains("saved"));
+        assert!(!request.history[1].text.contains("do-not-copy"));
+    }
+
     struct RecordingAgent {
         calls: Arc<AtomicUsize>,
         histories: Arc<Mutex<Vec<Vec<HistoryMessage>>>>,
@@ -4251,6 +4319,49 @@ mod tests {
             })
             .collect();
         context
+    }
+
+    #[tokio::test]
+    async fn hanging_initial_compaction_obeys_absolute_deadline() {
+        let agent = RecordingAgent {
+            calls: Arc::new(AtomicUsize::new(0)),
+            histories: Arc::new(Mutex::new(Vec::new())),
+            fail_first_too_large: false,
+        };
+        struct Hanging;
+        #[async_trait::async_trait]
+        impl Summarizer for Hanging {
+            async fn summarize(
+                &self,
+                _: nod_ports::agent::SummarizeRequest,
+                _: CancellationToken,
+            ) -> Result<String, ModelFailure> {
+                std::future::pending().await
+            }
+        }
+        let context = session_ctx(20);
+        let executor = TurnExecutor::new(Duration::from_millis(10));
+        let plan = tokio::time::timeout(
+            Duration::from_secs(2),
+            executor.execute_with_tools_steering_and_compaction(
+                &agent,
+                &UnavailableToolRegistry,
+                &context,
+                CancellationToken::new(),
+                None,
+                &[],
+                false,
+                None,
+                None,
+                SteerQueue::new(),
+                &Hanging,
+                None,
+            ),
+        )
+        .await
+        .expect("compaction must obey the turn ceiling");
+        assert_eq!(plan.failure.unwrap().kind, ModelFailureKind::Timeout);
+        assert!(agent.histories.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -5137,6 +5248,24 @@ mod tests {
                     if call_id == "write" && error.contains("may have completed")
             )));
         }
+    }
+
+    #[test]
+    fn continuity_progress_extends_only_live_turns_up_to_four_hours() {
+        let start = tokio::time::Instant::now();
+        let mut timer = TurnTimer::new(start, TurnExecutor::default().wall_clock());
+        let minute = Duration::from_secs(60);
+        assert_eq!(timer.deadline, start + minute * 30);
+        for n in 1..=11 {
+            timer.progress(start + minute * (20 * n));
+        }
+        assert_eq!(timer.deadline, start + minute * 240);
+        let mut stalled = TurnTimer::new(start, TURN_MAX_WALL_CLOCK);
+        stalled.progress(start + minute * 31);
+        assert_eq!(stalled.deadline, start + minute * 30);
+        let mut child = TurnTimer::new(start, Duration::from_secs(45));
+        child.progress(start + Duration::from_secs(40));
+        assert_eq!(child.deadline, start + Duration::from_secs(45));
     }
 
     #[tokio::test]

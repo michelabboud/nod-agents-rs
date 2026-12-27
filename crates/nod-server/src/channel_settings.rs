@@ -496,11 +496,18 @@ impl ChannelSettings {
     }
 
     async fn store_read(&self) -> ChannelResult<Vec<SettingsRow>> {
+        self.store_read_on(&mut *self.pool.acquire().await?).await
+    }
+
+    async fn store_read_on(
+        &self,
+        conn: &mut sqlx::PgConnection,
+    ) -> ChannelResult<Vec<SettingsRow>> {
         let rows: Vec<(String, bool, Option<String>, Value)> = sqlx::query_as(
             "SELECT provider,enabled,ciphertext,summary FROM channel_settings WHERE owner_id=$1 ORDER BY provider",
         )
         .bind(&self.owner_id)
-        .fetch_all(&self.pool)
+        .fetch_all(conn)
         .await?;
         Ok(rows
             .into_iter()
@@ -587,7 +594,20 @@ impl ChannelSettings {
     }
 
     pub async fn environment(&self) -> ChannelResult<BTreeMap<String, String>> {
-        let rows = self.store_read().await?;
+        self.environment_from(self.store_read().await?).await
+    }
+
+    pub(crate) async fn environment_on(
+        &self,
+        conn: &mut sqlx::PgConnection,
+    ) -> ChannelResult<BTreeMap<String, String>> {
+        self.environment_from(self.store_read_on(conn).await?).await
+    }
+
+    async fn environment_from(
+        &self,
+        rows: Vec<SettingsRow>,
+    ) -> ChannelResult<BTreeMap<String, String>> {
         let mut result: BTreeMap<String, String> = BTreeMap::new();
         for values in self.managed.values() {
             result.extend(values.clone());

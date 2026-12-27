@@ -2,6 +2,10 @@
 
 ## Current checkpoint, 2026-12-27
 
+1.37.3 implements [hosted parity](docs/adr/0006-hosted-parity.md) for delivery, memory and missing HTTP methods.
+A configured main schedule may now deliver to the latest eligible owner conversation.
+Validate with synthetic accounts before any rollout. The installed frontend remains pinned.
+
 1.37.2 includes [startup and scheduling repairs](docs/reviews/2026-12-27-startup-schedules.md).
 The [upstream comparison](docs/reports/2026-12-27-nod-upstream.md) covers the pull through e8e32558.
 Local checks passed. No production profile, installed bundle or live process was upgraded.

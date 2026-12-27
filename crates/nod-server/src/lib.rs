@@ -2427,6 +2427,30 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(account::updates_email),
         )
         .route(
+            "/api/computer-use/kept-out-names",
+            get(account::kept_out_names),
+        )
+        .route(
+            "/api/chrome-browser",
+            get(account::chrome_status).patch(account::chrome_unavailable),
+        )
+        .route(
+            "/api/chrome-browser/connect",
+            axum::routing::post(account::chrome_unavailable),
+        )
+        .route(
+            "/api/chrome-browser/disconnect",
+            axum::routing::post(account::chrome_unavailable),
+        )
+        .route(
+            "/api/chrome-browser/stop",
+            axum::routing::post(account::chrome_unavailable),
+        )
+        .route(
+            "/api/chrome-browser/allow-host",
+            axum::routing::post(account::chrome_unavailable).delete(account::chrome_unavailable),
+        )
+        .route(
             "/api/computer-use",
             get(account::computer_use_status).patch(account::computer_use_patch),
         )
@@ -2491,7 +2515,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/artifacts/{id}/metadata", get(artifacts::metadata))
         .route(
             "/api/artifacts/{id}",
-            get(artifacts::download).delete(artifacts::remove),
+            get(artifacts::download).delete(artifacts::remove).merge(
+                axum::routing::put(artifacts::save).layer(axum::extract::DefaultBodyLimit::max(
+                    objects::FILE_BYTES + 64 * 1024,
+                )),
+            ),
         )
         .route("/api/events", get(events_stream))
         .route(

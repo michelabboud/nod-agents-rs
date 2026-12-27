@@ -698,6 +698,36 @@ async fn route_strictness_suite() {
             }
         }
     }
+    let (status, chrome) = call(&app, Method::GET, "/api/chrome-browser", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        chrome,
+        serde_json::json!({
+            "available":false,"enabled":false,"allowAllSites":true,"chromeInstalled":false,
+            "nativeHostRegistered":false,"connected":false,"extensionVersion":null,
+            "profileName":null,"activeTab":null,"bridgeError":null,"extensionError":null,
+            "allowedHosts":[],"onceHosts":[]
+        })
+    );
+    assert_eq!(
+        call(&app, Method::GET, "/api/computer-use/kept-out-names", None).await,
+        (StatusCode::OK, serde_json::json!({"names":{}}))
+    );
+    for (method, path) in [
+        (Method::PATCH, "/api/chrome-browser"),
+        (Method::POST, "/api/chrome-browser/connect"),
+        (Method::POST, "/api/chrome-browser/disconnect"),
+        (Method::POST, "/api/chrome-browser/stop"),
+        (Method::POST, "/api/chrome-browser/allow-host"),
+        (Method::DELETE, "/api/chrome-browser/allow-host"),
+    ] {
+        let (status, body) = call(&app, method, path, Some(r#"{"extra":true}"#)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(
+            body["error"],
+            "Chrome browser access works in the Nod desktop app."
+        );
+    }
     // Computer-use routes answer the no-desktop 503 before any
     // body validation (upstream checks `!desktop` ahead of the
     // strict parse), so even a fielded body gets 503 here, never

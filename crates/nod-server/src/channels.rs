@@ -92,6 +92,7 @@ fn permitted(env: &BTreeMap<String, String>, provider: ChannelProvider, sender_i
 /// One `Arc` is shared by the supervisor-spawned poll loop and
 /// built per-request by the webhook handlers from `AppState`.
 pub struct ChannelDrain {
+    data_root: std::path::PathBuf,
     pool: PgPool,
     owner_id: String,
     settings: Arc<ChannelSettings>,
@@ -107,6 +108,7 @@ pub struct ChannelDrain {
 impl ChannelDrain {
     pub fn from_state(state: &AppState) -> Option<Arc<Self>> {
         Some(Arc::new(Self {
+            data_root: state.data_root.clone(),
             pool: state.pool.clone()?,
             owner_id: state.owner_id.clone(),
             settings: state.channel_settings.clone()?,
@@ -1515,9 +1517,106 @@ pub async fn run_supervisor(
     }
 }
 
+#[async_trait::async_trait]
+impl crate::schedules::OwnerChannelPort for ChannelDrain {
+    async fn owner_channel(&self, conn: &mut sqlx::PgConnection) -> (String, Option<String>) {
+        let web = ("web".to_string(), None);
+        let Ok(env) = self.settings.environment_on(conn).await else {
+            tracing::warn!(event = "schedule_channel_settings_unavailable");
+            return web;
+        };
+        let recent = sqlx::query_as::<_, (String, String, String, String, String)>(
+            "SELECT provider,account_id,sender_id,channel,source_id FROM (
+               SELECT DISTINCT ON (channel) provider,account_id,sender_id,channel,source_id,created_at
+               FROM channel_inbox WHERE owner_id=$1 AND state='submitted' AND channel IS NOT NULL
+                 AND thread_id=provider || ':' || sender_id
+               ORDER BY channel,created_at DESC,source_id DESC
+             ) recent ORDER BY created_at DESC,source_id DESC LIMIT 20")
+            .bind(&self.owner_id).fetch_all(conn).await;
+        let Ok(recent) = recent else {
+            tracing::warn!(event = "schedule_channel_lookup_failed");
+            return web;
+        };
+        for (provider, account, sender, channel, source) in recent {
+            let Some(kind) = ChannelProvider::parse(&provider) else {
+                continue;
+            };
+            if channel == conversation_channel(kind, &account, &sender)
+                && configured_recipient(&env, kind, &account, &sender)
+            {
+                return (channel, Some(source));
+            }
+        }
+        web
+    }
+}
+
+fn configured_recipient(
+    env: &BTreeMap<String, String>,
+    kind: ChannelProvider,
+    account: &str,
+    sender: &str,
+) -> bool {
+    permitted(env, kind, sender)
+        && match kind {
+            ChannelProvider::Telegram => TelegramConfig::from_environment(env)
+                .ok()
+                .flatten()
+                .is_some_and(|cfg| cfg.account_id == account),
+            ChannelProvider::Whatsapp => WhatsAppConfig::from_environment(env)
+                .ok()
+                .flatten()
+                .is_some_and(|cfg| cfg.phone_number_id == account),
+        }
+}
+
 impl ChannelDrain {
+    async fn delivery_files(
+        &self,
+        thread: Option<Uuid>,
+        attachments: &Value,
+    ) -> Option<Vec<crate::channel_transports::OutboundAttachment>> {
+        let mut files = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        let mut remaining = crate::objects::FILE_BYTES;
+        for item in attachments.as_array()? {
+            let id = Uuid::parse_str(item.get("id")?.as_str()?).ok()?;
+            if !ids.insert(id) {
+                continue;
+            }
+            let row = crate::artifacts::read_row(&self.pool, &self.owner_id, id)
+                .await
+                .ok()??;
+            let path = crate::artifacts::owner_directory(&self.data_root, &self.owner_id)
+                .join(id.to_string());
+            if row.thread_id != Some(thread?)
+                || std::path::Path::new(&row.storage_path) != path
+                || row.expires_at.is_some()
+            {
+                return None;
+            }
+            let size = usize::try_from(row.size).ok()?;
+            remaining = remaining.checked_sub(size)?;
+            let metadata = tokio::fs::symlink_metadata(&path).await.ok()?;
+            if !metadata.is_file() || metadata.len() != size as u64 {
+                return None;
+            }
+            let bytes = tokio::fs::read(&path).await.ok()?;
+            if bytes.len() != size {
+                return None;
+            }
+            files.push(crate::channel_transports::OutboundAttachment {
+                name: row.name,
+                mime_type: row.mime_type,
+                size: i64::from(row.size),
+                bytes,
+            });
+        }
+        Some(files)
+    }
+
     /// One outbox step: discover assistant replies to channel
-    /// turns (upstream `enqueueOutbox`, exact-join arm), claim the
+    /// turns and pinned scheduled destinations, claim the
     /// oldest pending row, gate on permission/private links, post
     /// through the provider transport, and settle
     /// `sent`/`blocked`/`uncertain`. A started-but-unconfirmed
@@ -1525,13 +1624,32 @@ impl ChannelDrain {
     /// recovery maps stale `sending` the same way). Errors are
     /// logged by the caller and retried next tick.
     async fn outbox_tick(&self, env: &BTreeMap<String, String>) -> Result<(), TransportError> {
+        self.outbox_step(env, |transport, message| async move {
+            transport.post(&message).await
+        })
+        .await
+    }
+
+    async fn outbox_step<Fut>(
+        &self,
+        env: &BTreeMap<String, String>,
+        post: impl FnOnce(Arc<dyn MessagingTransport + 'static>, OutboundMessage) -> Fut + Send,
+    ) -> Result<(), TransportError>
+    where
+        Fut: std::future::Future<
+                Output = Result<crate::channel_transports::PostReport, TransportError>,
+            > + Send,
+    {
         sqlx::query(
             "INSERT INTO channel_outbox(message_id, source_id) \
              SELECT m.id, i.source_id FROM messages m \
              JOIN turns t ON t.id = m.turn_id AND t.owner_id = m.owner_id \
-             JOIN channel_inbox i ON i.turn_id = t.id AND i.owner_id = m.owner_id \
-               AND i.state = 'submitted' \
+             JOIN channel_inbox i ON i.owner_id = m.owner_id AND i.state='submitted' \
+               AND (i.turn_id=t.id OR (t.channel_source_id=i.source_id AND t.channel=i.channel \
+                 AND (t.source='schedule' OR EXISTS (SELECT 1 FROM turns root WHERE root.id=t.session_id \
+                    AND root.owner_id=t.owner_id AND root.source='schedule' AND root.channel_source_id=i.source_id)))) \
              WHERE m.owner_id = $1 AND m.role = 'assistant' AND m.bot_id IS NULL \
+               AND m.hidden_at IS NULL AND t.bot_id IS NULL \
                AND t.channel IS NOT NULL AND t.channel <> 'web' \
              ON CONFLICT (message_id) DO NOTHING",
         )
@@ -1541,9 +1659,10 @@ impl ChannelDrain {
         .map_err(provider_error)?;
 
         let claim: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT message_id FROM channel_outbox WHERE state = 'pending' \
-             ORDER BY created_at LIMIT 1",
+            "SELECT o.message_id FROM channel_outbox o JOIN messages m ON m.id=o.message_id \
+             WHERE o.state = 'pending' AND m.owner_id=$1 AND (o.retry_at IS NULL OR o.retry_at<=now()) ORDER BY o.created_at LIMIT 1",
         )
+        .bind(&self.owner_id)
         .fetch_optional(&self.pool)
         .await
         .map_err(provider_error)?;
@@ -1552,8 +1671,8 @@ impl ChannelDrain {
         };
         let claim_id = Uuid::new_v4();
         let claimed = sqlx::query(
-            "UPDATE channel_outbox SET state = 'preparing', claim_id = $2 \
-             WHERE message_id = $1 AND state = 'pending'",
+            "UPDATE channel_outbox SET state = 'preparing', claim_id = $2, updated_at=now() \
+             WHERE message_id = $1 AND state = 'pending' AND (retry_at IS NULL OR retry_at<=now())",
         )
         .bind(message_id)
         .bind(claim_id)
@@ -1564,20 +1683,58 @@ impl ChannelDrain {
             return Ok(());
         }
 
-        let row: Option<(String, String, String, String, String, String)> = sqlx::query_as(
+        type PendingPost = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            bool,
+            bool,
+            bool,
+            Option<String>,
+            Vec<String>,
+            Option<Uuid>,
+            Value,
+        );
+        let row = sqlx::query_as::<_, PendingPost>(
             "SELECT m.text, i.provider, i.account_id, i.sender_id, i.thread_id, \
-                        i.source_id \
-                 FROM messages m \
+                        i.source_id, i.turn_id IS NOT DISTINCT FROM t.id AS direct, \
+                        (m.hidden_at IS NULL AND m.bot_id IS NULL AND t.bot_id IS NULL \
+                          AND m.owner_id=$3 AND i.owner_id=$3 AND i.state='submitted' \
+                          AND (i.turn_id=t.id OR (i.source_id=t.channel_source_id AND i.channel=t.channel \
+                              AND i.thread_id=i.provider || ':' || i.sender_id))) IS TRUE, \
+                        i.provider='whatsapp' AND NOT EXISTS (SELECT 1 FROM channel_inbox w WHERE w.owner_id=$3 \
+                          AND w.provider=i.provider AND w.account_id=i.account_id AND w.sender_id=i.sender_id \
+                          AND w.received_at>now()-interval '24 hours' AND w.state='submitted'),o.parts_digest,o.provider_message_ids,m.thread_id,m.attachments \
+                 FROM messages m JOIN turns t ON t.id=m.turn_id AND t.owner_id=m.owner_id \
                  JOIN channel_outbox o ON o.message_id = m.id \
                  JOIN channel_inbox i ON i.source_id = o.source_id \
                  WHERE m.id = $1 AND o.claim_id = $2",
         )
         .bind(message_id)
         .bind(claim_id)
+        .bind(&self.owner_id)
         .fetch_optional(&self.pool)
         .await
         .map_err(provider_error)?;
-        let Some((text, provider, account_id, sender_id, thread_id, source_id)) = row else {
+        let Some((
+            text,
+            provider,
+            account_id,
+            sender_id,
+            thread_id,
+            source_id,
+            direct,
+            valid,
+            expired,
+            digest,
+            confirmed,
+            message_thread,
+            attachments,
+        )) = row
+        else {
             return Ok(());
         };
         // Provider message id rides in the source id suffix
@@ -1586,14 +1743,16 @@ impl ChannelDrain {
         let user_provider_id = source_id.splitn(4, ':').nth(3).map(str::to_string);
         let provider_kind = ChannelProvider::parse(&provider);
         let blocked = match provider_kind {
-            Some(kind) if permitted(env, kind, &sender_id) => None,
+            _ if !valid => Some("message_changed"),
+            _ if expired => Some("reply_window_closed"),
+            Some(kind) if configured_recipient(env, kind, &account_id, &sender_id) => None,
             _ => Some("channel_access_changed"),
         };
         let blocked =
             blocked.or_else(|| contains_private_link(&text).then_some("presentation_unavailable"));
         if let Some(reason) = blocked {
             sqlx::query(
-                "UPDATE channel_outbox SET state = 'blocked', reason = $3, claim_id = NULL \
+                "UPDATE channel_outbox SET state = 'blocked', reason = $3, claim_id = NULL, updated_at=now() \
                  WHERE message_id = $1 AND claim_id = $2",
             )
             .bind(message_id)
@@ -1616,7 +1775,7 @@ impl ChannelDrain {
                 else {
                     return Ok(());
                 };
-                Arc::new(TelegramTransport::new(config))
+                Arc::new(TelegramTransport::new(config).for_outbox(digest, confirmed))
             }
             ChannelProvider::Whatsapp => {
                 let Some(config) = WhatsAppConfig::from_environment(env)
@@ -1629,26 +1788,73 @@ impl ChannelDrain {
                 Arc::new(WhatsAppCloudTransport::new(config))
             }
         };
-        sqlx::query(
-            "UPDATE channel_outbox SET state = 'sending' \
-             WHERE message_id = $1 AND claim_id = $2 AND state = 'preparing'",
-        )
+        let files = self.delivery_files(message_thread, &attachments).await;
+        let unavailable = files.is_none();
+        let mut outbound = OutboundMessage::text_only(&thread_id, &text);
+        let notice = "One or more files could not be delivered here. Open the report in Nod.";
+        if let Some(files) = files {
+            outbound.attachments = files;
+            outbound.attachment_failure_text = Some(notice.into());
+        } else {
+            outbound.text_markdown = format!("{text}\n\n{notice}").trim().to_owned();
+        }
+        let allowed = self
+            .environment()
+            .await
+            .is_ok_and(|current| configured_recipient(&current, kind, &account_id, &sender_id));
+        let sending = sqlx::query(
+            "UPDATE channel_outbox o SET state='sending',updated_at=now() FROM messages m,channel_inbox i
+             WHERE o.message_id=$1 AND o.claim_id=$2 AND o.state='preparing'
+             AND m.id=o.message_id AND m.owner_id=$3 AND m.hidden_at IS NULL AND m.bot_id IS NULL
+             AND m.thread_id IS NOT DISTINCT FROM $4 AND m.text=$5 AND m.attachments=$6
+             AND (m.thread_id IS NULL OR EXISTS (SELECT 1 FROM threads th WHERE th.id=m.thread_id AND th.owner_id=$3 AND th.archived_at IS NULL))
+             AND i.source_id=o.source_id AND i.owner_id=$3 AND i.state='submitted' AND i.provider=$7
+             AND i.account_id=$8 AND i.sender_id=$9 AND i.thread_id=$10 AND $11")
         .bind(message_id)
         .bind(claim_id)
+        .bind(&self.owner_id)
+        .bind(message_thread)
+        .bind(&text)
+        .bind(&attachments)
+        .bind(&provider)
+        .bind(&account_id)
+        .bind(&sender_id)
+        .bind(&thread_id)
+        .bind(allowed)
         .execute(&self.pool)
         .await
         .map_err(provider_error)?;
-        let mut outbound = OutboundMessage::text_only(thread_id, text);
-        outbound.reply_to_provider_id = user_provider_id;
-        match transport.post(&outbound).await {
-            Ok(report) => {
+        if sending.rows_affected() != 1 {
+            sqlx::query(
+                "UPDATE channel_outbox SET state='blocked',reason=$3,claim_id=NULL,updated_at=now()
+                WHERE message_id=$1 AND claim_id=$2 AND state='preparing'",
+            )
+            .bind(message_id)
+            .bind(claim_id)
+            .bind(if allowed {
+                "thread_changed"
+            } else {
+                "channel_access_changed"
+            })
+            .execute(&self.pool)
+            .await
+            .map_err(provider_error)?;
+            self.events.refresh();
+            return Ok(());
+        }
+        if direct {
+            outbound.reply_to_provider_id = user_provider_id;
+        }
+        match post(transport, outbound).await {
+            Ok(report) if !report.provider_message_ids.is_empty() => {
                 let delivery = match report.approval_delivery {
                     Some(ApprovalDelivery::Buttons) => Some("buttons"),
                     Some(ApprovalDelivery::Written) => Some("written"),
                     None => None,
                 };
                 sqlx::query(
-                    "UPDATE channel_outbox SET state = 'sent', \
+                    "UPDATE channel_outbox SET state=CASE WHEN $6 THEN 'blocked' ELSE 'sent' END,
+                       reason=CASE WHEN $6 THEN 'presentation_unavailable' END,retry_at=NULL,parts_digest=NULL, \
                        provider_message_id = $3, provider_message_ids = $4, \
                        approval_delivery = $5, claim_id = NULL, updated_at = now() \
                      WHERE message_id = $1 AND claim_id = $2",
@@ -1658,13 +1864,38 @@ impl ChannelDrain {
                 .bind(report.provider_message_ids.first().cloned())
                 .bind(&report.provider_message_ids)
                 .bind(delivery)
+                .bind(unavailable || !report.unsent.is_empty())
                 .execute(&self.pool)
                 .await
                 .map_err(provider_error)?;
-                self.events.refresh();
             }
-            Err(error) => {
-                tracing::warn!(event = "channel_outbox_post_failed", error = %error, "channel post failed; row marked uncertain");
+            Err(TransportError::TelegramRefused {
+                confirmed,
+                digest,
+                retry_after,
+            }) => {
+                let delay = retry_after
+                    .filter(|secs| (0..=900).contains(secs))
+                    .map(|secs| secs.max(1) as i32);
+                sqlx::query(
+                    "UPDATE channel_outbox SET provider_message_ids=$3,parts_digest=$4,
+                       state=CASE WHEN $5::int IS NOT NULL AND refusals<8 THEN 'pending' ELSE 'blocked' END,
+                       retry_at=CASE WHEN refusals<8 THEN now()+$5::int*interval '1 second' END,
+                       refusals=refusals+1,reason='service_refused',claim_id=NULL,updated_at=now()
+                     WHERE message_id=$1 AND claim_id=$2 AND state='sending'")
+                    .bind(message_id).bind(claim_id).bind(&confirmed).bind(digest).bind(delay)
+                    .execute(&self.pool).await.map_err(provider_error)?;
+            }
+            Err(TransportError::PresentationChanged) => {
+                sqlx::query("UPDATE channel_outbox SET state='blocked',reason='message_changed',claim_id=NULL,updated_at=now()
+                  WHERE message_id=$1 AND claim_id=$2 AND state='sending'")
+                    .bind(message_id).bind(claim_id).execute(&self.pool).await.map_err(provider_error)?;
+            }
+            Ok(_) | Err(_) => {
+                tracing::warn!(
+                    event = "channel_outbox_post_failed",
+                    "channel post unconfirmed"
+                );
                 sqlx::query(
                     "UPDATE channel_outbox SET state = 'uncertain', reason = 'send_not_confirmed', \
                        claim_id = NULL, updated_at = now() \
@@ -1677,6 +1908,7 @@ impl ChannelDrain {
                 .map_err(provider_error)?;
             }
         }
+        self.events.refresh();
         Ok(())
     }
 }
@@ -1865,19 +2097,32 @@ mod gap_channel_derivation_tests {
         let bot_reply = seed_turn(&pool, &owner, thread_id, Some(bot), &format!("bot-{run}")).await;
         let main_reply = seed_turn(&pool, &owner, thread_id, None, &format!("main-{run}")).await;
 
+        let configured = BTreeMap::from([
+            ("TELEGRAM_ENABLED".to_string(), "true".to_string()),
+            ("TELEGRAM_BOT_TOKEN".to_string(), "123:abc".to_string()),
+            (
+                "TELEGRAM_WEBHOOK_SECRET_TOKEN".to_string(),
+                "0123456789abcdef0123456789abcdef0123456789ab".to_string(),
+            ),
+            ("TELEGRAM_ALLOWED_USER_ID".to_string(), "999".to_string()),
+        ]);
         let settings = Arc::new(
             crate::channel_settings::ChannelSettings::new(
                 pool.clone(),
                 owner.clone(),
                 None,
                 Arc::new(nod_providers::ChatSdkSetupVerifier::new()),
-                BTreeMap::new(),
+                BTreeMap::from([(ChannelProvider::Telegram, configured.clone())]),
                 Arc::new(crate::channel_settings::RebuildingApplyHook::new()),
                 None,
             )
             .unwrap(),
         );
+        settings.initialize().await.unwrap();
+        let root = std::env::temp_dir().join(&owner);
+        std::fs::create_dir(&root).unwrap();
         let drain = ChannelDrain {
+            data_root: root.clone(),
             pool: pool.clone(),
             owner_id: owner.clone(),
             settings,
@@ -1908,5 +2153,186 @@ mod gap_channel_derivation_tests {
                 .await
                 .unwrap();
         assert_eq!(main_queued, 1, "main chat replies still queue");
+        // A scheduled reply has no inbound turn of its own. Bind it to the
+        // previously selected source, then revoke access before the tick.
+        let scheduled = Uuid::new_v4();
+        let source = format!("telegram:acct:sender:main-{run}");
+        sqlx::query("UPDATE channel_inbox SET thread_id='telegram:sender' WHERE source_id=$1")
+            .bind(&source)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO turns(id,owner_id,thread_id,session_id,source,channel_source_id,prompt,channel,status) VALUES($1,$2,$3,$1,'schedule',$4,'check','telegram:acct:sender','succeeded')")
+            .bind(scheduled).bind(&owner).bind(thread_id).bind(&source).execute(&pool).await.unwrap();
+        let reply = Uuid::new_v4();
+        sqlx::query("INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,$2,'assistant','report',$3,$4)")
+            .bind(reply).bind(&owner).bind(thread_id).bind(scheduled).execute(&pool).await.unwrap();
+        drain.outbox_tick(&BTreeMap::new()).await.unwrap();
+        let outcome: Option<(String, String, String)> =
+            sqlx::query_as("SELECT source_id,state,reason FROM channel_outbox WHERE message_id=$1")
+                .bind(reply)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            outcome,
+            Some((
+                source.clone(),
+                "blocked".into(),
+                "channel_access_changed".into()
+            ))
+        );
+        use crate::schedules::OwnerChannelPort;
+        let mut conn = pool.acquire().await.unwrap();
+        assert_eq!(drain.owner_channel(&mut conn).await, ("web".into(), None));
+        let channel = conversation_channel(ChannelProvider::Telegram, "123", "999");
+        sqlx::query("UPDATE channel_inbox SET account_id='123',sender_id='999',channel=$1,thread_id='telegram:999' WHERE source_id=$2")
+            .bind(&channel).bind(&source).execute(&mut *conn).await.unwrap();
+        assert_eq!(
+            drain.owner_channel(&mut conn).await,
+            (channel.clone(), Some(source.clone()))
+        );
+        sqlx::query("UPDATE turns SET channel=$1 WHERE id=$2")
+            .bind(channel)
+            .bind(scheduled)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        for confirmed in [true, false] {
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,$2,'assistant','report',$3,$4)")
+                .bind(id).bind(&owner).bind(thread_id).bind(scheduled).execute(&pool).await.unwrap();
+            drain
+                .outbox_step(&configured, async |_, message| {
+                    assert_eq!(message.thread_id, "telegram:999");
+                    assert!(message.reply_to_provider_id.is_none());
+                    if !confirmed {
+                        return Err(TransportError::Unsupported("unconfirmed"));
+                    }
+                    Ok(crate::channel_transports::PostReport {
+                        provider_message_ids: vec!["receipt".into()],
+                        approval_delivery: None,
+                        unsent: vec![],
+                    })
+                })
+                .await
+                .unwrap();
+            drain
+                .outbox_step(&configured, async |_, _| panic!("terminal post retried"))
+                .await
+                .unwrap();
+            let state: String =
+                sqlx::query_scalar("SELECT state FROM channel_outbox WHERE message_id=$1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(state, if confirmed { "sent" } else { "uncertain" });
+        }
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,$2,'assistant','report',$3,$4)")
+            .bind(id).bind(&owner).bind(thread_id).bind(scheduled).execute(&pool).await.unwrap();
+        drain
+            .outbox_step(&configured, async |_, _| {
+                Err(TransportError::TelegramRefused {
+                    confirmed: vec!["999:1".into()],
+                    digest: "prior".into(),
+                    retry_after: Some(60),
+                })
+            })
+            .await
+            .unwrap();
+        drain
+            .outbox_step(&configured, async |_, _| panic!("retry too early"))
+            .await
+            .unwrap();
+        let checkpoint: (String, Vec<String>, i32) = sqlx::query_as(
+            "SELECT state,provider_message_ids,refusals FROM channel_outbox WHERE message_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(checkpoint, ("pending".into(), vec!["999:1".into()], 1));
+        sqlx::query("UPDATE channel_outbox SET retry_at=now() WHERE message_id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // A changed presentation is terminal even after a rate limit.
+        drain
+            .outbox_step(&configured, async |_, _| {
+                Err(TransportError::PresentationChanged)
+            })
+            .await
+            .unwrap();
+        let result: (String, String) =
+            sqlx::query_as("SELECT state,reason FROM channel_outbox WHERE message_id=$1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(result, ("blocked".into(), "message_changed".into()));
+        let file = crate::artifacts::store_upload(&pool, &root, &owner, b"a,b", "result.csv", None)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE artifacts SET thread_id=$1,expires_at=NULL WHERE id=$2")
+            .bind(thread_id)
+            .bind(file.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for text in ["", "caption", "missing", "archived"] {
+            let attachment = if text == "missing" {
+                Uuid::new_v4()
+            } else {
+                file.id
+            };
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id,attachments) VALUES($1,$2,'assistant',$3,$4,$5,$6)")
+              .bind(id).bind(&owner).bind(text).bind(thread_id).bind(scheduled).bind(json!([{"id":attachment}])).execute(&pool).await.unwrap();
+            if text == "archived" {
+                sqlx::query("UPDATE threads SET archived_at=now() WHERE id=$1")
+                    .bind(thread_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            drain
+                .outbox_step(&configured, async |_, message| {
+                    assert_ne!(text, "archived");
+                    if text == "missing" {
+                        assert!(message.text_markdown.contains("Open the report in Nod"));
+                        assert!(message.attachments.is_empty());
+                    } else {
+                        assert_eq!(message.text_markdown, text);
+                        assert_eq!(message.attachments.len(), 1);
+                        assert_eq!(message.attachments[0].bytes, b"a,b");
+                    }
+                    Ok(crate::channel_transports::PostReport {
+                        provider_message_ids: vec!["receipt".into()],
+                        approval_delivery: None,
+                        unsent: vec![],
+                    })
+                })
+                .await
+                .unwrap();
+            let state: String =
+                sqlx::query_scalar("SELECT state FROM channel_outbox WHERE message_id=$1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                state,
+                if matches!(text, "archived" | "missing") {
+                    "blocked"
+                } else {
+                    "sent"
+                }
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

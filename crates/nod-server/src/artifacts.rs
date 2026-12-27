@@ -482,7 +482,13 @@ fn write_new_file(location: &Path, bytes: &[u8]) -> Result<(), ArtifactError> {
         options.mode(0o600);
     }
     let mut file = options.open(location)?;
-    file.write_all(bytes)?;
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        if let Err(cleanup) = std::fs::remove_file(location) {
+            tracing::warn!(event = "artifact_write_cleanup_failed", %cleanup);
+        }
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -705,6 +711,39 @@ fn scrub_artifact_links<'a>(text: &'a str, deleted: &[Uuid]) -> (Cow<'a, str>, b
     (Cow::Owned(scrubbed), has_body)
 }
 
+// Temporary uploads have no group yet. Serialize the first edit and deletion
+// on the file ID, then recheck for promotion while waiting. Once published,
+// use the same group lock as the agent's file publication path.
+async fn lock_group(
+    conn: &mut sqlx::PgConnection,
+    first: &ArtifactRow,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    let owner = &first.owner_id;
+    let key = first.artifact_group_id.unwrap_or(first.id);
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("artifact-group:{owner}:{key}"))
+        .execute(&mut *conn)
+        .await?;
+    if first.artifact_group_id.is_some() {
+        return Ok(first.artifact_group_id);
+    }
+    let promoted: Option<Uuid> = sqlx::query_scalar(
+        "SELECT artifact_group_id FROM artifacts WHERE owner_id=$1 AND id=$2 AND deleting_at IS NULL",
+    )
+    .bind(owner)
+    .bind(first.id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten();
+    if let Some(group) = promoted {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(format!("artifact-group:{owner}:{group}"))
+            .execute(conn)
+            .await?;
+    }
+    Ok(promoted)
+}
+
 /// Mark a whole version group deleting, scrub message references, and
 /// hide messages emptied by the scrub (upstream `deleteArtifact` DB
 /// half; file unlinking happens in the sweep).
@@ -716,12 +755,8 @@ pub async fn delete_artifact(
     let Some(first) = read_group_or_file(pool, owner_id, id).await? else {
         return Ok(false);
     };
-    let group_key = first.artifact_group_id.unwrap_or(first.id).to_string();
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-        .bind(format!("artifact-group:{owner_id}:{group_key}"))
-        .execute(tx.as_mut())
-        .await?;
+    let group = lock_group(tx.as_mut(), &first).await?;
     let deleted: Vec<Uuid> = sqlx::query_scalar(
         "WITH targets AS (SELECT id FROM artifacts WHERE owner_id=$1 \
              AND (artifact_group_id=$2 OR id=$3) AND deleting_at IS NULL ORDER BY id FOR UPDATE) \
@@ -729,7 +764,7 @@ pub async fn delete_artifact(
          FROM targets WHERE a.id=targets.id RETURNING a.id",
     )
     .bind(owner_id)
-    .bind(first.artifact_group_id)
+    .bind(group)
     .bind(id)
     .fetch_all(tx.as_mut())
     .await?;
@@ -907,11 +942,9 @@ fn artifact_error(error: ArtifactError) -> ApiError {
     }
 }
 
-pub async fn upload(
-    State(state): State<AppState>,
+async fn upload_parts(
     mut multipart: Multipart,
-) -> ApiResult<ArtifactView> {
-    let pool = state.require_pool()?.clone();
+) -> Result<(Vec<u8>, Option<String>, Option<String>), ApiError> {
     if let Some(mut field) = multipart
         .next_field()
         .await
@@ -920,7 +953,7 @@ pub async fn upload(
         if field.name() != Some("file") {
             return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid upload."));
         }
-        let filename = field.file_name().unwrap_or("file").to_string();
+        let filename = field.file_name().map(str::to_string);
         let declared = field.content_type().map(str::to_string);
         let mut bytes: Vec<u8> = Vec::new();
         let mut oversize = false;
@@ -959,22 +992,167 @@ pub async fn upload(
         {
             return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid upload."));
         }
-        let view = store_upload(
-            &pool,
-            &state.data_root,
-            &state.owner_id,
-            &bytes,
-            &filename,
-            declared.as_deref(),
-        )
-        .await
-        .map_err(artifact_error)?;
-        return Ok(Json(view));
+        if bytes.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Files must be between 1 byte and 90 MB.",
+            ));
+        }
+        return Ok((bytes, filename, declared));
     }
     Err(ApiError::new(
         StatusCode::BAD_REQUEST,
         "Choose a file to upload.",
     ))
+}
+
+pub async fn upload(
+    State(state): State<AppState>,
+    multipart: Multipart,
+) -> ApiResult<ArtifactView> {
+    let pool = state.require_pool()?;
+    let (bytes, filename, declared) = upload_parts(multipart).await?;
+    let view = store_upload(
+        pool,
+        &state.data_root,
+        &state.owner_id,
+        &bytes,
+        filename.as_deref().unwrap_or("file"),
+        declared.as_deref(),
+    )
+    .await
+    .map_err(artifact_error)?;
+    Ok(Json(view))
+}
+
+pub async fn save(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+    multipart: Multipart,
+) -> ApiResult<ArtifactView> {
+    let pool = state.require_pool()?;
+    let id = parse_uuid_param(&raw_id)?;
+    let (bytes, filename, _) = upload_parts(multipart).await?;
+    if filename.is_none_or(|name| name.is_empty()) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Choose a file to save.",
+        ));
+    }
+    let owner = &state.owner_id;
+    let missing = || ApiError::new(StatusCode::NOT_FOUND, "File not found.");
+    let initial = read_row(pool, owner, id)
+        .await
+        .map_err(artifact_error)?
+        .ok_or_else(missing)?;
+    let mut tx = pool.begin().await?;
+    let current_group = lock_group(tx.as_mut(), &initial).await?;
+    let row = sqlx::query(
+        "SELECT * FROM artifacts WHERE owner_id=$1 AND id=$2 AND deleting_at IS NULL FOR UPDATE",
+    )
+    .bind(owner)
+    .bind(id)
+    .fetch_optional(tx.as_mut())
+    .await?
+    .ok_or_else(missing)?;
+    let current = ArtifactRow::from_pgrow(&row);
+    if let Some(group) = current_group {
+        let latest: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM artifacts WHERE owner_id=$1 AND artifact_group_id=$2 \
+             AND deleting_at IS NULL ORDER BY artifact_version DESC LIMIT 1",
+        )
+        .bind(owner)
+        .bind(group)
+        .fetch_optional(tx.as_mut())
+        .await?;
+        if latest != Some(id) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "A newer version of this file exists. Open the latest version before saving.",
+            ));
+        }
+    }
+
+    // Only the file contents come from the form. Name, MIME type, thread and
+    // history belong to the original row. Never promote an unavailable upload.
+    let directory = owner_directory(&state.data_root, owner);
+    let source = directory.join(id.to_string());
+    let metadata = tokio::fs::symlink_metadata(&source)
+        .await
+        .map_err(|_| artifact_error(ArtifactError::Unavailable))?;
+    if Path::new(&current.storage_path) != source
+        || !metadata.is_file()
+        || metadata.len() != current.size as u64
+    {
+        return Err(artifact_error(ArtifactError::Unavailable));
+    }
+    if current.size as usize == bytes.len()
+        && tokio::fs::read(source)
+            .await
+            .map_err(|error| ApiError::internal("artifact_read", error))?
+            == bytes
+    {
+        tx.commit().await?;
+        return Ok(Json(artifact_view(&current)));
+    }
+
+    let group = current_group.unwrap_or_else(Uuid::new_v4);
+    let title = current
+        .artifact_title
+        .clone()
+        .unwrap_or_else(|| artifact_title(&current.name, None));
+    let kind = match current.artifact_type.as_deref() {
+        Some(value) => stored_type(Some(value)),
+        None => artifact_type(&current.name, &current.mime_type).unwrap_or("files"),
+    };
+    if current_group.is_none() {
+        sqlx::query(
+            "UPDATE artifacts SET artifact_group_id=$1, artifact_version=1, artifact_title=$2, \
+             artifact_type=$3, expires_at=NULL WHERE owner_id=$4 AND id=$5",
+        )
+        .bind(group)
+        .bind(&title)
+        .bind(kind)
+        .bind(owner)
+        .bind(id)
+        .execute(tx.as_mut())
+        .await?;
+    }
+    let version = current
+        .artifact_version
+        .unwrap_or(1)
+        .checked_add(1)
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "Version limit reached."))?;
+    let new_id = Uuid::new_v4();
+    let location = directory.join(new_id.to_string());
+    let inserted = sqlx::query(
+        "INSERT INTO artifacts(id,owner_id,thread_id,name,mime_type,size,storage_path,expires_at, \
+         artifact_group_id,artifact_version,artifact_title,source_path,artifact_type) \
+         VALUES($1,$2,$3,$4,$5,$6,$7,NULL,$8,$9,$10,$11,$12) RETURNING *",
+    )
+    .bind(new_id)
+    .bind(owner)
+    .bind(current.thread_id)
+    .bind(&current.name)
+    .bind(&current.mime_type)
+    .bind(bytes.len() as i32)
+    .bind(location.to_string_lossy().as_ref())
+    .bind(group)
+    .bind(version)
+    .bind(title)
+    .bind(current.source_path.as_deref().unwrap_or_default())
+    .bind(kind)
+    .fetch_one(tx.as_mut())
+    .await?;
+    // The new row is invisible until commit. Preserve the file on an ambiguous
+    // commit error because PostgreSQL may already have made the row visible.
+    tokio::task::spawn_blocking(move || write_new_file(&location, &bytes))
+        .await
+        .map_err(|error| ApiError::internal("artifact_write", error))?
+        .map_err(artifact_error)?;
+    tx.commit().await?;
+    state.events.refresh();
+    Ok(Json(artifact_view(&ArtifactRow::from_pgrow(&inserted))))
 }
 
 pub async fn renew(

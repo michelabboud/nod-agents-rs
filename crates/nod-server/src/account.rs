@@ -1573,6 +1573,28 @@ fn node_platform() -> &'static str {
     }
 }
 
+/// Hosted servers have no native application or personal Chrome bridge.
+pub async fn kept_out_names() -> ApiResult<Value> {
+    Ok(Json(json!({"names":{}})))
+}
+
+pub async fn chrome_status() -> ApiResult<Value> {
+    Ok(Json(json!({
+        "available": false, "enabled": false, "allowAllSites": true,
+        "chromeInstalled": false, "nativeHostRegistered": false,
+        "connected": false, "extensionVersion": null, "profileName": null,
+        "activeTab": null, "bridgeError": null, "extensionError": null,
+        "allowedHosts": [], "onceHosts": [],
+    })))
+}
+
+pub async fn chrome_unavailable() -> ApiResult<Value> {
+    Err(ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Chrome browser access works in the Nod desktop app.",
+    ))
+}
+
 /// `GET /api/computer-use` (computer-use.ts `status`): without the
 /// desktop host there is nothing to report, exactly upstream's
 /// no-desktop branch.

@@ -485,7 +485,10 @@ impl MemoryService {
     }
 
     pub async fn context(&self) -> MemoryResult<String> {
-        let tree = self.load_tree().await?;
+        Ok(Self::context_index(&self.load_tree().await?))
+    }
+
+    pub(crate) fn context_index(tree: &Tree) -> String {
         let mut lines: Vec<String> = Vec::new();
         if !tree.enabled {
             lines.push("savingEnabled: false".to_string());
@@ -493,12 +496,12 @@ impl MemoryService {
         if tree.sensitive {
             lines.push("sensitiveTopics: allowed".to_string());
         }
-        for (area, rows) in memory_tree::index_layout(&tree, true) {
+        for (area, rows) in memory_tree::index_layout(tree, true) {
             for row in rows {
                 lines.push(format!("{area}/{row}").replace('\n', "\n  "));
             }
         }
-        Ok(lines.join("\n"))
+        lines.join("\n")
     }
 
     async fn watermark<'e>(db: impl sqlx::PgExecutor<'e>) -> MemoryResult<String> {

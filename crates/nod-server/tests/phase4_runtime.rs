@@ -9496,7 +9496,13 @@ async fn a_late_apply_cannot_resurrect_an_append_compacted_by_the_next_turn() {
         let captured = steps.lock().expect("steps");
         assert_eq!(captured.len(), 2);
         assert!(captured[0].iter().any(|m| m.text == "unapplied reply"));
-        assert_eq!(captured[1].len(), 1);
+        assert_eq!(captured[1].len(), 2);
+        assert_eq!(captured[1][0].role, "system");
+        let record = &captured[1][1];
+        assert_eq!(record.role, "assistant");
+        assert!(record.text.contains("<action-ledger>"));
+        assert_eq!(record.text.matches("unapplied question").count(), 1);
+        assert!(!record.text.contains("unapplied reply"));
         assert_eq!(captured[1][0].text, summary);
     }
     let compacted = session_blob_text(&pool, &owner, session).await;
@@ -9508,6 +9514,8 @@ async fn a_late_apply_cannot_resurrect_an_append_compacted_by_the_next_turn() {
     let (_, third) = submit_and_claim(&pool, &owner, "open after compaction").await;
     let (context, load) = load_session_for(&pool, &owner, &third).await;
     assert!(context.history.iter().any(|m| m.text == summary));
+    let record = steps.lock().unwrap()[1][1].clone();
+    assert_eq!(context.history.iter().filter(|m| **m == record).count(), 1);
     assert!(
         context
             .history

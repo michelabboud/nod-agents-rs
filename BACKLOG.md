@@ -4,7 +4,7 @@ Work that was found or postponed and is not done. One line per item: date, sourc
 
 ## Defects and limits
 
-- 2026-12-27 · [upstream review](docs/reports/2026-12-27-nod-upstream.md) · open — Reconcile nine missing HTTP methods and the newer bot, task and schedule contracts before updating the web bundle. Track delivery, recall, compaction, provider, browser wait, retention, native desktop and evaluation differences in the linked comparison.
+- 2026-12-27 · [upstream review](docs/reports/2026-12-27-nod-upstream.md) · open — The nine missing methods now have hosted implementations. Before updating the web bundle, qualify the client against Rust including bot, task and schedule payloads. Track linked WhatsApp, attachments, mail polling, model streaming progress, full cross-channel history recall, provider, browser wait, retention, native desktop and evaluation differences in the linked comparison.
 - 2026-12-27 · desktop startup review · fixed in 1.37.2, found on 32be9dc — Missing PG_VERSION can lead to replacement of an existing cluster. Preserve the profile and refuse initialization when data exists or state records a completed setup.
 
 - 2026-12-20 · [release re-review](docs/reviews/2026-12-20-release-gate-rereview-9bd83fc.md) · [1.36.44 follow-up](docs/handoffs/2026-12-20-1.36.44-candidate.md) under verification after two holds on 1.36.43. All blockers and majors require disposition against the integrated candidate. No owner waivers recorded. Browser history navigation requires explicit destinations until the worker can report the target before moving.

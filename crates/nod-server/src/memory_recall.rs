@@ -2,7 +2,7 @@
 //! rank note/message selection for a turn through the memory
 //! curator, with deterministic caps and a find() fallback.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -489,4 +489,252 @@ impl MemoryRecall {
 
 pub fn data_rule() -> &'static str {
     DATA_RULE
+}
+
+/// Derive both parts from one owner snapshot. Apply the same chat and
+/// expiry filters to the index so it cannot reintroduce excluded notes.
+pub(crate) fn request_memory(
+    mut tree: crate::memory_tree::Tree,
+    bot_id: Option<uuid::Uuid>,
+    query: Option<&str>,
+) -> (String, Vec<Value>) {
+    let now = crate::memory::now_iso();
+    let today = &now[..10];
+    let bot = bot_id.map(|id| id.to_string());
+    tree.entries.retain(|entry| {
+        entry.bot == bot
+            && entry.expires.as_deref().is_none_or(|d| d >= today)
+            && !is_unsafe(&[
+                Some(&entry.path()),
+                Some(&entry.text),
+                entry.abstract_text.as_deref(),
+            ])
+    });
+    let notes = query
+        .map(|text| select_notes(&tree, text, bot_id, today))
+        .unwrap_or_default();
+    (MemoryService::context_index(&tree), notes)
+}
+
+// Stay within a small portion of even a compact context. Skip whole records
+// that do not fit instead of chopping off a qualification or a correction.
+const NOTE_BUDGET_BYTES: usize = 8_192;
+const MAX_QUERY_CHARS: usize = 4_000;
+const MAX_FOCUS_CHARS: usize = 200;
+const STOP_WORDS: &str = "the and for that this with from have what when where which who whom whose will would could should about into your our their there here been were was are is can did does not but you they them she her his him its just like more some than then very please thanks thank hello hey hi okay ok sure need want make know tell give take also still only how why many much has had am an as at be by do go he if in it me my no of on or so to up we";
+const RESTRICTIONS: &[&str] = &[
+    "never",
+    "cannot",
+    "custody",
+    "confidential",
+    "private",
+    "forbidden",
+    "restricted",
+    "instead",
+    "moved",
+    "changed",
+    "cancelled",
+    "canceled",
+    "deadline",
+    "only",
+    "prefer",
+    "always",
+];
+
+fn recall_terms(text: &str) -> BTreeSet<String> {
+    crate::memory_tree::words(text)
+        .into_iter()
+        .filter(|word| !STOP_WORDS.split_ascii_whitespace().any(|w| w == word))
+        .collect()
+}
+
+fn identifiers(text: &str) -> BTreeSet<String> {
+    text.split_whitespace()
+        .map(|s| {
+            s.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '#' | '$' | '£' | '€'))
+        })
+        .filter(|s| {
+            s.contains('@')
+                || (s.contains(['-', '#', '$', '£', '€'])
+                    && s.contains(|c: char| c.is_ascii_digit()))
+        })
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn select_notes(
+    tree: &crate::memory_tree::Tree,
+    prompt: &str,
+    bot_id: Option<uuid::Uuid>,
+    today: &str,
+) -> Vec<Value> {
+    use crate::memory_tree::{status_of, words};
+    let prompt = selection_text(prompt.trim(), MAX_QUERY_CHARS);
+    let focus = prompt
+        .split_inclusive(['?', '!', '\n', '？', '。', '؟'])
+        .rfind(|s| s.trim_end().ends_with(['?', '？', '؟']))
+        .unwrap_or(&prompt);
+    let focus = selection_text(focus, MAX_FOCUS_CHARS);
+    let terms = recall_terms(&prompt);
+    let asked = recall_terms(&focus);
+    let ids = identifiers(&focus);
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let lowered = prompt.to_lowercase();
+    let aggregate = ["how many", "list all", "how much"]
+        .iter()
+        .any(|phrase| lowered.contains(phrase))
+        || terms
+            .iter()
+            .any(|t| matches!(t.as_str(), "total" | "count" | "compare" | "every" | "sum"));
+    let personal = terms.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "recommend" | "suggest" | "advice" | "prefer" | "draft" | "tone" | "style"
+        )
+    });
+    let bot = bot_id.map(|id| id.to_string());
+    let mut matches = Vec::new();
+    let mut frequency = HashMap::new();
+    for note in &tree.entries {
+        if note.bot != bot || note.expires.as_deref().is_some_and(|date| date < today) {
+            continue;
+        }
+        let path = note.path();
+        let text = format!("{path} {}", note.text);
+        let tokens: BTreeSet<_> = words(&text).into_iter().collect();
+        let hits: Vec<_> = terms.iter().filter(|term| tokens.contains(*term)).collect();
+        let entity_hit = note.fact.as_ref().is_some_and(|fact| {
+            fact.entities.iter().any(|entity| {
+                let entity_terms = recall_terms(entity);
+                !entity_terms.is_empty() && entity_terms.is_subset(&asked)
+            }) || fact
+                .occurred_on
+                .as_ref()
+                .is_some_and(|date| ids.contains(date))
+        });
+        if (hits.is_empty() && !entity_hit) || is_unsafe(&[Some(&path), Some(&note.text)]) {
+            continue;
+        }
+        for term in &hits {
+            *frequency.entry(*term).or_insert(0usize) += 1;
+        }
+        let lowered = note.text.to_lowercase();
+        let restricted = RESTRICTIONS.iter().any(|word| tokens.contains(*word))
+            || ["do not", "don't", "no longer", "not allowed"]
+                .iter()
+                .any(|s| lowered.contains(s));
+        // Entity and restriction bonuses follow the deterministic upstream
+        // ranking. Require a topical match even for preferences.
+        let mut score = 6 * ids.intersection(&identifiers(&text)).count()
+            + 5 * usize::from(entity_hit)
+            + 4 * usize::from(restricted)
+            + usize::from(status_of(note) == "stated");
+        if personal && matches!(note.area.as_str(), "preferences" | "lessons") {
+            score += 3;
+        }
+        matches.push((score, hits, note, path));
+    }
+    let count = matches.len() as f64;
+    let mut ranked = matches
+        .into_iter()
+        .map(|(bonus, hits, note, path)| {
+            let score = hits.into_iter().fold(bonus as f64, |score, term| {
+                let rarity = (count / frequency[term] as f64).ln_1p() / count.ln_1p();
+                score + rarity * if asked.contains(term) { 4.0 } else { 2.0 }
+            });
+            (score, note, path)
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.updated.cmp(&a.1.updated))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut remaining = NOTE_BUDGET_BYTES - 2;
+    ranked.into_iter().filter_map(|(_, note, path)| {
+        let record = json!({"path": path, "text": note.text, "status": status_of(note), "updated": note.updated});
+        remaining = remaining.checked_sub(record.to_string().len() + 1)?;
+        Some(record)
+    }).take(if aggregate { 100 } else { 12 }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory_tree::{Entry, Tree};
+
+    fn note(slug: &str, text: &str) -> Entry {
+        Entry {
+            area: "preferences".into(),
+            slug: slug.into(),
+            text: text.into(),
+            updated: "2026-01-01".into(),
+            origin: "stated".into(),
+            edited: None,
+            sources: vec!["private-source".into()],
+            quote: Some("private-quote".into()),
+            bot: None,
+            expires: None,
+            abstract_text: None,
+            fact: None,
+        }
+    }
+
+    #[test]
+    fn continuity_filters_before_ranking_and_never_copies_source_bodies() {
+        let mut tree = Tree::empty();
+        let bot = uuid::Uuid::new_v4();
+        let mut other = note("other", "Never send the Mercury report");
+        other.bot = Some(bot.to_string());
+        let mut old = note("expired", "Never send the Mercury report");
+        old.expires = Some("2024-01-01".into());
+        tree.entries = vec![
+            note("background", "Mercury report schedule"),
+            other,
+            old,
+            note("unsafe", "Mercury sk-0123456789abcdef"),
+            note("current", "Mercury report deadline changed"),
+            note("unrelated", "Never publish this"),
+        ];
+        let select =
+            |tree: &Tree, bot| select_notes(tree, "Send the Mercury report", bot, "2026-01-01");
+        let main = select(&tree, None);
+        assert_eq!(main.len(), 2);
+        assert_eq!(main[0]["path"], "preferences/current");
+        assert!(!json!(main).to_string().contains("private-"));
+        let scoped = select(&tree, Some(bot));
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0]["path"], "preferences/other");
+        let (index, notes) = request_memory(tree.clone(), None, Some("Send the Mercury report"));
+        assert_eq!(notes, main);
+        assert!(index.contains("current"));
+        assert!(
+            !index.contains("other") && !index.contains("expired") && !index.contains("unsafe")
+        );
+        let (index, notes) = request_memory(tree.clone(), Some(bot), None);
+        assert!(index.contains("other") && !index.contains("current"));
+        assert!(notes.is_empty());
+        tree.enabled = false;
+        let (index, notes) = request_memory(tree, Some(bot), Some("Send the Mercury report"));
+        assert!(index.contains("savingEnabled: false") && index.contains("other"));
+        assert_eq!(notes, scoped);
+    }
+
+    #[test]
+    fn continuity_prioritizes_final_question_and_exact_identifiers_deterministically() {
+        let mut tree = Tree::empty();
+        tree.entries = (0..25)
+            .map(|n| note(&format!("item-{n}"), "General release INC-1234"))
+            .collect();
+        tree.entries.push(note("correct", "Check INC-123"));
+        let prompt = format!("{} What about INC-123?", "General release. ".repeat(500));
+        let hits = select_notes(&tree, &prompt, None, "2026-01-01");
+        assert_eq!(hits[0]["path"], "preferences/correct");
+        assert!(hits.len() <= 12);
+        tree.entries.reverse();
+        assert_eq!(hits, select_notes(&tree, &prompt, None, "2026-01-01"));
+        assert!(select_notes(&tree, "Thanks!", None, "2026-01-01").is_empty());
+    }
 }

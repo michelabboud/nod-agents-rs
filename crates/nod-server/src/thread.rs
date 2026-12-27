@@ -6058,6 +6058,8 @@ pub struct PromptContext {
     /// Saved-memory index text (`MemoryService::context`); empty
     /// when memory is disabled/unavailable. Untrusted data.
     pub memory_index: String,
+    /// Bounded matches for this direct request, including resumed chats.
+    pub recalled_notes: Vec<Value>,
     /// True when the session log resumed with existing context
     /// (Slice 5 `resumed` flag): the memory index was already sent
     /// to this session, so prompt assembly suppresses re-sending
@@ -6086,8 +6088,10 @@ type PromptPrefsRow = Option<(String, String, Option<String>, Option<String>, Op
 /// the core tables propagate; the memory/skills indexes fail soft
 /// to empty (logged by the caller path) because an index outage
 /// must not fail the owner's turn.
-pub async fn load_prompt_context(
+async fn load_prompt_context(
     pool: &PgPool,
+    turn_id: Uuid,
+    direct: bool,
     owner_id: &str,
     memory: Option<&crate::memory::MemoryService>,
     learned_skills: Option<&crate::learned_skills::LearnedSkills>,
@@ -6159,16 +6163,30 @@ pub async fn load_prompt_context(
         })
         .collect();
 
-    let memory_index = match memory {
-        Some(service) => match service.context().await {
-            Ok(text) => text,
-            Err(error) => {
-                tracing::warn!(event = "prompt_memory_index_failed", error = %error);
-                String::new()
+    // Only direct owner prompts drive retrieval. Read the persisted bot id
+    // independently of the optional roster lookup, including resumed sessions.
+    let (memory_index, recalled_notes) =
+        if let Some(service) = memory.filter(|m| m.owner_id() == owner_id) {
+            let scope = sqlx::query_as::<_, (Option<Uuid>, Option<String>)>(
+                "SELECT bot_id,CASE WHEN $3 AND source='user' AND NOT withdrawn THEN prompt END
+             FROM turns WHERE id=$1 AND owner_id=$2",
+            )
+            .bind(turn_id)
+            .bind(owner_id)
+            .bind(direct)
+            .fetch_optional(pool)
+            .await;
+            if let Ok(Some((bot, query))) = scope
+                && let Ok(tree) = service.load_tree().await
+            {
+                crate::memory_recall::request_memory(tree, bot, query.as_deref())
+            } else {
+                tracing::warn!(event = "prompt_memory_index_failed");
+                Default::default()
             }
-        },
-        None => String::new(),
-    };
+        } else {
+            Default::default()
+        };
     let learned = match learned_skills {
         Some(service) => match service.index().await {
             Ok(index) => index,
@@ -6188,6 +6206,7 @@ pub async fn load_prompt_context(
         recent_approvals,
         connected_apps,
         memory_index,
+        recalled_notes,
         session_resumed: false,
         learned_skills: learned,
         local_files_enabled,
@@ -6294,6 +6313,12 @@ pub fn prompt_context_data(prompt: &PromptContext) -> Value {
         data.insert(
             "memoryForThisRequest".to_string(),
             Value::String(prompt.memory_index.clone()),
+        );
+    }
+    if !prompt.recalled_notes.is_empty() {
+        data.insert(
+            "recalledNotes".to_string(),
+            Value::Array(prompt.recalled_notes.clone()),
         );
     }
     if !prompt.learned_skills.is_empty() {
@@ -17352,6 +17377,8 @@ async fn execute_claimed_registered(
     if let Some(built) = &tools {
         match load_prompt_context(
             pool,
+            claimed.id,
+            turn_role == PromptRole::Chat,
             owner_id,
             built.memory.as_deref(),
             built.learned_skills.as_deref(),
@@ -22239,6 +22266,11 @@ mod tests {
             "likes tea"
         );
         prompt.session_resumed = true;
+        prompt.recalled_notes = vec![serde_json::json!({"text":"likes tea"})];
+        assert_eq!(
+            prompt_context_data(&prompt)["recalledNotes"][0]["text"],
+            "likes tea"
+        );
         assert!(
             prompt_context_data(&prompt)
                 .get("memoryForThisRequest")

@@ -1286,6 +1286,8 @@ async fn run() -> anyhow::Result<()> {
         ));
         state.tasks = Some(tasks_service.clone());
         let mut schedule_ports = nod_server::schedules::SchedulePorts {
+            owner_channel: nod_server::channels::ChannelDrain::from_state(&state)
+                .map(|drain| drain as std::sync::Arc<dyn nod_server::schedules::OwnerChannelPort>),
             analytics: Some(std::sync::Arc::new(nod_server::analytics::AnalyticsSink {
                 analytics: state.analytics.clone().expect("analytics service"),
                 owner: config.owner_id.clone(),

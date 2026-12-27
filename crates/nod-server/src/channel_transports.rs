@@ -89,6 +89,14 @@ pub enum TransportError {
     /// Provider refused this item (4xx classification); the
     /// drain sends the attachment-failure notice instead.
     Refusal(String),
+    /// Explicit API refusal of a particular outbox text part. Network
+    /// errors never carry permission to resume a partially sent message.
+    TelegramRefused {
+        confirmed: Vec<String>,
+        digest: String,
+        retry_after: Option<i64>,
+    },
+    PresentationChanged,
     /// Transient failure; retry after `retry_after` when set,
     /// else the drain's backoff. Never retried inline here.
     Retryable {
@@ -117,6 +125,8 @@ impl std::fmt::Display for TransportError {
             TransportError::PairingUnavailable(what) => {
                 write!(f, "Channel pairing is unavailable: {what}.")
             }
+            TransportError::TelegramRefused { .. } => write!(f, "Telegram refused a message part."),
+            TransportError::PresentationChanged => write!(f, "The prepared message changed."),
             TransportError::Refusal(message) => write!(f, "{message}"),
             TransportError::Retryable { message, .. } => write!(f, "{message}"),
             TransportError::NotConfirmed(what) => write!(f, "{what}"),
@@ -1030,7 +1040,42 @@ impl CombinedTransport {
 
 // ---- Telegram transport -------------------------------------------------------------
 
+#[derive(Default)]
+struct TextCheckpoint {
+    digest: Option<String>,
+    confirmed: Vec<String>,
+}
+impl TextCheckpoint {
+    fn resume(&self, digest: &str, parts: usize) -> Result<Vec<String>, TransportError> {
+        if self.digest.as_deref().is_some_and(|saved| saved != digest)
+            || (!self.confirmed.is_empty()
+                && (self.digest.is_none() || self.confirmed.len() >= parts))
+        {
+            return Err(TransportError::PresentationChanged);
+        }
+        Ok(self.confirmed.clone())
+    }
+}
+
+#[test]
+fn telegram_checkpoint_resumes_only_matching_unfinished_parts() {
+    let saved = TextCheckpoint {
+        digest: Some("same".into()),
+        confirmed: vec!["999:1".into()],
+    };
+    assert_eq!(saved.resume("same", 2).unwrap(), ["999:1"]);
+    assert_eq!(
+        saved.resume("changed", 2),
+        Err(TransportError::PresentationChanged)
+    );
+    assert_eq!(
+        saved.resume("same", 1),
+        Err(TransportError::PresentationChanged)
+    );
+}
+
 pub struct TelegramTransport {
+    checkpoint: Option<TextCheckpoint>,
     client: TelegramClient,
     config: TelegramConfig,
     /// Polling always supports callback buttons; webhook support
@@ -1043,6 +1088,7 @@ impl TelegramTransport {
         let polling = config.mode == TelegramMode::Polling;
         Self {
             client: TelegramClient::new(config_token(&config)),
+            checkpoint: None,
             callbacks_supported: AtomicBool::new(polling),
             config,
         }
@@ -1052,9 +1098,15 @@ impl TelegramTransport {
         let polling = config.mode == TelegramMode::Polling;
         Self {
             client,
+            checkpoint: None,
             callbacks_supported: AtomicBool::new(polling),
             config,
         }
+    }
+
+    pub(crate) fn for_outbox(mut self, digest: Option<String>, confirmed: Vec<String>) -> Self {
+        self.checkpoint = Some(TextCheckpoint { digest, confirmed });
+        self
     }
 
     pub fn config(&self) -> &TelegramConfig {
@@ -1151,7 +1203,27 @@ impl MessagingTransport for TelegramTransport {
             }
         }
         fitted.retain(|chunk| !chunk.trim().is_empty());
-        let mut sent: Vec<String> = Vec::new();
+        let digest = self.checkpoint.as_ref().map(|_| {
+            sha256_hex(
+                serde_json::json!([
+                    self.config.account_id,
+                    chat,
+                    message.reply_to_provider_id,
+                    message
+                        .attachments
+                        .iter()
+                        .map(|f| (&f.name, &f.mime_type, sha256_hex(&f.bytes)))
+                        .collect::<Vec<_>>(),
+                    fitted
+                ])
+                .to_string()
+                .as_bytes(),
+            )
+        });
+        let mut sent = match (&self.checkpoint, &digest) {
+            (Some(checkpoint), Some(digest)) => checkpoint.resume(digest, fitted.len())?,
+            _ => Vec::new(),
+        };
         let mut unsent: Vec<UnsentFile> = Vec::new();
         let delivery = message.approval.as_ref().map(|(approve, decline)| {
             (
@@ -1168,7 +1240,7 @@ impl MessagingTransport for TelegramTransport {
             && !is_telegram_audio(&message.attachments[0]);
         let mut text_sent = false;
         if !single_file_caption {
-            for (index, chunk) in fitted.iter().enumerate() {
+            for (index, chunk) in fitted.iter().enumerate().skip(sent.len()) {
                 let keyboard = if index == 0 {
                     match (&delivery, &message.interaction) {
                         (Some((ApprovalDelivery::Buttons, approve, decline)), _) => {
@@ -1191,7 +1263,20 @@ impl MessagingTransport for TelegramTransport {
                     .client
                     .send_message(&chat, chunk, reply_to, keyboard.as_ref())
                     .await
-                    .map_err(|error| classify_telegram_error(&error))?;
+                    .map_err(|error| {
+                        if let (Some(digest), TelegramError::Api(api)) = (&digest, &error)
+                            && (400..500).contains(&api.status)
+                            && !matches!(api.status, 408 | 409 | 499)
+                        {
+                            return TransportError::TelegramRefused {
+                                confirmed: sent.clone(),
+                                digest: digest.clone(),
+                                retry_after: (api.status == 429 && api.code == Some(429))
+                                    .then_some(api.retry_after.unwrap_or(1)),
+                            };
+                        }
+                        classify_telegram_error(&error)
+                    })?;
                 sent.push(composite_message_id(chat_id, id));
                 text_sent = true;
             }
@@ -1239,6 +1324,16 @@ impl MessagingTransport for TelegramTransport {
                 }),
                 Err(error) => return Err(error),
             }
+        }
+        // The caption was withheld from the text pass. Only local rejection
+        // or an explicit file refusal reaches this branch, never an unclear post.
+        if single_file_caption && !unsent.is_empty() {
+            let id = self
+                .client
+                .send_message(&chat, &fitted[0], self.reply_target(message), None)
+                .await
+                .map_err(|error| classify_telegram_error(&error))?;
+            sent.push(composite_message_id(chat_id, id));
         }
         if !unsent.is_empty()
             && let Some(notice) = message
@@ -2547,6 +2642,119 @@ mod tests {
             mode,
             account_id: "555000111".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn telegram_refusal_restarts_at_only_the_unconfirmed_part() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = requests.clone();
+        let app = Router::new().fallback(post(move |Json(body): Json<Value>| async move {
+            let mut calls = capture.lock().unwrap();
+            calls.push(body["text"].clone());
+            if calls.len() == 2 {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"ok":false,"error_code":429,"parameters":{"retry_after":60}})),
+                )
+            } else {
+                (
+                    StatusCode::OK,
+                    Json(json!({"ok":true,"result":{"message_id":calls.len()}})),
+                )
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let make = || {
+            TelegramTransport::with_client(
+                telegram_config(TelegramMode::Polling),
+                TelegramClient::with_api_url("synthetic".into(), format!("http://{address}")),
+            )
+        };
+        let message = OutboundMessage::text_only(
+            "telegram:999",
+            format!("{}{}", "a".repeat(3500), "b".repeat(1300)),
+        );
+        let failure = make()
+            .for_outbox(None, vec![])
+            .post(&message)
+            .await
+            .unwrap_err();
+        let TransportError::TelegramRefused {
+            confirmed,
+            digest,
+            retry_after,
+        } = failure
+        else {
+            panic!("expected explicit refusal")
+        };
+        assert_eq!(confirmed, ["999:1"]);
+        assert_eq!(retry_after, Some(60));
+        let restarted = make().for_outbox(Some(digest), confirmed);
+        assert_eq!(
+            restarted
+                .post(&OutboundMessage::text_only("telegram:999", "changed"))
+                .await
+                .unwrap_err(),
+            TransportError::PresentationChanged
+        );
+        let report = restarted.post(&message).await.unwrap();
+        server.abort();
+        assert_eq!(report.provider_message_ids, ["999:1", "999:3"]);
+        let calls = requests.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_ne!(calls[0], calls[1]);
+        assert_eq!(calls[1], calls[2]);
+    }
+
+    #[tokio::test]
+    async fn telegram_preserves_caption_when_attachment_cannot_be_sent() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        let texts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = texts.clone();
+        let app = Router::new()
+            .route(
+                "/{bot}/sendMessage",
+                post(move |Json(body): Json<Value>| async move {
+                    let mut sent = capture.lock().unwrap();
+                    sent.push(body["text"].clone());
+                    Json(json!({"ok":true,"result":{"message_id":sent.len()}}))
+                }),
+            )
+            .fallback(post(async || {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok":false,"error_code":400,"description":"File refused"})),
+                )
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TelegramClient::with_api_url(
+            "synthetic".into(),
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let transport =
+            TelegramTransport::with_client(telegram_config(TelegramMode::Polling), client)
+                .for_outbox(None, vec![]);
+        for size in [TELEGRAM_FILE_BYTES as i64 + 1, 3] {
+            let mut message = OutboundMessage::text_only("telegram:999", "Report ready");
+            message.attachment_failure_text = Some("Open in Nod".into());
+            message.attachments.push(OutboundAttachment {
+                name: "report.csv".into(),
+                mime_type: "text/csv".into(),
+                size,
+                bytes: b"a,b".to_vec(),
+            });
+            let report = transport.post(&message).await.unwrap();
+            assert_eq!(report.unsent.len(), 1);
+        }
+        server.abort();
+        assert_eq!(
+            *texts.lock().unwrap(),
+            ["Report ready", "Open in Nod", "Report ready", "Open in Nod"]
+        );
     }
 
     fn whatsapp_config() -> WhatsAppConfig {

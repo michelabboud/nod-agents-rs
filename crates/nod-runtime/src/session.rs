@@ -214,14 +214,28 @@ pub fn project(entries: &[SessionEntry]) -> Vec<ProjectedMessage> {
 /// design: assistant entries that only carry tool calls (empty
 /// text) are omitted, and tool results ride as `toolResult` texts.
 pub fn history_from_entries(entries: &[SessionEntry]) -> Vec<HistoryMessage> {
-    project(entries)
-        .into_iter()
-        .filter(|projected| !projected.message.text.is_empty())
-        .map(|projected| HistoryMessage {
-            role: projected.message.role,
-            text: projected.message.text,
-        })
-        .collect()
+    let mut history = Vec::new();
+    for projected in project(entries) {
+        let nod_ports::agent::SessionMessage { role, mut text, .. } = projected.message;
+        if projected.is_compaction {
+            let (prose, record) = crate::compaction::split_record(&text);
+            if record.is_some() {
+                // Owner excerpts and tool references must never acquire
+                // system authority from the compaction summary.
+                let offset = prose.len();
+                let record = text.split_off(offset);
+                if !text.is_empty() {
+                    history.push(HistoryMessage { role, text });
+                }
+                history.push(HistoryMessage::assistant(record));
+                continue;
+            }
+        }
+        if !text.is_empty() {
+            history.push(HistoryMessage { role, text });
+        }
+    }
+    history
 }
 
 /// Whether a session log has any projected context (upstream

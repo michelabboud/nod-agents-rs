@@ -1,5 +1,17 @@
 # Plan
 
+## 2026-12-27 scheduled delivery, continuity and hosted API
+
+Approved, in progress from 1e800cc, dev mode mvp. Work back to back in one batch.
+The coordinator owns schedule routing, history, hosted desktop responses, integration
+and Git. Separate workers own memory recall and compaction, and artifact saves.
+Use upstream e8e32558 for contracts. Keep the installed bundle unchanged.
+Sensitive data includes messages, memory and files. Bind delivery to one owner
+and original destination, never retry ambiguous sends, isolate memory by scope,
+and preserve originals on invalid or conflicting edits. Exercise synthetic
+records only, with no external recipients. Require regressions, workspace and
+PostgreSQL tests, formatting, Clippy, evals and independent reviews before push.
+
 ## 2026-12-27 startup review and upstream comparison
 
 Dev mode: mvp. Treat local profile data as sensitive. A damaged profile or a

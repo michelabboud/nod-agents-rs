@@ -334,7 +334,7 @@ pub trait WatchPort: Send + Sync {
 
 #[async_trait]
 pub trait OwnerChannelPort: Send + Sync {
-    async fn owner_channel(&self, conn: &mut PgConnection) -> String;
+    async fn owner_channel(&self, conn: &mut PgConnection) -> (String, Option<String>);
 }
 
 #[async_trait]
@@ -560,6 +560,8 @@ const ACTIVE_THREAD_M: &str = "m.thread_id=(SELECT th.id FROM threads th WHERE t
 const RUN_COLUMNS: &str = "r.id,r.schedule_id AS \"scheduleId\",r.title,r.turn_id AS \"turnId\", \
   r.scheduled_for AS \"scheduledFor\",r.time_zone AS \"timeZone\",r.created_at AS \"createdAt\", \
   u.status,u.error,r.observation,r.observed_at AS \"observedAt\", \
+  COALESCE(last_msg.channel,root.channel) AS delivery_channel,last_msg.id IS NOT NULL AS has_message, \
+  o.state AS delivery_state,o.reason AS delivery_reason, \
   m.id AS \"messageId\",m.text AS \"messageText\",files.id AS \"attachmentMessageId\", \
   (u.status='succeeded' AND u.error IS NULL AND r.observation IS NULL AND NOT EXISTS ( \
     SELECT 1 FROM turns st JOIN messages sm ON sm.turn_id=st.id AND sm.owner_id=st.owner_id \
@@ -584,7 +586,14 @@ fn run_joins() -> String {
       AND m.role='assistant' AND m.hidden_at IS NULL AND {ACTIVE_THREAD_M} \
       AND jsonb_array_length(m.attachments)>0 \
     ORDER BY st.created_at DESC,m.created_at DESC,m.id DESC LIMIT 1 \
-  ) files ON true"
+  ) files ON true \
+  LEFT JOIN turns root ON root.id=r.turn_id AND root.owner_id=r.owner_id \
+  LEFT JOIN LATERAL ( \
+    SELECT sm.id,st.channel FROM turns st JOIN messages sm ON sm.turn_id=st.id AND sm.owner_id=st.owner_id \
+    WHERE st.owner_id=r.owner_id AND (st.id=r.turn_id OR st.session_id=r.turn_id) \
+      AND sm.role='assistant' AND sm.hidden_at IS NULL \
+    ORDER BY sm.created_at DESC,sm.id DESC LIMIT 1 \
+  ) last_msg ON true LEFT JOIN channel_outbox o ON o.message_id=last_msg.id"
     )
 }
 
@@ -659,6 +668,7 @@ pub struct RunRow {
     pub message_id: Option<Uuid>,
     pub message_text: Option<String>,
     pub attachment_message_id: Option<Uuid>,
+    pub delivery: Value,
     pub quiet: bool,
     pub cursor_at: String,
 }
@@ -680,6 +690,13 @@ impl RunRow {
             message_id: row.get("messageId"),
             message_text: row.get("messageText"),
             attachment_message_id: row.get("attachmentMessageId"),
+            delivery: delivery_value(
+                row.get("status"),
+                row.get("delivery_channel"),
+                row.get("has_message"),
+                row.get("delivery_state"),
+                row.get("delivery_reason"),
+            ),
             quiet: row.get("quiet"),
             cursor_at: row.get("cursorAt"),
         }
@@ -808,6 +825,51 @@ fn format_en_gb(value: OffsetDateTime, time_zone: &str) -> String {
     )
 }
 
+// Preview prefers text in the active thread. Delivery follows the newest
+// visible assistant message, including attachment-only follow-ups.
+fn delivery_value(
+    status: &str,
+    channel: Option<&str>,
+    has_message: bool,
+    state: Option<&str>,
+    reason: Option<&str>,
+) -> Value {
+    let Some(channel) = channel else {
+        return Value::Null;
+    };
+    if matches!(status, "queued" | "running") {
+        return Value::Null;
+    }
+    let target = channel
+        .split(':')
+        .next()
+        .filter(|provider| matches!(*provider, "telegram" | "whatsapp"))
+        .unwrap_or("web");
+    let result = match state {
+        _ if !has_message => "nothing_sent",
+        Some("blocked") => "blocked",
+        Some("uncertain") => "not_confirmed",
+        Some("pending" | "preparing" | "sending") => "waiting",
+        Some("sent") => "sent",
+        _ => "not_routed",
+    };
+    let reason = reason.filter(|r| {
+        result == "blocked"
+            && matches!(
+                *r,
+                "message_owner_changed"
+                    | "question_closed"
+                    | "channel_access_changed"
+                    | "reply_window_closed"
+                    | "message_changed"
+                    | "presentation_unavailable"
+                    | "thread_changed"
+                    | "service_refused"
+            )
+    });
+    json!({"target":target,"result":result,"reason":reason})
+}
+
 fn run_value(row: &RunRow) -> Value {
     let message_preview = row.message_text.as_ref().map(|text| preview_text(text));
     json!({
@@ -831,6 +893,7 @@ fn run_value(row: &RunRow) -> Value {
         "messagePreview": message_preview.filter(|text| !text.is_empty()),
         "messageText": row.message_text,
         "attachmentMessageId": row.attachment_message_id.map(|id| id.to_string()),
+        "delivery":row.delivery,
         "quiet": row.quiet,
     })
 }
@@ -1828,12 +1891,12 @@ impl Schedules {
     ) -> ServiceResult<Uuid> {
         // Bot schedules always run in the web chat (upstream
         // `channel: schedule.botId ? 'web' : ...`).
-        let channel = if row.bot_id.is_some() {
-            "web".to_string()
+        let (channel, channel_source_id) = if row.bot_id.is_some() {
+            ("web".to_string(), None)
         } else {
             match &self.ports.owner_channel {
                 Some(port) => port.owner_channel(conn).await,
-                None => "web".to_string(),
+                None => ("web".to_string(), None),
             }
         };
         let turn_id = self
@@ -1848,6 +1911,7 @@ impl Schedules {
                     source: "schedule".to_string(),
                     source_id: Some(format!("schedule:{}:{}", row.id, job_id)),
                     channel: Some(channel),
+                    channel_source_id,
                     background: true,
                     bot_id: row.bot_id,
                     ..EnqueueOptions::default()
@@ -5036,8 +5100,8 @@ mod tests {
 
     #[async_trait]
     impl OwnerChannelPort for FixedOwnerChannel {
-        async fn owner_channel(&self, _conn: &mut PgConnection) -> String {
-            self.0.to_string()
+        async fn owner_channel(&self, _conn: &mut PgConnection) -> (String, Option<String>) {
+            (self.0.to_string(), None)
         }
     }
 
@@ -5102,5 +5166,54 @@ mod tests {
         let (channel, turn_bot) = run_now_turn(&schedules, &pool, &plain_schedule).await;
         assert_eq!(channel, "telegram");
         assert_eq!(turn_bot, None);
+        let id: Uuid = serde_json::from_value(plain_schedule["id"].clone()).unwrap();
+        let filter = json!({"scheduleId":id});
+        let queued = schedules.history(&filter).await.unwrap();
+        assert_eq!(queued["runs"][0].get("delivery"), Some(&Value::Null));
+        let turn: Uuid = serde_json::from_value(queued["runs"][0]["turnId"].clone()).unwrap();
+        sqlx::query("UPDATE turns SET status='succeeded' WHERE id=$1")
+            .bind(turn)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let latest = schedules.latest_runs_by_schedule(&[id]).await.unwrap();
+        assert_eq!(
+            latest[&id]["delivery"],
+            json!({"target":"telegram","result":"nothing_sent","reason":null})
+        );
+        let message = Uuid::new_v4();
+        sqlx::query("INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) SELECT $1,owner_id,'assistant','result',thread_id,id FROM turns WHERE id=$2")
+            .bind(message).bind(turn).execute(&pool).await.unwrap();
+        assert_eq!(
+            schedules.history(&filter).await.unwrap()["runs"][0]["delivery"]["result"],
+            "not_routed"
+        );
+        sqlx::query("INSERT INTO channel_inbox(source_id,provider,account_id,sender_id,thread_id,text,received_at,state,message_id,owner_id,channel) VALUES($1,'telegram','acct','sender','thread','sample',now(),'submitted',$2,$3,'telegram')")
+            .bind(&owner).bind(Uuid::new_v4()).bind(&owner).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO channel_outbox(message_id,source_id) VALUES($1,$2)")
+            .bind(message)
+            .bind(&owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (state, result) in [
+            ("pending", "waiting"),
+            ("preparing", "waiting"),
+            ("sending", "waiting"),
+            ("uncertain", "not_confirmed"),
+            ("sent", "sent"),
+            ("blocked", "blocked"),
+        ] {
+            sqlx::query("UPDATE channel_outbox SET state=$2,reason='channel_access_changed' WHERE message_id=$1").bind(message).bind(state).execute(&pool).await.unwrap();
+            let expected = json!({"target":"telegram","result":result,"reason":(state=="blocked").then_some("channel_access_changed")});
+            assert_eq!(
+                schedules.history(&filter).await.unwrap()["runs"][0]["delivery"],
+                expected
+            );
+            assert_eq!(
+                schedules.latest_runs_by_schedule(&[id]).await.unwrap()[&id]["delivery"],
+                expected
+            );
+        }
     }
 }
