@@ -20187,9 +20187,7 @@ mod tests {
         // Renaming `tasks` in the shared database races every other
         // Postgres test (their schema set-up recreates `tasks`, and the
         // rename back then fails), so this test gets a database of its
-        // own. A second schema in the shared database is not enough:
-        // schema set-up reads `information_schema` without naming a
-        // schema, so a duplicate table breaks it for everyone else.
+        // own so other tests always see their original tasks table.
         let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is set");
         let database = format!("test_sanitize_sites_{}", Uuid::new_v4().simple());
         let admin = sqlx::PgPool::connect(&url).await.unwrap();

@@ -372,6 +372,59 @@ async fn brief_owners(pool: &sqlx::PgPool) -> Vec<String> {
 
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres that may CREATE DATABASE"]
+async fn other_schema_does_not_break_approval_upgrade() {
+    initialized_probe(|pool| async move {
+        seed_legacy_message(&pool).await;
+        sqlx::raw_sql(
+            "CREATE SCHEMA other;
+             CREATE TABLE other.messages (approval_answer jsonb);
+             ALTER TABLE messages ALTER COLUMN approval_answer TYPE jsonb USING to_jsonb(approval_answer);
+             UPDATE messages SET approval_answer = 'false'::jsonb;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        nod_server::db::initialize_database(&pool, "brief-probe").await.unwrap();
+        let answer: bool = sqlx::query_scalar("SELECT approval_answer FROM messages")
+            .fetch_one(&pool).await.unwrap();
+        assert!(!answer);
+        sqlx::query("INSERT INTO other.messages VALUES ('{}'::jsonb)")
+            .execute(&pool).await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres that may CREATE DATABASE"]
+async fn other_schema_does_not_mask_archive_upgrade() {
+    initialized_probe(|pool| async move {
+        sqlx::raw_sql(
+            "CREATE SCHEMA other;
+             ALTER TABLE private_objects SET SCHEMA other;
+             CREATE TABLE private_objects (
+                owner_id text NOT NULL, object_key text NOT NULL, version text NOT NULL,
+                bytes bytea NOT NULL, PRIMARY KEY (owner_id, object_key)
+             );
+             INSERT INTO private_objects VALUES ('owner', 'archive', 'v1', 'content');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        nod_server::db::initialize_database(&pool, "brief-probe")
+            .await
+            .unwrap();
+        let upgraded: bool = sqlx::query_scalar(
+            "SELECT created_at IS NOT NULL AND bytes = 'content'::bytea FROM private_objects",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(upgraded);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres that may CREATE DATABASE"]
 async fn established_unmarked_first_briefs_preserves_rows_without_backfill() {
     initialized_probe(|pool| async move {
         seed_legacy_message(&pool).await;

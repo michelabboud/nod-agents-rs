@@ -272,7 +272,7 @@ const CORE_STATEMENTS: &[&str] = &[
     "ALTER TABLE messages ADD COLUMN IF NOT EXISTS approval_answer boolean",
     "ALTER TABLE messages ADD COLUMN IF NOT EXISTS display_text text",
     "ALTER TABLE messages ADD COLUMN IF NOT EXISTS hidden_at timestamptz",
-    "DO $$ BEGIN IF (SELECT data_type FROM information_schema.columns WHERE table_name='messages' AND column_name='approval_answer')='jsonb' THEN ALTER TABLE messages ALTER COLUMN approval_answer TYPE boolean USING CASE WHEN approval_answer IS NULL THEN NULL ELSE (approval_answer::text)::boolean END; END IF; END $$",
+    "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='messages'::regclass AND attname='approval_answer' AND atttypid='jsonb'::regtype AND NOT attisdropped) THEN ALTER TABLE messages ALTER COLUMN approval_answer TYPE boolean USING CASE WHEN approval_answer IS NULL THEN NULL ELSE (approval_answer::text)::boolean END; END IF; END $$",
     "ALTER TABLE messages ADD COLUMN IF NOT EXISTS question_answer jsonb",
     "ALTER TABLE messages ADD COLUMN IF NOT EXISTS card_choice boolean NOT NULL DEFAULT false",
     "CREATE INDEX IF NOT EXISTS messages_owner_time ON messages(owner_id, created_at)",
@@ -307,8 +307,8 @@ const CORE_STATEMENTS: &[&str] = &[
     // prune ranking matches true recency. Runs only when the column
     // is first added; fresh tables already carry the column.
     "DO $$ BEGIN \
-        IF NOT EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
-            WHERE c.relname = 'private_objects' AND a.attname = 'created_at' AND NOT a.attisdropped) THEN \
+        IF NOT EXISTS (SELECT 1 FROM pg_attribute \
+            WHERE attrelid='private_objects'::regclass AND attname='created_at' AND NOT attisdropped) THEN \
         ALTER TABLE private_objects ADD COLUMN created_at timestamptz NOT NULL DEFAULT now(); \
         UPDATE private_objects p SET created_at = ranked.stamp \
         FROM (SELECT ctid, now() - make_interval(secs => \

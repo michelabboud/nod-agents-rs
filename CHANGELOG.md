@@ -2,6 +2,10 @@
 
 Newest first. Each version has a `checkpoint/<version>` tag. Versions before 1.36.3 are described by their commits (`git log`).
 
+## 1.37.2 — 2026-12-27
+
+- Database startup now checks the actual messages and private objects tables selected by PostgreSQL. Same-named tables in other schemas can no longer block approval upgrades or suppress archive timestamps.
+
 ## 1.37.1 — 2026-12-21
 
 - Connected-app sign-in works again for managed apps (Gmail, Google
