@@ -49,6 +49,7 @@ committed state. Treat saved settings and provider responses as untrusted.
 
 | Plan | What it does | Status | Written | Approved | Updated |
 |---|---|---|---|---|---|
+| [PostgreSQL test isolation](docs/plans/2027-01-01-postgres-test-isolation.md) | Stops the ignored database tests from racing on one shared database | proposed | 2027-01-01 | — | 2027-01-01 |
 | [Rust artifact tool](docs/plans/2026-12-18-rust-artifact-tool.md) | `nod-artifacts`: Rust-first artifact making from JSON specs, Python as fallback, plus new kinds (diagrams, dashboards, templates, QR, EPUB, maps, email, SQLite and more) | done 2026-12-18 (1.36.32) | 2026-12-18 | 2026-12-18 | 2026-12-18 |
 | [Plan 01: Model effort setting](docs/plans/2026-12-14-plan-01-model-effort-setting.md) | Applies saved model effort levels to supported provider request formats | done 2026-12-15 | 2026-12-14 | 2026-12-15 | 2026-12-15 |
 | [Plan 02: 1.36.9 onboarding & lease follow-ups](docs/plans/2026-12-14-plan-02-onboarding-and-lease-followups.md) | Closes 1.36.9 review items `I1`/`M1`/`M2`/`I5`/`I6` and flaky job-lease test (`1.36.9 gate`) | done 2026-12-15 | 2026-12-14 | 2026-12-15 | 2026-12-15 |
