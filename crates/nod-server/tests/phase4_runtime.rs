@@ -7398,6 +7398,7 @@ async fn manage_apps_list_and_discover_via_integrations() {
 
 fn dispatch_ctx_for(claimed: &ClaimedTurn) -> nod_runtime::tools::ToolDispatchContext {
     nod_runtime::tools::ToolDispatchContext {
+        scheduled_run: false,
         turn_id: claimed.id,
         thread_id: claimed.thread_id,
         session_id: claimed.session_id,
@@ -8206,6 +8207,7 @@ async fn gap_share_file_versions_and_prepared_round_trip() {
     reg.data_root = Some(data_root.clone());
     reg.workspace_root = Some(workspace_root);
     let ctx = nod_runtime::tools::ToolDispatchContext {
+        scheduled_run: false,
         turn_id: claimed.id,
         thread_id,
         session_id: claimed.session_id,
@@ -10632,6 +10634,214 @@ impl ToolRegistry for CompletedRead {
     }
 }
 
+/// Scheduled-run accounting fake: Gmail reads fail transiently,
+/// sends fail refused-unsent, `read_source` completes, and
+/// `send_message` finals mirror the server's dispatch.
+struct ScheduledAccountingRegistry;
+
+#[async_trait::async_trait]
+impl ToolRegistry for ScheduledAccountingRegistry {
+    async fn dispatch(
+        &self,
+        call: &ToolCall,
+        _: &nod_runtime::tools::ToolDispatchContext,
+    ) -> nod_runtime::tools::ToolDispatch {
+        use nod_runtime::tools::{FailureTags, ToolDispatch};
+        match call.name.as_str() {
+            "apps" => {
+                let action = call
+                    .arguments
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match action {
+                    "GMAIL_FETCH_EMAILS" => ToolDispatch::FailedClassified(
+                        "gmail is down".to_string(),
+                        FailureTags {
+                            refused: false,
+                            outage: true,
+                            email_unsent: None,
+                        },
+                    ),
+                    "GMAIL_SEND_EMAIL" => ToolDispatch::FailedClassified(
+                        "gmail refused the send".to_string(),
+                        FailureTags {
+                            refused: true,
+                            outage: false,
+                            email_unsent: Some(true),
+                        },
+                    ),
+                    _ => ToolDispatch::unavailable(action),
+                }
+            }
+            "read_source" => ToolDispatch::completed("page text"),
+            "send_message" => ToolDispatch::Final {
+                text: call
+                    .arguments
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                presentation: None,
+                reply_to: None,
+                schedule_completed: call
+                    .arguments
+                    .get("scheduleCompleted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                attachments: Vec::new(),
+            },
+            other => ToolDispatch::unavailable(other),
+        }
+    }
+
+    async fn classify_read_only(&self, call: &ToolCall) -> Option<bool> {
+        if call.name != "apps" {
+            return None;
+        }
+        match call.arguments.get("action").and_then(|v| v.as_str()) {
+            Some("GMAIL_FETCH_EMAILS") => Some(true),
+            Some("GMAIL_SEND_EMAIL") => Some(false),
+            _ => None,
+        }
+    }
+}
+
+async fn claimed_schedule_run(pool: &PgPool, owner: &str) -> (Uuid, ClaimedTurn) {
+    let thread_id = thread::active_thread(pool, owner).await.unwrap();
+    let (registry, events, wake, shutdown) = harness();
+    let runtime = Arc::new(ThreadTaskRuntime::new(
+        owner.to_string(),
+        registry,
+        wake,
+        shutdown,
+    ));
+    let schedules = Schedules::new(pool.clone(), owner.to_string(), runtime, events);
+    schedules.initialize().await.expect("initialize schedules");
+    let schedule = schedules
+        .create(
+            &json!({"title":"Inbox check","prompt":"Check the inbox","cron":"0 9 * * *","timeZone":"UTC"}),
+            None,
+        )
+        .await
+        .expect("create schedule");
+    let schedule_id: Uuid = serde_json::from_value(schedule["id"].clone()).unwrap();
+    let run = schedules
+        .run_now(
+            schedule_id,
+            &json!({"requestId":Uuid::new_v4(),"expectedRevision":schedule["revision"]}),
+        )
+        .await
+        .expect("start scheduled run");
+    let turn_id: Uuid = serde_json::from_value(run["turnId"].clone()).unwrap();
+    let claimed = thread::claim_turns(pool, owner, thread_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|turn| turn.id == turn_id)
+        .expect("claim the scheduled run");
+    (thread_id, claimed)
+}
+
+fn scheduled_accounting_defs() -> Vec<ToolDef> {
+    let mut read_source = ToolDef::new("read_source", "Read a source");
+    read_source.read_only = true;
+    vec![
+        ToolDef::new("apps", "Apps"),
+        read_source,
+        ToolDef::new("send_message", "Message"),
+    ]
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn scheduled_run_claimed_after_fallback_succeeds_with_note() {
+    let (pool, owner) = setup("scheduled-accounting-fallback").await;
+    let (_thread_id, claimed) = claimed_schedule_run(&pool, &owner).await;
+    let (agent, _) = scripted_agent(vec![
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c1",
+                "apps",
+                json!({"action": "GMAIL_FETCH_EMAILS"}),
+            )],
+            None,
+        ),
+        AgentOutcome::tool_calls(vec![tool_call("c2", "read_source", json!({}))], None),
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c3",
+                "send_message",
+                json!({"text": "from the web page", "intent": "final", "scheduleCompleted": true}),
+            )],
+            None,
+        ),
+    ]);
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(ScheduledAccountingRegistry),
+        defs: scheduled_accounting_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    let (outcome, _) = execute_tools_turn(&pool, &owner, &claimed, agent, None, built).await;
+    assert!(outcome.settled, "scheduled run should settle");
+    assert_eq!(status_of(&pool, claimed.id).await, "succeeded");
+    let error: Option<String> = sqlx::query_scalar("SELECT error FROM turns WHERE id = $1")
+        .bind(claimed.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let error = error.expect("succeeded-with-note error");
+    assert!(
+        error.starts_with("Nod says it finished another way after this failed:"),
+        "{error}"
+    );
+    assert!(error.contains("gmail is down"), "{error}");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
+async fn scheduled_run_failed_email_blocks_the_claim() {
+    let (pool, owner) = setup("scheduled-accounting-email").await;
+    let (_thread_id, claimed) = claimed_schedule_run(&pool, &owner).await;
+    let (agent, _) = scripted_agent(vec![
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c1",
+                "apps",
+                json!({"action": "GMAIL_SEND_EMAIL", "to": "a@example.com"}),
+            )],
+            None,
+        ),
+        AgentOutcome::tool_calls(vec![tool_call("c2", "read_source", json!({}))], None),
+        AgentOutcome::tool_calls(
+            vec![tool_call(
+                "c3",
+                "send_message",
+                json!({"text": "read instead", "intent": "final", "scheduleCompleted": true}),
+            )],
+            None,
+        ),
+        AgentOutcome::succeeded("told the owner", None),
+    ]);
+    let built = thread::BuiltToolRegistry {
+        registry: Arc::new(ScheduledAccountingRegistry),
+        defs: scheduled_accounting_defs(),
+        memory: None,
+        learned_skills: None,
+    };
+    let (outcome, _) = execute_tools_turn(&pool, &owner, &claimed, agent, None, built).await;
+    assert!(outcome.settled, "scheduled run should settle");
+    assert_eq!(status_of(&pool, claimed.id).await, "failed");
+    let error: Option<String> = sqlx::query_scalar("SELECT error FROM turns WHERE id = $1")
+        .bind(claimed.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let error = error.expect("blocked run error");
+    assert!(error.contains("gmail refused the send"), "{error}");
+}
+
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL pointing at a disposable Postgres"]
 async fn damaged_session_recovers_available_history_without_resurrecting_a_cleared_chat() {
@@ -10970,6 +11180,7 @@ async fn connected_http_confirmation_pins_the_resolved_request_and_fails_closed_
         "body": {"name": "New item [10:30]", "values": (0..101).collect::<Vec<_>>()},
     });
     let ctx = ToolDispatchContext {
+        scheduled_run: false,
         turn_id: claimed.id,
         thread_id: claimed.thread_id,
         session_id: claimed.session_id,
@@ -11112,6 +11323,7 @@ async fn approval_presenter_failure_keeps_its_reason_and_does_not_run_the_action
                 json!({"action": "GMAIL_SEND_EMAIL", "args": {}}),
             ),
             &nod_runtime::tools::ToolDispatchContext {
+                scheduled_run: false,
                 turn_id: claimed.id,
                 thread_id: claimed.thread_id,
                 session_id: claimed.session_id,
@@ -11220,6 +11432,7 @@ async fn manage_apps_reports_refused_sign_in_and_preserves_an_unconfirmed_outcom
     let (pool, owner) = setup("manage-apps-sign-in-errors").await;
     let (_, claimed) = submit_and_claim(&pool, &owner, "Connect Gmail").await;
     let ctx = ToolDispatchContext {
+        scheduled_run: false,
         turn_id: claimed.id,
         thread_id: claimed.thread_id,
         session_id: claimed.session_id,

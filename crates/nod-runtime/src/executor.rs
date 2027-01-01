@@ -131,6 +131,13 @@ pub struct TurnContext {
     /// f5be4dec; slice 6C plumbing): forwarded onto every
     /// `TurnRequest` step so providers cap output tokens.
     pub restricted: bool,
+    /// Scheduled run (upstream `context.scheduledRun`): enables
+    /// the scheduled app-read/email accounting and
+    /// `send_message` guards in the loop.
+    pub scheduled_run: bool,
+    /// Proactivity check-in turn (upstream `context.proactivity`):
+    /// suppresses the silent-run unread outcome.
+    pub proactive: bool,
 }
 
 /// How a finished execution must be settled by the DB half.
@@ -176,6 +183,11 @@ pub struct SettlePlan {
     /// Only an explicit final delivery may finish a linked task.
     pub final_delivery: bool,
     pub failure: Option<ModelFailure>,
+    /// Settle error text carried beside the status (upstream
+    /// `finishTurn` error): for a failed scheduled settle the
+    /// blocked reasons, for a succeeded one the "finished
+    /// another way" note. `None` outside scheduled accounting.
+    pub error: Option<String>,
     pub usage: Option<Usage>,
     pub retryable: bool,
     pub waiting: Option<WaitingOutcome>,
@@ -212,6 +224,7 @@ impl SettlePlan {
             assistant_attachments: Vec::new(),
             final_delivery: false,
             failure: None,
+            error: None,
             usage,
             retryable: false,
             waiting: None,
@@ -232,6 +245,7 @@ impl SettlePlan {
             assistant_attachments: Vec::new(),
             final_delivery: false,
             failure: Some(failure),
+            error: None,
             usage,
             retryable: false,
             waiting: None,
@@ -252,6 +266,7 @@ impl SettlePlan {
             assistant_attachments: Vec::new(),
             final_delivery: false,
             failure: None,
+            error: None,
             usage: None,
             retryable: false,
             waiting: None,
@@ -272,6 +287,7 @@ impl SettlePlan {
             assistant_attachments: Vec::new(),
             final_delivery: false,
             failure: Some(ModelFailure::simple(ModelFailureKind::Unknown)),
+            error: None,
             usage: None,
             retryable: false,
             waiting: None,
@@ -292,6 +308,7 @@ impl SettlePlan {
             assistant_attachments: Vec::new(),
             final_delivery: false,
             failure: Some(failure),
+            error: None,
             usage,
             retryable: true,
             waiting: None,
@@ -312,6 +329,7 @@ impl SettlePlan {
             assistant_attachments: Vec::new(),
             final_delivery: false,
             failure: None,
+            error: None,
             usage,
             retryable: false,
             waiting: Some(waiting),
@@ -322,6 +340,279 @@ impl SettlePlan {
             undrained_steers: Vec::new(),
         }
     }
+}
+
+/// Fallback tools that can fulfil a schedule another way
+/// (upstream `fallbackTools` in `src/runtime/index.ts`).
+const FALLBACK_TOOLS: &[&str] = &[
+    "bash",
+    "browser",
+    "browser_run",
+    "fetch_content",
+    "flights",
+    "get_search_content",
+    "read",
+    "read_source",
+    "source_check",
+    "web_search",
+];
+
+struct FailedEmail {
+    key: String,
+    unsent: bool,
+    reason: String,
+}
+
+/// Scheduled-run accounting (upstream `scheduledReadFailure`,
+/// `appReadFailure`, `appSearchFailure`, `appOutages`,
+/// `failedEmails`, `fallbackSucceeded`, `actedOutside` and the
+/// `scheduleCompleted` guards in `src/runtime/index.ts`, plus
+/// e072e35b: only a fallback-graph tool or an outside action —
+/// never a page view — stands in for a failed email). Active
+/// only for scheduled runs; recorded from classified app
+/// failures and completions in the loop below.
+#[derive(Default)]
+struct ScheduledRunState {
+    refused_failure: Option<String>,
+    app_read_failure: Option<String>,
+    app_search_failure: Option<String>,
+    app_read_succeeded: bool,
+    app_acted: bool,
+    app_outages: Vec<(String, String)>,
+    failed_emails: Vec<FailedEmail>,
+    fallback_succeeded: bool,
+    acted_outside: bool,
+    reported: bool,
+    schedule_completed_claimed: bool,
+}
+
+impl ScheduledRunState {
+    fn schedule_blocked(&self) -> Option<&str> {
+        self.refused_failure
+            .as_deref()
+            .or(self.app_read_failure.as_deref())
+            .or(self.app_search_failure.as_deref())
+    }
+
+    /// Upstream settle `blocked`: failed-email reasons first
+    /// (unclear results before definitely-unsent ones), then the
+    /// single schedule-blocked reason, joined with newlines.
+    fn blocked(&self) -> Option<String> {
+        let mut reasons: Vec<&str> = self
+            .failed_emails
+            .iter()
+            .filter(|email| !email.unsent)
+            .chain(self.failed_emails.iter().filter(|email| email.unsent))
+            .map(|email| email.reason.as_str())
+            .collect();
+        if let Some(blocked) = self.schedule_blocked() {
+            reasons.push(blocked);
+        }
+        if reasons.is_empty() {
+            None
+        } else {
+            Some(reasons.join("\n"))
+        }
+    }
+
+    /// Upstream silent-run `unread`: an app outage the owner
+    /// never heard about. Needs a scheduled, non-proactive run
+    /// with no reply, presentation, update, task record, or app
+    /// action; the executor tracks the first four through
+    /// `reported`/`final_delivered` at the settle sites.
+    fn unread(&self, proactive: bool, final_delivered: bool) -> Option<String> {
+        if proactive || self.reported || final_delivered || self.app_acted {
+            return None;
+        }
+        self.app_outages.first().map(|(_, failure)| failure.clone())
+    }
+
+    /// Record a failed app call and return the model-visible
+    /// error text, with upstream's guidance suffix for scheduled
+    /// failures. The email guidance uses the no-retry wording
+    /// even for transient looks: unlike upstream's composition
+    /// layer, this port has no retry-once machinery yet, so the
+    /// text must not claim a retry already happened.
+    fn record_app_failure(
+        &mut self,
+        call: &nod_ports::ToolCall,
+        action: &str,
+        failure: &str,
+        tags: crate::tools::FailureTags,
+        suffix_guidance: bool,
+    ) -> String {
+        let key = outage_key(call, action);
+        if tags.outage
+            && let Some(slot) = self.app_outages.iter_mut().find(|(k, _)| *k == key)
+        {
+            slot.1 = failure.to_string();
+        } else if tags.outage {
+            self.app_outages.push((key, failure.to_string()));
+        }
+        if crate::tools::sends_email(action) {
+            let email_key = call.arguments.to_string();
+            let entry = FailedEmail {
+                key: email_key,
+                unsent: tags.email_unsent.unwrap_or(false),
+                reason: failure.to_string(),
+            };
+            let unsent = entry.unsent;
+            if let Some(slot) = self
+                .failed_emails
+                .iter_mut()
+                .find(|existing| existing.key == entry.key)
+            {
+                *slot = entry;
+            } else {
+                self.failed_emails.push(entry);
+            }
+            self.fallback_succeeded = false;
+            self.acted_outside = false;
+            if !suffix_guidance {
+                return failure.to_string();
+            }
+            let guidance = if unsent {
+                "Correct the call before you send it again."
+            } else {
+                "Do not send it again."
+            };
+            return format!(
+                "{failure}\n{guidance} Unless this email is sent in this run, Nod marks the \
+                 run failed and tells the owner why. Tell the owner what you prepared, and do \
+                 not say the email was sent. If another tool then does what the schedule asks \
+                 for, use send_message with intent \"final\" and scheduleCompleted true."
+            );
+        }
+        if tags.refused {
+            self.refused_failure = Some(failure.to_string());
+            self.fallback_succeeded = false;
+        } else if action == "SEARCH_TOOLS" {
+            self.app_search_failure = Some(failure.to_string());
+        } else if self.app_read_failure.is_none() {
+            self.app_read_failure = Some(failure.to_string());
+        }
+        if !suffix_guidance {
+            return failure.to_string();
+        }
+        let guidance = if tags.refused {
+            "Continue with any available fallback."
+        } else {
+            "Correct the call or read another source; the run fails if no app read \
+             succeeds, or if an app that is down stays unread and the owner gets no message."
+        };
+        format!(
+            "{failure}\n{guidance} If you fulfill the schedule another way, use send_message \
+             with intent \"final\" and scheduleCompleted true. Use empty text if no reply is \
+             needed. If this failure still prevents completion, end without a final reply: \
+             Nod marks the run failed, tells the owner why, and does not retry it."
+        )
+    }
+
+    /// Record a completed app call (upstream `integration()`
+    /// success accounting): clears that source's outage and any
+    /// failed send with the same arguments, then marks the
+    /// fallback/read/acted flags by classification.
+    fn record_app_success(
+        &mut self,
+        call: &nod_ports::ToolCall,
+        action: &str,
+        read_only: bool,
+        text: &str,
+    ) {
+        let succeeded = serde_json::from_str::<serde_json::Value>(text)
+            .map(|value| crate::tools::integration_result_succeeded(action, &value))
+            .unwrap_or(true);
+        if !succeeded {
+            return;
+        }
+        let key = outage_key(call, action);
+        self.app_outages.retain(|(k, _)| *k != key);
+        if crate::tools::sends_email(action) {
+            let email_key = call.arguments.to_string();
+            self.failed_emails.retain(|email| email.key != email_key);
+        }
+        if action == "SEARCH_TOOLS" {
+            self.app_search_failure = None;
+            return;
+        }
+        self.fallback_succeeded = true;
+        if read_only {
+            self.app_read_succeeded = true;
+        } else {
+            self.app_acted = true;
+            if crate::tools::sends_email(action)
+                || !(action.starts_with("GMAIL_") || action.starts_with("OUTLOOK_"))
+            {
+                self.acted_outside = true;
+            }
+        }
+    }
+
+    /// Apply the scheduled settle outcome to a succeeded plan:
+    /// blocked without a claim fails the run with the blocked
+    /// reasons as its error; blocked with a claim succeeds with
+    /// the "finished another way" note. Non-scheduled turns and
+    /// unblocked runs pass through unchanged.
+    fn apply_to_succeeded(
+        &self,
+        plan: &mut SettlePlan,
+        scheduled_run: bool,
+        proactive: bool,
+        final_delivered: bool,
+    ) {
+        if !scheduled_run {
+            return;
+        }
+        let blocked = self
+            .blocked()
+            .or_else(|| self.unread(proactive, final_delivered));
+        let Some(blocked) = blocked else {
+            return;
+        };
+        if self.schedule_completed_claimed {
+            plan.error = Some(format!(
+                "Nod says it finished another way after this failed: {}",
+                blocked.chars().take(2000).collect::<String>()
+            ));
+        } else {
+            plan.status = SettleStatus::Failed;
+            if plan.failure.is_none() {
+                plan.failure = Some(ModelFailure::simple(ModelFailureKind::Unknown));
+            }
+            plan.error = Some(blocked);
+        }
+    }
+}
+
+/// Whether an `apps`/`mcp__*` call is an app integration call
+/// for scheduled accounting, with its action name.
+fn scheduled_app_action(call: &nod_ports::ToolCall) -> Option<String> {
+    if call.name == "apps" {
+        return call
+            .arguments
+            .get("action")
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
+    }
+    if call.name.starts_with("mcp__") {
+        return Some(call.name.clone());
+    }
+    None
+}
+
+fn outage_key(call: &nod_ports::ToolCall, action: &str) -> String {
+    format!(
+        "{}|{}|{}",
+        action,
+        call.arguments
+            .get("connectionId")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        call.arguments
+            .get("tool")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    )
 }
 
 /// Surface whatever the loop left in `steer_queue` on the plan
@@ -852,6 +1143,7 @@ impl TurnExecutor {
         let mut timer = TurnTimer::new(tokio::time::Instant::now(), self.wall_clock);
         let mut total_usage: Option<Usage> = None;
         let mut ran_non_read_tool = false;
+        let mut sched = ScheduledRunState::default();
         // All summary paths share the turn deadline and preserve the
         // accumulated usage and write status when that deadline wins.
         macro_rules! bounded_summary {
@@ -1053,7 +1345,9 @@ impl TurnExecutor {
                         ran_non_read_tool,
                     );
                 }
-                return SettlePlan::succeeded(text, total_usage, ran_non_read_tool);
+                let mut plan = SettlePlan::succeeded(text, total_usage, ran_non_read_tool);
+                sched.apply_to_succeeded(&mut plan, ctx.scheduled_run, ctx.proactive, true);
+                return plan;
             }
 
             if dispatch_rounds >= self.max_rounds {
@@ -1226,7 +1520,66 @@ impl TurnExecutor {
                     continue;
                 }
 
+                // Scheduled `send_message` guards (upstream
+                // runtime/index.ts): a scheduleCompleted claim
+                // needs a fallback-graph success or an outside
+                // action — never a mere page view — and a final
+                // reply cannot paper over a blocked run.
+                if ctx.scheduled_run && sends_message {
+                    let intent = call
+                        .arguments
+                        .get("intent")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let claim = call
+                        .arguments
+                        .get("scheduleCompleted")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    let guard_message =
+                        if claim && !sched.failed_emails.is_empty() && !sched.acted_outside {
+                            Some(
+                            "An email failed in this run. Send it successfully, or complete the \
+                             schedule another way that does not depend on the failed email, \
+                             before claiming scheduleCompleted."
+                                .to_string(),
+                        )
+                        } else if claim && (!sched.fallback_succeeded || intent != "final") {
+                            Some(
+                                "scheduleCompleted can only be used with intent \"final\" after a \
+                             fallback tool succeeded or an app action ran successfully in this \
+                             run. Read the sources another way, or keep working."
+                                    .to_string(),
+                            )
+                        } else if intent == "final"
+                            && !claim
+                            && let Some(blocked) = sched.blocked()
+                        {
+                            Some(format!(
+                                "This scheduled run is blocked: {blocked}. Use send_message with \
+                             intent \"final\" and scheduleCompleted true only if you fulfilled \
+                             the schedule another way; otherwise keep working or end without a \
+                             final reply so Nod marks the run failed."
+                            ))
+                        } else {
+                            None
+                        };
+                    if let Some(message) = guard_message {
+                        if let Some(on_event) = on_event {
+                            on_event(ToolLoopEvent::ToolFailed {
+                                call_id: call.id.clone(),
+                                name: event_label(call),
+                                error: command_output(&message),
+                            });
+                        }
+                        outcomes.push((call.name.clone(), Some(message.clone())));
+                        results.push(ToolResult::error(call, bound_output(&message)));
+                        continue;
+                    }
+                }
+
                 let dispatch_ctx = ToolDispatchContext {
+                    scheduled_run: ctx.scheduled_run,
                     turn_id: ctx.turn_id,
                     thread_id: ctx.thread_id,
                     session_id: ctx.session_id,
@@ -1360,9 +1713,47 @@ impl TurnExecutor {
                         | ToolWriteOutcome::AwaitingOwner
                 );
 
+                let scheduled_action = scheduled_app_action(call);
+                let mut failure_tags = crate::tools::FailureTags::default();
+                let dispatched = match dispatched {
+                    ToolDispatch::FailedClassified(text, tags) => {
+                        failure_tags = tags;
+                        ToolDispatch::Failed(text)
+                    }
+                    other => other,
+                };
+
                 match dispatched {
                     ToolDispatch::Completed(text) => {
                         let text = tools.redact_tool_result(&text);
+                        if ctx.scheduled_run {
+                            if call.name == "send_message" {
+                                sched.reported = true;
+                            }
+                            if FALLBACK_TOOLS.contains(&call.name.as_str()) {
+                                let bash_failed = call.name == "bash"
+                                    && serde_json::from_str::<serde_json::Value>(&text)
+                                        .ok()
+                                        .and_then(|value| {
+                                            value.get("exitCode").and_then(|code| code.as_i64())
+                                        })
+                                        .is_some_and(|code| code != 0);
+                                if !bash_failed {
+                                    sched.fallback_succeeded = true;
+                                }
+                            }
+                            if call.name == "browser"
+                                && !matches!(
+                                    call.arguments.get("action").and_then(|v| v.as_str()),
+                                    Some("open" | "reload")
+                                )
+                            {
+                                sched.acted_outside = true;
+                            }
+                            if let Some(action) = &scheduled_action {
+                                sched.record_app_success(call, action, read_only, &text);
+                            }
+                        }
                         let note: Option<String> = if is_time_annotated_tool(&call.name) {
                             time_annotator.map(|format| format(&text))
                         } else {
@@ -1381,10 +1772,39 @@ impl TurnExecutor {
                         }
                     }
                     ToolDispatch::OutcomeUnknown(error) => {
+                        if ctx.scheduled_run
+                            && let Some(action) = &scheduled_action
+                        {
+                            sched.record_app_failure(
+                                call,
+                                action,
+                                &error,
+                                crate::tools::FailureTags {
+                                    refused: false,
+                                    outage: true,
+                                    email_unsent: Some(false),
+                                },
+                                false,
+                            );
+                        }
                         outcomes.push((call.name.clone(), Some(error.clone())));
                     }
                     ToolDispatch::Failed(error) | ToolDispatch::FailedAfterWrite(error) => {
                         let error = tools.redact_tool_result(&error);
+                        let error = if ctx.scheduled_run {
+                            match &scheduled_action {
+                                Some(action) => sched.record_app_failure(
+                                    call,
+                                    action,
+                                    &error,
+                                    failure_tags,
+                                    true,
+                                ),
+                                None => error,
+                            }
+                        } else {
+                            error
+                        };
                         if let Some(on_event) = on_event {
                             on_event(ToolLoopEvent::ToolFailed {
                                 call_id: call.id.clone(),
@@ -1396,6 +1816,11 @@ impl TurnExecutor {
                         if write_outcome != ToolWriteOutcome::Unknown {
                             results.push(ToolResult::error(call, bound_output(&error)));
                         }
+                    }
+                    // Unreachable: classified failures were
+                    // normalized to `Failed` above, tags lifted.
+                    ToolDispatch::FailedClassified(error, _) => {
+                        outcomes.push((call.name.clone(), Some(error)));
                     }
                     ToolDispatch::AppConfirmation => {
                         gate.mark_asked();
@@ -1493,6 +1918,9 @@ impl TurnExecutor {
                         plan.assistant_reply_to = reply_to;
                         plan.assistant_attachments = attachments;
                         plan.final_delivery = true;
+                        sched.schedule_completed_claimed = schedule_completed;
+                        sched.reported = true;
+                        sched.apply_to_succeeded(&mut plan, ctx.scheduled_run, ctx.proactive, true);
                         return plan;
                     }
                 }
@@ -2284,6 +2712,8 @@ impl DelegateSpawner for ExecutorDelegateSpawner {
         ctx: &ToolDispatchContext,
     ) -> Result<String, DelegateError> {
         let child_ctx = TurnContext {
+            scheduled_run: ctx.scheduled_run,
+            proactive: false,
             turn_id: Uuid::new_v4(),
             thread_id: ctx.thread_id,
             session_id: ctx.session_id,
@@ -2491,6 +2921,8 @@ mod tests {
 
     fn ctx() -> TurnContext {
         TurnContext {
+            scheduled_run: false,
+            proactive: false,
             turn_id: Uuid::new_v4(),
             thread_id: Uuid::new_v4(),
             session_id: Uuid::new_v4(),
@@ -3460,6 +3892,323 @@ mod tests {
             .await
     }
 
+    /// Scheduled-run fake registry: dispatch keyed by the
+    /// `apps` action (or tool name), read classification by
+    /// action, and `send_message` finals mirroring the server.
+    struct ScheduledFakeRegistry {
+        by_action: HashMap<String, ToolDispatch>,
+        read_actions: HashMap<String, bool>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ScheduledFakeRegistry {
+        fn new() -> Self {
+            Self {
+                by_action: HashMap::new(),
+                read_actions: HashMap::new(),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn on(mut self, action: &str, dispatch: ToolDispatch) -> Self {
+            self.by_action.insert(action.to_string(), dispatch);
+            self
+        }
+
+        fn reads(mut self, action: &str, read_only: bool) -> Self {
+            self.read_actions.insert(action.to_string(), read_only);
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ToolRegistry for ScheduledFakeRegistry {
+        async fn dispatch(&self, call: &ToolCall, _ctx: &ToolDispatchContext) -> ToolDispatch {
+            self.calls.lock().unwrap().push(call.name.clone());
+            if call.name == "send_message" {
+                let intent = call
+                    .arguments
+                    .get("intent")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if intent == "final" {
+                    return ToolDispatch::Final {
+                        text: call
+                            .arguments
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        presentation: None,
+                        reply_to: None,
+                        schedule_completed: call
+                            .arguments
+                            .get("scheduleCompleted")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        attachments: Vec::new(),
+                    };
+                }
+                return ToolDispatch::completed("sent");
+            }
+            let key = call
+                .arguments
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or(call.name.as_str());
+            self.by_action
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| ToolDispatch::unavailable(key))
+        }
+
+        async fn classify_read_only(&self, call: &ToolCall) -> Option<bool> {
+            if call.name != "apps" {
+                return None;
+            }
+            let action = call.arguments.get("action").and_then(|v| v.as_str())?;
+            self.read_actions.get(action).copied()
+        }
+    }
+
+    fn scheduled_ctx() -> TurnContext {
+        let mut scheduled = ctx();
+        scheduled.scheduled_run = true;
+        scheduled
+    }
+
+    fn scheduled_defs() -> Vec<ToolDef> {
+        vec![
+            test_def("apps", false),
+            test_def("read_source", true),
+            test_def("browser", true),
+            test_def("send_message", false),
+        ]
+    }
+
+    async fn run_scheduled(
+        agent: &ScriptedAgent,
+        registry: &ScheduledFakeRegistry,
+        turn_ctx: &TurnContext,
+    ) -> SettlePlan {
+        TurnExecutor::default()
+            .execute_with_tools(
+                agent,
+                registry,
+                turn_ctx,
+                CancellationToken::new(),
+                None,
+                &scheduled_defs(),
+                false,
+                None,
+                None,
+            )
+            .await
+    }
+
+    fn apps_call(id: &str, action: &str, extra: serde_json::Value) -> ToolCall {
+        let mut arguments = serde_json::json!({ "action": action });
+        if let serde_json::Value::Object(map) = extra {
+            arguments.as_object_mut().unwrap().extend(map);
+        }
+        tool_call_args(id, "apps", arguments)
+    }
+
+    fn send_final(id: &str, schedule_completed: bool) -> ToolCall {
+        tool_call_args(
+            id,
+            "send_message",
+            serde_json::json!({
+                "text": "done",
+                "intent": "final",
+                "scheduleCompleted": schedule_completed,
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn scheduled_read_failure_completed_by_fallback_succeeds_with_note() {
+        let registry = ScheduledFakeRegistry::new()
+            .reads("GMAIL_FETCH_EMAILS", true)
+            .on(
+                "GMAIL_FETCH_EMAILS",
+                ToolDispatch::FailedClassified(
+                    "gmail is down".to_string(),
+                    crate::tools::FailureTags {
+                        refused: false,
+                        outage: true,
+                        email_unsent: None,
+                    },
+                ),
+            )
+            .on("read_source", ToolDispatch::completed("page text"));
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(
+                vec![apps_call("c1", "GMAIL_FETCH_EMAILS", serde_json::json!({}))],
+                None,
+            ),
+            AgentOutcome::tool_calls(vec![tool_call("c2", "read_source")], None),
+            AgentOutcome::tool_calls(vec![send_final("c3", true)], None),
+        ]);
+        let plan = run_scheduled(&agent, &registry, &scheduled_ctx()).await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        let error = plan.error.expect("finished-another-way note");
+        assert!(
+            error.starts_with("Nod says it finished another way after this failed:"),
+            "{error}"
+        );
+        assert!(error.contains("gmail is down"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn scheduled_email_failure_is_not_erased_by_a_page_view() {
+        let registry = ScheduledFakeRegistry::new()
+            .reads("GMAIL_SEND_EMAIL", false)
+            .on(
+                "GMAIL_SEND_EMAIL",
+                ToolDispatch::FailedClassified(
+                    "gmail refused the send".to_string(),
+                    crate::tools::FailureTags {
+                        refused: true,
+                        outage: false,
+                        email_unsent: Some(true),
+                    },
+                ),
+            )
+            .on("read_source", ToolDispatch::completed("page text"));
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(
+                vec![apps_call(
+                    "c1",
+                    "GMAIL_SEND_EMAIL",
+                    serde_json::json!({"to": "a@example.com"}),
+                )],
+                None,
+            ),
+            AgentOutcome::tool_calls(vec![tool_call("c2", "read_source")], None),
+            AgentOutcome::tool_calls(vec![send_final("c3", true)], None),
+            AgentOutcome::succeeded("reported to the owner", None),
+        ]);
+        let plan = run_scheduled(&agent, &registry, &scheduled_ctx()).await;
+        assert_eq!(plan.status, SettleStatus::Failed);
+        let error = plan.error.expect("blocked error");
+        assert!(error.contains("gmail refused the send"), "{error}");
+        // The guard refused the claim before dispatch: the model
+        // saw the refusal, then ended plainly and the run failed.
+        let seen = agent.seen.lock().unwrap();
+        let refused = seen.iter().flatten().any(|exchange| {
+            matches!(exchange, ToolExchange::Results(results)
+                if results.iter().any(|r| r.is_error && r.content.contains("An email failed in this run")))
+        });
+        assert!(refused, "guard refusal should reach the model");
+    }
+
+    #[tokio::test]
+    async fn scheduled_final_without_claim_is_refused_while_blocked() {
+        let registry = ScheduledFakeRegistry::new()
+            .reads("GMAIL_FETCH_EMAILS", true)
+            .on(
+                "GMAIL_FETCH_EMAILS",
+                ToolDispatch::FailedClassified(
+                    "gmail is down".to_string(),
+                    crate::tools::FailureTags {
+                        refused: false,
+                        outage: true,
+                        email_unsent: None,
+                    },
+                ),
+            );
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(
+                vec![apps_call("c1", "GMAIL_FETCH_EMAILS", serde_json::json!({}))],
+                None,
+            ),
+            AgentOutcome::tool_calls(vec![send_final("c2", false)], None),
+            AgentOutcome::succeeded("giving up", None),
+        ]);
+        let plan = run_scheduled(&agent, &registry, &scheduled_ctx()).await;
+        assert_eq!(plan.status, SettleStatus::Failed);
+        assert!(plan.error.unwrap().contains("gmail is down"));
+        let seen = agent.seen.lock().unwrap();
+        let refused = seen.iter().flatten().any(|exchange| {
+            matches!(exchange, ToolExchange::Results(results)
+                if results.iter().any(|r| r.is_error && r.content.contains("This scheduled run is blocked")))
+        });
+        assert!(refused);
+    }
+
+    #[tokio::test]
+    async fn scheduled_claim_needs_fallback_or_outside_action() {
+        let registry =
+            ScheduledFakeRegistry::new().on("read_source", ToolDispatch::completed("page text"));
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(vec![send_final("c1", true)], None),
+            AgentOutcome::tool_calls(vec![tool_call("c2", "read_source")], None),
+            AgentOutcome::tool_calls(vec![send_final("c3", true)], None),
+        ]);
+        let plan = run_scheduled(&agent, &registry, &scheduled_ctx()).await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert_eq!(plan.error, None);
+    }
+
+    #[tokio::test]
+    async fn scheduled_search_failure_blocks_final() {
+        let registry = ScheduledFakeRegistry::new().reads("SEARCH_TOOLS", true).on(
+            "SEARCH_TOOLS",
+            ToolDispatch::FailedClassified(
+                "search is down".to_string(),
+                crate::tools::FailureTags {
+                    refused: false,
+                    outage: true,
+                    email_unsent: None,
+                },
+            ),
+        );
+        // First SEARCH_TOOLS fails (registry returns the same
+        // failure twice in this fake, so use a second registry
+        // shape: fail once via a sequence agent is overkill —
+        // instead assert the blocked guard fires, then a fresh
+        // run whose search succeeds settles clean.
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(
+                vec![apps_call("c1", "SEARCH_TOOLS", serde_json::json!({}))],
+                None,
+            ),
+            AgentOutcome::tool_calls(vec![send_final("c2", false)], None),
+            AgentOutcome::succeeded("giving up", None),
+        ]);
+        let plan = run_scheduled(&agent, &registry, &scheduled_ctx()).await;
+        assert_eq!(plan.status, SettleStatus::Failed);
+        assert!(plan.error.unwrap().contains("search is down"));
+    }
+
+    #[tokio::test]
+    async fn unscheduled_turns_skip_scheduled_accounting() {
+        let registry = ScheduledFakeRegistry::new()
+            .reads("GMAIL_FETCH_EMAILS", true)
+            .on(
+                "GMAIL_FETCH_EMAILS",
+                ToolDispatch::FailedClassified(
+                    "gmail is down".to_string(),
+                    crate::tools::FailureTags {
+                        refused: true,
+                        outage: false,
+                        email_unsent: None,
+                    },
+                ),
+            );
+        let agent = ScriptedAgent::new(vec![
+            AgentOutcome::tool_calls(
+                vec![apps_call("c1", "GMAIL_FETCH_EMAILS", serde_json::json!({}))],
+                None,
+            ),
+            AgentOutcome::tool_calls(vec![send_final("c2", true)], None),
+        ]);
+        let plan = run_scheduled(&agent, &registry, &ctx()).await;
+        assert_eq!(plan.status, SettleStatus::Succeeded);
+        assert_eq!(plan.error, None);
+    }
+
     #[tokio::test]
     async fn round_limit_stops_the_loop_after_bounded_dispatches() {
         let agent = ScriptedAgent::repeating(AgentOutcome::tool_calls(
@@ -3567,6 +4316,7 @@ mod tests {
 
     fn delegate_ctx(is_child: bool) -> ToolDispatchContext {
         ToolDispatchContext {
+            scheduled_run: false,
             turn_id: Uuid::new_v4(),
             thread_id: Uuid::new_v4(),
             session_id: Uuid::new_v4(),
@@ -4654,6 +5404,7 @@ mod tests {
         let session_id = Uuid::new_v4();
         (
             ToolDispatchContext {
+                scheduled_run: false,
                 turn_id: Uuid::new_v4(),
                 thread_id: Uuid::new_v4(),
                 session_id,

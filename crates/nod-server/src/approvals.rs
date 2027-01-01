@@ -5234,6 +5234,7 @@ mod tests {
             .await
             .unwrap();
             let ctx = ToolDispatchContext {
+                scheduled_run: false,
                 turn_id,
                 thread_id,
                 session_id,

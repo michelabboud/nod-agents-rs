@@ -814,6 +814,8 @@ impl ScenarioContext {
     /// to 1, so recordings carry no run-specific values.
     fn to_turn_context(&self) -> TurnContext {
         TurnContext {
+            scheduled_run: false,
+            proactive: false,
             turn_id: Uuid::from_u128(1),
             thread_id: Uuid::from_u128(2),
             session_id: Uuid::from_u128(3),

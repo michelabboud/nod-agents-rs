@@ -121,6 +121,71 @@ pub struct ToolDispatchContext {
     /// True for a delegate child's sub-turn (fresh failure tracker,
     /// step cap applies in the executor).
     pub is_delegate_child: bool,
+    /// True for a scheduled run (upstream `context.scheduledRun`):
+    /// app reads/emails get the scheduled failure accounting and
+    /// the `send_message` guards in the executor.
+    pub scheduled_run: bool,
+}
+
+/// Structured classification of a classified tool failure,
+/// mirroring the tags upstream's scheduled error types carry
+/// (`ScheduledAppReadError.message/refused/outage`,
+/// `ScheduledEmailError.reason/unsent/outage` in
+/// `src/ports/integrations.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FailureTags {
+    /// The call was refused before it ran (upstream `refused`):
+    /// a backoff refusal or a coded pre-forwarding refusal.
+    pub refused: bool,
+    /// The failure looks transient (upstream `outage`): rate
+    /// limited, server-side, timed out, or unavailable.
+    pub outage: bool,
+    /// For email sends: `Some(true)` when the message definitely
+    /// was not sent, `Some(false)` when it may have been.
+    pub email_unsent: Option<bool>,
+}
+
+/// Upstream `sendsEmail` (`src/ports/integrations.ts`): the
+/// expanded app action sends mail.
+pub fn sends_email(action: &str) -> bool {
+    matches!(
+        action,
+        "GMAIL_SEND_EMAIL"
+            | "GMAIL_REPLY_TO_EMAIL"
+            | "GMAIL_FORWARD_EMAIL"
+            | "OUTLOOK_MAIL_SEND_MAIL"
+            | "OUTLOOK_MAIL_REPLY_TO_MAIL"
+            | "OUTLOOK_MAIL_FORWARD_MAIL"
+    )
+}
+
+/// Upstream `integrationResultSucceeded`: whether an app call's
+/// result value counts as success. Defaults true; recognized
+/// failure shapes (error flag, rejected status, non-zero CLI
+/// exit, non-2xx HTTP status) count false.
+pub fn integration_result_succeeded(action: &str, value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return true;
+    };
+    if object.get("isError").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    if action == "SEARCH_TOOLS" {
+        return object.get("status").and_then(Value::as_str) != Some("rejected");
+    }
+    if action == "CONNECTED_CLI" {
+        return object
+            .get("exitCode")
+            .and_then(Value::as_i64)
+            .is_none_or(|code| code == 0);
+    }
+    if action == "CONNECTED_HTTP" {
+        return object
+            .get("status")
+            .and_then(Value::as_i64)
+            .is_none_or(|status| (200..300).contains(&status));
+    }
+    true
 }
 
 /// Outcome of one registry dispatch.
@@ -163,6 +228,12 @@ pub enum ToolDispatch {
     /// Tool failed or has no wired substrate. The text is
     /// model-visible and the loop continues to the next step.
     Failed(String),
+    /// Like `Failed`, with the structured classification the
+    /// scheduled-run accounting needs (the tags upstream carries
+    /// on `ScheduledAppReadError`/`ScheduledEmailError`):
+    /// refused before running, transient-looking, and — for
+    /// email sends — whether the message definitely was not sent.
+    FailedClassified(String, FailureTags),
     /// A write may have taken effect before its result could be confirmed.
     OutcomeUnknown(String),
     /// The requested result failed after a confirmed side effect.
@@ -1563,6 +1634,7 @@ mod tests {
             arguments: json!({}),
         };
         let ctx = ToolDispatchContext {
+            scheduled_run: false,
             turn_id: Uuid::new_v4(),
             thread_id: Uuid::new_v4(),
             session_id: Uuid::new_v4(),

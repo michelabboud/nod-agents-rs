@@ -614,6 +614,7 @@ async fn create_audio_reports_unsaved_audio_when_commit_definitely_rolls_back() 
                 arguments: serde_json::json!({"text": "speech fixture"}),
             },
             &ToolDispatchContext {
+                scheduled_run: false,
                 turn_id: claimed.id,
                 thread_id: claimed.thread_id,
                 session_id: claimed.session_id,

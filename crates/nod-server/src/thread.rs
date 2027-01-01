@@ -5893,8 +5893,18 @@ pub async fn load_turn_context_detailed(
     .fetch_one(pool)
     .await?;
 
+    let scheduled_run: (bool,) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM schedule_runs WHERE turn_id = $1 AND owner_id = $2)",
+    )
+    .bind(claimed.id)
+    .bind(owner_id)
+    .fetch_one(pool)
+    .await?;
+
     Ok(Some((
         TurnContext {
+            scheduled_run: scheduled_run.0,
+            proactive: claimed.proactive,
             turn_id: claimed.id,
             thread_id,
             session_id,
@@ -12623,7 +12633,12 @@ impl ServerToolRegistry {
         {
             Ok(outcome) => tool_dispatch_from_request_outcome(outcome),
             Err(error) if allowed || error.not_run => {
-                ToolDispatch::Failed(safe_tool_error(&error.message))
+                let text = safe_tool_error(&error.message);
+                if ctx.scheduled_run {
+                    ToolDispatch::FailedClassified(text, scheduled_failure_tags(action, &error))
+                } else {
+                    ToolDispatch::Failed(text)
+                }
             }
             Err(error) => unknown_write(action, error),
         }
@@ -16262,6 +16277,43 @@ fn safe_tool_error(error: &str) -> String {
         .collect()
 }
 
+/// Scheduled-run failure classification for an approval-dispatch
+/// error (upstream `transientAppFailure`/`emailNotSent` in
+/// `src/server/composition.ts`): refused means the action
+/// provably did not run; outage means a transient-looking
+/// status (429, 5xx, or 408 in the message's HTTP suffix);
+/// an email whose error is a refusal or a non-408/409 4xx
+/// definitely was not sent.
+fn scheduled_failure_tags(
+    action: &str,
+    error: &crate::approvals::ApprovalError,
+) -> nod_runtime::tools::FailureTags {
+    let status = if error.status != 0 {
+        Some(error.status)
+    } else {
+        error
+            .message
+            .rsplit("HTTP ")
+            .next()
+            .and_then(|tail| {
+                tail.trim_start()
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+            })
+            .and_then(|digits| digits.parse::<u16>().ok())
+    };
+    let outage = matches!(status, Some(429 | 408)) || status.is_some_and(|code| code >= 500);
+    let email_unsent = nod_runtime::tools::sends_email(action).then_some(
+        error.not_run
+            || status.is_some_and(|code| (400..500).contains(&code) && code != 408 && code != 409),
+    );
+    nod_runtime::tools::FailureTags {
+        refused: error.not_run,
+        outage,
+        email_unsent,
+    }
+}
+
 fn unknown_write(action: &str, error: impl std::fmt::Display) -> ToolDispatch {
     tracing::warn!(
         event = "tool_write_unconfirmed",
@@ -17704,7 +17756,7 @@ async fn execute_claimed_registered(
                 owner_id,
                 claimed,
                 "succeeded",
-                None,
+                plan.error.as_deref(),
                 Some(text.as_str()),
                 plan.assistant_presentation.as_ref(),
                 plan.assistant_reply_to,
@@ -17748,7 +17800,10 @@ async fn execute_claimed_registered(
             .await?;
         }
         SettleStatus::Failed => {
-            let error_text = failure_error_text(failure);
+            let error_text = plan
+                .error
+                .clone()
+                .unwrap_or_else(|| failure_error_text(failure));
             if failure.is_some_and(|failure| failure.kind == ModelFailureKind::PreparationLimit) {
                 // Upstream executeTurn prep branch (f5be4dec), first
                 // before generic failure handling: expected failure
@@ -18991,6 +19046,8 @@ mod tests {
         assert_eq!(data["memoryForThisRequest"], "likes tea");
         assert!(data.get("rules").is_none());
         let mut ctx = TurnContext {
+            scheduled_run: false,
+            proactive: false,
             turn_id: Uuid::new_v4(),
             thread_id: Uuid::new_v4(),
             session_id: Uuid::new_v4(),
@@ -19047,6 +19104,7 @@ mod tests {
             failed_reads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         };
         let ctx = ToolDispatchContext {
+            scheduled_run: false,
             turn_id: Uuid::new_v4(),
             thread_id: Uuid::new_v4(),
             session_id: Uuid::new_v4(),
@@ -19198,6 +19256,7 @@ mod tests {
                 }),
             }));
             let ctx = ToolDispatchContext {
+                scheduled_run: false,
                 turn_id,
                 thread_id,
                 session_id: turn_id,
@@ -19293,6 +19352,7 @@ mod tests {
         let mut registry = bare_registry();
         registry.approvals = Some(Arc::new(approvals));
         let ctx = ToolDispatchContext {
+            scheduled_run: false,
             turn_id,
             thread_id,
             session_id: turn_id,
@@ -20380,6 +20440,8 @@ mod tests {
         };
         let defs = sandbox_tool_defs();
         let ctx = TurnContext {
+            scheduled_run: false,
+            proactive: false,
             turn_id: Uuid::new_v4(),
             thread_id: Uuid::new_v4(),
             session_id: Uuid::new_v4(),
@@ -20457,6 +20519,7 @@ mod tests {
             owner_id: &owner,
         };
         let ctx = ToolDispatchContext {
+            scheduled_run: false,
             turn_id: claimed.id,
             thread_id: claimed.thread_id,
             session_id: claimed.session_id,
@@ -20503,6 +20566,7 @@ mod tests {
 
     fn dispatch_ctx() -> ToolDispatchContext {
         ToolDispatchContext {
+            scheduled_run: false,
             turn_id: Uuid::new_v4(),
             thread_id: Uuid::new_v4(),
             session_id: Uuid::new_v4(),
@@ -20855,6 +20919,7 @@ mod tests {
         // factory without running anything.
         let decorator = DelegateToolRegistry::new(Arc::new(bare_registry()));
         let child_ctx = ToolDispatchContext {
+            scheduled_run: false,
             is_delegate_child: true,
             ..dispatch_ctx()
         };
@@ -21284,6 +21349,8 @@ mod tests {
             owner_id: "owner",
         };
         let context = TurnContext {
+            scheduled_run: false,
+            proactive: false,
             turn_id: Uuid::new_v4(),
             thread_id: Uuid::new_v4(),
             session_id: Uuid::new_v4(),
@@ -21517,6 +21584,7 @@ mod tests {
         // Delegate children are refused for both bug-report
         // actions before anything else runs.
         let child_ctx = ToolDispatchContext {
+            scheduled_run: false,
             is_delegate_child: true,
             ..dispatch_ctx()
         };
@@ -21685,6 +21753,7 @@ mod tests {
             other => panic!("expected files validation, got {other:?}"),
         }
         let child_ctx = ToolDispatchContext {
+            scheduled_run: false,
             is_delegate_child: true,
             ..dispatch_ctx()
         };
