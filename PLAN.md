@@ -58,3 +58,4 @@ committed state. Treat saved settings and provider responses as untrusted.
 | [Plan 06: Upstream catch-up & bots](docs/plans/2026-12-14-plan-06-upstream-catchup-bots.md) | Ports 45 upstream `n8n-io/nod` commits (`23b3df84..6cd4e579`), including skills management and bots | done 2026-12-15 | 2026-12-14 | 2026-12-15 | 2026-12-15 |
 | [Fix rounds 2 and 3 for the 1.36.6 review](docs/plans/2026-12-13-review-fixes-round-2.md) | Finishes findings F1–F26 of the 1.36.6 review | done 2026-12-13 | 2026-12-13 | 2026-12-13 | 2026-12-13 |
 | [Migration plan](docs/05-migration-plan.md) | Phased port of Nod from TypeScript to Rust | done 2026-12-11 | 2026-12-10 | 2026-12-10 | 2026-12-11 |
+| [Desktop launch check in CI](docs/plans/2027-01-01-desktop-launch-check.md) | Starts the desktop app in CI and fails on a start-up crash | proposed | 2027-01-01 | — | 2027-01-01 |
